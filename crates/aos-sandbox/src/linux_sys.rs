@@ -185,6 +185,9 @@ pub struct ChildLaunchPlan {
     pub dev_binds: Vec<(CString, CString)>,
     /// `(source, target relative to rootfs)`.
     pub agent_bind: Option<(AgentBindSource, CString)>,
+    /// The agent target is a file the child creates in its own `/dev` tmpfs, so the rootfs
+    /// needs no mountpoint for it.
+    pub agent_in_dev_tmpfs: bool,
     pub hostname: Vec<u8>,
     /// Fds (all above [`GUEST_CONTROL_FD`]) left open across `execve` for `aos-guest`.
     pub inherit_fds: Vec<RawFd>,
@@ -730,6 +733,19 @@ unsafe fn run_child_setup(
         // Optional read-only bind-mount of host static `aos-guest` binary.
         // Preserves locked mount flags from `statvfs` so `MS_REMOUNT | MS_RDONLY`
         // succeeds cleanly inside `CLONE_NEWUSER` and fails closed on error.
+        if plan.agent_in_dev_tmpfs
+            && let Some((_, dst_bin)) = &plan.agent_bind
+        {
+            let fd = libc::open(
+                dst_bin.as_ptr(),
+                libc::O_CREAT | libc::O_EXCL | libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o444,
+            );
+            if fd < 0 {
+                fail_child(err_wr_fd, ChildStage::BindAgentBinary, raw_errno());
+            }
+            libc::close(fd);
+        }
         if let Some((AgentBindSource::DetachedMount(fd), dst_bin)) = &plan.agent_bind
             && child_move_mount(*fd, dst_bin.as_ptr()) != 0
         {

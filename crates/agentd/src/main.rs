@@ -10,7 +10,9 @@ use std::time::Duration;
 use anyhow::{anyhow, Result};
 use aos_gw::{AuditStore, EpochFenceRegistry};
 use aos_meta::{FsArtifactBackend, MetaConfig, MetaEngine, RecoveryHooks, SystemClock};
-use aos_sandbox::{GuestAgentSource, ResourceLimits, DEFAULT_CGROUP_SLICE_ROOT};
+use aos_sandbox::{
+    GuestAgentSource, ResourceLimits, DEFAULT_CGROUP_SLICE_ROOT, DEFAULT_DEV_TMPFS_AGENT_PATH,
+};
 use aos_store::{TreeStore, TreeStoreConfig};
 use aos_types::{BootId, EpochId};
 use clap::{Parser, ValueEnum};
@@ -66,9 +68,11 @@ struct Cli {
     /// Emergency Btrfs ballast file size in MiB for `production` mode (`0` disables pre-allocation).
     #[arg(long, default_value_t = 64)]
     ballast_mib: u64,
-    /// Path to `aos-guest` inside the sandbox rootfs (or mount target when `--guest-agent-host-bin` is set).
-    #[arg(long, default_value = "/sbin/init")]
-    guest_agent: PathBuf,
+    /// Path to `aos-guest` inside the sandbox rootfs (default `/sbin/init`), or its mount target
+    /// when `--guest-agent-host-bin` is set (default `/dev/.forkloom-guest`, created in the
+    /// sandbox's own `/dev` tmpfs so images need no mountpoint).
+    #[arg(long)]
+    guest_agent: Option<PathBuf>,
     /// Optional host static `aos-guest` binary to bind-mount read-only onto `--guest-agent`.
     #[arg(long)]
     guest_agent_host_bin: Option<PathBuf>,
@@ -156,9 +160,13 @@ async fn main() -> Result<()> {
             let guest_source = match cli.guest_agent_host_bin {
                 Some(host_path) => GuestAgentSource::BindMountHostBinary {
                     host_path,
-                    guest_mount_path: cli.guest_agent,
+                    guest_mount_path: cli
+                        .guest_agent
+                        .unwrap_or_else(|| PathBuf::from(DEFAULT_DEV_TMPFS_AGENT_PATH)),
                 },
-                None => GuestAgentSource::InRootfs(cli.guest_agent),
+                None => GuestAgentSource::InRootfs(
+                    cli.guest_agent.unwrap_or_else(|| PathBuf::from("/sbin/init")),
+                ),
             };
             let mut sbx_cfg = NamespaceSandboxConfig::new(meta.daemon_epoch());
             sbx_cfg.guest_agent = guest_source;

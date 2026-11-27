@@ -62,7 +62,7 @@ mod linux_impl {
 
     use crate::client::GuestRpcClient;
     use crate::config::{
-        DEFAULT_USERNS_HOST_BASE, DEFAULT_USERNS_ID_COUNT, ExecOutputChunk, ExecReply, ExecRequest, FreezeOptions, FreezeReply, GuestAgentSource,
+        DEFAULT_USERNS_HOST_BASE, DEFAULT_USERNS_ID_COUNT, DEV_NODES, dev_tmpfs_agent_name, ExecOutputChunk, ExecReply, ExecRequest, FreezeOptions, FreezeReply, GuestAgentSource,
         IdMapRange, NetnsMode, PingReply, ResourceLimits, SeccompPolicy, SpawnWorldSpec,
         USERNS_HOST_RANGES, WorldInfo,
     };
@@ -763,8 +763,9 @@ mod linux_impl {
         }
         let inherit_fds: Vec<RawFd> = exec_cgroup_fds.iter().map(|f| f.as_raw_fd()).collect();
 
-        // Verify no symlinks at mount targets inside untrusted rootfs (P0-2).
-        for rel in ["proc", "tmp", "dev", "dev/shm"] {
+        // Verify no symlinks at mount targets inside untrusted rootfs (P0-2). Everything below
+        // `dev` lives in the fresh tmpfs the child mounts there, so only `dev` itself matters.
+        for rel in ["proc", "tmp", "dev"] {
             reject_symlinks_along(&spec.rootfs_dir, Path::new(rel))?;
         }
 
@@ -782,8 +783,7 @@ mod linux_impl {
         };
 
         let mut dev_binds = Vec::new();
-        for node in ["null", "zero", "urandom", "random", "full"] {
-            reject_symlinks_along(&spec.rootfs_dir, &PathBuf::from("dev").join(node))?;
+        for node in DEV_NODES {
             let src_path = PathBuf::from("/dev").join(node);
             if src_path.exists() {
                 let src = ChildLaunchPlan::path_to_cstr(&src_path)?;
@@ -792,6 +792,7 @@ mod linux_impl {
             }
         }
 
+        let mut agent_in_dev_tmpfs = false;
         let (exec_inside_path, agent_bind) = match &spec.guest_agent {
             GuestAgentSource::InRootfs(p) => (p.clone(), None),
             GuestAgentSource::BindMountHostBinary {
@@ -811,13 +812,16 @@ mod linux_impl {
                 let rel = guest_mount_path
                     .strip_prefix("/")
                     .unwrap_or(guest_mount_path.as_path());
-                reject_symlinks_along(&spec.rootfs_dir, rel)?;
-                let dst_on_host = spec.rootfs_dir.join(rel);
-                if !dst_on_host.exists() {
-                    return Err(SandboxError::InvalidConfig(format!(
-                        "BindMountHostBinary mountpoint does not exist inside rootfs: {:?}",
-                        dst_on_host
-                    )));
+                agent_in_dev_tmpfs = dev_tmpfs_agent_name(guest_mount_path)?.is_some();
+                if !agent_in_dev_tmpfs {
+                    reject_symlinks_along(&spec.rootfs_dir, rel)?;
+                    let dst_on_host = spec.rootfs_dir.join(rel);
+                    if !fs::symlink_metadata(&dst_on_host).is_ok_and(|m| m.is_file()) {
+                        return Err(SandboxError::InvalidConfig(format!(
+                            "BindMountHostBinary mountpoint is not a regular file inside rootfs: \
+                             {dst_on_host:?}"
+                        )));
+                    }
                 }
                 let dst_c = ChildLaunchPlan::path_to_cstr(rel)?;
                 let src = if rootfs_mount_fd.is_some() {
@@ -887,6 +891,7 @@ mod linux_impl {
             rootfs,
             dev_binds,
             agent_bind,
+            agent_in_dev_tmpfs,
             hostname: spec.effective_hostname().into_bytes(),
             inherit_fds,
             exec_path,

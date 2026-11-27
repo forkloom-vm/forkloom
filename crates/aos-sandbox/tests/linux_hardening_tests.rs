@@ -291,6 +291,48 @@ fn bind_mounted_host_agent_may_be_given_through_a_symlink() {
     world.destroy().unwrap();
 }
 
+/// OCI images rarely have a usable `/sbin/init` mountpoint (alpine links it, usrmerge links
+/// `/sbin` itself), so the agent goes into the sandbox's own `/dev` tmpfs instead.
+#[test]
+fn host_agent_in_dev_tmpfs_needs_no_mountpoint_in_the_image() {
+    let Some(scratch) = Scratch::new("agent-dev") else {
+        return;
+    };
+    let host_bin = scratch.base.join("aos-guest");
+    fs::copy(scratch.rootfs().join("sbin/init"), &host_bin).unwrap();
+    let rootfs = scratch.rootfs();
+    fs::remove_dir_all(rootfs.join("sbin")).unwrap();
+    fs::create_dir_all(rootfs.join("usr/sbin")).unwrap();
+    std::os::unix::fs::symlink("usr/sbin", rootfs.join("sbin")).unwrap();
+    // Entries the image ships below `/dev` are hidden by the tmpfs and must not matter.
+    fs::create_dir_all(rootfs.join("dev")).unwrap();
+    let _ = fs::remove_file(rootfs.join("dev/null"));
+    std::os::unix::fs::symlink("/etc/passwd", rootfs.join("dev/null")).unwrap();
+    let _ = fs::remove_dir_all(rootfs.join("dev/shm"));
+    std::os::unix::fs::symlink("/run/shm", rootfs.join("dev/shm")).unwrap();
+
+    let mut spec = scratch.spec();
+    spec.guest_agent = GuestAgentSource::BindMountHostBinary {
+        host_path: host_bin.clone(),
+        guest_mount_path: PathBuf::from("/dev/.forkloom-guest"),
+    };
+    let mut world = NamespaceDriver::new().spawn_world(spec).expect("agent in /dev tmpfs");
+    assert_eq!(world.ping(7).unwrap().nonce, 7);
+    let r = sh(
+        &mut world,
+        "dev",
+        "test -c /dev/null && test -d /dev/shm && test -f /dev/.forkloom-guest && echo ok",
+    );
+    assert_eq!(stdout(&r), "ok", "{r:?}");
+    let w = sh(&mut world, "tamper", "echo x >> /dev/.forkloom-guest || rm /dev/.forkloom-guest");
+    assert_ne!(w.exit_code, Some(0), "host aos-guest must stay read-only and mounted");
+    world.destroy().unwrap();
+    assert!(
+        fs::symlink_metadata(rootfs.join("dev/.forkloom-guest")).is_err(),
+        "the agent mountpoint must not reach the world subvolume"
+    );
+}
+
 #[test]
 fn explicit_map_to_host_root_is_rejected_for_root_agentd() {
     let Some(scratch) = Scratch::new("map0") else {

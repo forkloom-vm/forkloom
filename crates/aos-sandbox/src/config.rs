@@ -64,8 +64,9 @@ pub enum GuestAgentSource {
 
     /// Bind-mount a host static `aos-guest` binary read-only onto `guest_mount_path`
     /// inside the sandbox's private `mountns` before `pivot_root`.
-    /// `guest_mount_path` must be an absolute path inside the rootfs whose target file
-    /// already exists as a mountpoint.
+    /// `guest_mount_path` is either `/dev/<name>`, created in the sandbox's own `/dev` tmpfs
+    /// (so any image works), or an absolute path inside the rootfs whose target file already
+    /// exists as a mountpoint.
     BindMountHostBinary {
         host_path: PathBuf,
         guest_mount_path: PathBuf,
@@ -217,6 +218,7 @@ impl SpawnWorldSpec {
                     ));
                 }
                 validate_guest_abs_path(guest_mount_path, "BindMountHostBinary guest_mount_path")?;
+                dev_tmpfs_agent_name(guest_mount_path)?;
             }
         }
         for r in self.uid_map.iter().chain(self.gid_map.iter()) {
@@ -245,6 +247,37 @@ impl SpawnWorldSpec {
         }
         Ok(())
     }
+}
+
+/// Device nodes bound into the sandbox's own `/dev` tmpfs.
+pub const DEV_NODES: [&str; 5] = ["null", "zero", "urandom", "random", "full"];
+
+/// Mountpoint of the host `aos-guest` binary inside the sandbox's own `/dev` tmpfs, used when
+/// `--guest-agent-host-bin` is given without `--guest-agent`.
+pub const DEFAULT_DEV_TMPFS_AGENT_PATH: &str = "/dev/.forkloom-guest";
+
+/// `Some(name)` when `path` is `/dev/<name>`: the child then creates the mountpoint in its fresh
+/// `/dev` tmpfs, so the rootfs needs none. Any other path under `/dev` would land in that tmpfs
+/// without a mountpoint, or on one of its own entries, and is rejected.
+pub fn dev_tmpfs_agent_name(path: &std::path::Path) -> Result<Option<&str>, SandboxError> {
+    let Some(rest) = path.to_str().and_then(|p| p.strip_prefix("/dev")) else {
+        return Ok(None);
+    };
+    if !rest.is_empty() && !rest.starts_with('/') {
+        return Ok(None);
+    }
+    let name = rest.strip_prefix('/').unwrap_or(rest);
+    if name.is_empty()
+        || name.contains('/')
+        || name == "shm"
+        || DEV_NODES.contains(&name)
+    {
+        return Err(SandboxError::InvalidConfig(format!(
+            "agent mount path under /dev must be /dev/<name> naming none of the sandbox's own \
+             entries: {path:?}"
+        )));
+    }
+    Ok(Some(name))
 }
 
 /// Validate a guest-internal absolute POSIX path, rejecting relative paths,

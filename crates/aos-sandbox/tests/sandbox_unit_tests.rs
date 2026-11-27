@@ -27,7 +27,8 @@ use aos_sandbox::seccomp::{
     CLONE_NEWUTS, nr,
 };
 use aos_sandbox::{
-    AUDIT_ARCH_X86_64, BLOCKED_EPERM_SYSCALLS, CLONE_NEWUSER, ENOSYS, EOPNOTSUPP, EPERM,
+    AUDIT_ARCH_X86_64, BLOCKED_EPERM_SYSCALLS, CLONE_NEWUSER, DEFAULT_DEV_TMPFS_AGENT_PATH,
+    ENOSYS, EOPNOTSUPP, EPERM,
     ExecOutputChunk, ExecReply, ExecRequest, FreezeOptions, FreezeReply, GuestAgentSource,
     GuestRpcClient, IdMapRange, PingReply, RpcWorldBackend, SECCOMP_RET_ALLOW,
     SECCOMP_RET_KILL_PROCESS, SandboxError, SeccompData, SpawnWorldSpec, WorldBackend,
@@ -264,6 +265,34 @@ fn spawn_spec_validation_and_cgroup_path_layout() {
     let mut bad = spec;
     bad.handshake_timeout = Duration::ZERO;
     assert!(matches!(bad.validate(), Err(SandboxError::InvalidConfig(_))));
+}
+
+#[test]
+fn agent_mount_path_under_dev_must_be_a_single_new_name() {
+    use aos_sandbox::config::dev_tmpfs_agent_name;
+    use std::path::Path;
+
+    assert_eq!(
+        dev_tmpfs_agent_name(Path::new(DEFAULT_DEV_TMPFS_AGENT_PATH)).unwrap(),
+        Some(".forkloom-guest")
+    );
+    for outside in ["/sbin/init", "/usr/bin/aos-guest", "/device", "/devx/agent"] {
+        assert_eq!(dev_tmpfs_agent_name(Path::new(outside)).unwrap(), None, "{outside}");
+    }
+    for bad in ["/dev", "/dev/", "/dev/null", "/dev/shm", "/dev/full", "/dev/a/b", "/dev//x"] {
+        assert!(dev_tmpfs_agent_name(Path::new(bad)).is_err(), "{bad} must be rejected");
+        let mut spec = SpawnWorldSpec::new(
+            WorldId::random(),
+            EpochId::new(7).unwrap(),
+            "/var/lib/forkloom/pool/worlds/w-x",
+            GuestAgentSource::BindMountHostBinary {
+                host_path: PathBuf::from("/usr/lib/forkloom/aos-guest"),
+                guest_mount_path: PathBuf::from(bad),
+            },
+        );
+        spec.handshake_timeout = Duration::from_secs(1);
+        assert!(spec.validate().is_err(), "{bad} must fail validation");
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
