@@ -18,7 +18,7 @@ git clone git@github.com:forkloom-vm/forkloom.git forkloom
 sudo apt-get update && sudo apt-get install -y \
   btrfs-progs xfsprogs e2fsprogs protobuf-compiler clang pkg-config \
   libssl-dev iproute2 nftables conntrack jq unzip musl-tools curl build-essential \
-  busybox-static python3-venv
+  busybox-static python3-venv skopeo
 sudo modprobe btrfs
 sudo usermod -aG kvm,disk $USER
 # 安装 Rust 稳定版与 musl 静态目标
@@ -49,11 +49,17 @@ printf '127.0.0.1 localhost\n::1 localhost\n' > $R/etc/hosts
 cargo build -p aos-guest --locked --release --target x86_64-unknown-linux-musl
 cp target/x86_64-unknown-linux-musl/release/aos-guest $G/out/aos-guest
 cp target/x86_64-unknown-linux-musl/release/aos-guest $R/sbin/init
+# OCI 导入的实机测试用两个真实镜像（仓库之外；未设置下面的环境变量时打印 skipping）
+O=~/work/forkloom-vm/oci-fixtures; mkdir -p $O && cd $O
+skopeo copy --override-os linux --override-arch amd64 docker://docker.io/library/alpine:3.20 oci:alpine:3.20
+skopeo copy --override-os linux --override-arch amd64 docker://docker.io/library/python:3.12-slim oci:python:3.12-slim
 ```
 
 ### 4. 验证全仓编译与测试全绿（root 执行）
 ```bash
 cd ~/work/forkloom-vm/forkloom
+export FORKLOOM_OCI_ALPINE_DIR=~/work/forkloom-vm/oci-fixtures/alpine
+export FORKLOOM_OCI_PYTHON_DIR=~/work/forkloom-vm/oci-fixtures/python
 cargo test --workspace --locked --no-fail-fast 2>&1 | tee /tmp/forkloom-test.log
 grep -c skipping /tmp/forkloom-test.log   # 必须为 0
 cargo test -p aos-store --test linux_btrfs_live --locked -- --ignored
@@ -116,7 +122,7 @@ python3 -m venv ~/work/forkloom-vm/venv
      - `ReflectionScanner` 跨任意分块边界滑动窗口防凭证反射扫描（Raw / Base64 多相移 / Hex / URL 编码）；
      - `AuditStore` 独立 `0600` 密钥槽（存于 `redb` 之外）+ `XChaCha20-Poly1305` 与 `blake3` 哈希链加密审计段（`.aseg`）+ 双遍覆写 `crypto_shred`。
    - **`proto/forkloom/v1` + `crates/agentd` + `crates/aos-cli`（控制面与生产全链路闭环，`#63 / #74 / #87 PASS`）**：
-     - 完整 17 项 gRPC 接口（`SystemService::NegotiateVersion`、`FrameService` 9 项含流式 `ImportTar`、`WorldService` 7 项含流式 `Exec` 与 `Checkpoint`），携带 `x-forkloom-error-bin` 结构化 `ErrorDetail`（`WorldLost` / `OutcomeUnknown` / `FencedOut`）及全参数长度前缀 BLAKE3 幂等摘要与 per-key 并发锁；
+     - 完整 17 项 gRPC 接口（之后新增的 `ImportOci` 见第 8 项。`SystemService::NegotiateVersion`、`FrameService` 9 项含流式 `ImportTar`、`WorldService` 7 项含流式 `Exec` 与 `Checkpoint`），携带 `x-forkloom-error-bin` 结构化 `ErrorDetail`（`WorldLost` / `OutcomeUnknown` / `FencedOut`）及全参数长度前缀 BLAKE3 幂等摘要与 per-key 并发锁；
      - 严格仅监听 `0600` Unix Domain Socket（`0700` 父目录 + 符号链接拒绝，**零 TCP 监听端口**）；
      - `--backend production` 全量接入 `TreeStoreBackend`、`NamespaceSandboxBackend`、`ProductionRecoveryHooks`（R2 推进 `aos-gw` 纪元围栏 + 强杀旧纪元 cgroup + 回收残留世界子卷，R3–R6 Btrfs 子卷清理）及 `DestroyWorld` 自动解绑网关槽位与 `AuditStore::crypto_shred`（含 `linux_cold_fork_e2e.rs` 与 `gateway_integration_tests.rs` 实机测试全绿）。
    - **`sdk/python` & `sdk/typescript`（双语薄 gRPC-over-UDS SDK 与并发冷分叉 E2E，`#78 / #91 PASS`）**：
@@ -127,6 +133,25 @@ python3 -m venv ~/work/forkloom-vm/venv
    - **控制面**：租约到期的 World 自动回收；`CreateWorld` 幂等键持久化；销毁 World 时直接结束执行中的 Exec，不再等它自行结束；支持后台常驻进程（detached Exec，`api_minor = 1`）；Exec 超时上限 1 小时；同一 World 的拆除串行执行。
    - **存储与恢复**：周期 GC（按批限额，删除失败计入预算）；R6 能隔离只读子卷（`v0.1.0` 做不到），隔离全程保持只读，池满时也能完成；隔离宽限期同时按墙钟与单调时钟计算；池满且压舱文件已用掉时仍可重启。
    - **SDK**：两个包均可安装，TS 依赖由 `package-lock.json` 锁定；实机测试不留残留。
+8. **OCI 镜像导入（R-007）**：
+   - **接口与用法**：`FrameService.ImportOci`、`aos frame import-oci <布局目录或 tar>`、SDK `import_oci` / `importOci`。
+     - 输入是 OCI 镜像布局，例如 `skopeo copy docker://alpine:3.20 oci:alpine:3.20` 的输出；
+     - 多平台镜像默认选 linux/本机架构；
+     - 支持未压缩层和 gzip 层，OCI 与 Docker 两套媒体类型都接受。
+   - **流程**：设计见 `ARCHITECTURE_V2.md` 第 3.2 节。
+     - 先校验全部摘要，并在内存中合并各层；
+     - 再把合并结果一次写入空子卷，封存为只读 Frame。
+     - 拒收的镜像不会写入 `meta`，也不会在池里留下对象。
+   - **保留**：文件、目录、符号链接的 uid/gid（须小于 65536）；目录的粘滞位；绝对路径与带 `..` 的符号链接；跨层硬链接。
+   - **丢弃或跳过**：setuid/setgid 位与扩展属性丢弃；设备节点与 FIFO 跳过并计数。
+   - **镜像配置**：Env、Entrypoint、Cmd、WorkingDir、User 随响应返回，由客户端使用；Exec 仍以 root 运行，`User` 不生效。
+   - **Frame 标签**：带 `oci.manifest-digest` 与 `oci.config-digest`。客户端不能使用 `oci.` 前缀，`ImportTar` 同样如此。
+   - **限制**：
+     - 同一时刻只运行一个导入；
+     - 暂存与解压字节、条目数、层数、扩展头都有上限；
+     - 路径最长 3072 字节、最深 256 级。
+   - **沙箱**：给了 `--guest-agent-host-bin` 时，`aos-guest` 默认挂到沙箱自己的 `/dev` tmpfs（`/dev/.forkloom-guest`），镜像里无需 `/sbin/init`。
+   - **实机验证**：`alpine:3.20` 与多层的 `python:3.12-slim` 均能导入，并在 World 中运行。
 
 ---
 
@@ -146,6 +171,14 @@ python3 -m venv ~/work/forkloom-vm/venv
    - `aos-sandbox`：启用 `CLONE_NEWCGROUP`；`aos-guest` 与工作负载分属不同 cgroup（`w-<id>/agent` 与 `workload`）。
    - `agentd`：`CreateWorld` / `DestroyWorld` / `ExportPatch` 的同步 I/O 及并发拆除的等待移出 tokio 工作线程；接入 Firecracker 前让 `world_to_proto` 返回 World 实际的 `DriverKind`。
    - `aos-meta` / `aos-store`：隔离宽限期跨重启保持单调计时；清理文件名非 UTF-8 或含 `\` 的隔离对象。
+   - `aos-store` 测试：R6 满池实机测试的前半段没有真正走到"池满时释放压舱文件再重试"的分支，需要另行构造元数据空间耗尽的场景（R-006-N1）。
+   - OCI 导入：
+     - **隔离解包进程**：`ImportTar` 与 `ImportOci` 一并迁入独立 `userns + mountns + seccomp` 进程，须在对外开放多租户镜像上传之前完成；
+     - 层缓存，即不同镜像之间共享层；
+     - Exec 按镜像 `User` 运行；
+     - 从镜像仓库拉取、zstd 层、旧版 `docker save` 格式；
+     - 设备节点条目目前不会删除下层同路径的条目；
+     - 大镜像导入时，`fsync_subvolume` 逐文件 `fsync` 的耗时待在裸金属上测量。
 5. **Track B 裸金属基准补采（待租用 Stage 1 裸金属主机）**：在非嵌套裸金属 NVMe 主机补采 `F0-1/F0-2/F0-5/F0-6` 与 Phase 1/2 可外发权威延迟及 16 路克隆 `PSS` 基线。
 
 > **备忘**：按 `AGENTS.md` 现行编制，主会话（`Arch-Zero`）负责研发，`fsck` 由创始人在外部调用 Gemini 系模型评审（主审 `gemini-4-carbon-high`，第二意见 `gemini-4-neon-high`），写代码与评审的模型来自不同厂商。`ARCHITECTURE_V2.md` 第七节（v2.2 补强）与 `meta/forkloom.redb` 独立 `ext4/XFS` 分盘定论已在 Phase 1 `v0.1.0` 生产代码中 100% 落地验证。

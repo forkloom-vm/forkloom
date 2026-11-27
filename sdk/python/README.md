@@ -73,3 +73,19 @@ with ForkloomClient.connect("unix:///run/forkloom/agentd.sock") as client:
     print(patch.unified_diff.decode("utf-8"))
     client.destroy_world(world.world_id, "alice", token)
 ```
+
+## Starting from a container image
+
+`import_oci` takes a tar of an OCI image layout, such as
+`skopeo copy docker://python:3.12-slim oci-archive:python.tar`. The response carries the image
+config. Forkloom does not apply it: build your Exec argv and env from it. Exec runs as root,
+whatever `user` says.
+
+```python
+with open("python.tar", "rb") as fh:
+    image = client.import_oci("alice", fh, timeline_name="images")
+argv = [*image.image_config.entrypoint, *image.image_config.cmd]
+```
+
+agentd needs `--backend production` and, for images without the agent inside,
+`--guest-agent-host-bin /path/to/aos-guest`.

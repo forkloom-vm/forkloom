@@ -94,3 +94,22 @@ try {
   client.close();
 }
 ```
+
+## Starting from a container image
+
+`importOci` takes a tar of an OCI image layout, such as
+`skopeo copy docker://python:3.12-slim oci-archive:python.tar`. The response carries the image
+config. Forkloom does not apply it: build your Exec argv and env from it. Exec runs as root,
+whatever `user` says.
+
+```ts
+const image = await client.importOci({
+  owner: "alice",
+  archive: readFileSync("python.tar"),
+  timelineName: "images",
+});
+const argv = [...image.imageConfig.entrypoint, ...image.imageConfig.cmd];
+```
+
+agentd needs `--backend production` and, for images without the agent inside,
+`--guest-agent-host-bin /path/to/aos-guest`.

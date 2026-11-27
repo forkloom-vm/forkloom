@@ -88,7 +88,14 @@ flowchart TB
 - **防死锁压舱石与池护栏**：启动时强制检查禁用 `qgroups` 与 `autodefrag`；预分配 `ballast` 压舱文件（生产 `2GiB`，WSL2 小池按比例配置），并在 Phase 0 验证池满释放压舱文件后 `redb` 删除事务可正常提交。
 
 ### 3.2 OCI 镜像与本地目录的不可变导入
-1. **OCI 镜像导入**：拉取层摘要校验后，在独立 `userns + mountns + seccomp` 解包进程内使用 `openat2(RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS)` 逐层解包为只读 Btrfs 子卷链。
+1. **OCI 镜像导入（`FrameService.ImportOci`）**：
+   - **传输与校验**：客户端把 OCI 镜像布局的 tar 流式送入 `agentd`，暂存于池内匿名 `O_TMPFILE` 文件（崩溃后不留有名对象）。每个 blob 在解析或解压之前先校验 sha256 与大小，每层解压后再校验 `diff_id`。
+   - **两遍解包**：
+     - 第一遍只读各层头部，在内存中按 OCI 层语义算出合并结果。删除标记只作用于更低的层；硬链接绑定到它出现时目标所指的文件。
+     - 第二遍只把留下的条目经 `openat2(RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS)` 写入一个空子卷，再封存为只读 Frame。整个过程无需在不可信目录树里覆盖或删除。
+     - 全部校验与第一遍都在 T1 `Preparing` 之前完成。
+   - **暂不做层缓存**：不同镜像之间不共享层，需要时再改为逐层只读子卷链。
+   - **过渡状态**：解包仍在 `agentd` 进程内进行，与 `ImportTar` 相同。独立 `userns + mountns + seccomp` 解包进程另批实现，`ImportTar` 与 `ImportOci` 一并迁入；**对外开放多租户镜像上传之前必须完成**。
 2. **本地工作区导入（替代原活目录挂载）**：CLI / MCP 将宿主本地 Git 工作区打包为可信 tar 流传入 `agentd`，走同一安全解包管线生成不可变 `Base Frame`，彻底杜绝直接挂载宿主活目录。
 3. **块镜像物化（`Tree -> Block`）**：在与解包**完全一致的 `userns` UID/GID 映射上下文**内执行 `mkfs.ext4 -d <subvol>` 生成稀疏块镜像（避免容器内文件属主偏移），明确声明物化过程为整盘写入，耗时与实际文件总字节数成正比（仅在首次导入模板时发生一次，后续分叉均走 `FICLONE`）。
 
