@@ -76,6 +76,8 @@ class MockState:
     negotiate_calls: int = 0
     imported_bytes: bytes = b""
     imported_header: pb.ImportTarHeader | None = None
+    oci_header: pb.ImportOciHeader | None = None
+    oci_bytes: bytes = b""
     next_error: tuple[grpc.StatusCode, pb.ErrorDetail, bool, bool] | None = None
     exec_stream_error_after_first_chunk: tuple[grpc.StatusCode, pb.ErrorDetail] | None = None
     recorded_calls: list[str] = field(default_factory=list)
@@ -177,6 +179,27 @@ class MockAgentd(
             frame=self._sample_frame("frm_imported", header.owner),
             timeline=tl,
             bytes_received=len(payload),
+        )
+
+    def ImportOci(
+        self,
+        request_iterator: Iterator[pb.ImportOciRequest],
+        context: grpc.ServicerContext,
+    ) -> pb.ImportOciResponse:
+        self.state.recorded_calls.append("ImportOci")
+        self._maybe_fail(context)
+        msgs = list(request_iterator)
+        assert msgs[0].WhichOneof("chunk") == "header", "first ImportOciRequest must carry header"
+        assert all(m.WhichOneof("chunk") == "data" for m in msgs[1:])
+        self.state.oci_header = msgs[0].header
+        self.state.oci_bytes = b"".join(m.data for m in msgs[1:])
+        return pb.ImportOciResponse(
+            frame=self._sample_frame("frm_oci", msgs[0].header.owner),
+            bytes_received=len(self.state.oci_bytes),
+            manifest_digest="sha256:" + "a" * 64,
+            config_digest="sha256:" + "b" * 64,
+            image_config=pb.OciImageConfig(cmd=["/bin/sh"], user="nobody"),
+            skipped_special_entries=2,
         )
 
     def GetFrame(
@@ -598,6 +621,31 @@ def test_all_17_rpcs_and_streaming(mock_server: tuple[str, MockState]) -> None:
     assert expected_rpcs.issubset(set(state.recorded_calls))
     assert len(expected_rpcs) == 17
     assert CLIENT_VERSION == "0.1.1a0"
+
+
+def test_import_oci_streams_the_archive_and_returns_the_image_config(
+    mock_server: tuple[str, MockState],
+) -> None:
+    target, state = mock_server
+    archive = b"oci-layout-tar" * 50
+    with ForkloomClient.connect(target) as client:
+        resp = client.import_oci(
+            "alice",
+            io.BytesIO(archive),
+            platform="linux/arm64",
+            labels={"app": "demo"},
+            timeline_name="images",
+            chunk_size=64,
+        )
+    assert state.oci_bytes == archive
+    assert state.oci_header is not None
+    assert state.oci_header.platform == "linux/arm64"
+    assert state.oci_header.durability == FrameDurability.FRAME_DURABILITY_DURABLE
+    assert dict(state.oci_header.labels) == {"app": "demo"}
+    assert resp.frame.frame_id == "frm_oci"
+    assert resp.bytes_received == len(archive)
+    assert list(resp.image_config.cmd) == ["/bin/sh"]
+    assert resp.skipped_special_entries == 2
 
 
 def test_version_skew_and_mandatory_handshake(mock_server: tuple[str, MockState]) -> None:

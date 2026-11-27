@@ -177,6 +177,40 @@ export interface ImportTarResponse {
   bytesReceived: bigint;
 }
 
+export interface ImportOciOptions {
+  owner: string;
+  /** Tar of an OCI image layout, e.g. from `skopeo copy docker://alpine:3.20 oci-archive:a.tar`. */
+  archive: Uint8Array | AsyncIterable<Uint8Array> | Iterable<Uint8Array>;
+  /** `os/arch[/variant]`; empty selects linux on the daemon's architecture. */
+  platform?: string;
+  labels?: Record<string, string>;
+  pin?: PinSpec;
+  timelineName?: string;
+  expectedOldTimelineHead?: string;
+  idempotencyKey?: IdempotencyKey;
+  chunkSize?: number;
+  timeoutMs?: number;
+}
+
+/** Run settings from the image config. agentd does not apply them; Exec runs as root. */
+export interface OciImageConfig {
+  env: string[];
+  entrypoint: string[];
+  cmd: string[];
+  workingDir: string;
+  user: string;
+}
+
+export interface ImportOciResponse {
+  frame: FrameInfo;
+  timeline?: TimelineInfo;
+  bytesReceived: bigint;
+  manifestDigest: string;
+  configDigest: string;
+  imageConfig: OciImageConfig;
+  skippedSpecialEntries: bigint;
+}
+
 export interface GetFrameResponse {
   frame: FrameInfo;
 }

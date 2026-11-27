@@ -36,6 +36,8 @@ import {
   GetWorldResponse,
   HoldInfo,
   IdempotencyKey,
+  ImportOciOptions,
+  ImportOciResponse,
   ImportTarOptions,
   ImportTarResponse,
   ListFramesRequest,
@@ -447,6 +449,67 @@ export class ForkloomClient {
         try {
           stream.write({ header });
           for await (const chunk of iterateChunks(options.tarData, chunkSize)) {
+            if (!stream.write({ data: chunk })) {
+              await new Promise<void>((res) => stream.once("drain", res));
+            }
+          }
+          stream.end();
+        } catch (err) {
+          stream.cancel();
+          reject(err);
+        }
+      })();
+    });
+  }
+
+  /** Stream an OCI image-layout tar into a new immutable Frame (`FrameService.ImportOci`). */
+  async importOci(options: ImportOciOptions): Promise<ImportOciResponse> {
+    const callOpts: CallOptions = { timeoutMs: options.timeoutMs };
+    await this.ensureNegotiated(callOpts);
+
+    const chunkSize = options.chunkSize ?? DEFAULT_IMPORT_CHUNK_SIZE;
+    const header = {
+      owner: options.owner,
+      durability: FrameDurability.DURABLE,
+      labels: options.labels ?? {},
+      pin: encodePin(options.pin),
+      timelineName: options.timelineName ?? "",
+      expectedOldTimelineHead: options.expectedOldTimelineHead ?? "",
+      idempotencyKey: encodeIdem(options.idempotencyKey),
+      platform: options.platform ?? "",
+    };
+
+    return new Promise<ImportOciResponse>((resolve, reject) => {
+      const stream: grpc.ClientWritableStream<any> = this.frameClient.ImportOci(
+        this.grpcCallOptions(callOpts),
+        (err: grpc.ServiceError | null, raw: any) => {
+          if (err) {
+            reject(fromGrpcError(err));
+            return;
+          }
+          const cfg = raw?.imageConfig ?? {};
+          resolve({
+            frame: mapFrame(raw?.frame),
+            timeline: mapTimeline(raw?.timeline),
+            bytesReceived: toBigInt(raw?.bytesReceived),
+            manifestDigest: raw?.manifestDigest ?? "",
+            configDigest: raw?.configDigest ?? "",
+            imageConfig: {
+              env: [...(cfg.env ?? [])],
+              entrypoint: [...(cfg.entrypoint ?? [])],
+              cmd: [...(cfg.cmd ?? [])],
+              workingDir: cfg.workingDir ?? "",
+              user: cfg.user ?? "",
+            },
+            skippedSpecialEntries: toBigInt(raw?.skippedSpecialEntries),
+          });
+        },
+      );
+
+      (async () => {
+        try {
+          stream.write({ header });
+          for await (const chunk of iterateChunks(options.archive, chunkSize)) {
             if (!stream.write({ data: chunk })) {
               await new Promise<void>((res) => stream.once("drain", res));
             }

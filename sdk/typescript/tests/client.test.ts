@@ -150,6 +150,31 @@ function createMockServer(): Promise<{
   });
 
   server.addService(pkg.forkloom.v1.FrameService.service, {
+    ImportOci(call: any, cb: any) {
+      state.recordedCalls.push("ImportOci");
+      let header: Record<string, any> | undefined;
+      const chunks: Buffer[] = [];
+      call.on("data", (msg: any) => {
+        if (msg.chunk === "header" || msg.header) {
+          header = msg.header;
+        } else if (msg.chunk === "data" || msg.data) {
+          chunks.push(Buffer.from(msg.data));
+        }
+      });
+      call.on("end", () => {
+        const payload = Buffer.concat(chunks);
+        state.importedHeader = header;
+        state.importedBytes = payload;
+        cb(null, {
+          frame: sampleFrame("frm_oci", header?.owner ?? "alice"),
+          bytesReceived: payload.byteLength.toString(),
+          manifestDigest: "sha256:" + "a".repeat(64),
+          configDigest: "sha256:" + "b".repeat(64),
+          imageConfig: { cmd: ["/bin/sh"], user: "nobody" },
+          skippedSpecialEntries: "2",
+        });
+      });
+    },
     ImportTar(call: any, cb: any) {
       state.recordedCalls.push("ImportTar");
       const err = popError();
@@ -632,6 +657,30 @@ describe("@forkloom-vm/sdk", () => {
       for (const rpc of expected) {
         assert.ok(state.recordedCalls.includes(rpc), `missing recorded RPC ${rpc}`);
       }
+    } finally {
+      client.close();
+    }
+  });
+
+  it("streams an OCI archive through importOci and maps the image config", async () => {
+    const client = new ForkloomClient({ target });
+    try {
+      const archive = new Uint8Array(3000).fill(7);
+      const resp = await client.importOci({
+        owner: "alice",
+        archive,
+        platform: "linux/arm64",
+        labels: { app: "demo" },
+        chunkSize: 512,
+      });
+      assert.deepEqual(state.importedBytes, Buffer.from(archive));
+      assert.equal(state.importedHeader?.platform, "linux/arm64");
+      assert.equal(state.importedHeader?.durability, "FRAME_DURABILITY_DURABLE");
+      assert.equal(resp.frame.frameId, "frm_oci");
+      assert.equal(resp.bytesReceived, 3000n);
+      assert.deepEqual(resp.imageConfig.cmd, ["/bin/sh"]);
+      assert.equal(resp.imageConfig.user, "nobody");
+      assert.equal(resp.skippedSpecialEntries, 2n);
     } finally {
       client.close();
     }

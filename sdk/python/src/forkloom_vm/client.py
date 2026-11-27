@@ -268,6 +268,53 @@ class ForkloomClient:
         except grpc.RpcError as exc:
             raise decode_grpc_error(exc) from exc
 
+    def import_oci(
+        self,
+        owner: str,
+        archive: TarPayload,
+        *,
+        platform: str = "",
+        labels: Mapping[str, str] | None = None,
+        pin: pb.PinSpec | None = None,
+        timeline_name: str = "",
+        expected_old_timeline_head: str = "",
+        idempotency_key: pb.IdempotencyKey | None = None,
+        chunk_size: int = DEFAULT_IMPORT_CHUNK_SIZE,
+        timeout: float | None = None,
+    ) -> pb.ImportOciResponse:
+        """Stream an OCI image-layout tar into a new immutable Frame (`FrameService.ImportOci`).
+
+        ``archive`` is a tar of an OCI layout, for example the output of
+        ``skopeo copy docker://alpine:3.20 oci-archive:alpine.tar``. ``platform`` is
+        ``os/arch[/variant]``; empty selects linux on the daemon's architecture. The response
+        carries the image config (env, entrypoint, cmd, working dir, user) for the caller to
+        apply; Exec runs commands as root regardless of ``user``.
+        """
+        self._ensure_negotiated(timeout=timeout)
+        header = pb.ImportOciHeader(
+            owner=owner,
+            durability=pb.FRAME_DURABILITY_DURABLE,
+            labels=dict(labels) if labels else None,
+            pin=pin,
+            timeline_name=timeline_name,
+            expected_old_timeline_head=expected_old_timeline_head,
+            idempotency_key=idempotency_key,
+            platform=platform,
+        )
+
+        def _request_stream() -> Iterator[pb.ImportOciRequest]:
+            yield pb.ImportOciRequest(header=header)
+            for chunk in _iter_tar_chunks(archive, chunk_size):
+                yield pb.ImportOciRequest(data=chunk)
+
+        try:
+            return self._frames.ImportOci(
+                _request_stream(),
+                timeout=self._effective_timeout(timeout),
+            )
+        except grpc.RpcError as exc:
+            raise decode_grpc_error(exc) from exc
+
     def get_frame(
         self,
         frame_id: str,
