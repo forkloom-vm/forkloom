@@ -6,6 +6,7 @@
 //! | [`btrfs`] | Linux Btrfs uapi ioctl wrappers + `/proc/self/mountinfo` (`autodefrag`) & `qgroups` guardrails |
 //! | [`openat2`] | Linux `openat2(2)` (`RESOLVE_IN_ROOT \| RESOLVE_NO_MAGICLINKS`) confined unpacking helpers |
 //! | [`safe_tar`] | Untrusted tar stream unpacking (symlink/hardlink/special-node/traversal/`.git`/limit guards) |
+//! | [`oci`] | OCI image import: layout and digest checks, layer merge, create-only unpack |
 //! | [`patch`] | Zero-trust `export_patch` (`Untrusted<RawPatchBundle>` -> `PatchPathValidator` -> `PatchBundle`) |
 //! | [`tree_store`] | `TreeStore`: Btrfs pool guardrails, ballast management, cold-fork snapshots, subvolume destroy |
 //!
@@ -18,6 +19,7 @@
 pub mod btrfs;
 pub mod error;
 pub mod kind;
+pub mod oci;
 pub mod openat2;
 pub mod patch;
 pub mod safe_tar;
@@ -25,6 +27,10 @@ pub mod tree_store;
 
 pub use error::{Result, StoreError, is_enospc};
 pub use kind::{BlockImageHandle, StorageKind, StoreObject, SubvolHandle};
+pub use oci::{
+    DEFAULT_MAX_OCI_UNPACKED_BYTES, OciImageConfig, OciImportOptions, OciPlan, OciPlatform,
+    plan_oci_import,
+};
 pub use patch::{
     DEFAULT_MAX_PATCH_BYTES, DEFAULT_MAX_PATCH_ENTRIES, ExportPatchOptions, PatchBundle,
     PatchBundleValidator, PatchFileChange, RawPatchBundle,

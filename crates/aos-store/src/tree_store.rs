@@ -432,6 +432,69 @@ impl TreeStore {
         res
     }
 
+    /// Write a verified [`crate::OciPlan`] into a canonical read-only frame subvolume
+    /// (`pool_root/objects/f-<frame>-subvol`), seal it, and `fsync` it, as [`Self::import_tar`]
+    /// does. On any failure the partial subvolume is destroyed before returning `Err`.
+    pub fn import_oci(
+        &self,
+        frame_id: FrameId,
+        plan: &crate::OciPlan,
+        archive: &fs::File,
+        opts: &crate::OciImportOptions,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<Persisted<SubvolHandle>> {
+        let obj = ManagedObject::new(frame_id, ObjectKind::TreeSubvol);
+        self.import_oci_named(&obj.name(), plan, archive, opts, cancel)
+    }
+
+    /// [`Self::import_oci`] into `pool_root/objects/<target_name>`.
+    pub fn import_oci_named(
+        &self,
+        target_name: &str,
+        plan: &crate::OciPlan,
+        archive: &fs::File,
+        opts: &crate::OciImportOptions,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<Persisted<SubvolHandle>> {
+        validate_single_name(target_name)?;
+        let objects_dir = self.objects_dir();
+        let dst = objects_dir.join(target_name);
+        if path_exists_nofollow(&dst)? {
+            return Err(StoreError::AlreadyExists { path: dst });
+        }
+
+        self.create_empty_subvolume(&objects_dir, target_name)?;
+
+        let res = (|| -> Result<Persisted<SubvolHandle>> {
+            #[cfg(target_os = "linux")]
+            crate::oci::write_plan(plan, archive, &dst, opts, cancel)?;
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (plan, archive, opts, cancel);
+                return Err(StoreError::InvalidImage {
+                    reason: "OCI import needs Linux".into(),
+                });
+            }
+            #[cfg(target_os = "linux")]
+            {
+                self.seal_subvolume_readonly(&dst)?;
+                let proof = PersistProof::fsync_subvolume(&dst).map_err(|e| {
+                    StoreError::io_or_enospc(format!("fsync_subvolume {}", dst.display()), e)
+                })?;
+                let object = ManagedObject::parse_name(target_name);
+                Ok(Persisted::new(
+                    SubvolHandle::new(dst.clone(), target_name.to_owned(), object, true),
+                    proof,
+                ))
+            }
+        })();
+
+        if res.is_err() {
+            let _ = self.destroy_subvolume(&dst);
+        }
+        res
+    }
+
     /// Import a local host workspace directory into an immutable frame subvolume by streaming it
     /// through the exact same safe tar pipeline (`import_tar`), avoiding any live host mount
     /// (ARCHITECTURE_V2 §3.2).

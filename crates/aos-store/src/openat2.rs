@@ -206,6 +206,61 @@ pub mod linux_impl {
         }
     }
 
+    /// Open directory `rel_path` beneath `root_fd` (`""` is `root_fd` itself) with
+    /// `openat2(O_DIRECTORY | O_NOFOLLOW, RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS)`.
+    pub fn open_dir_in_root(root_fd: &OwnedFd, rel_path: &str) -> io::Result<OwnedFd> {
+        let c = to_cstring(if rel_path.is_empty() { "." } else { rel_path })?;
+        let how = OpenHow {
+            flags: (libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) as u64,
+            mode: 0,
+            resolve: RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS,
+        };
+        openat2_raw(root_fd.as_raw_fd(), &c, &how)
+    }
+
+    fn single_component(leaf: &str) -> io::Result<CString> {
+        if leaf.is_empty() || leaf.contains('/') || leaf == "." || leaf == ".." {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a single path component",
+            ));
+        }
+        to_cstring(leaf)
+    }
+
+    /// `mkdirat(parent_fd, leaf, mode)` for a single component `leaf`.
+    pub fn mkdir_in_dir(parent_fd: &OwnedFd, leaf: &str, mode: u32) -> io::Result<()> {
+        let c = single_component(leaf)?;
+        // SAFETY: `parent_fd` is a valid directory fd; `c` is one NUL-terminated component.
+        let rc = unsafe { libc::mkdirat(parent_fd.as_raw_fd(), c.as_ptr(), mode as libc::mode_t) };
+        if rc == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+    }
+
+    /// `fchown(fd, uid, gid)`.
+    pub fn fchown_fd(fd: &impl AsRawFd, uid: u32, gid: u32) -> io::Result<()> {
+        // SAFETY: `fd` is a valid open descriptor.
+        let rc = unsafe { libc::fchown(fd.as_raw_fd(), uid, gid) };
+        if rc == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+    }
+
+    /// `fchmod(fd, mode)` with exactly the bits the caller passes (callers mask them).
+    pub fn fchmod_exact(fd: &impl AsRawFd, mode: u32) -> io::Result<()> {
+        // SAFETY: `fd` is a valid open descriptor.
+        let rc = unsafe { libc::fchmod(fd.as_raw_fd(), mode as libc::mode_t) };
+        if rc == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+    }
+
+    /// `fchownat(parent_fd, leaf, uid, gid, AT_SYMLINK_NOFOLLOW)` for a single component `leaf`.
+    pub fn fchownat_nofollow(parent_fd: &OwnedFd, leaf: &str, uid: u32, gid: u32) -> io::Result<()> {
+        let c = single_component(leaf)?;
+        // SAFETY: `parent_fd` is a valid directory fd; `c` is one NUL-terminated component and
+        // `AT_SYMLINK_NOFOLLOW` keeps the call on the entry itself.
+        let rc = unsafe {
+            libc::fchownat(parent_fd.as_raw_fd(), c.as_ptr(), uid, gid, libc::AT_SYMLINK_NOFOLLOW)
+        };
+        if rc == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+    }
+
     /// Create a symlink at single component `leaf` inside `parent_fd` (`symlinkat`).
     pub fn create_symlink_in_dir(parent_fd: &OwnedFd, leaf: &str, target: &str) -> io::Result<()> {
         let c_leaf = to_cstring(leaf)?;

@@ -767,9 +767,11 @@ pub fn map_store_error(err: StoreError) -> BackendError {
         | StoreError::PatchValidation(_)
         | StoreError::OutsidePool { .. } => BackendError::UnsafePatch(err.to_string()),
         StoreError::NoSpace { .. } => BackendError::ResourceExhausted(err.to_string()),
-        StoreError::InvalidName { .. } | StoreError::NotReadOnly { .. } => {
-            BackendError::InvalidArgument(err.to_string())
-        }
+        StoreError::InvalidName { .. }
+        | StoreError::NotReadOnly { .. }
+        | StoreError::InvalidImage { .. } => BackendError::InvalidArgument(err.to_string()),
+        // Only reached once the client has gone away, so nobody reads the status.
+        StoreError::Cancelled => BackendError::Internal(err.to_string()),
         StoreError::ForbiddenPoolRoot { .. }
         | StoreError::NotBtrfs { .. }
         | StoreError::QgroupsEnabled { .. }

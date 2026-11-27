@@ -36,3 +36,6 @@ getrandom = { version = "0.3", features = ["std"] }
 unicode-normalization = "0.1"
 clap = { version = "4", features = ["derive"] }
 libc = "0.2"
+sha2 = "0.10"
+# Pure-Rust miniz_oxide backend only: no C zlib.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }

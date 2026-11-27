@@ -625,3 +625,71 @@ fn a_larger_ballast_that_does_not_fit_keeps_the_one_already_there() {
     assert!(ballast.present, "the smaller ballast must survive the failed attempts");
     assert_eq!(ballast.actual_bytes, small);
 }
+
+mod oci_fixture;
+
+fn import_oci_archive(store: &TreeStore, archive: &[u8]) -> PathBuf {
+    use aos_store::{OciImportOptions, OciPlatform, plan_oci_import};
+    use std::sync::atomic::AtomicBool;
+    let file = oci_fixture::spool(archive);
+    let opts = OciImportOptions::default();
+    let no = AtomicBool::new(false);
+    let plan = plan_oci_import(&file, &opts, &OciPlatform::host(), &no).unwrap();
+    let frame = store.import_oci(FrameId::random(), &plan, &file, &opts, &no).unwrap();
+    assert_eq!(frame.proof().kind(), ProofKind::Subvolume);
+    frame.value().path().to_path_buf()
+}
+
+#[test]
+#[ignore = "requires root + live Linux Btrfs loop mount in Forkloom-Dev"]
+fn oci_import_seals_a_read_only_frame_and_clones_it() {
+    let pool = TempBtrfsPool::create("oci", 512, "noatime");
+    let store = TreeStore::open(TreeStoreConfig::new(pool.mnt()).with_ballast_bytes(0)).unwrap();
+    let deep = vec!["c".repeat(11); 256].join("/");
+    let mut lower = oci_fixture::RawTar::default();
+    lower
+        .dir_owned("tmp/", 0o1777, 0, 0)
+        .file_owned("home/app/data", b"d", 0o600, 1000, 1000)
+        .symlink("bin/sh", "/bin/busybox")
+        .pax(&[("path", &deep)])
+        .file("placeholder", b"deep");
+    let image = oci_fixture::Image::new(vec![oci_fixture::Layer::gzip(lower.finish())]);
+    let root = import_oci_archive(&store, &image.build().archive);
+
+    let flags = btrfs_sys::btrfs_subvol_getflags(&btrfs_sys::open_dir_nofollow(&root).unwrap()).unwrap();
+    assert_ne!(flags & BTRFS_SUBVOL_RDONLY, 0, "OCI frame must be sealed read-only");
+    assert_eq!(fs::read(root.join(&deep)).unwrap(), b"deep");
+    let data = fs::metadata(root.join("home/app/data")).unwrap();
+    assert_eq!((data.uid(), data.gid(), data.mode() & 0o7777), (1000, 1000, 0o600));
+    assert_eq!(fs::metadata(root.join("tmp")).unwrap().mode() & 0o7777, 0o1777);
+
+    let base = store.open_subvolume(&root).unwrap();
+    let world = store.create_writable_clone(&base, "w-oci").unwrap();
+    assert_eq!(fs::read_link(world.path().join("bin/sh")).unwrap(), Path::new("/bin/busybox"));
+    store.destroy_subvolume(world.path()).unwrap();
+    store.destroy_subvolume(&root).unwrap();
+}
+
+/// A real image pulled with `skopeo copy docker://alpine:3.20 oci:<dir>:3.20`, when
+/// `FORKLOOM_OCI_ALPINE_DIR` names that layout directory.
+#[test]
+#[ignore = "requires root + live Linux Btrfs loop mount in Forkloom-Dev"]
+fn oci_import_of_a_real_alpine_layout() {
+    let Some(dir) = std::env::var_os("FORKLOOM_OCI_ALPINE_DIR") else {
+        eprintln!("skipping real alpine import: FORKLOOM_OCI_ALPINE_DIR is not set");
+        return;
+    };
+    let mut builder = tar::Builder::new(Vec::new());
+    builder.follow_symlinks(false);
+    builder.append_dir_all(".", &dir).unwrap();
+    let archive = builder.into_inner().unwrap();
+
+    let pool = TempBtrfsPool::create("oci-alpine", 512, "noatime");
+    let store = TreeStore::open(TreeStoreConfig::new(pool.mnt()).with_ballast_bytes(0)).unwrap();
+    let root = import_oci_archive(&store, &archive);
+    let os = fs::read_to_string(root.join("etc/os-release")).unwrap();
+    assert!(os.contains("Alpine"), "{os}");
+    assert_eq!(fs::read_link(root.join("bin/sh")).unwrap(), Path::new("/bin/busybox"));
+    assert_eq!(fs::metadata(root.join("tmp")).unwrap().mode() & 0o7777, 0o1777);
+    store.destroy_subvolume(&root).unwrap();
+}

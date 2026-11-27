@@ -139,6 +139,17 @@ pub enum StoreError {
         reason: String,
     },
 
+    /// An OCI image was malformed, failed digest verification, or exceeded an import limit.
+    #[error("invalid OCI image: {reason}")]
+    InvalidImage {
+        /// What was wrong.
+        reason: String,
+    },
+
+    /// The import was cancelled (the client went away) before it finished.
+    #[error("import cancelled")]
+    Cancelled,
+
     /// Generic I/O failure with context.
     #[error("{context}: {source}")]
     Io {
