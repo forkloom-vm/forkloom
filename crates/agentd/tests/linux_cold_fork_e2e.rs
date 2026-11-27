@@ -114,6 +114,10 @@ impl E2eHarness {
     }
 
     fn start_agentd(&mut self, agentd_bin: &Path) {
+        self.start_agentd_with(agentd_bin, &[]);
+    }
+
+    fn start_agentd_with(&mut self, agentd_bin: &Path, extra_args: &[&str]) {
         self.stop_agentd();
         let log_path = self.base_dir.join("agentd.log");
         let log_file = fs::OpenOptions::new()
@@ -144,6 +148,7 @@ impl E2eHarness {
             .arg("512")
             .arg("--world-pids-max")
             .arg("256")
+            .args(extra_args)
             .stdout(Stdio::from(log_file))
             .stderr(Stdio::from(err_file))
             .spawn()
@@ -435,6 +440,106 @@ fn wait_until(what: &str, secs: u64, mut cond: impl FnMut() -> bool) {
         assert!(std::time::Instant::now() < deadline, "timed out: {what}");
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// A real image, pulled with `skopeo copy docker://alpine:3.20 oci:<dir>:3.20`, goes through
+/// `aos frame import-oci` and runs: alpine has no usable `/sbin/init` mountpoint, so this also
+/// covers the host agent mounted in the sandbox's own `/dev` tmpfs.
+#[test]
+fn live_oci_alpine_imports_runs_checkpoints_and_exports_a_patch() {
+    let Some(layout) = std::env::var_os("FORKLOOM_OCI_ALPINE_DIR") else {
+        eprintln!("skipping live OCI E2E: FORKLOOM_OCI_ALPINE_DIR is not set");
+        return;
+    };
+    let Some(mut h) = E2eHarness::new() else {
+        return;
+    };
+    let aos = build_aos();
+    let agent = Path::new(DEFAULT_ROOTFS_STAGE).join("sbin/init");
+    h.start_agentd_with(
+        &PathBuf::from(env!("CARGO_BIN_EXE_agentd")),
+        &["--guest-agent-host-bin", agent.to_str().unwrap()],
+    );
+    let layout = layout.to_str().unwrap().to_owned();
+    let (ok, out, err) = run_aos(
+        &aos,
+        &h.sock_path,
+        &["--json", "frame", "import-oci", &layout, "--timeline", "alpine"],
+    );
+    assert!(ok, "aos frame import-oci failed: {err}");
+    let imported: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let base = imported["frame_id"].as_str().unwrap().to_owned();
+    assert!(imported["manifest_digest"].as_str().unwrap().starts_with("sha256:"));
+    assert_eq!(imported["image_config"]["cmd"][0], "/bin/sh");
+
+    let (wid, fence) = create_world(&aos, &h, &base, "600000");
+    let (ok, out, err) = run_aos(
+        &aos,
+        &h.sock_path,
+        &[
+            "world", "exec", &wid, "--fence", &fence, "--", "/bin/sh", "-c",
+            "grep -q Alpine /etc/os-release && echo ALPINE; id -u; stat -c %A /tmp; readlink /bin/sh; \
+             echo hi > /root/new.txt",
+        ],
+    );
+    assert!(ok, "exec in the alpine world failed: {err}");
+    for want in ["ALPINE", "\n0\n", "drwxrwxrwt", "/bin/busybox"] {
+        assert!(out.contains(want), "missing {want:?} in {out:?}");
+    }
+
+    let (ok, out, err) = run_aos(
+        &aos,
+        &h.sock_path,
+        &["--json", "world", "checkpoint", &wid, "--fence", &fence, "--timeline", "alpine-work"],
+    );
+    assert!(ok, "checkpoint of the alpine world failed: {err}");
+    let cp: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let cp_fid = cp["frame_id"].as_str().unwrap().to_owned();
+    let (ok, patch, err) = run_aos(&aos, &h.sock_path, &["frame", "patch", &cp_fid, "--base", &base]);
+    assert!(ok, "patch against the OCI base failed: {err}");
+    assert!(patch.contains("root/new.txt"), "{patch}");
+    let (ok, _, err) = run_aos(&aos, &h.sock_path, &["world", "destroy", &wid, "--fence", &fence]);
+    assert!(ok, "destroy failed: {err}");
+}
+
+/// A multi-layer usrmerge image (`skopeo copy docker://python:3.12-slim oci:<dir>:3.12-slim`)
+/// in `FORKLOOM_OCI_PYTHON_DIR`: its interpreter must run in a world.
+#[test]
+fn live_oci_python_slim_runs_its_interpreter() {
+    let Some(layout) = std::env::var_os("FORKLOOM_OCI_PYTHON_DIR") else {
+        eprintln!("skipping live OCI python E2E: FORKLOOM_OCI_PYTHON_DIR is not set");
+        return;
+    };
+    let Some(mut h) = E2eHarness::new() else {
+        return;
+    };
+    let aos = build_aos();
+    let agent = Path::new(DEFAULT_ROOTFS_STAGE).join("sbin/init");
+    h.start_agentd_with(
+        &PathBuf::from(env!("CARGO_BIN_EXE_agentd")),
+        &["--guest-agent-host-bin", agent.to_str().unwrap()],
+    );
+    let (ok, out, err) = run_aos(
+        &aos,
+        &h.sock_path,
+        &["--json", "frame", "import-oci", layout.to_str().unwrap()],
+    );
+    assert!(ok, "aos frame import-oci failed: {err}");
+    let imported: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let base = imported["frame_id"].as_str().unwrap().to_owned();
+    let (wid, fence) = create_world(&aos, &h, &base, "600000");
+    let (ok, out, err) = run_aos(
+        &aos,
+        &h.sock_path,
+        &[
+            "world", "exec", &wid, "--fence", &fence, "--", "/usr/local/bin/python3", "-c",
+            "import os, sqlite3; print(6 * 7, os.readlink('/bin'), sqlite3.sqlite_version_info[0])",
+        ],
+    );
+    assert!(ok, "python in the world failed: {err}");
+    assert!(out.contains("42 usr/bin 3"), "{out:?}");
+    let (ok, _, err) = run_aos(&aos, &h.sock_path, &["world", "destroy", &wid, "--fence", &fence]);
+    assert!(ok, "destroy failed: {err}");
 }
 
 #[test]

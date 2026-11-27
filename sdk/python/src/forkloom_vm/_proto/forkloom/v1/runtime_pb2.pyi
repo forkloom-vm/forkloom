@@ -314,6 +314,73 @@ class ImportTarResponse(_message.Message):
     bytes_received: int
     def __init__(self, frame: _Optional[_Union[FrameInfo, _Mapping]] = ..., timeline: _Optional[_Union[TimelineInfo, _Mapping]] = ..., bytes_received: _Optional[int] = ...) -> None: ...
 
+class ImportOciHeader(_message.Message):
+    __slots__ = ("owner", "durability", "labels", "pin", "timeline_name", "expected_old_timeline_head", "idempotency_key", "platform")
+    class LabelsEntry(_message.Message):
+        __slots__ = ("key", "value")
+        KEY_FIELD_NUMBER: _ClassVar[int]
+        VALUE_FIELD_NUMBER: _ClassVar[int]
+        key: str
+        value: str
+        def __init__(self, key: _Optional[str] = ..., value: _Optional[str] = ...) -> None: ...
+    OWNER_FIELD_NUMBER: _ClassVar[int]
+    DURABILITY_FIELD_NUMBER: _ClassVar[int]
+    LABELS_FIELD_NUMBER: _ClassVar[int]
+    PIN_FIELD_NUMBER: _ClassVar[int]
+    TIMELINE_NAME_FIELD_NUMBER: _ClassVar[int]
+    EXPECTED_OLD_TIMELINE_HEAD_FIELD_NUMBER: _ClassVar[int]
+    IDEMPOTENCY_KEY_FIELD_NUMBER: _ClassVar[int]
+    PLATFORM_FIELD_NUMBER: _ClassVar[int]
+    owner: str
+    durability: FrameDurability
+    labels: _containers.ScalarMap[str, str]
+    pin: PinSpec
+    timeline_name: str
+    expected_old_timeline_head: str
+    idempotency_key: IdempotencyKey
+    platform: str
+    def __init__(self, owner: _Optional[str] = ..., durability: _Optional[_Union[FrameDurability, str]] = ..., labels: _Optional[_Mapping[str, str]] = ..., pin: _Optional[_Union[PinSpec, _Mapping]] = ..., timeline_name: _Optional[str] = ..., expected_old_timeline_head: _Optional[str] = ..., idempotency_key: _Optional[_Union[IdempotencyKey, _Mapping]] = ..., platform: _Optional[str] = ...) -> None: ...
+
+class ImportOciRequest(_message.Message):
+    __slots__ = ("header", "data")
+    HEADER_FIELD_NUMBER: _ClassVar[int]
+    DATA_FIELD_NUMBER: _ClassVar[int]
+    header: ImportOciHeader
+    data: bytes
+    def __init__(self, header: _Optional[_Union[ImportOciHeader, _Mapping]] = ..., data: _Optional[bytes] = ...) -> None: ...
+
+class OciImageConfig(_message.Message):
+    __slots__ = ("env", "entrypoint", "cmd", "working_dir", "user")
+    ENV_FIELD_NUMBER: _ClassVar[int]
+    ENTRYPOINT_FIELD_NUMBER: _ClassVar[int]
+    CMD_FIELD_NUMBER: _ClassVar[int]
+    WORKING_DIR_FIELD_NUMBER: _ClassVar[int]
+    USER_FIELD_NUMBER: _ClassVar[int]
+    env: _containers.RepeatedScalarFieldContainer[str]
+    entrypoint: _containers.RepeatedScalarFieldContainer[str]
+    cmd: _containers.RepeatedScalarFieldContainer[str]
+    working_dir: str
+    user: str
+    def __init__(self, env: _Optional[_Iterable[str]] = ..., entrypoint: _Optional[_Iterable[str]] = ..., cmd: _Optional[_Iterable[str]] = ..., working_dir: _Optional[str] = ..., user: _Optional[str] = ...) -> None: ...
+
+class ImportOciResponse(_message.Message):
+    __slots__ = ("frame", "timeline", "bytes_received", "manifest_digest", "config_digest", "image_config", "skipped_special_entries")
+    FRAME_FIELD_NUMBER: _ClassVar[int]
+    TIMELINE_FIELD_NUMBER: _ClassVar[int]
+    BYTES_RECEIVED_FIELD_NUMBER: _ClassVar[int]
+    MANIFEST_DIGEST_FIELD_NUMBER: _ClassVar[int]
+    CONFIG_DIGEST_FIELD_NUMBER: _ClassVar[int]
+    IMAGE_CONFIG_FIELD_NUMBER: _ClassVar[int]
+    SKIPPED_SPECIAL_ENTRIES_FIELD_NUMBER: _ClassVar[int]
+    frame: FrameInfo
+    timeline: TimelineInfo
+    bytes_received: int
+    manifest_digest: str
+    config_digest: str
+    image_config: OciImageConfig
+    skipped_special_entries: int
+    def __init__(self, frame: _Optional[_Union[FrameInfo, _Mapping]] = ..., timeline: _Optional[_Union[TimelineInfo, _Mapping]] = ..., bytes_received: _Optional[int] = ..., manifest_digest: _Optional[str] = ..., config_digest: _Optional[str] = ..., image_config: _Optional[_Union[OciImageConfig, _Mapping]] = ..., skipped_special_entries: _Optional[int] = ...) -> None: ...
+
 class GetFrameRequest(_message.Message):
     __slots__ = ("frame_id",)
     FRAME_ID_FIELD_NUMBER: _ClassVar[int]

@@ -432,6 +432,31 @@ impl TreeStore {
         res
     }
 
+    /// Anonymous `O_TMPFILE` file in the pool root for spooling an incoming OCI archive. It has
+    /// no name, so a crash leaves nothing behind for recovery to find.
+    pub fn create_spool_file(&self) -> Result<fs::File> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .mode(0o600)
+                .custom_flags(libc::O_TMPFILE)
+                .open(&self.pool_root)
+                .map_err(|e| {
+                    StoreError::io_or_enospc(
+                        format!("creating O_TMPFILE spool in {}", self.pool_root.display()),
+                        e,
+                    )
+                })
+        }
+        #[cfg(not(target_os = "linux"))]
+        Err(StoreError::InvalidImage {
+            reason: "OCI import needs Linux".into(),
+        })
+    }
+
     /// Write a verified [`crate::OciPlan`] into a canonical read-only frame subvolume
     /// (`pool_root/objects/f-<frame>-subvol`), seal it, and `fsync` it, as [`Self::import_tar`]
     /// does. On any failure the partial subvolume is destroyed before returning `Err`.

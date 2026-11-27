@@ -1,0 +1,441 @@
+//! `FrameService.ImportOci` over a real tonic transport, on the production `TreeStoreBackend`
+//! with a plain-directory test pool.
+//!
+//! Tests that unpack need root (files are chowned to image owners) and print `skipping`
+//! otherwise; the rejection, concurrency and disconnect tests run as any user.
+
+#![cfg(target_os = "linux")]
+#![allow(clippy::result_large_err)]
+
+#[path = "../../aos-store/tests/oci_fixture/mod.rs"]
+mod oci_fixture;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
+
+use agentd::backend::{InMemorySandboxBackend, LocalDevTreeBackend, ProductionRecoveryHooks, TreeStoreBackend};
+use agentd::proto::frame_service_client::FrameServiceClient;
+use agentd::proto::frame_service_server::FrameServiceServer;
+use agentd::proto::{
+    self, FrameDurability, GetFrameRequest, IdempotencyKey, ImportOciHeader, ImportOciRequest,
+    ImportOciResponse, ImportTarHeader, ImportTarRequest, ListFramesRequest,
+};
+use agentd::service::{AgentdService, LABEL_CONFIG_DIGEST, LABEL_MANIFEST_DIGEST};
+use aos_meta::{FsArtifactBackend, ManualClock, MetaConfig, MetaEngine};
+use aos_store::{TreeStore, TreeStoreConfig};
+use aos_types::BootId;
+use oci_fixture::{Image, Layer, RawTar, sha256_hex};
+use tonic::transport::Channel;
+use tonic::{Code, Status};
+
+static SEQ: AtomicU32 = AtomicU32::new(0);
+const BOOT: &str = "44444444-4444-4444-8444-444444444444";
+
+struct Env {
+    root: PathBuf,
+    cfg: MetaConfig,
+    tmpfs: PathBuf,
+    clock: Arc<ManualClock>,
+}
+
+impl Env {
+    fn new(tag: &str) -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "forkloom-oci-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let tmpfs = root.join("tmpfs");
+        std::fs::create_dir_all(&tmpfs).unwrap();
+        let mut cfg = MetaConfig::new(root.join("meta"), root.join("pool"));
+        cfg.allow_same_fs_for_testing = true;
+        Self {
+            root,
+            cfg,
+            tmpfs,
+            clock: Arc::new(ManualClock::new(1_760_000_000_000)),
+        }
+    }
+
+    fn service(&self) -> AgentdService {
+        let store = TreeStore::open(TreeStoreConfig::for_testing(&self.cfg.pool_root)).unwrap();
+        let hooks = Box::new(ProductionRecoveryHooks::new(
+            store.clone(),
+            &self.tmpfs,
+            self.root.join("cgroups"),
+        ));
+        let (engine, _) =
+            MetaEngine::open_and_recover(self.cfg.clone(), BootId::parse(BOOT).unwrap(), hooks, self.clock.clone())
+                .unwrap();
+        AgentdService::new(engine, Arc::new(TreeStoreBackend::new(store)), Arc::new(InMemorySandboxBackend::new()))
+    }
+
+    fn dev_service(&self) -> AgentdService {
+        let (engine, _) = MetaEngine::open_and_recover(
+            self.cfg.clone(),
+            BootId::parse(BOOT).unwrap(),
+            Box::new(FsArtifactBackend::new(&self.tmpfs)),
+            self.clock.clone(),
+        )
+        .unwrap();
+        AgentdService::new(
+            engine,
+            Arc::new(LocalDevTreeBackend::new(self.root.join("worlds"))),
+            Arc::new(InMemorySandboxBackend::new()),
+        )
+    }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+struct Conn {
+    client: FrameServiceClient<Channel>,
+    shutdown: tokio::sync::oneshot::Sender<()>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+async fn connect(svc: &AgentdService) -> Conn {
+    use hyper_util::rt::TokioIo;
+    use tonic::transport::{Endpoint, Server, Uri};
+    use tower::service_fn;
+
+    let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
+    let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let svc = svc.clone();
+    let server = tokio::spawn(async move {
+        let incoming = tokio_stream::StreamExt::chain(
+            tokio_stream::once(Ok::<_, std::io::Error>(server_io)),
+            tokio_stream::pending(),
+        );
+        let _ = Server::builder()
+            .add_service(FrameServiceServer::new(svc))
+            .serve_with_incoming_shutdown(incoming, async move {
+                let _ = shutdown_rx.await;
+            })
+            .await;
+    });
+    let mut io = Some(client_io);
+    let channel = Endpoint::try_from("http://[::]:50051")
+        .unwrap()
+        .connect_with_connector(service_fn(move |_: Uri| {
+            let io = io.take().expect("single connect");
+            async move { Ok::<_, std::io::Error>(TokioIo::new(io)) }
+        }))
+        .await
+        .unwrap();
+    Conn {
+        client: FrameServiceClient::new(channel),
+        shutdown,
+        server,
+    }
+}
+
+impl Conn {
+    async fn close(self) {
+        drop(self.client);
+        let _ = self.shutdown.send(());
+        let _ = self.server.await;
+    }
+}
+
+fn header(owner: &str) -> ImportOciHeader {
+    ImportOciHeader {
+        owner: owner.into(),
+        durability: FrameDurability::Durable as i32,
+        ..Default::default()
+    }
+}
+
+fn messages(h: ImportOciHeader, archive: &[u8]) -> Vec<ImportOciRequest> {
+    let mut out = vec![ImportOciRequest {
+        chunk: Some(proto::import_oci_request::Chunk::Header(h)),
+    }];
+    out.extend(archive.chunks(64 * 1024).map(|c| ImportOciRequest {
+        chunk: Some(proto::import_oci_request::Chunk::Data(c.to_vec())),
+    }));
+    out
+}
+
+async fn import(client: &mut FrameServiceClient<Channel>, h: ImportOciHeader, archive: &[u8]) -> Result<ImportOciResponse, Status> {
+    client
+        .import_oci(tokio_stream::iter(messages(h, archive)))
+        .await
+        .map(tonic::Response::into_inner)
+}
+
+fn is_root() -> bool {
+    let out = std::process::Command::new("id").arg("-u").output().unwrap();
+    String::from_utf8_lossy(&out.stdout).trim() == "0"
+}
+
+fn layer(f: impl FnOnce(&mut RawTar)) -> Vec<u8> {
+    let mut t = RawTar::default();
+    f(&mut t);
+    t.finish()
+}
+
+fn image(marker: &str) -> Image {
+    Image::new(vec![Layer::gzip(layer(|t| {
+        t.dir("etc/")
+            .file("etc/marker", marker.as_bytes())
+            .symlink("bin/sh", "/bin/busybox")
+            .header(&oci_fixture::Hdr::new("dev/console", b'3'));
+    }))])
+}
+
+/// An image whose layer blob does not match its digest.
+fn tampered() -> Vec<u8> {
+    let img = image("t");
+    let built = img.build();
+    let blob = &img.layers[0].blob;
+    let pos = built.archive.windows(blob.len()).position(|w| w == &blob[..]).unwrap();
+    let mut bad = built.archive;
+    bad[pos + blob.len() / 2] ^= 0xff;
+    bad
+}
+
+async fn frames(client: &mut FrameServiceClient<Channel>, owner: &str) -> Vec<proto::FrameInfo> {
+    client
+        .list_frames(ListFramesRequest {
+            owner: owner.into(),
+            include_non_committed: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .frames
+}
+
+#[tokio::test]
+async fn import_oci_commits_a_frame_labelled_with_its_digests() {
+    if !is_root() {
+        eprintln!("skipping ImportOci commit test: needs root to chown files to image owners");
+        return;
+    }
+    let env = Env::new("commit");
+    let svc = env.service();
+    let mut conn = connect(&svc).await;
+    let built = image("one").build();
+    let mut h = header("alice");
+    h.labels = HashMap::from([("app".to_owned(), "demo".to_owned())]);
+    h.timeline_name = "main".into();
+    let resp = import(&mut conn.client, h, &built.archive).await.unwrap();
+
+    let manifest = format!("sha256:{}", sha256_hex(&built.manifest));
+    assert_eq!(resp.manifest_digest, manifest);
+    assert_eq!(resp.config_digest, format!("sha256:{}", sha256_hex(&built.config)));
+    assert_eq!(resp.skipped_special_entries, 1);
+    assert_eq!(resp.bytes_received, built.archive.len() as u64);
+    assert_eq!(resp.image_config.as_ref().unwrap().cmd, ["/bin/sh"]);
+    let frame = resp.frame.unwrap();
+    assert_eq!(frame.labels[LABEL_MANIFEST_DIGEST], manifest);
+    assert_eq!(frame.labels[LABEL_CONFIG_DIGEST], resp.config_digest);
+    assert_eq!(frame.labels["app"], "demo");
+    assert_eq!(resp.timeline.unwrap().head_frame_id, frame.frame_id);
+    let got = conn
+        .client
+        .get_frame(GetFrameRequest {
+            frame_id: frame.frame_id.clone(),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .frame
+        .unwrap();
+    assert_eq!(got.state, proto::FrameStateKind::FrameStateCommitted as i32);
+    let object = env.cfg.pool_root.join("objects").join(&got.objects[0]);
+    assert_eq!(std::fs::read(object.join("etc/marker")).unwrap(), b"one");
+    conn.close().await;
+}
+
+#[tokio::test]
+async fn replays_survive_a_restart_and_conflicts_are_caught_there_too() {
+    if !is_root() {
+        eprintln!("skipping ImportOci replay test: needs root to chown files to image owners");
+        return;
+    }
+    let env = Env::new("replay");
+    let key = IdempotencyKey {
+        owner: "bob".into(),
+        request_id: "img-1".into(),
+    };
+    let with_key = || {
+        let mut h = header("bob");
+        h.idempotency_key = Some(key.clone());
+        h
+    };
+    let first_image = image("a").build().archive;
+    let first = {
+        let svc = env.service();
+        let mut conn = connect(&svc).await;
+        let r = import(&mut conn.client, with_key(), &first_image).await.unwrap();
+        conn.close().await;
+        r
+    };
+
+    // A fresh agentd: the in-process digests are gone, only the redb record remains.
+    let svc = env.service();
+    let mut conn = connect(&svc).await;
+    let again = import(&mut conn.client, with_key(), &first_image).await.unwrap();
+    assert_eq!(again.frame.as_ref().unwrap().frame_id, first.frame.as_ref().unwrap().frame_id);
+    assert_eq!(again.manifest_digest, first.manifest_digest);
+    assert_eq!(again.config_digest, first.config_digest);
+    assert_eq!(again.image_config, first.image_config);
+    assert_eq!(again.skipped_special_entries, first.skipped_special_entries);
+
+    let other = import(&mut conn.client, with_key(), &image("b").build().archive).await.unwrap_err();
+    assert_eq!(other.code(), Code::AlreadyExists, "{other:?}");
+    assert_eq!(frames(&mut conn.client, "bob").await.len(), 1);
+    conn.close().await;
+}
+
+#[tokio::test]
+async fn a_rejected_image_leaves_no_frame_and_no_object() {
+    let env = Env::new("reject");
+    let svc = env.service();
+    let mut conn = connect(&svc).await;
+    let err = import(&mut conn.client, header("carol"), &tampered()).await.unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument, "{err:?}");
+    assert!(err.message().contains("digest mismatch"), "{err:?}");
+    assert!(frames(&mut conn.client, "carol").await.is_empty());
+    let objects: Vec<_> = std::fs::read_dir(env.cfg.pool_root.join("objects")).unwrap().collect();
+    assert!(objects.is_empty(), "{objects:?}");
+    conn.close().await;
+}
+
+#[tokio::test]
+async fn reserved_labels_volatile_frames_and_too_many_labels_are_refused() {
+    let env = Env::new("labels");
+    let svc = env.service();
+    let mut conn = connect(&svc).await;
+    let archive = image("x").build().archive;
+
+    let mut h = header("dan");
+    h.labels = HashMap::from([(LABEL_MANIFEST_DIGEST.to_owned(), "sha256:forged".to_owned())]);
+    let e = import(&mut conn.client, h, &archive).await.unwrap_err();
+    assert!(e.code() == Code::InvalidArgument && e.message().contains("reserved"), "{e:?}");
+
+    let mut h = header("dan");
+    h.durability = FrameDurability::Volatile as i32;
+    let e = import(&mut conn.client, h, &archive).await.unwrap_err();
+    assert!(e.code() == Code::InvalidArgument && e.message().contains("DURABLE"), "{e:?}");
+
+    let mut h = header("dan");
+    h.labels = (0..31).map(|i| (format!("k{i}"), "v".to_owned())).collect();
+    let e = import(&mut conn.client, h, &archive).await.unwrap_err();
+    assert!(e.code() == Code::InvalidArgument && e.message().contains("at most 30"), "{e:?}");
+
+    let mut h = header("dan");
+    h.platform = "linux".into();
+    let e = import(&mut conn.client, h, &archive).await.unwrap_err();
+    assert_eq!(e.code(), Code::InvalidArgument, "{e:?}");
+
+    // ImportTar refuses the reserved namespace too, so its idempotency records can never
+    // pass for an ImportOci one.
+    let tar = ImportTarRequest {
+        chunk: Some(proto::import_tar_request::Chunk::Header(ImportTarHeader {
+            owner: "dan".into(),
+            durability: FrameDurability::Durable as i32,
+            labels: HashMap::from([(LABEL_CONFIG_DIGEST.to_owned(), "x".to_owned())]),
+            ..Default::default()
+        })),
+    };
+    let data = ImportTarRequest {
+        chunk: Some(proto::import_tar_request::Chunk::Data(layer(|t| {
+            t.file("a", b"a");
+        }))),
+    };
+    let e = conn.client.import_tar(tokio_stream::iter(vec![tar, data])).await.unwrap_err();
+    assert!(e.code() == Code::InvalidArgument && e.message().contains("reserved"), "{e:?}");
+    assert!(frames(&mut conn.client, "dan").await.is_empty());
+    conn.close().await;
+}
+
+#[tokio::test]
+async fn the_dev_backend_does_not_offer_import_oci() {
+    let env = Env::new("dev");
+    let svc = env.dev_service();
+    let mut conn = connect(&svc).await;
+    let e = import(&mut conn.client, header("erin"), &image("x").build().archive).await.unwrap_err();
+    assert_eq!(e.code(), Code::Unimplemented, "{e:?}");
+    conn.close().await;
+}
+
+/// Start an import that sends its header and half an archive, then waits.
+fn open_import(
+    client: &FrameServiceClient<Channel>,
+    owner: &str,
+) -> (
+    tokio::sync::mpsc::Sender<ImportOciRequest>,
+    tokio::task::JoinHandle<Result<tonic::Response<ImportOciResponse>, Status>>,
+) {
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    let archive = image("slow").build().archive;
+    for m in messages(header(owner), &archive[..archive.len() / 2]) {
+        tx.try_send(m).unwrap();
+    }
+    let mut client = client.clone();
+    let call = tokio::spawn(async move {
+        client
+            .import_oci(tokio_stream::wrappers::ReceiverStream::new(rx))
+            .await
+    });
+    (tx, call)
+}
+
+#[tokio::test]
+async fn a_second_import_is_refused_while_one_is_running() {
+    let env = Env::new("concurrent");
+    let svc = env.service();
+    let mut conn = connect(&svc).await;
+    let (tx, first) = open_import(&conn.client, "fay");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let e = import(&mut conn.client, header("gil"), &tampered()).await.unwrap_err();
+    assert_eq!(e.code(), Code::ResourceExhausted, "{e:?}");
+
+    // Ending the stream early leaves a truncated archive: the first import fails on its own.
+    drop(tx);
+    let first = first.await.unwrap().unwrap_err();
+    assert_eq!(first.code(), Code::InvalidArgument, "{first:?}");
+    let e = import(&mut conn.client, header("gil"), &tampered()).await.unwrap_err();
+    assert_eq!(e.code(), Code::InvalidArgument, "the permit must be free again: {e:?}");
+    conn.close().await;
+}
+
+#[tokio::test]
+async fn a_client_that_disconnects_mid_stream_leaves_nothing_behind() {
+    let env = Env::new("disconnect");
+    let svc = env.service();
+    let mut conn = connect(&svc).await;
+    let (tx, first) = open_import(&conn.client, "hal");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    first.abort();
+    drop(tx);
+
+    // The import task notices, gives the permit back, and the next import runs.
+    let mut last = None;
+    for _ in 0..100 {
+        let e = import(&mut conn.client, header("ida"), &tampered()).await.unwrap_err();
+        if e.code() != Code::ResourceExhausted {
+            last = Some(e);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let e = last.expect("the permit was never released");
+    assert_eq!(e.code(), Code::InvalidArgument, "{e:?}");
+    assert!(frames(&mut conn.client, "hal").await.is_empty());
+    let objects: Vec<_> = std::fs::read_dir(env.cfg.pool_root.join("objects")).unwrap().collect();
+    assert!(objects.is_empty(), "{objects:?}");
+    conn.close().await;
+}

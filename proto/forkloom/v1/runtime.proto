@@ -185,6 +185,10 @@ service FrameService {
   rpc DeleteTimeline(DeleteTimelineRequest) returns (DeleteTimelineResponse);
   // Export a validated patch bundle between two committed frames (PatchPathValidator + DiskClean).
   rpc ExportPatch(ExportPatchRequest) returns (ExportPatchResponse);
+  // Stream an OCI image-layout tar into a new immutable Base Frame. Every check and the layer
+  // merge run before T1 Preparing; only the merged result is unpacked before T2 Committed.
+  // One import runs at a time; a second gets RESOURCE_EXHAUSTED.
+  rpc ImportOci(stream ImportOciRequest) returns (ImportOciResponse);
 }
 
 message ImportTarHeader {
@@ -209,6 +213,49 @@ message ImportTarResponse {
   FrameInfo frame = 1;
   TimelineInfo timeline = 2;
   uint64 bytes_received = 3;
+}
+
+message ImportOciHeader {
+  string owner = 1;
+  // Only DURABLE is accepted.
+  FrameDurability durability = 2;
+  // Keys starting with "oci." are reserved for agentd; at most 30 labels.
+  map<string, string> labels = 3;
+  PinSpec pin = 4;
+  string timeline_name = 5;
+  string expected_old_timeline_head = 6;
+  IdempotencyKey idempotency_key = 7;
+  // "os/arch" or "os/arch/variant"; empty selects linux/<host architecture>.
+  string platform = 8;
+}
+
+message ImportOciRequest {
+  oneof chunk {
+    ImportOciHeader header = 1;
+    bytes data = 2;
+  }
+}
+
+// Run settings from the image config. agentd does not apply them: Exec runs what it is given,
+// as root, and `user` is reported only.
+message OciImageConfig {
+  repeated string env = 1;
+  repeated string entrypoint = 2;
+  repeated string cmd = 3;
+  string working_dir = 4;
+  string user = 5;
+}
+
+message ImportOciResponse {
+  FrameInfo frame = 1;
+  TimelineInfo timeline = 2;
+  uint64 bytes_received = 3;
+  // Also stored as the frame labels "oci.manifest-digest" and "oci.config-digest".
+  string manifest_digest = 4;
+  string config_digest = 5;
+  OciImageConfig image_config = 6;
+  // Device and FIFO entries left out of the rootfs.
+  uint64 skipped_special_entries = 7;
 }
 
 message GetFrameRequest {

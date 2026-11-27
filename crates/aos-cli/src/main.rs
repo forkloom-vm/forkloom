@@ -23,7 +23,8 @@ use aos_cli::proto::{
     self, AdvanceTimelineRequest, CheckpointRequest, CreateWorldRequest, DeleteFrameRequest,
     DeleteTimelineRequest, DestroyWorldRequest, DriverKind, ExecRequest, ExportPatchRequest,
     FencingToken, FrameDurability, GetFrameRequest, GetWorldRequest, IdempotencyKey,
-    ImportTarHeader, ImportTarRequest, ListFramesRequest, NegotiateVersionRequest,
+    ImportOciHeader, ImportOciRequest, ImportTarHeader, ImportTarRequest, ListFramesRequest,
+    NegotiateVersionRequest,
     OutputStreamKind, PinFrameRequest, PinSpec, RenewPinRequest, RenewWorldLeaseRequest,
 };
 use aos_cli::{DEFAULT_SOCKET_PATH, SUPPORTED_API_MAJOR};
@@ -109,6 +110,28 @@ enum FrameCmd {
         durability: CliDurability,
         #[arg(long, default_value = "")]
         parent: String,
+        #[arg(long = "label", value_parser = parse_label_kv)]
+        labels: Vec<(String, String)>,
+        #[arg(long)]
+        pin_id: Option<String>,
+        #[arg(long, default_value_t = 3_600_000)]
+        pin_ttl_ms: u64,
+        #[arg(long, default_value = "")]
+        timeline: String,
+        #[arg(long, default_value = "")]
+        expected_old: String,
+        #[arg(long)]
+        request_id: Option<String>,
+    },
+    /// Stream an OCI image layout (a directory, or a tar of one) into a new immutable Frame.
+    ///
+    /// For example, after `skopeo copy docker://alpine:3.20 oci:alpine:3.20`, pass `alpine`.
+    ImportOci {
+        /// OCI layout directory (tarred on the fly, symlinks not followed) or tar file.
+        path: PathBuf,
+        /// `os/arch[/variant]`; default: linux/<host architecture>.
+        #[arg(long, default_value = "")]
+        platform: String,
         #[arg(long = "label", value_parser = parse_label_kv)]
         labels: Vec<(String, String)>,
         #[arg(long)]
@@ -279,6 +302,42 @@ fn labels_map(pairs: Vec<(String, String)>) -> HashMap<String, String> {
     pairs.into_iter().collect()
 }
 
+/// `Write` sink that forwards 64 KiB `ImportOci` data chunks over a channel.
+struct OciChunkWriter {
+    tx: tokio::sync::mpsc::Sender<ImportOciRequest>,
+    buf: Vec<u8>,
+}
+
+impl OciChunkWriter {
+    const CHUNK: usize = 64 * 1024;
+
+    fn send(&mut self) -> std::io::Result<()> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        let data = std::mem::replace(&mut self.buf, Vec::with_capacity(Self::CHUNK));
+        self.tx
+            .blocking_send(ImportOciRequest {
+                chunk: Some(proto::import_oci_request::Chunk::Data(data)),
+            })
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "agentd closed the stream"))
+    }
+}
+
+impl Write for OciChunkWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.buf.extend_from_slice(bytes);
+        if self.buf.len() >= Self::CHUNK {
+            self.send()?;
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.send()
+    }
+}
+
 async fn run(cli: Cli) -> Result<ExitCode> {
     let channel = connect_uds(&cli.socket).await?;
 
@@ -395,6 +454,93 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                             "imported frame {} ({} bytes, disk_clean={})",
                             f.frame_id, resp.bytes_received, f.disk_clean
                         );
+                    }
+                }
+                FrameCmd::ImportOci {
+                    path,
+                    platform,
+                    labels,
+                    pin_id,
+                    pin_ttl_ms,
+                    timeline,
+                    expected_old,
+                    request_id,
+                } => {
+                    let is_dir = tokio::fs::metadata(&path)
+                        .await
+                        .with_context(|| format!("stat {}", path.display()))?
+                        .is_dir();
+                    let (tx, rx) = tokio::sync::mpsc::channel(8);
+                    tx.send(ImportOciRequest {
+                        chunk: Some(proto::import_oci_request::Chunk::Header(ImportOciHeader {
+                            owner: cli.owner.clone(),
+                            durability: FrameDurability::Durable as i32,
+                            labels: labels_map(labels),
+                            pin: make_pin(&cli.owner, pin_id, pin_ttl_ms),
+                            timeline_name: timeline,
+                            expected_old_timeline_head: expected_old,
+                            idempotency_key: make_idem(&cli.owner, request_id),
+                            platform,
+                        })),
+                    })
+                    .await
+                    .map_err(|_| anyhow!("import stream closed"))?;
+                    let source = path.clone();
+                    let feeder = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+                        let path = source;
+                        let mut out = OciChunkWriter {
+                            tx,
+                            buf: Vec::with_capacity(OciChunkWriter::CHUNK),
+                        };
+                        if is_dir {
+                            let mut builder = tar::Builder::new(&mut out);
+                            builder.follow_symlinks(false);
+                            builder.append_dir_all(".", &path)?;
+                            builder.finish()?;
+                        } else {
+                            std::io::copy(&mut std::fs::File::open(&path)?, &mut out)?;
+                        }
+                        out.flush()
+                    });
+                    let resp = c.import_oci(ReceiverStream::new(rx)).await;
+                    let fed = feeder.await?;
+                    // agentd's answer explains a failed stream better than the broken pipe does.
+                    let resp = resp.map_err(|s| anyhow!("{}", format_status(&s)))?.into_inner();
+                    fed.with_context(|| format!("reading {}", path.display()))?;
+                    let f = resp.frame.context("missing frame in ImportOciResponse")?;
+                    let cfg = resp.image_config.unwrap_or_default();
+                    if cli.json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "frame_id": f.frame_id,
+                                "owner": f.owner,
+                                "bytes_received": resp.bytes_received,
+                                "manifest_digest": resp.manifest_digest,
+                                "config_digest": resp.config_digest,
+                                "skipped_special_entries": resp.skipped_special_entries,
+                                "timeline": resp.timeline.map(|t| t.name),
+                                "image_config": {
+                                    "env": cfg.env,
+                                    "entrypoint": cfg.entrypoint,
+                                    "cmd": cfg.cmd,
+                                    "working_dir": cfg.working_dir,
+                                    "user": cfg.user,
+                                },
+                            }))?
+                        );
+                    } else {
+                        println!(
+                            "imported frame {} from {} ({} bytes)",
+                            f.frame_id, resp.manifest_digest, resp.bytes_received
+                        );
+                        let run: Vec<String> = cfg.entrypoint.into_iter().chain(cfg.cmd).collect();
+                        if !run.is_empty() {
+                            println!("image command: {}", run.join(" "));
+                        }
+                        if !cfg.user.is_empty() {
+                            println!("image user {:?} is not applied: Exec runs as root", cfg.user);
+                        }
                     }
                 }
                 FrameCmd::List {

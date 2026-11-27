@@ -50,6 +50,9 @@ use crate::proto::{
 };
 use crate::{API_MAJOR, API_MINOR};
 
+mod oci;
+pub use oci::{DEFAULT_MAX_OCI_SPOOL_BYTES, LABEL_CONFIG_DIGEST, LABEL_MANIFEST_DIGEST};
+
 /// Default maximum streaming tar size accepted by `ImportTar` (256 MiB).
 pub const DEFAULT_MAX_IMPORT_BYTES: usize = 256 * 1024 * 1024;
 /// Default world lease TTL when caller omits `lease_ttl_ms` (10 minutes).
@@ -89,6 +92,10 @@ struct AgentdInner {
     tree: Arc<dyn TreeBackend>,
     sandbox: Arc<dyn SandboxBackend>,
     max_import_bytes: usize,
+    /// One `ImportOci` at a time.
+    oci_permits: Arc<tokio::sync::Semaphore>,
+    max_oci_spool_bytes: u64,
+    oci_opts: aos_store::OciImportOptions,
     live_worlds: Mutex<HashMap<WorldId, LiveWorldMeta>>,
     /// Per-`(owner, request_id)` async locks serializing in-flight idempotent RPCs.
     idem_locks: Mutex<HashMap<IdemKey, Arc<AsyncMutex<()>>>>,
@@ -171,6 +178,9 @@ impl AgentdService {
                 tree,
                 sandbox,
                 max_import_bytes,
+                oci_permits: Arc::new(tokio::sync::Semaphore::new(1)),
+                max_oci_spool_bytes: DEFAULT_MAX_OCI_SPOOL_BYTES,
+                oci_opts: aos_store::OciImportOptions::default(),
                 live_worlds: Mutex::new(HashMap::new()),
                 idem_locks: Mutex::new(HashMap::new()),
                 idem_digests: Mutex::new(HashMap::new()),
@@ -201,6 +211,16 @@ impl AgentdService {
             .expect("AgentdService::with_gateway must be called before cloning the service");
         inner.gateway_fence = fence;
         inner.audit_store = audit_store;
+        self
+    }
+
+    /// Set the `ImportOci` caps: spooled stream bytes and decompressed layer bytes per pass.
+    #[must_use]
+    pub fn with_oci_limits(mut self, max_spool_bytes: u64, max_unpacked_bytes: u64) -> Self {
+        let inner = Arc::get_mut(&mut self.inner)
+            .expect("AgentdService::with_oci_limits must be called before cloning the service");
+        inner.max_oci_spool_bytes = max_spool_bytes;
+        inner.oci_opts.max_unpacked_bytes = max_unpacked_bytes;
         self
     }
 
@@ -928,6 +948,7 @@ impl FrameService for AgentdService {
         };
         let idem = parse_idem(header.idempotency_key);
         let labels = parse_labels(header.labels);
+        oci::reject_reserved_labels(&labels)?;
         let bytes_received = tar_bytes.len() as u64;
 
         let _idem_guard = self.lock_idem(idem.as_ref()).await;
@@ -1053,6 +1074,13 @@ impl FrameService for AgentdService {
             timeline: tl_info,
             bytes_received,
         }))
+    }
+
+    async fn import_oci(
+        &self,
+        request: Request<Streaming<proto::ImportOciRequest>>,
+    ) -> Result<Response<proto::ImportOciResponse>, Status> {
+        self.import_oci_stream(request).await
     }
 
     async fn get_frame(

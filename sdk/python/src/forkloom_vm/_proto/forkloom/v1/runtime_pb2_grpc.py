@@ -173,6 +173,11 @@ class FrameServiceStub:
                 request_serializer=forkloom_dot_v1_dot_runtime__pb2.ExportPatchRequest.SerializeToString,
                 response_deserializer=forkloom_dot_v1_dot_runtime__pb2.ExportPatchResponse.FromString,
                 _registered_method=True)
+        self.ImportOci = channel.stream_unary(
+                '/forkloom.v1.FrameService/ImportOci',
+                request_serializer=forkloom_dot_v1_dot_runtime__pb2.ImportOciRequest.SerializeToString,
+                response_deserializer=forkloom_dot_v1_dot_runtime__pb2.ImportOciResponse.FromString,
+                _registered_method=True)
 
 
 class FrameServiceServicer:
@@ -238,6 +243,15 @@ class FrameServiceServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def ImportOci(self, request_iterator, context):
+        """Stream an OCI image-layout tar into a new immutable Base Frame. Every check and the layer
+        merge run before T1 Preparing; only the merged result is unpacked before T2 Committed.
+        One import runs at a time; a second gets RESOURCE_EXHAUSTED.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_FrameServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -285,6 +299,11 @@ def add_FrameServiceServicer_to_server(servicer, server):
                     servicer.ExportPatch,
                     request_deserializer=forkloom_dot_v1_dot_runtime__pb2.ExportPatchRequest.FromString,
                     response_serializer=forkloom_dot_v1_dot_runtime__pb2.ExportPatchResponse.SerializeToString,
+            ),
+            'ImportOci': grpc.stream_unary_rpc_method_handler(
+                    servicer.ImportOci,
+                    request_deserializer=forkloom_dot_v1_dot_runtime__pb2.ImportOciRequest.FromString,
+                    response_serializer=forkloom_dot_v1_dot_runtime__pb2.ImportOciResponse.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -534,6 +553,33 @@ class FrameService:
             '/forkloom.v1.FrameService/ExportPatch',
             forkloom_dot_v1_dot_runtime__pb2.ExportPatchRequest.SerializeToString,
             forkloom_dot_v1_dot_runtime__pb2.ExportPatchResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ImportOci(request_iterator,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.stream_unary(
+            request_iterator,
+            target,
+            '/forkloom.v1.FrameService/ImportOci',
+            forkloom_dot_v1_dot_runtime__pb2.ImportOciRequest.SerializeToString,
+            forkloom_dot_v1_dot_runtime__pb2.ImportOciResponse.FromString,
             options,
             channel_credentials,
             insecure,

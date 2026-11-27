@@ -98,6 +98,12 @@ struct Cli {
     /// Maximum `ImportTar` streaming payload in MiB.
     #[arg(long, default_value_t = 256)]
     max_import_mib: usize,
+    /// Maximum `ImportOci` archive in MiB, spooled to an anonymous file in the pool.
+    #[arg(long, default_value_t = 4096)]
+    max_oci_mib: u64,
+    /// Maximum decompressed `ImportOci` layer bytes in MiB, per pass over the layers.
+    #[arg(long, default_value_t = 8192)]
+    max_oci_unpacked_mib: u64,
 }
 
 #[tokio::main]
@@ -204,7 +210,11 @@ async fn main() -> Result<()> {
         sandbox,
         cli.max_import_mib.saturating_mul(1024 * 1024),
     )
-    .with_gateway(gateway_fence, Some(audit_store));
+    .with_gateway(gateway_fence, Some(audit_store))
+    .with_oci_limits(
+        cli.max_oci_mib.saturating_mul(1024 * 1024),
+        cli.max_oci_unpacked_mib.saturating_mul(1024 * 1024),
+    );
 
     let reaper = service.clone();
     tokio::spawn(async move {

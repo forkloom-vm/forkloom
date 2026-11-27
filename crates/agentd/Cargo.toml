@@ -39,5 +39,8 @@ protoc-bin-vendored = "3"
 tonic-build = "0.12"
 
 [dev-dependencies]
+flate2.workspace = true
 hyper-util = { version = "0.1", features = ["tokio"] }
+sha2.workspace = true
+tempfile = "3"
 tower = "0.4"

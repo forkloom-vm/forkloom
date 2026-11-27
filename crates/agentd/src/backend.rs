@@ -25,9 +25,10 @@ use aos_sandbox::{
     DEFAULT_HANDSHAKE_TIMEOUT,
 };
 use aos_store::{
-    ExportPatchOptions, PatchFileChange, StoreError, TarImportOptions, TreeStore,
-    TreeStoreRecoveryHooks,
+    ExportPatchOptions, OciImportOptions, OciPlan, PatchFileChange, StoreError,
+    TarImportOptions, TreeStore, TreeStoreRecoveryHooks,
 };
+use std::sync::atomic::AtomicBool;
 use aos_types::patch_path::{BaseKind, BaseTree, PatchEntry, PatchPathValidator, PatchSet};
 use aos_types::{EpochId, PersistProof, Untrusted, WorldId};
 use tokio::sync::mpsc;
@@ -88,6 +89,35 @@ pub trait TreeBackend: Send + Sync {
         base_path: &Path,
         target_path: &Path,
     ) -> Result<ValidatedPatchBundle, BackendError>;
+
+    /// Whether `ImportOci` is available. Only the production `TreeStore` backend has the
+    /// `O_TMPFILE` spool and the `openat2` unpacker it needs.
+    fn supports_oci(&self) -> bool {
+        false
+    }
+
+    /// Anonymous file to spool an `ImportOci` stream into.
+    fn create_oci_spool(&self) -> Result<fs::File, BackendError> {
+        Err(oci_unsupported())
+    }
+
+    /// Write a verified OCI plan into a sealed subvolume at `target_path` and return its
+    /// [`PersistProof`] (`ProofKind::Subvolume`).
+    fn import_oci(
+        &self,
+        target_path: &Path,
+        plan: &OciPlan,
+        archive: &fs::File,
+        opts: &OciImportOptions,
+        cancel: &AtomicBool,
+    ) -> Result<PersistProof, BackendError> {
+        let _ = (target_path, plan, archive, opts, cancel);
+        Err(oci_unsupported())
+    }
+}
+
+fn oci_unsupported() -> BackendError {
+    BackendError::DriverUnavailable("ImportOci needs the production tree backend".into())
 }
 
 /// Specification handed to [`SandboxBackend::spawn_world`].
@@ -862,6 +892,38 @@ impl TreeBackend for TreeStoreBackend {
         let persisted = self
             .store
             .import_tar_named(target_name, io::Cursor::new(tar_bytes), &self.tar_opts)
+            .map_err(map_store_error)?;
+        Ok(persisted.into_parts().1)
+    }
+
+    fn supports_oci(&self) -> bool {
+        cfg!(target_os = "linux")
+    }
+
+    fn create_oci_spool(&self) -> Result<fs::File, BackendError> {
+        self.store.create_spool_file().map_err(map_store_error)
+    }
+
+    fn import_oci(
+        &self,
+        target_path: &Path,
+        plan: &OciPlan,
+        archive: &fs::File,
+        opts: &OciImportOptions,
+        cancel: &AtomicBool,
+    ) -> Result<PersistProof, BackendError> {
+        let target_name = target_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| {
+                BackendError::InvalidArgument(format!(
+                    "invalid subvolume target path {}",
+                    target_path.display()
+                ))
+            })?;
+        let persisted = self
+            .store
+            .import_oci_named(target_name, plan, archive, opts, cancel)
             .map_err(map_store_error)?;
         Ok(persisted.into_parts().1)
     }
