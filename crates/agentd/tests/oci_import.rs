@@ -361,6 +361,63 @@ async fn reserved_labels_volatile_frames_and_too_many_labels_are_refused() {
 }
 
 #[tokio::test]
+async fn a_bad_header_is_refused_before_any_data_is_read() {
+    let env = Env::new("header");
+    let svc = env.service();
+    let conn = connect(&svc).await;
+    let pin = |pin_id: &str, owner: &str, lease_ttl_ms| {
+        Some(proto::PinSpec {
+            pin_id: pin_id.into(),
+            owner: owner.into(),
+            lease_ttl_ms,
+        })
+    };
+    let cases: Vec<(&str, Box<dyn Fn(&mut ImportOciHeader)>, Code)> = vec![
+        ("empty owner", Box::new(|h| h.owner.clear()), Code::InvalidArgument),
+        ("zero pin lease", Box::new(move |h| h.pin = pin("p", "jo", 0)), Code::InvalidArgument),
+        ("pin of another owner", Box::new(move |h| h.pin = pin("p", "kim", 1000)), Code::PermissionDenied),
+        ("timeline with a newline", Box::new(|h| h.timeline_name = "main\n".into()), Code::InvalidArgument),
+        (
+            "empty label key",
+            Box::new(|h| h.labels = HashMap::from([(String::new(), "v".to_owned())])),
+            Code::InvalidArgument,
+        ),
+        (
+            "idempotency key of another owner",
+            Box::new(|h| {
+                h.idempotency_key = Some(IdempotencyKey {
+                    owner: "kim".into(),
+                    request_id: "r".into(),
+                })
+            }),
+            Code::PermissionDenied,
+        ),
+    ];
+    for (what, edit, code) in cases {
+        let mut h = header("jo");
+        edit(&mut h);
+        // The stream stays open after the header: an answer proves nothing was waited for.
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        tx.send(ImportOciRequest {
+            chunk: Some(proto::import_oci_request::Chunk::Header(h)),
+        })
+        .await
+        .unwrap();
+        let mut client = conn.client.clone();
+        let call = client.import_oci(tokio_stream::wrappers::ReceiverStream::new(rx));
+        let e = tokio::time::timeout(Duration::from_secs(10), call)
+            .await
+            .unwrap_or_else(|_| panic!("{what}: no answer before the archive was sent"))
+            .unwrap_err();
+        assert_eq!(e.code(), code, "{what}: {e:?}");
+        drop(tx);
+    }
+    let mut client = conn.client.clone();
+    assert!(frames(&mut client, "jo").await.is_empty());
+    conn.close().await;
+}
+
+#[tokio::test]
 async fn the_dev_backend_does_not_offer_import_oci() {
     let env = Env::new("dev");
     let svc = env.dev_service();

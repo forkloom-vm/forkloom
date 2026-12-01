@@ -148,6 +148,22 @@ impl AgentdService {
             .into());
         }
         let req = OciRequest::parse(header)?;
+        // Everything T1 and T2 would reject is rejected here, before any spooling (r2 §2.1).
+        self.inner
+            .meta
+            .lock()
+            .unwrap()
+            .validate_frame_request(
+                &req.owner,
+                &req.labels,
+                req.pin.as_ref(),
+                req.timeline.as_ref(),
+                req.idem.as_ref(),
+            )
+            .map_err(map_meta_error)?;
+        // Wait for the idempotency lock before taking the import permit, so a slow RPC holding
+        // the same key never keeps every other ImportOci out.
+        let idem_guard = self.lock_idem(req.idem.as_ref()).await;
         let permit = self
             .inner
             .oci_permits
@@ -161,7 +177,6 @@ impl AgentdService {
                     "",
                 )
             })?;
-        let idem_guard = self.lock_idem(req.idem.as_ref()).await;
         let spool = self.inner.tree.create_oci_spool()?;
 
         let cancel = Arc::new(AtomicBool::new(false));

@@ -496,6 +496,32 @@ impl MetaEngine {
 
     // ======================================================================== T1: prepare
 
+    /// The argument checks [`Self::prepare_frame`] and [`Self::commit_frame`] would make on a
+    /// new frame's owner, labels, pin, timeline and idempotency key, without touching the
+    /// database. A streaming import runs this before it reads the stream.
+    pub fn validate_frame_request(
+        &self,
+        owner: &str,
+        labels: &Labels,
+        pin: Option<&PinSpec>,
+        timeline: Option<&TimelineTarget>,
+        idem: Option<&IdempotencyKey>,
+    ) -> Result<()> {
+        validate_name("owner", owner)?;
+        validate_labels(labels)?;
+        if let Some(key) = idem {
+            validate_key(key, owner)?;
+        }
+        if let Some(pin) = pin {
+            validate_pin(pin, self.cfg.max_pin_ttl_ms)?;
+            check_owner(|| "new frame".to_owned(), owner, &pin.owner)?;
+        }
+        if let Some(tl) = timeline {
+            validate_name("timeline", &tl.timeline)?;
+        }
+        Ok(())
+    }
+
     /// I1: durably record the intent to create a frame **before** any artifact exists.
     pub fn prepare_frame(
         &mut self,
