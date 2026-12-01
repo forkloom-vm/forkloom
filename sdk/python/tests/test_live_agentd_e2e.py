@@ -123,6 +123,12 @@ class LiveAgentdHarness:
             str(self.cgroup_root),
             "--ballast-mib",
             "32",
+            # ImportTar runs in the isolated unpack worker (static musl build).
+            "--unpack-worker-bin",
+            os.environ.get(
+                "FORKLOOM_UNPACK_WORKER",
+                str(self.workspace_root / "target" / "x86_64-unknown-linux-musl" / "release" / "aos-unpack"),
+            ),
         ]
         if DEFAULT_GUEST_AGENT.is_file():
             cmd.extend(["--guest-agent-host-bin", str(DEFAULT_GUEST_AGENT)])

@@ -138,6 +138,10 @@ describe("TypeScript SDK Live agentd E2E", { skip: !isLiveE2e || !isLinux }, () 
       cgroupRoot,
       "--ballast-mib",
       "32",
+      // ImportTar runs in the isolated unpack worker (static musl build).
+      "--unpack-worker-bin",
+      process.env.FORKLOOM_UNPACK_WORKER ??
+        join(repoRoot, "target", "x86_64-unknown-linux-musl", "release", "aos-unpack"),
     ];
     if (existsSync(GUEST_AGENT)) {
       args.push("--guest-agent-host-bin", GUEST_AGENT);
