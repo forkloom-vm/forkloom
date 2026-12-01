@@ -335,6 +335,23 @@ fn same_layer_conflicts_are_rejected_and_repeated_directories_take_the_last() {
 }
 
 #[test]
+fn a_lower_directory_used_as_a_parent_cannot_become_a_non_directory_in_the_same_layer() {
+    let lower = || layer(|t| { t.dir("a/").dir("a/b/"); });
+    rejected(merge(&[lower(), layer(|t| { t.file("a/new", b"").file("a", b""); })]), "twice");
+    rejected(merge(&[lower(), layer(|t| { t.dir("a/b/").symlink("a", "x"); })]), "twice");
+    rejected(merge(&[lower(), layer(|t| { t.file("a/b/c", b"").file("x", b"").hardlink("a", "x"); })]), "twice");
+    // The next layer may still replace it, and the same layer may still name it as a directory.
+    let (tree, _) = merge(&[
+        lower(),
+        layer(|t| { t.file("a/new", b"").dir_owned("a/", 0o750, 1, 1); }),
+        layer(|t| { t.file("a", b""); }),
+    ])
+    .unwrap();
+    assert!(tree["a"].starts_with("file"), "{tree:?}");
+    assert!(!tree.contains_key("a/new"), "{tree:?}");
+}
+
+#[test]
 fn directory_metadata_follows_the_highest_layer_and_defaults_to_root_0755() {
     let (tree, _) = merge(&[
         layer(|t| {
@@ -542,6 +559,18 @@ fn platform_selection_follows_the_rules() {
     // The config must agree with the platform even when the index says nothing.
     let single = serde_json::to_vec(&serde_json::json!({"schemaVersion": 2, "manifests": [descriptor(fixture::OCI_MANIFEST, &mb, None)]})).unwrap();
     rejected(plan_with(&archive(&single, &blobs, &[]), &OciImportOptions::default(), &OciPlatform::parse("linux/amd64").unwrap()), "image is for");
+    // arm64 with no variant is v8, whichever side leaves it out.
+    plan_with(&archive(&single, &blobs, &[]), &OciImportOptions::default(), &OciPlatform::parse("linux/arm64/v8").unwrap()).unwrap();
+
+    // With no descriptor platform, a requested variant must be in the config.
+    let mut v7 = Image::new(vec![simple_layer()]);
+    v7.arch = "arm".into();
+    let c7 = v7.config_json();
+    let m7 = v7.manifest_json(&c7);
+    let only = serde_json::to_vec(&serde_json::json!({"schemaVersion": 2, "manifests": [descriptor(fixture::OCI_MANIFEST, &m7, None)]})).unwrap();
+    let ar7 = archive(&only, &[c7, m7, v7.layers[0].blob.clone()], &[]);
+    rejected(plan_with(&ar7, &OciImportOptions::default(), &OciPlatform::parse("linux/arm/v7").unwrap()), "variant");
+    plan_with(&ar7, &OciImportOptions::default(), &OciPlatform::parse("linux/arm").unwrap()).unwrap();
 }
 
 #[test]

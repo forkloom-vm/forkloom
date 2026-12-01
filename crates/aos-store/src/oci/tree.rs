@@ -412,12 +412,18 @@ impl MergeTree {
         node.layer = Some(layer);
     }
 
-    /// Walk `path` from the root, creating missing directories with default metadata.
+    /// Walk `path` from the root, creating missing directories with default metadata. Every
+    /// directory on the way counts as used by `layer`, so a later entry of the same layer that
+    /// turns one of them into a non-directory is a conflict, whether or not a lower layer
+    /// created it.
     fn ensure_dirs(&mut self, path: &str, layer: u16, ctx: &str) -> Result<NodeId> {
         let mut cur = ROOT;
         for c in components(path) {
             cur = match self.child(cur, c) {
-                Some(id) if self.is_dir(id) => id,
+                Some(id) if self.is_dir(id) => {
+                    self.nodes[id as usize].layer = Some(layer);
+                    id
+                }
                 Some(_) => {
                     return Err(reject(ctx, format!("{path:?}: parent {c:?} is not a directory")));
                 }

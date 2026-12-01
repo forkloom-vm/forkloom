@@ -326,7 +326,7 @@ fn stream_layer(
     tarstream::drain(&mut reader, &|| cancelled(cancel)).map_err(|e| {
         if let Some(limit) = over_budget() {
             limit
-        } else if e.kind() == io::ErrorKind::Interrupted {
+        } else if cancelled(cancel) {
             StoreError::Cancelled
         } else {
             invalid(format!("{ctx}: reading layer: {e}"))

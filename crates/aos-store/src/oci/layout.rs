@@ -317,16 +317,16 @@ fn is_manifest_type(t: &str) -> bool {
 }
 
 fn platform_matches(p: &Platform, want: &OciPlatform) -> bool {
-    if p.os != want.os || p.architecture != want.architecture {
+    same_platform(&p.os, &p.architecture, p.variant.as_deref(), want)
+}
+
+fn same_platform(os: &str, architecture: &str, variant: Option<&str>, want: &OciPlatform) -> bool {
+    if os != want.os || architecture != want.architecture {
         return false;
     }
-    match (&want.variant, p.variant.as_deref()) {
-        (Some(v), got) => got == Some(v.as_str()),
-        // arm64 images often say v8 even when the host asks for no variant.
-        (None, None) => true,
-        (None, Some("v8")) => want.architecture == "arm64",
-        (None, Some(_)) => false,
-    }
+    // arm64 without a variant means v8: images and hosts say it either way.
+    let default = (architecture == "arm64").then_some("v8");
+    variant.or(default) == want.variant.as_deref().or(default)
 }
 
 /// Load and verify the image for `platform`.
@@ -368,10 +368,18 @@ pub(crate) fn load_image(file: &File, opts: &OciImportOptions, platform: &OciPla
             config.os, config.architecture, platform.os, platform.architecture
         )));
     }
-    if let (Some(want), Some(got)) = (&platform.variant, &config.variant)
-        && want != got
-    {
-        return Err(invalid(format!("image variant {got:?} is not {want:?}")));
+    // When a descriptor's platform already matched, a config that leaves the variant out is
+    // fine. When nothing did, the config alone must match, variant included.
+    let variant_ok = match (&manifest_desc.platform, &platform.variant, &config.variant) {
+        (Some(_), Some(want), Some(got)) => want == got,
+        (Some(_), _, _) => true,
+        (None, _, got) => same_platform(&config.os, &config.architecture, got.as_deref(), platform),
+    };
+    if !variant_ok {
+        return Err(invalid(format!(
+            "image variant {:?} is not {:?}",
+            config.variant, platform.variant
+        )));
     }
     if config.rootfs.kind != "layers" {
         return Err(invalid("config rootfs type is not \"layers\""));
