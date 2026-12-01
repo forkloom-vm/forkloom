@@ -178,7 +178,12 @@ python3 -m venv ~/work/forkloom-vm/venv
      - Exec 按镜像 `User` 运行；
      - 从镜像仓库拉取、zstd 层、旧版 `docker save` 格式；
      - 设备节点条目目前不会删除下层同路径的条目；
-     - 大镜像导入时，`fsync_subvolume` 逐文件 `fsync` 的耗时待在裸金属上测量。
+     - 大镜像导入时，`fsync_subvolume` 逐文件 `fsync` 的耗时待在裸金属上测量；
+     - 索引外层归档时不检查取消标志，且要顺序读完整个暂存文件（R-008-N3）；
+     - 第二遍完成后、T2 之前客户端断开，Frame 仍会提交（R-008-N6）；
+     - 合并树每个名字在内存里存两份，名字字节上限只按一份计（R-008-N6）；
+     - 断连测试补一个确定性用例：后台任务退出前，第二个导入必定被拒绝（R-008-C4）。
+   - `aos-guest` 测试：`cgroup_controller_freeze_poll_and_subcgroup_lifecycle` 用 `fs::write` 模拟内核改写 `cgroup.events`，读方偶尔读到被截空的文件，报 `MissingEventsKey`；应改为写临时文件后 `rename`。
 5. **Track B 裸金属基准补采（待租用 Stage 1 裸金属主机）**：在非嵌套裸金属 NVMe 主机补采 `F0-1/F0-2/F0-5/F0-6` 与 Phase 1/2 可外发权威延迟及 16 路克隆 `PSS` 基线。
 
 > **备忘**：按 `AGENTS.md` 现行编制，主会话（`Arch-Zero`）负责研发，`fsck` 由创始人在外部调用 Gemini 系模型评审（主审 `gemini-4-carbon-high`，第二意见 `gemini-4-neon-high`），写代码与评审的模型来自不同厂商。`ARCHITECTURE_V2.md` 第七节（v2.2 补强）与 `meta/forkloom.redb` 独立 `ext4/XFS` 分盘定论已在 Phase 1 `v0.1.0` 生产代码中 100% 落地验证。
