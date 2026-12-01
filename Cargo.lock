@@ -221,6 +221,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "aos-unpack"
+version = "0.1.1-alpha.0"
+dependencies = [
+ "aos-sandbox",
+ "aos-store",
+ "libc",
+ "serde_json",
+]
+
+[[package]]
 name = "arrayvec"
 version = "0.7.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"

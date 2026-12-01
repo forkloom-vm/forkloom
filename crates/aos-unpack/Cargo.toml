@@ -1,0 +1,17 @@
+[package]
+name = "aos-unpack"
+description = "Forkloom isolated unpack worker: parses untrusted tar and OCI images for agentd inside a locked-down sandbox"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+aos-sandbox = { path = "../aos-sandbox" }
+aos-store = { path = "../aos-store" }
+serde_json.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
