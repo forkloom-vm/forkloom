@@ -126,14 +126,78 @@ impl fmt::Display for OciPlatform {
     }
 }
 
+/// Most entries in each of `env`, `entrypoint` and `cmd` (R-009 design-final §六).
+pub const MAX_IMAGE_CONFIG_ITEMS: usize = 4096;
+/// Longest single string in an [`OciImageConfig`].
+pub const MAX_IMAGE_CONFIG_STRING_BYTES: usize = 64 * 1024;
+/// All strings of an [`OciImageConfig`] together. Well under tonic's 4 MiB message limit.
+pub const MAX_IMAGE_CONFIG_BYTES: usize = 1024 * 1024;
+
 /// Run settings from the image config. Forkloom does not apply them; clients do.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct OciImageConfig {
     pub env: Vec<String>,
     pub entrypoint: Vec<String>,
     pub cmd: Vec<String>,
     pub working_dir: String,
     pub user: String,
+}
+
+impl OciImageConfig {
+    /// Enforce the item, string and total size limits, and refuse NUL bytes.
+    pub fn check_limits(&self) -> std::result::Result<(), String> {
+        let mut total = 0usize;
+        for (name, list) in [("Env", &self.env), ("Entrypoint", &self.entrypoint), ("Cmd", &self.cmd)] {
+            if list.len() > MAX_IMAGE_CONFIG_ITEMS {
+                return Err(format!("image config {name} has more than {MAX_IMAGE_CONFIG_ITEMS} entries"));
+            }
+        }
+        let strings = self
+            .env
+            .iter()
+            .chain(&self.entrypoint)
+            .chain(&self.cmd)
+            .chain([&self.working_dir, &self.user]);
+        for s in strings {
+            if s.len() > MAX_IMAGE_CONFIG_STRING_BYTES {
+                return Err(format!("an image config string is longer than {MAX_IMAGE_CONFIG_STRING_BYTES} bytes"));
+            }
+            if s.contains('\0') {
+                return Err("an image config string contains NUL".to_owned());
+            }
+            total += s.len();
+        }
+        if total > MAX_IMAGE_CONFIG_BYTES {
+            return Err(format!("image config strings exceed {MAX_IMAGE_CONFIG_BYTES} bytes"));
+        }
+        Ok(())
+    }
+}
+
+/// `sha256:` followed by 64 lowercase hex digits, byte for byte.
+#[must_use]
+pub fn is_sha256_digest(s: &str) -> bool {
+    s.strip_prefix("sha256:")
+        .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+}
+
+/// What pass 1 tells the caller about an image, without the merge tree.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OciPlanSummary {
+    pub manifest_digest: String,
+    pub config_digest: String,
+    pub image_config: OciImageConfig,
+    pub skipped_special_entries: u64,
+}
+
+impl OciPlanSummary {
+    /// Check a summary that came from outside this process (the unpack worker).
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        if !is_sha256_digest(&self.manifest_digest) || !is_sha256_digest(&self.config_digest) {
+            return Err("digest is not sha256:<64 lowercase hex>".to_owned());
+        }
+        self.image_config.check_limits()
+    }
 }
 
 /// Everything pass 1 established, ready for pass 2.
@@ -174,6 +238,17 @@ impl OciPlan {
     #[must_use]
     pub fn entry_count(&self) -> usize {
         self.tree.live_nodes()
+    }
+
+    /// Digests, run settings and skip count, for the caller of the unpack worker.
+    #[must_use]
+    pub fn summary(&self) -> OciPlanSummary {
+        OciPlanSummary {
+            manifest_digest: self.image.manifest_digest.clone(),
+            config_digest: self.image.config_digest.clone(),
+            image_config: self.image.config.clone(),
+            skipped_special_entries: self.skipped_special_entries,
+        }
     }
 }
 
@@ -462,10 +537,24 @@ pub(crate) fn write_plan(
     opts: &OciImportOptions,
     cancel: &AtomicBool,
 ) -> Result<()> {
+    let root = crate::openat2::linux_impl::open_root_dir(dest)
+        .map_err(|e| StoreError::io_or_enospc(format!("opening {:?}", dest.display().to_string()), e))?;
+    write_plan_into(plan, archive, &root, opts, cancel)
+}
+
+/// Pass 2 into the empty directory `root`, an open directory fd (not `O_PATH`). This is what
+/// the unpack worker runs on the target mount it is handed.
+#[cfg(target_os = "linux")]
+pub fn write_plan_into(
+    plan: &OciPlan,
+    archive: &File,
+    root: &std::os::fd::OwnedFd,
+    opts: &OciImportOptions,
+    cancel: &AtomicBool,
+) -> Result<()> {
     use crate::openat2::linux_impl as fs;
 
     let io_err = |what: &str, rel: &str, e: io::Error| StoreError::io_or_enospc(format!("{what} {rel:?}"), e);
-    let root = fs::open_root_dir(dest).map_err(|e| io_err("opening", &dest.display().to_string(), e))?;
     let tree = &plan.tree;
     let layout = &plan.plan;
 
@@ -475,7 +564,7 @@ pub(crate) fn write_plan(
         }
         let rel = tree.rel_path(id);
         let (parent, leaf) = split_parent(&rel);
-        let parent_fd = fs::open_dir_in_root(&root, parent).map_err(|e| io_err("opening", parent, e))?;
+        let parent_fd = fs::open_dir_in_root(root, parent).map_err(|e| io_err("opening", parent, e))?;
         fs::mkdir_in_dir(&parent_fd, leaf, 0o700).map_err(|e| io_err("mkdir", &rel, e))?;
     }
 
@@ -496,20 +585,22 @@ pub(crate) fn write_plan(
                 let first = nodes[0];
                 let rel = tree.rel_path(first);
                 let meta = tree.meta(first);
-                let mut file = fs::create_file_in_root(&root, &rel).map_err(|e| io_err("creating", &rel, e))?;
+                let mut file = fs::create_file_in_root(root, &rel).map_err(|e| io_err("creating", &rel, e))?;
                 let written = io::copy(&mut data.take(e.size), &mut file).map_err(|e| io_err("writing", &rel, e))?;
                 if written != e.size {
                     return Err(invalid(format!("{ctx}: {rel:?} is truncated")));
                 }
-                fs::fchown_fd(&file, meta.uid, meta.gid).map_err(|e| io_err("chown", &rel, e))?;
-                fs::fchmod_exact(&file, meta.mode & 0o777).map_err(|e| io_err("chmod", &rel, e))?;
-                drop(file);
+                // Link the rest of the group while the file is still ours and 0600, then set the
+                // owner and mode once on the shared inode (R-009-C4).
                 let src: Vec<&str> = rel.split('/').collect();
                 for &other in &nodes[1..] {
                     let dst = tree.rel_path(other);
                     let dst_comps: Vec<&str> = dst.split('/').collect();
-                    fs::create_hardlink_in_root(&root, &src, &dst_comps).map_err(|e| io_err("linking", &dst, e))?;
+                    fs::create_hardlink_in_root(root, &src, &dst_comps).map_err(|e| io_err("linking", &dst, e))?;
                 }
+                fs::fchown_fd(&file, meta.uid, meta.gid).map_err(|e| io_err("chown", &rel, e))?;
+                fs::fchmod_exact(&file, meta.mode & 0o777).map_err(|e| io_err("chmod", &rel, e))?;
+                drop(file);
             } else if let Some(&node) = layout.symlinks.get(&key) {
                 let target = e.link.as_deref().unwrap_or_default();
                 if e.kind != Kind::Symlink {
@@ -518,7 +609,7 @@ pub(crate) fn write_plan(
                 check_symlink_target(target, &ctx)?;
                 let rel = tree.rel_path(node);
                 let (parent, leaf) = split_parent(&rel);
-                let parent_fd = fs::open_dir_in_root(&root, parent).map_err(|e| io_err("opening", parent, e))?;
+                let parent_fd = fs::open_dir_in_root(root, parent).map_err(|e| io_err("opening", parent, e))?;
                 fs::create_symlink_in_dir(&parent_fd, leaf, target).map_err(|e| io_err("symlink", &rel, e))?;
                 let meta = tree.meta(node);
                 fs::fchownat_nofollow(&parent_fd, leaf, meta.uid, meta.gid).map_err(|e| io_err("chown", &rel, e))?;
@@ -532,14 +623,14 @@ pub(crate) fn write_plan(
             return Err(StoreError::Cancelled);
         }
         let rel = tree.rel_path(id);
-        let fd = fs::open_dir_in_root(&root, &rel).map_err(|e| io_err("opening", &rel, e))?;
+        let fd = fs::open_dir_in_root(root, &rel).map_err(|e| io_err("opening", &rel, e))?;
         let meta = tree.meta(id);
         fs::fchown_fd(&fd, meta.uid, meta.gid).map_err(|e| io_err("chown", &rel, e))?;
         fs::fchmod_exact(&fd, meta.mode & 0o1777).map_err(|e| io_err("chmod", &rel, e))?;
     }
     let meta = tree.meta(tree::ROOT);
-    fs::fchown_fd(&root, meta.uid, meta.gid).map_err(|e| io_err("chown", "/", e))?;
-    fs::fchmod_exact(&root, meta.mode & 0o1777).map_err(|e| io_err("chmod", "/", e))?;
+    fs::fchown_fd(root, meta.uid, meta.gid).map_err(|e| io_err("chown", "/", e))?;
+    fs::fchmod_exact(root, meta.mode & 0o1777).map_err(|e| io_err("chmod", "/", e))?;
     Ok(())
 }
 

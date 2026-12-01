@@ -28,9 +28,14 @@ pub mod tree_store;
 pub use error::{Result, StoreError, is_enospc};
 pub use kind::{BlockImageHandle, StorageKind, StoreObject, SubvolHandle};
 pub use oci::{
-    DEFAULT_MAX_OCI_UNPACKED_BYTES, OciImageConfig, OciImportOptions, OciPlan, OciPlatform,
-    plan_oci_import,
+    DEFAULT_MAX_OCI_UNPACKED_BYTES, MAX_IMAGE_CONFIG_BYTES, MAX_IMAGE_CONFIG_ITEMS,
+    MAX_IMAGE_CONFIG_STRING_BYTES, OciImageConfig, OciImportOptions, OciPlan, OciPlanSummary,
+    OciPlatform, is_sha256_digest, plan_oci_import,
 };
+#[cfg(target_os = "linux")]
+pub use oci::write_plan_into;
+#[cfg(target_os = "linux")]
+pub use safe_tar::unpack_tar_into;
 pub use patch::{
     DEFAULT_MAX_PATCH_BYTES, DEFAULT_MAX_PATCH_ENTRIES, ExportPatchOptions, PatchBundle,
     PatchBundleValidator, PatchFileChange, RawPatchBundle,

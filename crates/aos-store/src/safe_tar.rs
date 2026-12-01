@@ -187,18 +187,41 @@ pub fn unpack_tar_safely<R: Read>(
     reader: R,
     opts: &TarImportOptions,
 ) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let root_fd = crate::openat2::linux_impl::open_root_dir(dest_root).map_err(|e| {
+            StoreError::io(
+                format!("opening unpack root {}", dest_root.display()),
+                e,
+            )
+        })?;
+        unpack_tar_into(&root_fd, reader, opts)
+    }
+    #[cfg(not(target_os = "linux"))]
+    unpack_impl(dest_root, reader, opts)
+}
+
+/// [`unpack_tar_safely`] into `root`, an open directory fd (not `O_PATH`). This is what the
+/// unpack worker runs on the target mount it is handed.
+#[cfg(target_os = "linux")]
+pub fn unpack_tar_into<R: Read>(
+    root: &std::os::fd::OwnedFd,
+    reader: R,
+    opts: &TarImportOptions,
+) -> Result<()> {
+    unpack_impl(root, reader, opts)
+}
+
+#[cfg(target_os = "linux")]
+type UnpackRoot<'a> = &'a std::os::fd::OwnedFd;
+#[cfg(not(target_os = "linux"))]
+type UnpackRoot<'a> = &'a Path;
+
+fn unpack_impl<R: Read>(root: UnpackRoot<'_>, reader: R, opts: &TarImportOptions) -> Result<()> {
     let mut archive = Archive::new(reader);
     let entries = archive
         .entries()
         .map_err(|e| StoreError::io("reading tar archive entries", e))?;
-
-    #[cfg(target_os = "linux")]
-    let root_fd = crate::openat2::linux_impl::open_root_dir(dest_root).map_err(|e| {
-        StoreError::io(
-            format!("opening unpack root {}", dest_root.display()),
-            e,
-        )
-    })?;
 
     let mut entry_count: usize = 0;
     let mut total_bytes: u64 = 0;
@@ -272,10 +295,7 @@ pub fn unpack_tar_safely<R: Read>(
                     });
                 }
                 ensure_dirs_platform(
-                    #[cfg(target_os = "linux")]
-                    &root_fd,
-                    #[cfg(not(target_os = "linux"))]
-                    dest_root,
+                    root,
                     &comps,
                 )?;
                 record_dir_prefixes(&mut created_dirs, &comps, opts.path_policy);
@@ -328,20 +348,14 @@ pub fn unpack_tar_safely<R: Read>(
                 let parents = &comps[..comps.len() - 1];
                 if !parents.is_empty() {
                     ensure_dirs_platform(
-                        #[cfg(target_os = "linux")]
-                        &root_fd,
-                        #[cfg(not(target_os = "linux"))]
-                        dest_root,
+                        root,
                         parents,
                     )?;
                     record_dir_prefixes(&mut created_dirs, parents, opts.path_policy);
                 }
 
                 let written = write_regular_file_platform(
-                    #[cfg(target_os = "linux")]
-                    &root_fd,
-                    #[cfg(not(target_os = "linux"))]
-                    dest_root,
+                    root,
                     &norm_path,
                     &mut entry,
                     mode,
@@ -385,20 +399,14 @@ pub fn unpack_tar_safely<R: Read>(
                 let parents = &comps[..comps.len() - 1];
                 if !parents.is_empty() {
                     ensure_dirs_platform(
-                        #[cfg(target_os = "linux")]
-                        &root_fd,
-                        #[cfg(not(target_os = "linux"))]
-                        dest_root,
+                        root,
                         parents,
                     )?;
                     record_dir_prefixes(&mut created_dirs, parents, opts.path_policy);
                 }
 
                 create_symlink_platform(
-                    #[cfg(target_os = "linux")]
-                    &root_fd,
-                    #[cfg(not(target_os = "linux"))]
-                    dest_root,
+                    root,
                     &comps,
                     target,
                 )?;
@@ -444,10 +452,7 @@ pub fn unpack_tar_safely<R: Read>(
                 let parents = &comps[..comps.len() - 1];
                 if !parents.is_empty() {
                     ensure_dirs_platform(
-                        #[cfg(target_os = "linux")]
-                        &root_fd,
-                        #[cfg(not(target_os = "linux"))]
-                        dest_root,
+                        root,
                         parents,
                     )?;
                     record_dir_prefixes(&mut created_dirs, parents, opts.path_policy);
@@ -455,10 +460,7 @@ pub fn unpack_tar_safely<R: Read>(
 
                 let src_comps: Vec<&str> = target_norm.split('/').collect();
                 create_hardlink_platform(
-                    #[cfg(target_os = "linux")]
-                    &root_fd,
-                    #[cfg(not(target_os = "linux"))]
-                    dest_root,
+                    root,
                     &src_comps,
                     &comps,
                 )?;
@@ -504,10 +506,7 @@ pub fn unpack_tar_safely<R: Read>(
     for (dir_path, mode) in deferred_dir_modes {
         let comps: Vec<&str> = dir_path.split('/').collect();
         apply_dir_mode_platform(
-            #[cfg(target_os = "linux")]
-            &root_fd,
-            #[cfg(not(target_os = "linux"))]
-            dest_root,
+            root,
             &comps,
             mode,
         )?;

@@ -123,8 +123,9 @@ pub mod linux_impl {
         components: &[&str],
         create_missing: bool,
     ) -> io::Result<OwnedFd> {
-        // Duplicate root_fd so we always return an OwnedFd cleanly.
-        let mut cur = dup_cloexec(root_fd)?;
+        // Reopen root_fd rather than `dup` it: the unpack worker's seccomp allowlist has no
+        // `F_DUPFD*`, and a reopened `.` is a plain directory fd even when `root_fd` is not.
+        let mut cur = open_child_dir(root_fd, ".")?;
         for seg in components {
             match open_child_dir(&cur, seg) {
                 Ok(next) => cur = next,
@@ -192,6 +193,19 @@ pub mod linux_impl {
         };
         let fd = openat2_raw(parent_fd.as_raw_fd(), &c, &how)?;
         Ok(File::from(fd))
+    }
+
+    /// Open an existing entry inside `parent_fd` as `O_PATH | O_NOFOLLOW` (a trailing symlink is
+    /// opened itself, never followed) with `RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS |
+    /// RESOLVE_NO_SYMLINKS`. Needs no read permission on the entry, only search on `parent_fd`.
+    pub fn open_child_path_nofollow(parent_fd: &OwnedFd, leaf: &str) -> io::Result<OwnedFd> {
+        let c = to_cstring(leaf)?;
+        let how = OpenHow {
+            flags: (libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC) as u64,
+            mode: 0,
+            resolve: RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS,
+        };
+        openat2_raw(parent_fd.as_raw_fd(), &c, &how)
     }
 
     /// Apply sanitized permission bits (`mode & 0o777`, stripping setuid/setgid/sticky) via `fchmod`.
@@ -277,9 +291,11 @@ pub mod linux_impl {
     /// Create a hardlink from `src_parent/src_leaf` to `dst_parent/dst_leaf` strictly within `root_fd`.
     ///
     /// Both parent directories are resolved component-by-component with `openat2`, the source leaf
-    /// is verified via `openat2(RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS)`
-    /// and `fstat` to be a regular file (`S_IFREG`) on the same device as `root_fd`, and `linkat`
-    /// is invoked with `flags = 0` (never `AT_SYMLINK_FOLLOW`).
+    /// is opened `O_PATH | O_NOFOLLOW` via [`open_child_path_nofollow`] and checked with `fstat` to
+    /// be a regular file (`S_IFREG`, so a symlink leaf is refused) on the same device as
+    /// `root_fd`, and `linkat` is invoked with `flags = 0` (never `AT_SYMLINK_FOLLOW`). `O_PATH`
+    /// needs no read permission on the source, so files already chowned to an image owner with
+    /// mode `0600` or `0000` can be linked without `CAP_DAC_*`.
     pub fn create_hardlink_in_root(
         root_fd: &OwnedFd,
         src_comps: &[&str],
@@ -294,7 +310,7 @@ pub mod linux_impl {
 
         let root_st = fstat_fd(root_fd)?;
         let src_dir = walk_or_create_dirs(root_fd, src_parents, false)?;
-        let src_file = open_child_file_readonly(&src_dir, src_leaf)?;
+        let src_file = open_child_path_nofollow(&src_dir, src_leaf)?;
         let src_st = fstat_fd(&src_file)?;
         if (src_st.st_mode & libc::S_IFMT) != libc::S_IFREG {
             return Err(io::Error::new(

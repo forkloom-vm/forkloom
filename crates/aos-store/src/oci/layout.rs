@@ -405,16 +405,18 @@ pub(crate) fn load_image(file: &File, opts: &OciImportOptions, platform: &OciPla
         });
     }
     let run = config.config.unwrap_or_default();
+    let image_config = OciImageConfig {
+        env: run.env.unwrap_or_default(),
+        entrypoint: run.entrypoint.unwrap_or_default(),
+        cmd: run.cmd.unwrap_or_default(),
+        working_dir: run.working_dir.unwrap_or_default(),
+        user: run.user.unwrap_or_default(),
+    };
+    image_config.check_limits().map_err(invalid)?;
     Ok(Image {
         manifest_digest: manifest_desc.digest.clone(),
         config_digest: config_desc.digest.clone(),
-        config: OciImageConfig {
-            env: run.env.unwrap_or_default(),
-            entrypoint: run.entrypoint.unwrap_or_default(),
-            cmd: run.cmd.unwrap_or_default(),
-            working_dir: run.working_dir.unwrap_or_default(),
-            user: run.user.unwrap_or_default(),
-        },
+        config: image_config,
         layers,
     })
 }

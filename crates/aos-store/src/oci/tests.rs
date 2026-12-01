@@ -462,6 +462,46 @@ fn a_well_formed_image_plans_and_reports_its_config() {
 }
 
 #[test]
+fn image_config_limits_are_enforced_while_planning() {
+    let too_many: Vec<String> = (0..=MAX_IMAGE_CONFIG_ITEMS).map(|i| format!("V{i}=1")).collect();
+    let long = "x".repeat(MAX_IMAGE_CONFIG_STRING_BYTES + 1);
+    let big: Vec<String> = (0..20).map(|_| "y".repeat(60 * 1024)).collect();
+    for (run, needle) in [
+        (serde_json::json!({ "Env": too_many }), "more than 4096 entries"),
+        (serde_json::json!({ "Cmd": [long] }), "longer than"),
+        (serde_json::json!({ "User": "a\u{0}b" }), "NUL"),
+        (serde_json::json!({ "Env": big }), "exceed"),
+    ] {
+        let mut img = Image::new(vec![simple_layer()]);
+        img.run_config = run;
+        rejected(plan(&img.build().archive), needle);
+    }
+}
+
+#[test]
+fn the_plan_summary_carries_what_the_caller_needs_and_validates() {
+    let built = Image::new(vec![simple_layer()]).build();
+    let s = plan(&built.archive).unwrap().summary();
+    assert_eq!(s.manifest_digest, format!("sha256:{}", sha256_hex(&built.manifest)));
+    assert_eq!(s.image_config.cmd, ["/bin/sh"]);
+    s.validate().unwrap();
+    let back: OciPlanSummary = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+    assert_eq!(back, s);
+
+    let hex = "a".repeat(64);
+    assert!(is_sha256_digest(&format!("sha256:{hex}")));
+    for bad in [format!("sha256:{}", "A".repeat(64)), format!("sha512:{hex}"), format!("sha256:{hex}0"), "sha256:".into()] {
+        assert!(!is_sha256_digest(&bad), "{bad}");
+        let mut t = s.clone();
+        t.config_digest = bad;
+        assert!(t.validate().is_err());
+    }
+    let mut t = s.clone();
+    t.image_config.working_dir = "w\0".into();
+    assert!(t.validate().is_err());
+}
+
+#[test]
 fn uncompressed_and_repeated_layers_are_accepted() {
     let l = Layer::plain(layer(|t| {
         t.file("a", b"x");
