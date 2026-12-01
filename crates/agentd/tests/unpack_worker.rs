@@ -1,7 +1,7 @@
 //! The production backend against misbehaving, stalled and memory-starved unpack workers, and
 //! what `ImportTar` writes through the real one (R-009 design-final §十一.3–§十一.7).
 //!
-//! Root only; without root every test prints `skipping`. The misbehaving worker is the
+//! Root only, except the precheck test; without root the others print `skipping`. The misbehaving worker is the
 //! `aos-unpack-fake` binary (`cargo build -p aos-unpack --release --target
 //! x86_64-unknown-linux-musl --features fake-worker`), told what to do by the first line of
 //! the "archive" it is handed. As root, a missing worker binary fails the test.
@@ -54,6 +54,11 @@ impl Env {
         for bin in [worker_bin(), fake_worker_bin()] {
             assert!(bin.is_file(), "root run without {}", bin.display());
         }
+        Some(Self::any_user(tag))
+    }
+
+    /// An environment for tests that never reach a worker.
+    fn any_user(tag: &str) -> Self {
         let cgroup = TestCgroup::new(tag);
         let root = std::env::temp_dir().join(format!("forkloom-unpack-{}", cgroup.root.file_name().unwrap().to_string_lossy()));
         let _ = std::fs::remove_dir_all(&root);
@@ -61,7 +66,7 @@ impl Env {
         std::fs::create_dir_all(&tmpfs).unwrap();
         let mut cfg = MetaConfig::new(root.join("meta"), root.join("pool"));
         cfg.allow_same_fs_for_testing = true;
-        Some(Self { root, cfg, tmpfs, cgroup })
+        Self { root, cfg, tmpfs, cgroup }
     }
 
     fn service(&self, bin: PathBuf, memory_max: u64, timeout: Duration) -> AgentdService {
@@ -220,6 +225,37 @@ async fn import_oci(client: &mut FrameServiceClient<Channel>, owner: &str, bytes
 /// The "archive" that tells the fake worker what to do.
 fn fake(mode: &str) -> Vec<u8> {
     format!("FAKE {mode}\n").into_bytes()
+}
+
+/// R-009 design-final §八: a host that cannot run the worker answers `FailedPrecondition`
+/// right after the header, before any data is sent. Runs as any user (without root the
+/// precheck fails for that reason instead).
+#[tokio::test]
+async fn a_host_that_cannot_run_the_worker_says_so_before_any_data() {
+    let env = Env::any_user("precheck");
+    let svc = env.service(PathBuf::from("/nonexistent/aos-unpack"), 64 * MIB, Duration::from_secs(60));
+    let conn = connect(&svc).await;
+    let answer = Duration::from_secs(10);
+
+    let (oci_tx, oci_rx) = tokio::sync::mpsc::channel(1);
+    oci_tx.send(oci_msgs("pre", &[]).remove(0)).await.unwrap();
+    let mut client = conn.client.clone();
+    let call = client.import_oci(tokio_stream::wrappers::ReceiverStream::new(oci_rx));
+    let e = tokio::time::timeout(answer, call).await.expect("ImportOci waited for data").unwrap_err();
+    assert_eq!(e.code(), Code::FailedPrecondition, "{e:?}");
+    drop(oci_tx);
+
+    let (tar_tx, tar_rx) = tokio::sync::mpsc::channel(1);
+    tar_tx.send(tar_msgs("pre", &[]).remove(0)).await.unwrap();
+    let mut client = conn.client.clone();
+    let call = client.import_tar(tokio_stream::wrappers::ReceiverStream::new(tar_rx));
+    let e = tokio::time::timeout(answer, call).await.expect("ImportTar waited for data").unwrap_err();
+    assert_eq!(e.code(), Code::FailedPrecondition, "{e:?}");
+    drop(tar_tx);
+
+    let mut client = conn.client.clone();
+    assert!(frames(&mut client, "pre").await.is_empty());
+    conn.close().await;
 }
 
 #[tokio::test]
