@@ -49,6 +49,11 @@ printf '127.0.0.1 localhost\n::1 localhost\n' > $R/etc/hosts
 cargo build -p aos-guest --locked --release --target x86_64-unknown-linux-musl
 cp target/x86_64-unknown-linux-musl/release/aos-guest $G/out/aos-guest
 cp target/x86_64-unknown-linux-musl/release/aos-guest $R/sbin/init
+# 隔离解包 worker（生产后端的 ImportTar / ImportOci 必需）。fake-worker 只为测试多构建一个
+# 故意出错的 aos-unpack-fake，部署时不要带上它。agentd 默认在自身可执行文件同目录找 aos-unpack，
+# 否则用 --unpack-worker-bin 指定；cargo 构建产物在 target/x86_64-unknown-linux-musl/release/，
+# 不在 agentd 旁边，测试经 FORKLOOM_UNPACK_WORKER 或该默认路径找到它。
+cargo build -p aos-unpack --locked --release --target x86_64-unknown-linux-musl --features fake-worker
 # OCI 导入的实机测试用两个真实镜像（仓库之外；未设置下面的环境变量时打印 skipping）
 O=~/work/forkloom-vm/oci-fixtures; mkdir -p $O && cd $O
 skopeo copy --override-os linux --override-arch amd64 docker://docker.io/library/alpine:3.20 oci:alpine:3.20
@@ -146,8 +151,9 @@ python3 -m venv ~/work/forkloom-vm/venv
    - **丢弃或跳过**：setuid/setgid 位与扩展属性丢弃；设备节点与 FIFO 跳过并计数。
    - **镜像配置**：Env、Entrypoint、Cmd、WorkingDir、User 随响应返回，由客户端使用；Exec 仍以 root 运行，`User` 不生效。
    - **Frame 标签**：带 `oci.manifest-digest` 与 `oci.config-digest`。客户端不能使用 `oci.` 前缀，`ImportTar` 同样如此。
+   - **隔离解包**：生产后端的 `ImportTar` 与 `ImportOci` 都在独立 worker `aos-unpack` 中解析与写入（`ARCHITECTURE_V2.md` 第 3.2 节）；需要 root、x86_64、cgroup v2 与 worker 二进制，否则返回 `FailedPrecondition`。参数：`--unpack-worker-bin`、`--unpack-memory-max-mib`（1024）、`--unpack-timeout-secs`（3600）、`--max-concurrent-tar-imports`（4）。`ImportTar` 的流收进 `memfd`，并发数超限返回 `ResourceExhausted`；客户端断开或超时即杀掉 worker。
    - **限制**：
-     - 同一时刻只运行一个导入；
+     - 同一时刻只运行一个 `ImportOci`；
      - 暂存与解压字节、条目数、层数、扩展头都有上限；
      - 路径最长 3072 字节、最深 256 级。
    - **沙箱**：给了 `--guest-agent-host-bin` 时，`aos-guest` 默认挂到沙箱自己的 `/dev` tmpfs（`/dev/.forkloom-guest`），镜像里无需 `/sbin/init`。
@@ -173,17 +179,18 @@ python3 -m venv ~/work/forkloom-vm/venv
    - `aos-meta` / `aos-store`：隔离宽限期跨重启保持单调计时；清理文件名非 UTF-8 或含 `\` 的隔离对象。
    - `aos-store` 测试：R6 满池实机测试的前半段没有真正走到"池满时释放压舱文件再重试"的分支，需要另行构造元数据空间耗尽的场景（R-006-N1）。
    - OCI 导入：
-     - **隔离解包进程**：`ImportTar` 与 `ImportOci` 一并迁入独立 `userns + mountns + seccomp` 进程，须在对外开放多租户镜像上传之前完成；
      - 层缓存，即不同镜像之间共享层；
      - Exec 按镜像 `User` 运行；
      - 从镜像仓库拉取、zstd 层、旧版 `docker save` 格式；
      - 设备节点条目目前不会删除下层同路径的条目；
      - 大镜像导入时，`fsync_subvolume` 逐文件 `fsync` 的耗时待在裸金属上测量；
-     - 索引外层归档时不检查取消标志，且要顺序读完整个暂存文件（R-008-N3）；
      - 第二遍完成后、T2 之前客户端断开，Frame 仍会提交（R-008-N6）；
      - 合并树每个名字在内存里存两份，名字字节上限只按一份计（R-008-N6）；
      - 断连测试补一个确定性用例：后台任务退出前，第二个导入必定被拒绝（R-008-C4）。
-   - `aos-guest` 测试：`cgroup_controller_freeze_poll_and_subcgroup_lifecycle` 用 `fs::write` 模拟内核改写 `cgroup.events`，读方偶尔读到被截空的文件，报 `MissingEventsKey`；应改为写临时文件后 `rename`。
+   - 隔离解包（R-009 设计定稿的已接受缺口）：
+     - setuid/setgid 位的剥离只靠 worker 自身代码。将来出现不设 `no_new_privs` 的执行方式（例如 Exec 按镜像 `User` 运行时改变做法）或 Phase 2 微虚拟机时，先在 `agentd` 封存前补一遍剥离 setuid 的扫描；
+     - 池空间：worker 可写满池，与 World 相同，靠压舱文件与超时缓解；
+     - `export_patch` 的目录递归扫描在极深的树上可能栈溢出（原有问题，worker 写出的树与 World 产出的树同样适用）。
 5. **Track B 裸金属基准补采（待租用 Stage 1 裸金属主机）**：在非嵌套裸金属 NVMe 主机补采 `F0-1/F0-2/F0-5/F0-6` 与 Phase 1/2 可外发权威延迟及 16 路克隆 `PSS` 基线。
 
 > **备忘**：按 `AGENTS.md` 现行编制，主会话（`Arch-Zero`）负责研发，`fsck` 由创始人在外部调用 Gemini 系模型评审（主审 `gemini-4-carbon-high`，第二意见 `gemini-4-neon-high`），写代码与评审的模型来自不同厂商。`ARCHITECTURE_V2.md` 第七节（v2.2 补强）与 `meta/forkloom.redb` 独立 `ext4/XFS` 分盘定论已在 Phase 1 `v0.1.0` 生产代码中 100% 落地验证。

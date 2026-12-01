@@ -95,7 +95,12 @@ flowchart TB
      - 第二遍只把留下的条目经 `openat2(RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS)` 写入一个空子卷，再封存为只读 Frame。整个过程无需在不可信目录树里覆盖或删除。
      - 全部校验与第一遍都在 T1 `Preparing` 之前完成。
    - **暂不做层缓存**：不同镜像之间不共享层，需要时再改为逐层只读子卷链。
-   - **过渡状态**：解包仍在 `agentd` 进程内进行，与 `ImportTar` 相同。独立 `userns + mountns + seccomp` 解包进程另批实现，`ImportTar` 与 `ImportOci` 一并迁入；**对外开放多租户镜像上传之前必须完成**。
+   - **隔离解包进程**：生产后端的 `ImportTar` 与 `ImportOci` 中，凡是解析不可信字节的步骤都在独立的静态 worker `aos-unpack` 里完成，每次导入一个，没有进程内回退：
+     - **隔离**：独立的 `user / mount / pid / net / ipc / uts` 命名空间；uid 映射 `0 → H`（65536 个，与 World 共用宿主 id 池）；根是只读 tmpfs，只有 worker 自身，没有 `/proc`、`/dev`；能力只留 `CAP_CHOWN | CAP_FOWNER`；`no_new_privs`；baseline seccomp 之外，worker 读任何输入前再装一层白名单（无 `ioctl`、`*xattr`、`mknod*`、`execve`、`socket`、`sendmsg`、可执行内存）；独立 cgroup（`memory.max` 默认 1 GiB、`pids.max = 1`、不用 swap）。
+     - **输入与目标**：输入（`ImportTar` 的 `memfd`，`ImportOci` 的暂存文件）以只读方式重新打开后交给 worker；目标在 T1 之后才建，是空子卷的 idmapped 分离挂载（`nosuid,nodev,noexec`），经 `SCM_RIGHTS` 递给 worker。worker 看不到任何池路径。
+     - **`agentd` 一侧**：把 worker 的每条回复都当作不可信输入，限长、校验摘要与镜像配置上限；读帧带墙钟超时（默认 1 小时）和取消检查，客户端断开即 `SIGKILL` worker。先收尸、关闭所有通往目标的 fd，再封存或销毁子卷，最后 T2 或删除 Frame。
+     - **前提**：`agentd` 以 root 运行于 x86_64、cgroup v2 可用、worker 二进制存在，否则两种导入都返回 `FailedPrecondition`。Dev 后端不变，不得接收不可信输入。
+     - **剩余风险**：剥离 setuid/setgid 位只靠 worker 自身代码（World 内 `no_new_privs` 使其不生效）；池空间耗尽与 World 相同，由压舱文件与超时缓解。
 2. **本地工作区导入（替代原活目录挂载）**：CLI / MCP 将宿主本地 Git 工作区打包为可信 tar 流传入 `agentd`，走同一安全解包管线生成不可变 `Base Frame`，彻底杜绝直接挂载宿主活目录。
 3. **块镜像物化（`Tree -> Block`）**：在与解包**完全一致的 `userns` UID/GID 映射上下文**内执行 `mkfs.ext4 -d <subvol>` 生成稀疏块镜像（避免容器内文件属主偏移），明确声明物化过程为整盘写入，耗时与实际文件总字节数成正比（仅在首次导入模板时发生一次，后续分叉均走 `FICLONE`）。
 
