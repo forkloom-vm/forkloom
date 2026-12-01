@@ -23,6 +23,13 @@ pub fn worker_bin() -> PathBuf {
     })
 }
 
+/// The misbehaving test worker (`--features fake-worker`), or `FORKLOOM_UNPACK_FAKE_WORKER`.
+pub fn fake_worker_bin() -> PathBuf {
+    std::env::var_os("FORKLOOM_UNPACK_FAKE_WORKER").map(PathBuf::from).unwrap_or_else(|| {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/x86_64-unknown-linux-musl/release/aos-unpack-fake")
+    })
+}
+
 pub fn is_root() -> bool {
     let out = std::process::Command::new("id").arg("-u").output().unwrap();
     String::from_utf8_lossy(&out.stdout).trim() == "0"
@@ -66,6 +73,15 @@ impl TestCgroup {
             },
             timeout: Duration::from_secs(120),
         }
+    }
+
+    /// [`Self::settings`] with another worker binary, memory limit and timeout.
+    pub fn settings_with(&self, epoch: u64, bin: PathBuf, memory_max: u64, timeout: Duration) -> UnpackSettings {
+        let mut s = self.settings(epoch);
+        s.worker.worker_bin = bin;
+        s.worker.memory_max = memory_max;
+        s.timeout = timeout;
+        s
     }
 
     /// Worker cgroups still present (there should be none between imports).

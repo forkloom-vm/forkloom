@@ -246,3 +246,75 @@ fn closing_the_socket_after_planned_ends_the_worker_cleanly() {
     assert_eq!(unsafe { libc::shutdown(w.ipc_fd(), libc::SHUT_WR) }, 0);
     finish(w);
 }
+
+/// Run one OCI job on `archive` with a 1 GiB limit and report the cgroup's `memory.peak`.
+fn measure_oci_peak(s: &Scratch, archive: &File, what: &str) {
+    let target = s.target();
+    let mut cfg = s.cfg.clone();
+    // GATE6_MEMORY_MIB lowers the limit to see whether the job still fits.
+    let mib: u64 = std::env::var("GATE6_MEMORY_MIB").ok().and_then(|v| v.parse().ok()).unwrap_or(1024);
+    cfg.memory_max = mib * 1024 * 1024;
+    let opts = OciImportOptions::default();
+    let w = UnpackWorker::spawn(&cfg, Some(archive), &[]).unwrap();
+    let mut ipc = w.ipc_file().unwrap();
+    send(
+        &mut ipc,
+        &ToWorker::Start(Job::Oci {
+            opts: (&opts).into(),
+            platform: (&OciPlatform::host()).into(),
+        }),
+    );
+    let r = reply(&mut ipc);
+    assert!(matches!(r, FromWorker::Planned(_)), "{what}: {r:?}");
+    let after_pass1 = w.memory_peak();
+    send_write(&w, &target);
+    let r = reply(&mut ipc);
+    assert_eq!(r, FromWorker::Done, "{what}");
+    eprintln!("GATE6 {what}: memory.peak after pass 1 = {after_pass1:?}, at exit = {:?}", w.memory_peak());
+    finish(w);
+}
+
+/// R-009 design-final §十.6, real image. `FORKLOOM_OCI_PYTHON_DIR` names an OCI layout dir.
+#[test]
+#[ignore = "measurement for gate 6; run explicitly as root"]
+fn gate6_memory_peak_python_slim() {
+    let Some(dir) = std::env::var_os("FORKLOOM_OCI_PYTHON_DIR") else {
+        eprintln!("skipping gate 6 python: FORKLOOM_OCI_PYTHON_DIR is not set");
+        return;
+    };
+    let Some(s) = Scratch::new("gate6py") else { return };
+    let tar = s.dir.join("python.tar");
+    let ok = std::process::Command::new("tar")
+        .arg("-C")
+        .arg(&dir)
+        .arg("-cf")
+        .arg(&tar)
+        .arg(".")
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok);
+    measure_oci_peak(&s, &File::open(&tar).unwrap(), "python:3.12-slim");
+}
+
+/// R-009 design-final §十.6, synthetic image near the tree-node and name-byte limits:
+/// 450 000 empty files with ~55-byte names in 500 directories, one plain layer (longer names
+/// trip the 64 MiB name budget first).
+#[test]
+#[ignore = "measurement for gate 6; run explicitly as root"]
+fn gate6_memory_peak_synthetic_near_limits() {
+    let Some(s) = Scratch::new("gate6syn") else { return };
+    let mut t = RawTar::default();
+    for d in 0..500 {
+        t.dir(&format!("d{d:03}/"));
+    }
+    let pad = "p".repeat(40);
+    for i in 0..450_000u32 {
+        t.file(&format!("d{:03}/{pad}{i:07}", i % 500), b"");
+    }
+    let built = Image::new(vec![Layer::plain(t.finish())]).build();
+    let archive = s.dir.join("synthetic.tar");
+    fs::write(&archive, &built.archive).unwrap();
+    drop(built);
+    measure_oci_peak(&s, &File::open(&archive).unwrap(), "synthetic 450k entries");
+}

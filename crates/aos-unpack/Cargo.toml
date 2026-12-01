@@ -8,6 +8,19 @@ rust-version.workspace = true
 repository.workspace = true
 publish = false
 
+[features]
+# Builds the test-only `aos-unpack-fake` worker that misbehaves on purpose.
+fake-worker = []
+
+[[bin]]
+name = "aos-unpack"
+path = "src/main.rs"
+
+[[bin]]
+name = "aos-unpack-fake"
+path = "src/bin/aos-unpack-fake.rs"
+required-features = ["fake-worker"]
+
 [dependencies]
 aos-sandbox = { path = "../aos-sandbox" }
 aos-store = { path = "../aos-store" }
