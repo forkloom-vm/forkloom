@@ -36,11 +36,10 @@ mod linux {
     use aos_sandbox::seccomp::build_x86_64_unpack_worker_filter;
     use aos_store::openat2::linux_impl::open_dir_in_root;
     use aos_store::unpack_ipc::{
-        FailKind, FromWorker, Job, MAX_TO_WORKER_FRAME, ToWorker, read_body, read_frame, write_frame,
+        FromWorker, Job, MAX_TO_WORKER_FRAME, ToWorker, failure, read_body, read_frame, write_frame,
     };
     use aos_store::{
-        OciImportOptions, OciPlatform, StoreError, TarImportOptions, plan_oci_import, unpack_tar_into,
-        write_plan_into,
+        OciImportOptions, OciPlatform, TarImportOptions, plan_oci_import, unpack_tar_into, write_plan_into,
     };
 
     /// Exit codes. The parent trusts only messages, and treats any non-zero exit as failure.
@@ -81,13 +80,6 @@ mod linux {
         }
     }
 
-    fn failed(e: &StoreError) -> FromWorker {
-        FromWorker::Failed {
-            kind: FailKind::of(e),
-            message: e.to_string(),
-        }
-    }
-
     /// Runs the job. `Ok(None)` means the parent went away before `Write`.
     fn run_job(ipc: &mut File, input: &File, job: Job) -> Result<Option<FromWorker>, Protocol> {
         let cancel = AtomicBool::new(false);
@@ -100,7 +92,7 @@ mod linux {
                 let reader = BufReader::with_capacity(256 * 1024, input);
                 Ok(Some(match unpack_tar_into(&root, reader, &opts) {
                     Ok(()) => FromWorker::Done,
-                    Err(e) => failed(&e),
+                    Err(e) => failure(&e),
                 }))
             }
             Job::Oci { opts, platform } => {
@@ -108,7 +100,7 @@ mod linux {
                 let platform = OciPlatform::from(&platform);
                 let plan = match plan_oci_import(input, &opts, &platform, &cancel) {
                     Ok(p) => p,
-                    Err(e) => return Ok(Some(failed(&e))),
+                    Err(e) => return Ok(Some(failure(&e))),
                 };
                 write_frame(ipc, &FromWorker::Planned(plan.summary()))?;
                 let Some(root) = recv_write(ipc)? else {
@@ -116,7 +108,7 @@ mod linux {
                 };
                 Ok(Some(match write_plan_into(&plan, input, &root, &opts, &cancel) {
                     Ok(()) => FromWorker::Done,
-                    Err(e) => failed(&e),
+                    Err(e) => failure(&e),
                 }))
             }
             Job::SelfTest => {

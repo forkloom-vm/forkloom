@@ -226,8 +226,11 @@ version = "0.1.1-alpha.0"
 dependencies = [
  "aos-sandbox",
  "aos-store",
+ "flate2",
  "libc",
  "serde_json",
+ "sha2",
+ "tempfile",
 ]
 
 [[package]]
