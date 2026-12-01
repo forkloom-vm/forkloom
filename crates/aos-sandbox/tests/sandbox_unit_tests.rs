@@ -61,6 +61,55 @@ fn seccomp_filter_verifies_arch_and_blocks_x32() {
 }
 
 #[test]
+fn unpack_worker_allowlist_allows_only_its_calls_and_checks_arguments() {
+    use aos_sandbox::seccomp::{UNPACK_WORKER_ALLOWED, build_x86_64_unpack_worker_filter, worker_nr as w};
+    let f = build_x86_64_unpack_worker_filter();
+    let eval = |nr: u32, args: [u64; 6]| eval_filter(&f, &SeccompData::x86_64(nr, args)).unwrap();
+    let eperm = ret_errno(EPERM);
+    let hi = 1u64 << 32;
+
+    for &nr in UNPACK_WORKER_ALLOWED {
+        assert_eq!(eval(nr, [0; 6]), SECCOMP_RET_ALLOW, "nr {nr}");
+    }
+    for nr in [w::EXECVE, w::SENDMSG, nr::IOCTL, nr::CLONE, nr::CLONE3, nr::PTRACE, nr::MOUNT, 41 /* socket */,
+        133 /* mknod */, 259 /* mknodat */, 190 /* fsetxattr */, 263 /* unlinkat */, 316 /* renameat2 */,
+        285 /* fallocate */, 157 /* prctl */, 2 /* open */, 7 /* poll */, 62 /* kill */]
+    {
+        assert_eq!(eval(nr, [0; 6]), eperm, "nr {nr}");
+    }
+
+    // linkat flags (args[4]) must be 0.
+    assert_eq!(eval(w::LINKAT, [0; 6]), SECCOMP_RET_ALLOW);
+    for flags in [0x1000 /* AT_EMPTY_PATH */, 0x400 /* AT_SYMLINK_FOLLOW */, hi] {
+        assert_eq!(eval(w::LINKAT, [0, 0, 0, 0, flags, 0]), eperm, "linkat flags {flags:#x}");
+    }
+    // fcntl cmd (args[1]): F_GETFD..F_SETFL only.
+    for cmd in [1, 2, 3, 4] {
+        assert_eq!(eval(w::FCNTL, [0, cmd, 0, 0, 0, 0]), SECCOMP_RET_ALLOW, "fcntl {cmd}");
+    }
+    for cmd in [0 /* F_DUPFD */, 1030 /* F_DUPFD_CLOEXEC */, 1024 /* F_SETLEASE */, 1026 /* F_NOTIFY */, 8 /* F_SETOWN */, hi | 1] {
+        assert_eq!(eval(w::FCNTL, [0, cmd, 0, 0, 0, 0]), eperm, "fcntl {cmd:#x}");
+    }
+    // mmap / mprotect prot (args[2]): no PROT_EXEC.
+    for nr in [w::MMAP, w::MPROTECT] {
+        assert_eq!(eval(nr, [0, 4096, 3, 0, 0, 0]), SECCOMP_RET_ALLOW);
+        assert_eq!(eval(nr, [0, 4096, 4, 0, 0, 0]), eperm);
+        assert_eq!(eval(nr, [0, 4096, 7, 0, 0, 0]), eperm);
+        assert_eq!(eval(nr, [0, 4096, hi | 3, 0, 0, 0]), eperm);
+    }
+
+    // Wrong architecture or x32 ABI: kill.
+    let i386 = SeccompData {
+        nr: 0,
+        arch: 0x4000_0003,
+        instruction_pointer: 0,
+        args: [0; 6],
+    };
+    assert_eq!(eval_filter(&f, &i386).unwrap(), SECCOMP_RET_KILL_PROCESS);
+    assert_eq!(eval(0x4000_0000, [0; 6]), SECCOMP_RET_KILL_PROCESS);
+}
+
+#[test]
 fn seccomp_filter_btrfs_ioctl_returns_eopnotsupp_not_kill() {
     let filter = build_x86_64_baseline_filter();
 

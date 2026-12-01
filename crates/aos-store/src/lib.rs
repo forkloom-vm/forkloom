@@ -24,6 +24,7 @@ pub mod openat2;
 pub mod patch;
 pub mod safe_tar;
 pub mod tree_store;
+pub mod unpack_ipc;
 
 pub use error::{Result, StoreError, is_enospc};
 pub use kind::{BlockImageHandle, StorageKind, StoreObject, SubvolHandle};

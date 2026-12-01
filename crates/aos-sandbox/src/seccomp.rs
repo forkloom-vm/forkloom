@@ -238,6 +238,9 @@ enum Label {
     NotGuestPid,
     PrioCheck,
     IoprioCheck,
+    LinkatCheck,
+    FcntlCheck,
+    ProtCheck,
 }
 
 /// Minimal forward-only cBPF assembler: every jump names a label or falls through.
@@ -360,6 +363,159 @@ pub fn build_x86_64_baseline_filter() -> Vec<SockFilter> {
         (Eperm, ret_errno(EPERM)),
         (Enosys, ret_errno(ENOSYS)),
         (Eopnotsupp, ret_errno(EOPNOTSUPP)),
+        (Kill, SECCOMP_RET_KILL_PROCESS),
+    ] {
+        a.label(label);
+        a.stmt(BPF_RET | BPF_K, ret);
+    }
+    a.finish()
+}
+
+/// x86_64 numbers of the syscalls the unpack worker allowlist names.
+pub mod worker_nr {
+    pub const READ: u32 = 0;
+    pub const WRITE: u32 = 1;
+    pub const CLOSE: u32 = 3;
+    pub const FSTAT: u32 = 5;
+    pub const LSEEK: u32 = 8;
+    pub const MMAP: u32 = 9;
+    pub const MPROTECT: u32 = 10;
+    pub const MUNMAP: u32 = 11;
+    pub const BRK: u32 = 12;
+    pub const RT_SIGPROCMASK: u32 = 14;
+    pub const RT_SIGRETURN: u32 = 15;
+    pub const PREAD64: u32 = 17;
+    pub const READV: u32 = 19;
+    pub const WRITEV: u32 = 20;
+    pub const MREMAP: u32 = 25;
+    pub const MADVISE: u32 = 28;
+    pub const SENDMSG: u32 = 46;
+    pub const RECVMSG: u32 = 47;
+    pub const EXECVE: u32 = 59;
+    pub const EXIT: u32 = 60;
+    pub const FCNTL: u32 = 72;
+    pub const FCHMOD: u32 = 91;
+    pub const FCHOWN: u32 = 93;
+    pub const GETUID: u32 = 102;
+    pub const GETGID: u32 = 104;
+    pub const GETEUID: u32 = 107;
+    pub const GETEGID: u32 = 108;
+    pub const SIGALTSTACK: u32 = 131;
+    pub const FUTEX: u32 = 202;
+    pub const CLOCK_GETTIME: u32 = 228;
+    pub const EXIT_GROUP: u32 = 231;
+    pub const OPENAT: u32 = 257;
+    pub const MKDIRAT: u32 = 258;
+    pub const FCHOWNAT: u32 = 260;
+    pub const NEWFSTATAT: u32 = 262;
+    pub const LINKAT: u32 = 265;
+    pub const SYMLINKAT: u32 = 266;
+    pub const GETRANDOM: u32 = 318;
+    pub const STATX: u32 = 332;
+    pub const OPENAT2: u32 = 437;
+}
+
+/// Syscalls the unpack worker may make with any arguments (R-009 design-final §四).
+pub const UNPACK_WORKER_ALLOWED: &[u32] = &[
+    worker_nr::READ,
+    worker_nr::WRITE,
+    worker_nr::PREAD64,
+    worker_nr::READV,
+    worker_nr::WRITEV,
+    worker_nr::LSEEK,
+    worker_nr::CLOSE,
+    worker_nr::OPENAT,
+    worker_nr::OPENAT2,
+    worker_nr::MKDIRAT,
+    worker_nr::SYMLINKAT,
+    worker_nr::FCHOWN,
+    worker_nr::FCHOWNAT,
+    worker_nr::FCHMOD,
+    worker_nr::NEWFSTATAT,
+    worker_nr::FSTAT,
+    worker_nr::STATX,
+    worker_nr::RECVMSG,
+    worker_nr::BRK,
+    worker_nr::MUNMAP,
+    worker_nr::MREMAP,
+    worker_nr::MADVISE,
+    worker_nr::FUTEX,
+    worker_nr::GETRANDOM,
+    worker_nr::RT_SIGRETURN,
+    worker_nr::RT_SIGPROCMASK,
+    worker_nr::SIGALTSTACK,
+    worker_nr::EXIT,
+    worker_nr::EXIT_GROUP,
+    worker_nr::CLOCK_GETTIME,
+    worker_nr::GETUID,
+    worker_nr::GETEUID,
+    worker_nr::GETGID,
+    worker_nr::GETEGID,
+];
+
+/// `fcntl` commands the worker may use (`F_GETFD`, `F_SETFD`, `F_GETFL`, `F_SETFL`).
+pub const UNPACK_WORKER_FCNTL_CMDS: &[u32] = &[1, 2, 3, 4];
+/// `PROT_EXEC`.
+pub const PROT_EXEC: u32 = 0x4;
+
+/// Compile the unpack worker's allowlist, installed by the worker itself before it reads any
+/// input, on top of the baseline it was exec'd under.
+///
+/// Anything not listed returns `EPERM`. With conditions:
+/// - `linkat` only with `flags == 0` (no `AT_EMPTY_PATH`, no `AT_SYMLINK_FOLLOW`);
+/// - `fcntl` only with the commands in [`UNPACK_WORKER_FCNTL_CMDS`] (no `F_DUPFD*`);
+/// - `mmap` / `mprotect` only without `PROT_EXEC`.
+///
+/// Each argument check also requires the high 32 bits to be zero.
+pub fn build_x86_64_unpack_worker_filter() -> Vec<SockFilter> {
+    use Label::*;
+    const JEQ: u16 = BPF_JMP | BPF_JEQ | BPF_K;
+    const LD: u16 = BPF_LD | BPF_W | BPF_ABS;
+    let hi = |arg: u32| OFF_ARG0_LO + 8 * arg + 4;
+    let lo = |arg: u32| OFF_ARG0_LO + 8 * arg;
+    let mut a = Asm::default();
+
+    a.stmt(LD, OFF_ARCH);
+    a.jump(JEQ, AUDIT_ARCH_X86_64, None, Some(Kill));
+    a.stmt(LD, OFF_NR);
+    a.jump(BPF_JMP | BPF_JGE | BPF_K, X32_SYSCALL_BIT, Some(Kill), None);
+
+    for &sys_nr in UNPACK_WORKER_ALLOWED {
+        a.jump(JEQ, sys_nr, Some(Allow), None);
+    }
+    a.jump(JEQ, worker_nr::LINKAT, Some(LinkatCheck), None);
+    a.jump(JEQ, worker_nr::FCNTL, Some(FcntlCheck), None);
+    a.jump(JEQ, worker_nr::MMAP, Some(ProtCheck), None);
+    a.jump(JEQ, worker_nr::MPROTECT, Some(ProtCheck), None);
+    a.stmt(BPF_RET | BPF_K, ret_errno(EPERM));
+
+    // linkat(olddirfd, oldpath, newdirfd, newpath, flags): flags == 0.
+    a.label(LinkatCheck);
+    a.stmt(LD, hi(4));
+    a.jump(JEQ, 0, None, Some(Eperm));
+    a.stmt(LD, lo(4));
+    a.jump(JEQ, 0, Some(Allow), Some(Eperm));
+
+    // fcntl(fd, cmd, ...): cmd in the allowed set.
+    a.label(FcntlCheck);
+    a.stmt(LD, hi(1));
+    a.jump(JEQ, 0, None, Some(Eperm));
+    a.stmt(LD, lo(1));
+    for &cmd in UNPACK_WORKER_FCNTL_CMDS {
+        a.jump(JEQ, cmd, Some(Allow), None);
+    }
+    a.stmt(BPF_RET | BPF_K, ret_errno(EPERM));
+
+    // mmap(addr, len, prot, ...) / mprotect(addr, len, prot): no PROT_EXEC.
+    a.label(ProtCheck);
+    a.stmt(LD, hi(2));
+    a.jump(JEQ, 0, None, Some(Eperm));
+    a.stmt(LD, lo(2));
+    a.jump(BPF_JMP | BPF_JSET | BPF_K, PROT_EXEC, Some(Eperm), Some(Allow));
+
+    for (label, ret) in [
+        (Allow, SECCOMP_RET_ALLOW),
+        (Eperm, ret_errno(EPERM)),
         (Kill, SECCOMP_RET_KILL_PROCESS),
     ] {
         a.label(label);

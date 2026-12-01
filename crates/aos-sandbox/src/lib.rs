@@ -21,6 +21,7 @@ pub mod driver;
 pub mod error;
 pub mod namespace;
 pub mod seccomp;
+pub mod unpack_worker;
 
 #[cfg(target_os = "linux")]
 pub mod linux_sys;

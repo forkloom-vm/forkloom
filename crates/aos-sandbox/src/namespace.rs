@@ -46,7 +46,7 @@ impl SandboxDriver for NamespaceDriver {
 }
 
 #[cfg(target_os = "linux")]
-mod linux_impl {
+pub(crate) mod linux_impl {
     use std::ffi::CString;
     use std::fs::{self, File, OpenOptions};
     use std::io::{self, Write};
@@ -86,13 +86,13 @@ mod linux_impl {
     static HOST_RANGES_IN_USE: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
 
     /// One world's host id range, handed back on drop unless the world may still be running.
-    struct HostIdRange {
+    pub(crate) struct HostIdRange {
         index: u32,
         keep_reserved: AtomicBool,
     }
 
     impl HostIdRange {
-        fn claim() -> Result<Self, SandboxError> {
+        pub(crate) fn claim() -> Result<Self, SandboxError> {
             let mut in_use = HOST_RANGES_IN_USE.lock().unwrap_or_else(PoisonError::into_inner);
             let index = (0..USERNS_HOST_RANGES)
                 .find(|i| !in_use.contains(i))
@@ -109,12 +109,12 @@ mod linux_impl {
             })
         }
 
-        fn first_id(&self) -> u32 {
+        pub(crate) fn first_id(&self) -> u32 {
             DEFAULT_USERNS_HOST_BASE + self.index * DEFAULT_USERNS_ID_COUNT
         }
 
         /// Teardown failed: processes with these ids may survive, so never reuse them.
-        fn keep_reserved(&self) {
+        pub(crate) fn keep_reserved(&self) {
             self.keep_reserved.store(true, Ordering::Relaxed);
         }
     }
@@ -597,7 +597,7 @@ mod linux_impl {
     }
 
     /// Delegate the controllers `limits` needs from the cgroup v2 mount root down to `dir`.
-    fn enable_cgroup_controllers(dir: &Path, limits: &ResourceLimits) -> Result<(), SandboxError> {
+    pub(crate) fn enable_cgroup_controllers(dir: &Path, limits: &ResourceLimits) -> Result<(), SandboxError> {
         let wanted: Vec<&str> = [
             (limits.memory_max_bytes.is_some(), "memory"),
             (limits.pids_max.is_some(), "pids"),
@@ -624,7 +624,7 @@ mod linux_impl {
         Ok(())
     }
 
-    fn write_cgroup_limits(world_cg: &Path, limits: &ResourceLimits) -> Result<(), SandboxError> {
+    pub(crate) fn write_cgroup_limits(world_cg: &Path, limits: &ResourceLimits) -> Result<(), SandboxError> {
         let write = |file: &str, value: String| {
             let path = world_cg.join(file);
             fs::write(&path, value).map_err(|e| SandboxError::cgroup(&path, e))
@@ -904,7 +904,7 @@ mod linux_impl {
         Ok((plan, idmapped_mounts, exec_cgroup_fds))
     }
 
-    fn configure_userns_maps(
+    pub(crate) fn configure_userns_maps(
         child_pid: i32,
         uid_map: &[IdMapRange],
         gid_map: &[IdMapRange],

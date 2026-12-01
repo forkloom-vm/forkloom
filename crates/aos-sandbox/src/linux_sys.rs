@@ -130,6 +130,8 @@ pub enum ChildStage {
     MountDevShm = 22,
     CloseRange = 23,
     SetGroups = 24,
+    WorkerPrctl = 25,
+    WorkerRoot = 26,
 }
 
 impl ChildStage {
@@ -159,6 +161,8 @@ impl ChildStage {
             22 => "mount_dev_shm",
             23 => "close_range_cloexec",
             24 => "setgroups",
+            25 => "worker_prctl",
+            26 => "worker_root",
             _ => "unknown_child_stage",
         }
     }
@@ -1014,6 +1018,538 @@ pub fn spawn_isolated_child(
         unsafe { run_child_setup(plan, guest_sock_fd, sync_rd_fd, err_wr_fd) };
     }
     Ok(pid as i32)
+}
+
+// ---------------------------------------------------------------------------
+// Unpack worker (R-009 design-final §四): launch, IPC fd passing, self lockdown
+// ---------------------------------------------------------------------------
+
+const MOUNT_ATTR_NOSUID: u64 = 0x2;
+const MOUNT_ATTR_NODEV: u64 = 0x4;
+const MOUNT_ATTR_NOEXEC: u64 = 0x8;
+
+/// Fd number of the IPC socket inside the worker.
+pub const WORKER_IPC_FD: RawFd = 3;
+/// Fd number of the read-only input inside the worker.
+pub const WORKER_INPUT_FD: RawFd = 4;
+
+/// Pre-allocated launch plan for the unpack worker, built in the parent before `clone3`.
+pub struct WorkerLaunchPlan {
+    /// Detached read-only mount of the worker binary, moved onto `/aos-unpack` in the child.
+    pub binary_mount_fd: RawFd,
+    /// Capabilities (bit numbers) kept in the bounding, permitted and effective sets.
+    pub keep_caps: Vec<u32>,
+    pub argv_storage: Vec<CString>,
+    pub argv_ptrs: Vec<*const libc::c_char>,
+    pub envp_ptrs: Vec<*const libc::c_char>,
+    /// Baseline filter installed right before `execve`.
+    pub seccomp_filter: Vec<SockFilter>,
+}
+
+impl WorkerLaunchPlan {
+    /// Build a plan; `argv[0]` is set to the in-sandbox path.
+    pub fn new(
+        binary_mount_fd: RawFd,
+        keep_caps: Vec<u32>,
+        args: &[&str],
+        seccomp_filter: Vec<SockFilter>,
+    ) -> io::Result<Self> {
+        let mut argv_storage = vec![CString::from(WORKER_EXEC_PATH)];
+        for a in args {
+            argv_storage.push(CString::new(*a).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?);
+        }
+        let mut argv_ptrs: Vec<*const libc::c_char> = argv_storage.iter().map(|s| s.as_ptr()).collect();
+        argv_ptrs.push(ptr::null());
+        Ok(Self {
+            binary_mount_fd,
+            keep_caps,
+            argv_storage,
+            argv_ptrs,
+            envp_ptrs: vec![ptr::null()],
+            seccomp_filter,
+        })
+    }
+}
+
+const WORKER_EXEC_PATH: &std::ffi::CStr = c"/aos-unpack";
+
+unsafe fn child_keep_only_caps(keep: &[u32]) -> i32 {
+    // SAFETY: `prctl` and `SYS_capset` are async-signal-safe syscalls operating on stack PODs.
+    unsafe {
+        let mut mask: u64 = 0;
+        for &c in keep {
+            mask |= 1u64 << c;
+        }
+        for cap in 0..=63u64 {
+            if mask & (1u64 << cap) != 0 {
+                continue;
+            }
+            if libc::prctl(PR_CAPBSET_DROP, cap as libc::c_ulong, 0, 0, 0) != 0 {
+                let e = raw_errno();
+                if e != libc::EINVAL && e != libc::EPERM {
+                    return e;
+                }
+            }
+        }
+        let _ = libc::prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0);
+        let hdr = CapUserHeader {
+            version: LINUX_CAPABILITY_VERSION_3,
+            pid: 0,
+        };
+        let data = [
+            CapUserData {
+                effective: mask as u32,
+                permitted: mask as u32,
+                inheritable: 0,
+            },
+            CapUserData {
+                effective: (mask >> 32) as u32,
+                permitted: (mask >> 32) as u32,
+                inheritable: 0,
+            },
+        ];
+        if libc::syscall(SYS_CAPSET, &hdr as *const CapUserHeader, data.as_ptr()) != 0 {
+            return raw_errno();
+        }
+        0
+    }
+}
+
+/// Move `fd` to exactly `target` without `FD_CLOEXEC`.
+unsafe fn child_place_fd(fd: RawFd, target: RawFd) -> i32 {
+    // SAFETY: plain fd syscalls.
+    unsafe {
+        if fd == target {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                return raw_errno();
+            }
+        } else if libc::dup2(fd, target) < 0 {
+            return raw_errno();
+        }
+        0
+    }
+}
+
+unsafe fn run_worker_child_setup(
+    plan: &WorkerLaunchPlan,
+    ipc_fd: RawFd,
+    input_fd: Option<RawFd>,
+    sync_rd_fd: RawFd,
+    err_wr_fd: RawFd,
+) -> ! {
+    // SAFETY: Runs only in the freshly cloned child before `execve`; every pointer comes from
+    // `plan`, allocated in the parent before `clone3`.
+    unsafe {
+        let mut go = [0u8; 1];
+        loop {
+            let n = libc::read(sync_rd_fd, go.as_mut_ptr().cast::<libc::c_void>(), 1);
+            if n == 1 {
+                break;
+            }
+            if n < 0 && raw_errno() == libc::EINTR {
+                continue;
+            }
+            fail_child(err_wr_fd, ChildStage::WaitParentSync, raw_errno());
+        }
+        libc::close(sync_rd_fd);
+
+        if libc::syscall(libc::SYS_setgroups, 0, ptr::null::<libc::gid_t>()) != 0 {
+            fail_child(err_wr_fd, ChildStage::SetGroups, raw_errno());
+        }
+        if libc::syscall(libc::SYS_setresgid, 0, 0, 0) != 0 {
+            fail_child(err_wr_fd, ChildStage::SetResGid, raw_errno());
+        }
+        if libc::syscall(libc::SYS_setresuid, 0, 0, 0) != 0 {
+            fail_child(err_wr_fd, ChildStage::SetResUid, raw_errno());
+        }
+        // After the credential change, which clears it (R-009-C7).
+        if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
+            fail_child(err_wr_fd, ChildStage::WorkerPrctl, raw_errno());
+        }
+
+        // New root: a tiny tmpfs over this namespace's private copy of `/tmp`, holding only
+        // the worker binary.
+        child_make_root_private(err_wr_fd);
+        let fstype_tmpfs = c"tmpfs";
+        let base = c"/tmp";
+        if libc::mount(
+            fstype_tmpfs.as_ptr(),
+            base.as_ptr(),
+            fstype_tmpfs.as_ptr(),
+            libc::MS_NOSUID | libc::MS_NODEV,
+            c"mode=0755,size=64k,nr_inodes=16".as_ptr().cast::<libc::c_void>(),
+        ) != 0
+        {
+            fail_child(err_wr_fd, ChildStage::WorkerRoot, raw_errno());
+        }
+        if libc::chdir(base.as_ptr()) != 0 {
+            fail_child(err_wr_fd, ChildStage::ChdirRootfs, raw_errno());
+        }
+        let bin = c"aos-unpack";
+        let fd = libc::open(
+            bin.as_ptr(),
+            libc::O_CREAT | libc::O_EXCL | libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o555,
+        );
+        if fd < 0 {
+            fail_child(err_wr_fd, ChildStage::BindAgentBinary, raw_errno());
+        }
+        libc::close(fd);
+        if child_move_mount(plan.binary_mount_fd, bin.as_ptr()) != 0 {
+            fail_child(err_wr_fd, ChildStage::BindAgentBinary, raw_errno());
+        }
+        // Fresh `/dev/null` for fds 0..=2, opened before the host tree goes away.
+        let null_fd = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC);
+        if null_fd < 0 {
+            fail_child(err_wr_fd, ChildStage::DupControlFd, raw_errno());
+        }
+
+        let dot = c".";
+        if libc::syscall(SYS_PIVOT_ROOT, dot.as_ptr(), dot.as_ptr()) != 0 {
+            fail_child(err_wr_fd, ChildStage::PivotRoot, raw_errno());
+        }
+        if libc::umount2(dot.as_ptr(), libc::MNT_DETACH) != 0 {
+            fail_child(err_wr_fd, ChildStage::UmountOldRoot, raw_errno());
+        }
+        let slash = c"/";
+        if libc::chdir(slash.as_ptr()) != 0 {
+            fail_child(err_wr_fd, ChildStage::ChdirNewRoot, raw_errno());
+        }
+        if libc::mount(
+            ptr::null(),
+            slash.as_ptr(),
+            ptr::null(),
+            libc::MS_REMOUNT | libc::MS_BIND | libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+            ptr::null(),
+        ) != 0
+        {
+            fail_child(err_wr_fd, ChildStage::WorkerRoot, raw_errno());
+        }
+
+        // Fds: move every source above the targets first, then place them.
+        let high = |fd: RawFd| libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 16);
+        let err_hi = high(err_wr_fd);
+        if err_hi < 0 {
+            fail_child(err_wr_fd, ChildStage::DupControlFd, raw_errno());
+        }
+        let err_wr_fd = err_hi;
+        let ipc_hi = high(ipc_fd);
+        let null_hi = high(null_fd);
+        let input_hi = match input_fd {
+            Some(fd) => high(fd),
+            None => null_hi,
+        };
+        if ipc_hi < 0 || null_hi < 0 || input_hi < 0 {
+            fail_child(err_wr_fd, ChildStage::DupControlFd, raw_errno());
+        }
+        for (src, dst) in [(null_hi, 0), (null_hi, 1), (null_hi, 2), (ipc_hi, WORKER_IPC_FD), (input_hi, WORKER_INPUT_FD)] {
+            let rc = child_place_fd(src, dst);
+            if rc != 0 {
+                fail_child(err_wr_fd, ChildStage::DupControlFd, rc);
+            }
+        }
+        // Everything from 5 up (the error pipe included) closes on `execve`.
+        if libc::syscall(
+            SYS_CLOSE_RANGE,
+            (WORKER_INPUT_FD + 1) as libc::c_uint,
+            u32::MAX as libc::c_uint,
+            CLOSE_RANGE_CLOEXEC,
+        ) != 0
+        {
+            fail_child(err_wr_fd, ChildStage::CloseRange, raw_errno());
+        }
+
+        let no_core = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        if libc::setrlimit(libc::RLIMIT_CORE, &no_core) != 0 {
+            fail_child(err_wr_fd, ChildStage::WorkerPrctl, raw_errno());
+        }
+        let cap_rc = child_keep_only_caps(&plan.keep_caps);
+        if cap_rc != 0 {
+            fail_child(err_wr_fd, ChildStage::DropCaps, cap_rc);
+        }
+        if libc::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+            fail_child(err_wr_fd, ChildStage::NoNewPrivs, raw_errno());
+        }
+        let fprog = SockFprog {
+            len: plan.seccomp_filter.len() as libc::c_ushort,
+            filter: plan.seccomp_filter.as_ptr(),
+        };
+        if libc::syscall(SYS_SECCOMP, SECCOMP_SET_MODE_FILTER, 0 as libc::c_uint, &fprog as *const SockFprog) != 0 {
+            fail_child(err_wr_fd, ChildStage::InstallSeccomp, raw_errno());
+        }
+        libc::execve(WORKER_EXEC_PATH.as_ptr(), plan.argv_ptrs.as_ptr(), plan.envp_ptrs.as_ptr());
+        fail_child(err_wr_fd, ChildStage::ExecGuest, raw_errno());
+    }
+}
+
+/// Spawn the unpack worker with `clone3(CLONE_NEWUSER | NEWNS | NEWPID | NEWNET | NEWIPC |
+/// NEWUTS [| CLONE_INTO_CGROUP])`. Returns the child's host pid.
+pub fn spawn_worker_child(
+    plan: &WorkerLaunchPlan,
+    cgroup_dirfd: RawFd,
+    ipc_fd: RawFd,
+    input_fd: Option<RawFd>,
+    sync_rd_fd: RawFd,
+    err_wr_fd: RawFd,
+) -> io::Result<i32> {
+    let flags = u64::from(CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWNET | CLONE_NEWIPC | CLONE_NEWUTS)
+        | CLONE_INTO_CGROUP;
+    let args = CloneArgs {
+        flags,
+        pidfd: 0,
+        child_tid: 0,
+        parent_tid: 0,
+        exit_signal: libc::SIGCHLD as u64,
+        stack: 0,
+        stack_size: 0,
+        tls: 0,
+        set_tid: 0,
+        set_tid_size: 0,
+        cgroup: cgroup_dirfd as u64,
+    };
+    // SAFETY: `args` has the exact `struct clone_args` layout. In the child (return 0),
+    // `run_worker_child_setup` only makes async-signal-safe raw syscalls on data in `plan`
+    // and never returns.
+    let pid = unsafe { libc::syscall(SYS_CLONE3, &args as *const CloneArgs, mem::size_of::<CloneArgs>()) };
+    if pid < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if pid == 0 {
+        // SAFETY: we are the cloned child; the function diverges.
+        unsafe { run_worker_child_setup(plan, ipc_fd, input_fd, sync_rd_fd, err_wr_fd) };
+    }
+    Ok(pid as i32)
+}
+
+/// Apply the id mapping of `userns_fd` plus `nosuid`, `nodev` and `noexec` to a detached
+/// mount, in one `mount_setattr` (gate 4 in `reviews/evidence/r10-gate.log`).
+pub fn idmap_mount_locked_down(mnt_fd: RawFd, userns_fd: RawFd) -> io::Result<()> {
+    mount_setattr_fd(
+        mnt_fd,
+        &MountAttr {
+            attr_set: MOUNT_ATTR_IDMAP | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOEXEC,
+            attr_clr: 0,
+            propagation: 0,
+            userns_fd: userns_fd as u64,
+        },
+    )
+}
+
+/// `sendmsg` `bytes` with one `SCM_RIGHTS` fd attached to the first byte.
+pub fn send_with_fd(sock: RawFd, bytes: &[u8], fd: RawFd) -> io::Result<()> {
+    let mut cbuf = [0u8; 64];
+    let space = unsafe { libc::CMSG_SPACE(mem::size_of::<RawFd>() as u32) } as usize;
+    assert!(space <= cbuf.len());
+    let mut iov = libc::iovec {
+        iov_base: bytes.as_ptr() as *mut libc::c_void,
+        iov_len: bytes.len(),
+    };
+    // SAFETY: `msg` points at the stack `iov` and `cbuf`, both alive for the call; the cmsg
+    // macros stay within `space` bytes of `cbuf`.
+    unsafe {
+        let mut msg: libc::msghdr = mem::zeroed();
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cbuf.as_mut_ptr().cast::<libc::c_void>();
+        msg.msg_controllen = space as _;
+        let cm = libc::CMSG_FIRSTHDR(&msg);
+        (*cm).cmsg_level = libc::SOL_SOCKET;
+        (*cm).cmsg_type = libc::SCM_RIGHTS;
+        (*cm).cmsg_len = libc::CMSG_LEN(mem::size_of::<RawFd>() as u32) as _;
+        ptr::copy_nonoverlapping((&fd as *const RawFd).cast::<u8>(), libc::CMSG_DATA(cm), mem::size_of::<RawFd>());
+        let mut sent = 0usize;
+        while sent == 0 {
+            let n = libc::sendmsg(sock, &msg, libc::MSG_NOSIGNAL);
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            sent = n as usize;
+        }
+        // The fd rides on the first byte; any rest is plain data.
+        if sent < bytes.len() {
+            let mut rest = &bytes[sent..];
+            while !rest.is_empty() {
+                let n = libc::send(sock, rest.as_ptr().cast::<libc::c_void>(), rest.len(), libc::MSG_NOSIGNAL);
+                if n < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err);
+                }
+                rest = &rest[n as usize..];
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `recvmsg` into `buf` with `MSG_CMSG_CLOEXEC`; returns the byte count and every
+/// `SCM_RIGHTS` fd received (each now owned by the caller).
+pub fn recv_with_fds(sock: RawFd, buf: &mut [u8]) -> io::Result<(usize, Vec<OwnedFd>)> {
+    let mut cbuf = [0u8; 256];
+    let mut iov = libc::iovec {
+        iov_base: buf.as_mut_ptr().cast::<libc::c_void>(),
+        iov_len: buf.len(),
+    };
+    // SAFETY: `msg` points at stack buffers alive for the call; cmsg traversal uses the
+    // kernel-filled `msg_controllen`, and every fd read out is fresh and owned by us.
+    unsafe {
+        let mut msg: libc::msghdr = mem::zeroed();
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cbuf.as_mut_ptr().cast::<libc::c_void>();
+        msg.msg_controllen = cbuf.len() as _;
+        let n = loop {
+            let n = libc::recvmsg(sock, &mut msg, libc::MSG_CMSG_CLOEXEC);
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            break n as usize;
+        };
+        let mut fds = Vec::new();
+        let mut cm = libc::CMSG_FIRSTHDR(&msg);
+        while !cm.is_null() {
+            if (*cm).cmsg_level == libc::SOL_SOCKET && (*cm).cmsg_type == libc::SCM_RIGHTS {
+                let data = libc::CMSG_DATA(cm);
+                let len = (*cm).cmsg_len as usize - (data as usize - cm as usize);
+                for i in 0..len / mem::size_of::<RawFd>() {
+                    let mut fd: RawFd = -1;
+                    ptr::copy_nonoverlapping(
+                        data.add(i * mem::size_of::<RawFd>()),
+                        (&mut fd as *mut RawFd).cast::<u8>(),
+                        mem::size_of::<RawFd>(),
+                    );
+                    fds.push(OwnedFd::from_raw_fd(fd));
+                }
+            }
+            cm = libc::CMSG_NXTHDR(&msg, cm);
+        }
+        if msg.msg_flags & libc::MSG_CTRUNC != 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "control message truncated"));
+        }
+        Ok((n, fds))
+    }
+}
+
+/// Wait until `fd` is readable or `timeout` passes; `Ok(false)` on timeout.
+pub fn poll_readable(fd: RawFd, timeout: Duration) -> io::Result<bool> {
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let ms = timeout.as_millis().clamp(0, i32::MAX as u128) as libc::c_int;
+    // SAFETY: one valid `pollfd` for the duration of the call.
+    let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
+    if rc < 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            return Ok(false);
+        }
+        return Err(err);
+    }
+    Ok(rc > 0)
+}
+
+/// How a reaped child ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChildExit {
+    Exited(i32),
+    Signaled(i32),
+}
+
+/// Reap `pid`: blocking, or with `nohang` returning `None` while it still runs.
+pub fn wait_child(pid: i32, nohang: bool) -> io::Result<Option<ChildExit>> {
+    loop {
+        let mut status: libc::c_int = 0;
+        // SAFETY: `waitpid` writes only into `status`.
+        let rc = unsafe { libc::waitpid(pid, &mut status, if nohang { libc::WNOHANG } else { 0 }) };
+        if rc == 0 {
+            return Ok(None);
+        }
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        return Ok(Some(if libc::WIFSIGNALED(status) {
+            ChildExit::Signaled(libc::WTERMSIG(status))
+        } else {
+            ChildExit::Exited(libc::WEXITSTATUS(status))
+        }));
+    }
+}
+
+/// `memfd_create(name, MFD_CLOEXEC | MFD_ALLOW_SEALING)`.
+pub fn create_sealable_memfd(name: &std::ffi::CStr) -> io::Result<File> {
+    // SAFETY: `name` is NUL-terminated; a non-negative return is a fresh fd.
+    let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fresh fd owned by nobody else.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+/// Seal a memfd against any further write, shrink, grow or seal change.
+pub fn seal_memfd(file: &File) -> io::Result<()> {
+    let seals = libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
+    // SAFETY: `fcntl` takes no pointers here.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, seals) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Worker side: take ownership of the IPC socket (fd 3) and the input (fd 4) the launcher
+/// placed there. Returns `None` the second time, so the fds are never owned twice.
+pub fn adopt_worker_fds() -> Option<(File, File)> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static TAKEN: AtomicBool = AtomicBool::new(false);
+    if TAKEN.swap(true, Ordering::SeqCst) {
+        return None;
+    }
+    // SAFETY: fds 3 and 4 were placed by `run_worker_child_setup` before `execve` and nothing
+    // else in the worker owns them; `TAKEN` makes this happen at most once.
+    Some(unsafe { (File::from_raw_fd(WORKER_IPC_FD), File::from_raw_fd(WORKER_INPUT_FD)) })
+}
+
+/// Worker side: set `PDEATHSIG` again (exec may clear it), make the process non-dumpable
+/// (exec resets that), then install `filter`. Call before reading any input; the allowlist
+/// has no `prctl`, so this order is the only one that works.
+pub fn worker_lockdown(filter: &[SockFilter]) -> io::Result<()> {
+    // SAFETY: `prctl` takes no pointers here; `fprog` points at `filter`, alive for the call.
+    unsafe {
+        if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let fprog = SockFprog {
+            len: filter.len() as libc::c_ushort,
+            filter: filter.as_ptr(),
+        };
+        if libc::syscall(SYS_SECCOMP, SECCOMP_SET_MODE_FILTER, 0 as libc::c_uint, &fprog as *const SockFprog) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
