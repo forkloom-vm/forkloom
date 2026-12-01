@@ -11,6 +11,7 @@ pub mod backend;
 pub mod error;
 pub mod service;
 pub mod transport;
+pub mod unpack;
 
 /// Generated `forkloom.v1` protobuf and gRPC service/client definitions.
 #[allow(clippy::all, clippy::pedantic, missing_docs)]

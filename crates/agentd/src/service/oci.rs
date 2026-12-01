@@ -1,8 +1,9 @@
 //! `FrameService.ImportOci` (R-007).
 //!
 //! The stream is spooled to an anonymous file by a blocking task fed through a bounded channel.
-//! The same task then verifies the image and runs pass 1, all before T1 Preparing, so a rejected
-//! image never touches `meta` or the pool. Pass 2 runs between T1 and T2 as for `ImportTar`.
+//! The same task then has the isolated unpack worker verify the image and run pass 1, all before
+//! T1 Preparing, so a rejected image never touches `meta` or the pool. The worker stays alive
+//! with its plan across T1 and runs pass 2 into the target subvolume before T2 (R-009).
 //!
 //! One import runs at a time. The permit, the idempotency lock and the spool file all live in
 //! the blocking task, so a client that disconnects cannot start a second import while the first
@@ -13,10 +14,9 @@ use std::io::Write;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use aos_store::{OciPlan, OciPlatform, is_enospc, plan_oci_import};
+use aos_store::{OciPlanSummary, OciPlatform, is_enospc};
 
 use super::*;
-use crate::backend::map_store_error;
 use crate::proto::{ImportOciHeader, ImportOciRequest, ImportOciResponse, OciImageConfig};
 
 /// Default cap on the spooled `ImportOci` stream (4 GiB).
@@ -112,13 +112,13 @@ impl OciRequest {
     }
 }
 
-enum SpoolMsg {
+pub(super) enum SpoolMsg {
     Data(Vec<u8>),
     End,
 }
 
 /// Tells the blocking task to stop once the RPC future is dropped (client gone).
-struct CancelOnDrop(Arc<AtomicBool>);
+pub(super) struct CancelOnDrop(pub(super) Arc<AtomicBool>);
 
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
@@ -161,6 +161,7 @@ impl AgentdService {
                 req.idem.as_ref(),
             )
             .map_err(map_meta_error)?;
+        self.inner.tree.unpack_precheck()?;
         // Wait for the idempotency lock before taking the import permit, so a slow RPC holding
         // the same key never keeps every other ImportOci out.
         let idem_guard = self.lock_idem(req.idem.as_ref()).await;
@@ -184,8 +185,10 @@ impl AgentdService {
         let (tx, rx) = mpsc::channel(SPOOL_QUEUE);
         let svc = self.clone();
         let job = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
+            // Dropped in reverse order: the permit goes back before the idempotency lock, so a
+            // waiter on the same key finds a free permit (R-008-N7).
             let _idem = idem_guard;
+            let _permit = permit;
             svc.run_oci_import(&req, spool, rx, &cancel)
         });
 
@@ -212,7 +215,8 @@ impl AgentdService {
             .map_err(|e| Status::internal(format!("ImportOci task failed: {e}")))?
     }
 
-    /// Spool, verify, pass 1, T1, pass 2, T2. Runs on a blocking thread.
+    /// Spool, verify and pass 1 (worker), T1, pass 2 (worker), T2. Runs on a blocking thread,
+    /// which owns the worker from spawn to reap.
     fn run_oci_import(
         &self,
         req: &OciRequest,
@@ -255,12 +259,14 @@ impl AgentdService {
         let digest = req.digest(received, &hasher.finalize());
         self.check_idem_digest(req.idem.as_ref(), &req.owner, "import_oci", digest)?;
 
-        let opts = &self.inner.oci_opts;
-        let plan = plan_oci_import(&spool, opts, &req.platform, cancel)
-            .map_err(|e| Status::from(map_store_error(e)))?;
+        let session = self
+            .inner
+            .tree
+            .start_oci_import(&spool, &req.platform, &self.inner.oci_opts, cancel)?;
+        let plan = session.summary().clone();
         let mut labels = req.labels.clone();
-        labels.insert(LABEL_MANIFEST_DIGEST.to_owned(), plan.manifest_digest().to_owned());
-        labels.insert(LABEL_CONFIG_DIGEST.to_owned(), plan.config_digest().to_owned());
+        labels.insert(LABEL_MANIFEST_DIGEST.to_owned(), plan.manifest_digest.clone());
+        labels.insert(LABEL_CONFIG_DIGEST.to_owned(), plan.config_digest.clone());
 
         // T1. The digests are part of the persisted idempotency record, so after a restart the
         // same key with another image or platform is a conflict there too.
@@ -317,7 +323,7 @@ impl AgentdService {
             ));
         }
 
-        let proof = match self.inner.tree.import_oci(&target_path, &plan, &spool, opts, cancel) {
+        let proof = match session.write(&target_path) {
             Ok(p) => p,
             Err(e) => {
                 let mut meta = self.inner.meta.lock().unwrap();
@@ -369,15 +375,15 @@ fn oci_response(
     frame: FrameInfo,
     timeline: Option<TimelineInfo>,
     bytes_received: u64,
-    plan: &OciPlan,
+    plan: &OciPlanSummary,
 ) -> ImportOciResponse {
-    let c = plan.image_config();
+    let c = &plan.image_config;
     ImportOciResponse {
         frame: Some(frame),
         timeline,
         bytes_received,
-        manifest_digest: plan.manifest_digest().to_owned(),
-        config_digest: plan.config_digest().to_owned(),
+        manifest_digest: plan.manifest_digest.clone(),
+        config_digest: plan.config_digest.clone(),
         image_config: Some(OciImageConfig {
             env: c.env.clone(),
             entrypoint: c.entrypoint.clone(),
@@ -385,6 +391,6 @@ fn oci_response(
             working_dir: c.working_dir.clone(),
             user: c.user.clone(),
         }),
-        skipped_special_entries: plan.skipped_special_entries(),
+        skipped_special_entries: plan.skipped_special_entries,
     }
 }

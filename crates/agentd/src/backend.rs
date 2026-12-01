@@ -25,7 +25,7 @@ use aos_sandbox::{
     DEFAULT_HANDSHAKE_TIMEOUT,
 };
 use aos_store::{
-    ExportPatchOptions, OciImportOptions, OciPlan, PatchFileChange, StoreError,
+    ExportPatchOptions, OciImportOptions, OciPlanSummary, OciPlatform, PatchFileChange, StoreError,
     TarImportOptions, TreeStore, TreeStoreRecoveryHooks,
 };
 use std::sync::atomic::AtomicBool;
@@ -35,6 +35,7 @@ use tokio::sync::mpsc;
 
 use crate::error::BackendError;
 use crate::proto::{BoundedOutput, DriverKind, OutputStreamKind};
+use crate::unpack::UnpackSettings;
 
 /// One validated file change entry in an exported patch.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,11 +59,90 @@ pub struct ValidatedPatchBundle {
     pub blake3_hex: String,
 }
 
+/// An `ImportTar` stream as received: in memory (dev backend), or in a sealed `memfd` the
+/// unpack worker reads (production backend).
+#[derive(Debug)]
+pub enum ImportInput {
+    /// Bytes held in memory.
+    Memory(Vec<u8>),
+    /// Bytes written to `file`, `len` of them.
+    File {
+        /// The `memfd`.
+        file: fs::File,
+        /// Bytes written so far.
+        len: u64,
+    },
+}
+
+impl ImportInput {
+    /// Bytes received so far.
+    #[must_use]
+    pub fn len(&self) -> u64 {
+        match self {
+            Self::Memory(v) => v.len() as u64,
+            Self::File { len, .. } => *len,
+        }
+    }
+
+    /// Whether nothing was received.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Add received bytes.
+    pub fn append(&mut self, data: &[u8]) -> io::Result<()> {
+        match self {
+            Self::Memory(v) => v.extend_from_slice(data),
+            Self::File { file, len } => {
+                io::Write::write_all(file, data)?;
+                *len += data.len() as u64;
+            }
+        }
+        Ok(())
+    }
+
+    /// The stream ended: make a `memfd` immutable from here on.
+    pub fn seal(&self) -> io::Result<()> {
+        match self {
+            Self::Memory(_) => Ok(()),
+            #[cfg(target_os = "linux")]
+            Self::File { file, .. } => aos_sandbox::linux_sys::seal_memfd(file),
+            #[cfg(not(target_os = "linux"))]
+            Self::File { .. } => Ok(()),
+        }
+    }
+}
+
+/// An `ImportOci` after pass 1 (verification and planning), waiting for its target.
+pub trait OciImportSession {
+    /// What pass 1 established: digests, run settings, skipped entries.
+    fn summary(&self) -> &OciPlanSummary;
+
+    /// Pass 2 into a new sealed subvolume at `target_path`; returns its [`PersistProof`].
+    fn write(self: Box<Self>, target_path: &Path) -> Result<PersistProof, BackendError>;
+}
+
 /// Storage backend interface for `TreeStore` (Phase 1 cold fork).
 pub trait TreeBackend: Send + Sync {
-    /// Safely unpack a tar byte stream into a sealed subvolume at `target_path` and return its
-    /// [`PersistProof`] (`ProofKind::Subvolume`).
-    fn import_tar(&self, target_path: &Path, tar_bytes: &[u8]) -> Result<PersistProof, BackendError>;
+    /// Where to collect an `ImportTar` stream.
+    fn new_tar_input(&self) -> Result<ImportInput, BackendError> {
+        Ok(ImportInput::Memory(Vec::new()))
+    }
+
+    /// Whether imports can run here at all; checked before any data is received.
+    fn unpack_precheck(&self) -> Result<(), BackendError> {
+        Ok(())
+    }
+
+    /// Safely unpack a received tar stream into a sealed subvolume at `target_path` and return
+    /// its [`PersistProof`] (`ProofKind::Subvolume`). Stops early once `cancel` is set.
+    fn import_tar(
+        &self,
+        target_path: &Path,
+        input: &ImportInput,
+        cancel: &AtomicBool,
+    ) -> Result<PersistProof, BackendError>;
 
     /// Create an O(1) writable clone of `base_path` for `world_id` and return the live root path.
     fn create_writable_clone(
@@ -101,23 +181,35 @@ pub trait TreeBackend: Send + Sync {
         Err(oci_unsupported())
     }
 
-    /// Write a verified OCI plan into a sealed subvolume at `target_path` and return its
-    /// [`PersistProof`] (`ProofKind::Subvolume`).
-    fn import_oci(
-        &self,
-        target_path: &Path,
-        plan: &OciPlan,
-        archive: &fs::File,
+    /// Verify the spooled OCI archive and run pass 1 (pass 2 comes with
+    /// [`OciImportSession::write`]). Call, use and drop the session on one thread.
+    fn start_oci_import<'a>(
+        &'a self,
+        spool: &fs::File,
+        platform: &OciPlatform,
         opts: &OciImportOptions,
-        cancel: &AtomicBool,
-    ) -> Result<PersistProof, BackendError> {
-        let _ = (target_path, plan, archive, opts, cancel);
+        cancel: &'a AtomicBool,
+    ) -> Result<Box<dyn OciImportSession + 'a>, BackendError> {
+        let _ = (spool, platform, opts, cancel);
         Err(oci_unsupported())
     }
 }
 
 fn oci_unsupported() -> BackendError {
     BackendError::DriverUnavailable("ImportOci needs the production tree backend".into())
+}
+
+/// The last component of a subvolume target path.
+pub(crate) fn target_name(target_path: &Path) -> Result<&str, BackendError> {
+    target_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| {
+            BackendError::InvalidArgument(format!(
+                "invalid subvolume target path {}",
+                target_path.display()
+            ))
+        })
 }
 
 /// Specification handed to [`SandboxBackend::spawn_world`].
@@ -421,7 +513,15 @@ fn walk_regular_files(
 }
 
 impl TreeBackend for LocalDevTreeBackend {
-    fn import_tar(&self, target_path: &Path, tar_bytes: &[u8]) -> Result<PersistProof, BackendError> {
+    fn import_tar(
+        &self,
+        target_path: &Path,
+        input: &ImportInput,
+        _cancel: &AtomicBool,
+    ) -> Result<PersistProof, BackendError> {
+        let ImportInput::Memory(tar_bytes) = input else {
+            return Err(BackendError::Internal("the dev backend takes its tar input in memory".into()));
+        };
         extract_ustar_safely(target_path, tar_bytes)?;
         PersistProof::fsync_subvolume(target_path)
             .map_err(|e| BackendError::Internal(format!("fsync_subvolume {}: {e}", target_path.display())))
@@ -839,10 +939,14 @@ pub fn map_sandbox_error(world_id: WorldId, err: SandboxError) -> BackendError {
 /// confined tar unpack, O(1) writable snapshots, read-only checkpoints, and zero-trust
 /// `export_patch`).
 #[derive(Debug, Clone)]
+///
+/// `ImportTar` and `ImportOci` run only through the isolated unpack worker
+/// ([`Self::with_unpack_worker`]); without one they fail with `FailedPrecondition`.
 pub struct TreeStoreBackend {
     store: TreeStore,
     tar_opts: TarImportOptions,
     patch_opts: ExportPatchOptions,
+    unpack: Option<UnpackSettings>,
 }
 
 impl TreeStoreBackend {
@@ -852,6 +956,7 @@ impl TreeStoreBackend {
             store,
             tar_opts: TarImportOptions::default(),
             patch_opts: ExportPatchOptions::default(),
+            unpack: None,
         }
     }
 
@@ -865,7 +970,21 @@ impl TreeStoreBackend {
             store,
             tar_opts,
             patch_opts,
+            unpack: None,
         }
+    }
+
+    /// Run imports through the isolated unpack worker configured by `settings`.
+    #[must_use]
+    pub fn with_unpack_worker(mut self, settings: UnpackSettings) -> Self {
+        self.unpack = Some(settings);
+        self
+    }
+
+    fn unpack_settings(&self) -> Result<&UnpackSettings, BackendError> {
+        self.unpack
+            .as_ref()
+            .ok_or_else(|| BackendError::FailedPrecondition("no unpack worker is configured".into()))
     }
 
     /// Underlying [`TreeStore`].
@@ -876,24 +995,46 @@ impl TreeStoreBackend {
 }
 
 impl TreeBackend for TreeStoreBackend {
-    fn import_tar(&self, target_path: &Path, tar_bytes: &[u8]) -> Result<PersistProof, BackendError> {
-        if tar_bytes.is_empty() {
+    fn new_tar_input(&self) -> Result<ImportInput, BackendError> {
+        #[cfg(target_os = "linux")]
+        {
+            let file = aos_sandbox::linux_sys::create_sealable_memfd(c"forkloom-import-tar")
+                .map_err(|e| BackendError::Internal(format!("memfd for the ImportTar stream: {e}")))?;
+            Ok(ImportInput::File { file, len: 0 })
+        }
+        #[cfg(not(target_os = "linux"))]
+        Ok(ImportInput::Memory(Vec::new()))
+    }
+
+    fn unpack_precheck(&self) -> Result<(), BackendError> {
+        self.unpack_settings()?.precheck()
+    }
+
+    fn import_tar(
+        &self,
+        target_path: &Path,
+        input: &ImportInput,
+        cancel: &AtomicBool,
+    ) -> Result<PersistProof, BackendError> {
+        let settings = self.unpack_settings()?;
+        if input.is_empty() {
             return Err(BackendError::InvalidArgument("empty tar stream".into()));
         }
-        let target_name = target_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .ok_or_else(|| {
-                BackendError::InvalidArgument(format!(
-                    "invalid subvolume target path {}",
-                    target_path.display()
-                ))
-            })?;
-        let persisted = self
-            .store
-            .import_tar_named(target_name, io::Cursor::new(tar_bytes), &self.tar_opts)
-            .map_err(map_store_error)?;
-        Ok(persisted.into_parts().1)
+        let target_name = target_name(target_path)?;
+        #[cfg(target_os = "linux")]
+        {
+            let ImportInput::File { file, .. } = input else {
+                return Err(BackendError::Internal(
+                    "the production backend takes its tar input from new_tar_input".into(),
+                ));
+            };
+            crate::unpack::import_tar(settings, &self.store, target_name, file, &self.tar_opts, cancel)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (settings, target_name, cancel);
+            Err(BackendError::FailedPrecondition("the unpack worker needs Linux".into()))
+        }
     }
 
     fn supports_oci(&self) -> bool {
@@ -904,28 +1045,24 @@ impl TreeBackend for TreeStoreBackend {
         self.store.create_spool_file().map_err(map_store_error)
     }
 
-    fn import_oci(
-        &self,
-        target_path: &Path,
-        plan: &OciPlan,
-        archive: &fs::File,
+    fn start_oci_import<'a>(
+        &'a self,
+        spool: &fs::File,
+        platform: &OciPlatform,
         opts: &OciImportOptions,
-        cancel: &AtomicBool,
-    ) -> Result<PersistProof, BackendError> {
-        let target_name = target_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .ok_or_else(|| {
-                BackendError::InvalidArgument(format!(
-                    "invalid subvolume target path {}",
-                    target_path.display()
-                ))
-            })?;
-        let persisted = self
-            .store
-            .import_oci_named(target_name, plan, archive, opts, cancel)
-            .map_err(map_store_error)?;
-        Ok(persisted.into_parts().1)
+        cancel: &'a AtomicBool,
+    ) -> Result<Box<dyn OciImportSession + 'a>, BackendError> {
+        let settings = self.unpack_settings()?;
+        #[cfg(target_os = "linux")]
+        {
+            let s = crate::unpack::start_oci(settings, &self.store, spool, platform, opts, cancel)?;
+            Ok(Box::new(s))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (settings, spool, platform, opts, cancel);
+            Err(BackendError::FailedPrecondition("the unpack worker needs Linux".into()))
+        }
     }
 
     fn create_writable_clone(

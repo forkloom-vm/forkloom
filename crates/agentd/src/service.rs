@@ -51,7 +51,9 @@ use crate::proto::{
 use crate::{API_MAJOR, API_MINOR};
 
 mod oci;
+mod tar;
 pub use oci::{DEFAULT_MAX_OCI_SPOOL_BYTES, LABEL_CONFIG_DIGEST, LABEL_MANIFEST_DIGEST};
+pub use tar::DEFAULT_MAX_CONCURRENT_TAR_IMPORTS;
 
 /// Default maximum streaming tar size accepted by `ImportTar` (256 MiB).
 pub const DEFAULT_MAX_IMPORT_BYTES: usize = 256 * 1024 * 1024;
@@ -94,6 +96,8 @@ struct AgentdInner {
     max_import_bytes: usize,
     /// One `ImportOci` at a time.
     oci_permits: Arc<tokio::sync::Semaphore>,
+    /// Concurrent `ImportTar`s.
+    tar_permits: Arc<tokio::sync::Semaphore>,
     max_oci_spool_bytes: u64,
     oci_opts: aos_store::OciImportOptions,
     live_worlds: Mutex<HashMap<WorldId, LiveWorldMeta>>,
@@ -179,6 +183,7 @@ impl AgentdService {
                 sandbox,
                 max_import_bytes,
                 oci_permits: Arc::new(tokio::sync::Semaphore::new(1)),
+                tar_permits: Arc::new(tokio::sync::Semaphore::new(DEFAULT_MAX_CONCURRENT_TAR_IMPORTS)),
                 max_oci_spool_bytes: DEFAULT_MAX_OCI_SPOOL_BYTES,
                 oci_opts: aos_store::OciImportOptions::default(),
                 live_worlds: Mutex::new(HashMap::new()),
@@ -221,6 +226,15 @@ impl AgentdService {
             .expect("AgentdService::with_oci_limits must be called before cloning the service");
         inner.max_oci_spool_bytes = max_spool_bytes;
         inner.oci_opts.max_unpacked_bytes = max_unpacked_bytes;
+        self
+    }
+
+    /// Set how many `ImportTar`s may run at once; more are refused with `ResourceExhausted`.
+    #[must_use]
+    pub fn with_max_concurrent_tar_imports(mut self, n: usize) -> Self {
+        let inner = Arc::get_mut(&mut self.inner)
+            .expect("AgentdService::with_max_concurrent_tar_imports must be called before cloning the service");
+        inner.tar_permits = Arc::new(tokio::sync::Semaphore::new(n));
         self
     }
 
@@ -759,7 +773,8 @@ fn import_tar_request_digest(
     labels: &Labels,
     pin: Option<&MetaPinSpec>,
     timeline: Option<&TimelineTarget>,
-    tar_bytes: &[u8],
+    len: u64,
+    stream: &blake3::Hash,
 ) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     hash_str(&mut h, "import_tar");
@@ -773,8 +788,8 @@ fn import_tar_request_digest(
     hash_labels(&mut h, labels);
     hash_opt_pin(&mut h, pin);
     hash_opt_timeline(&mut h, timeline);
-    h.update(&(tar_bytes.len() as u64).to_le_bytes());
-    h.update(blake3::hash(tar_bytes).as_bytes());
+    h.update(&len.to_le_bytes());
+    h.update(stream.as_bytes());
     *h.finalize().as_bytes()
 }
 
@@ -883,197 +898,7 @@ impl FrameService for AgentdService {
         &self,
         request: Request<Streaming<ImportTarRequest>>,
     ) -> Result<Response<ImportTarResponse>, Status> {
-        let mut stream = request.into_inner();
-        let first = stream.next().await.transpose()?.ok_or_else(|| {
-            simple_status(
-                Code::InvalidArgument,
-                ErrorCode::InvalidArgument,
-                "ImportTar stream ended without header",
-                "",
-            )
-        })?;
-        let header = match first.chunk {
-            Some(proto::import_tar_request::Chunk::Header(h)) => h,
-            _ => {
-                return Err(simple_status(
-                    Code::InvalidArgument,
-                    ErrorCode::InvalidArgument,
-                    "first ImportTar message must contain header",
-                    "",
-                ));
-            }
-        };
-
-        let mut tar_bytes = Vec::new();
-        while let Some(msg) = stream.next().await.transpose()? {
-            match msg.chunk {
-                Some(proto::import_tar_request::Chunk::Data(chunk)) => {
-                    if tar_bytes.len().saturating_add(chunk.len()) > self.inner.max_import_bytes {
-                        return Err(simple_status(
-                            Code::ResourceExhausted,
-                            ErrorCode::ResourceExhausted,
-                            format!(
-                                "ImportTar stream exceeds max_import_bytes ({})",
-                                self.inner.max_import_bytes
-                            ),
-                            "",
-                        ));
-                    }
-                    tar_bytes.extend_from_slice(&chunk);
-                }
-                Some(proto::import_tar_request::Chunk::Header(_)) => {
-                    return Err(simple_status(
-                        Code::InvalidArgument,
-                        ErrorCode::InvalidArgument,
-                        "duplicate ImportTar header chunk",
-                        "",
-                    ));
-                }
-                None => {}
-            }
-        }
-
-        let durability = parse_durability(header.durability)?;
-        let parent = parse_opt_frame_id(&header.parent_frame_id, "parent_frame_id")?;
-        let pin = parse_pin(header.pin);
-        let timeline = if header.timeline_name.is_empty() {
-            None
-        } else {
-            let expected_old =
-                parse_opt_frame_id(&header.expected_old_timeline_head, "expected_old_timeline_head")?;
-            Some(TimelineTarget {
-                timeline: header.timeline_name.clone(),
-                expected_old,
-            })
-        };
-        let idem = parse_idem(header.idempotency_key);
-        let labels = parse_labels(header.labels);
-        oci::reject_reserved_labels(&labels)?;
-        let bytes_received = tar_bytes.len() as u64;
-
-        let _idem_guard = self.lock_idem(idem.as_ref()).await;
-        let full_digest = import_tar_request_digest(
-            &header.owner,
-            durability,
-            parent,
-            &labels,
-            pin.as_ref(),
-            timeline.as_ref(),
-            &tar_bytes,
-        );
-        self.check_idem_digest(idem.as_ref(), &header.owner, "import_tar", full_digest)?;
-
-        // T1: write Preparing intent BEFORE creating any pool object (Invariant I1).
-        let (prepared, target_path, newly_created) = {
-            let mut meta = self.inner.meta.lock().unwrap();
-            let before_ids: HashSet<FrameId> = meta
-                .frames()
-                .map_err(map_meta_error)?
-                .into_iter()
-                .map(|f| f.frame_id)
-                .collect();
-            let prep = meta
-                .prepare_frame(
-                    &PrepareFrameRequest {
-                        owner: header.owner.clone(),
-                        durability,
-                        parent,
-                        object_kinds: vec![ObjectKind::TreeSubvol],
-                        labels,
-                        source_world: None,
-                    },
-                    idem.as_ref(),
-                )
-                .map_err(map_meta_error)?;
-            self.store_idem_digest(idem.as_ref(), "import_tar", full_digest);
-            let obj = prep.expected_objects[0];
-            let path = meta.config().objects_dir().join(obj.name());
-            let is_new = !before_ids.contains(&prep.frame_id);
-            (prep, path, is_new)
-        };
-
-        // Check if idempotent replay returned an already-existing frame.
-        if !newly_created {
-            let meta = self.inner.meta.lock().unwrap();
-            if let Some(rec) = meta.frame(prepared.frame_id).map_err(map_meta_error)? {
-                if matches!(rec.state, FrameState::Committed { .. }) {
-                    let frame = self.frame_to_proto(&meta, &rec)?;
-                    let tl = if let Some(t) = &timeline {
-                        meta.timeline(&t.timeline)
-                            .map_err(map_meta_error)?
-                            .map(|r| TimelineInfo {
-                                name: t.timeline.clone(),
-                                owner: r.owner,
-                                head_frame_id: r.head.to_string(),
-                            })
-                    } else {
-                        None
-                    };
-                    return Ok(Response::new(ImportTarResponse {
-                        frame: Some(frame),
-                        timeline: tl,
-                        bytes_received,
-                    }));
-                }
-                return Err(simple_status(
-                    Code::Aborted,
-                    ErrorCode::PreparedFrameAborted,
-                    format!("frame {} is already Preparing in another operation", prepared.frame_id),
-                    prepared.frame_id.to_string(),
-                ));
-            }
-        }
-
-        // Unpack safely & get fsync_subvolume proof; rollback Preparing frame on failure!
-        let proof = match self.inner.tree.import_tar(&target_path, &tar_bytes) {
-            Ok(p) => p,
-            Err(e) => {
-                let mut meta = self.inner.meta.lock().unwrap();
-                let _ = meta.delete_frame(prepared.frame_id, &header.owner, None);
-                self.clear_idem_digest(idem.as_ref());
-                return Err(e.into());
-            }
-        };
-
-        // T2: atomic unique commit point (Preparing -> Committed).
-        let obj = prepared.expected_objects[0];
-        let bundle = CommitProofBundle::new().with_persisted(Persisted::new(obj, proof));
-        let mut meta = self.inner.meta.lock().unwrap();
-        let committed = match meta.commit_frame(
-            &CommitFrameRequest {
-                frame_id: prepared.frame_id,
-                owner: header.owner.clone(),
-                disk_clean: true,
-                fence: None,
-                pin,
-                timeline: timeline.clone(),
-            },
-            bundle,
-            None,
-        ) {
-            Ok(c) => c,
-            Err(e) => {
-                let _ = meta.delete_frame(prepared.frame_id, &header.owner, None);
-                self.clear_idem_digest(idem.as_ref());
-                return Err(map_meta_error(e));
-            }
-        };
-
-        let rec = meta
-            .frame(committed.frame_id)
-            .map_err(map_meta_error)?
-            .ok_or_else(|| Status::internal("committed frame missing immediately after T2"))?;
-        let frame = self.frame_to_proto(&meta, &rec)?;
-        let tl_info = committed.timeline.map(|t| TimelineInfo {
-            name: t.timeline,
-            owner: header.owner,
-            head_frame_id: t.head.to_string(),
-        });
-        Ok(Response::new(ImportTarResponse {
-            frame: Some(frame),
-            timeline: tl_info,
-            bytes_received,
-        }))
+        self.import_tar_stream(request).await
     }
 
     async fn import_oci(

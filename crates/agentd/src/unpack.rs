@@ -1,0 +1,366 @@
+//! Driving the isolated `aos-unpack` worker for the production tree backend (R-009
+//! design-final §二, §六, §七).
+//!
+//! The worker parses every untrusted byte of `ImportTar` and `ImportOci`. This side only
+//! creates, seals and destroys subvolumes, and treats each worker reply as untrusted input:
+//! frames are read through one `poll` loop that checks the deadline and the cancel flag before
+//! every `read`, a frame length is checked against its cap before anything is allocated, and an
+//! OCI plan summary is validated before it reaches `meta`.
+//!
+//! Order of a write (§七): reap the worker, close every fd that reaches the target, and only
+//! then seal and `fsync` (success) or destroy (failure). The caller does T2 or `delete_frame`.
+//!
+//! A [`Session`] must be created and dropped on one thread (the worker's `PR_SET_PDEATHSIG`
+//! is tied to the thread that cloned it); the callers run it inside one `spawn_blocking` task.
+
+#![forbid(unsafe_code)]
+
+use std::time::Duration;
+
+use aos_sandbox::unpack_worker::{UnpackWorkerConfig, unpack_worker_unavailable};
+
+use crate::error::BackendError;
+
+/// Default wall-clock limit on one worker, from spawn to exit.
+pub const DEFAULT_UNPACK_TIMEOUT: Duration = Duration::from_secs(3600);
+
+/// How the production tree backend runs its unpack workers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnpackSettings {
+    /// Where and how to spawn each worker.
+    pub worker: UnpackWorkerConfig,
+    /// Wall-clock limit on one worker.
+    pub timeout: Duration,
+}
+
+impl UnpackSettings {
+    /// `FailedPrecondition` when a worker cannot run on this host as configured.
+    pub fn precheck(&self) -> Result<(), BackendError> {
+        match unpack_worker_unavailable(&self.worker) {
+            Some(why) => Err(BackendError::FailedPrecondition(why)),
+            None => Ok(()),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) use linux::{import_tar, start_oci};
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::fs::File;
+    use std::io::{self, Read, Write};
+    use std::os::fd::AsRawFd;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    use aos_sandbox::linux_sys::{poll_readable, send_with_fd};
+    use aos_sandbox::unpack_worker::{ChildExit, UnpackWorker};
+    use aos_store::unpack_ipc::{
+        FailKind, FromWorker, Job, MAX_FAILURE_MESSAGE, ToWorker, decode, encode, max_from_worker_frame,
+    };
+    use aos_store::{OciImportOptions, OciPlanSummary, OciPlatform, StoreError, TarImportOptions, TreeStore};
+    use aos_types::PersistProof;
+
+    use super::UnpackSettings;
+    use crate::backend::{OciImportSession, map_store_error};
+    use crate::error::BackendError;
+
+    /// Longest single `poll`, so cancellation is noticed promptly.
+    const POLL_SLICE: Duration = Duration::from_millis(100);
+    /// How long a worker may take to exit after its last message or after its socket closed.
+    const EXIT_GRACE: Duration = Duration::from_secs(5);
+
+    fn internal(msg: impl Into<String>) -> BackendError {
+        BackendError::Internal(msg.into())
+    }
+
+    fn unexpected(msg: &FromWorker) -> BackendError {
+        let what = match msg {
+            FromWorker::Planned(_) => "Planned",
+            FromWorker::Done => "Done",
+            FromWorker::Failed { .. } => "Failed",
+            FromWorker::Probes(_) => "Probes",
+        };
+        internal(format!("unpack worker sent {what} out of order"))
+    }
+
+    /// The error for a worker's `Failed`: the variant [`map_store_error`] gives
+    /// `kind.into_error(..)` (a test keeps them in step), carrying the worker's own message,
+    /// which already names the error, cut to [`MAX_FAILURE_MESSAGE`].
+    pub(super) fn failed(kind: FailKind, message: &str) -> BackendError {
+        let mut end = message.len().min(MAX_FAILURE_MESSAGE);
+        while !message.is_char_boundary(end) {
+            end -= 1;
+        }
+        let message = format!("unpack worker: {}", &message[..end]);
+        match kind {
+            FailKind::UnsafeTarEntry => BackendError::UnsafePatch(message),
+            FailKind::InvalidImage => BackendError::InvalidArgument(message),
+            FailKind::NoSpace => BackendError::ResourceExhausted(message),
+            FailKind::Cancelled | FailKind::Io => BackendError::Internal(message),
+        }
+    }
+
+    /// One running worker, owned by the thread that spawned it.
+    pub(crate) struct Session<'a> {
+        worker: UnpackWorker,
+        ipc: File,
+        deadline: Instant,
+        timeout: Duration,
+        memory_max: u64,
+        cancel: &'a AtomicBool,
+        max_frame: usize,
+    }
+
+    impl<'a> Session<'a> {
+        /// Spawn a worker on a fresh read-only open of `input` and send it `job`.
+        fn start(
+            settings: &UnpackSettings,
+            input: &File,
+            job: Job,
+            max_frame: usize,
+            cancel: &'a AtomicBool,
+        ) -> Result<Self, BackendError> {
+            // A new open file description: offset 0, read-only, nothing shared with ours.
+            let reopened = File::open(format!("/proc/self/fd/{}", input.as_raw_fd()))
+                .map_err(|e| internal(format!("reopening the unpack input: {e}")))?;
+            let worker = UnpackWorker::spawn(&settings.worker, Some(&reopened), &[])
+                .map_err(|e| BackendError::FailedPrecondition(format!("starting the unpack worker: {e}")))?;
+            drop(reopened);
+            let ipc = worker
+                .ipc_file()
+                .map_err(|e| internal(format!("unpack worker socket: {e}")))?;
+            let mut s = Self {
+                worker,
+                ipc,
+                deadline: Instant::now() + settings.timeout,
+                timeout: settings.timeout,
+                memory_max: settings.worker.memory_max,
+                cancel,
+                max_frame,
+            };
+            let start = encode(&ToWorker::Start(job)).map_err(|e| internal(format!("encoding Start: {e}")))?;
+            if s.ipc.write_all(&start).is_err() {
+                return Err(s.ended());
+            }
+            Ok(s)
+        }
+
+        /// Hand the worker an idmapped detached mount of `subvol` with `Write`.
+        fn send_write(&mut self, subvol: &Path) -> Result<(), BackendError> {
+            let mnt = self
+                .worker
+                .target_mount(subvol)
+                .map_err(|e| BackendError::FailedPrecondition(format!("idmapped target mount: {e}")))?;
+            let frame = encode(&ToWorker::Write).map_err(|e| internal(format!("encoding Write: {e}")))?;
+            // Our copy of the mount fd closes when `mnt` drops at the end of this call.
+            if send_with_fd(self.ipc.as_raw_fd(), &frame, mnt.as_raw_fd()).is_err() {
+                return Err(self.ended());
+            }
+            Ok(())
+        }
+
+        /// Next message from the worker.
+        fn recv(&mut self) -> Result<FromWorker, BackendError> {
+            let mut len = [0u8; 4];
+            self.fill(&mut len)?;
+            let len = u32::from_be_bytes(len) as usize;
+            if len > self.max_frame {
+                self.worker.kill();
+                return Err(internal(format!(
+                    "unpack worker sent a {len}-byte frame; the limit is {}",
+                    self.max_frame
+                )));
+            }
+            let mut body = vec![0u8; len];
+            self.fill(&mut body)?;
+            decode(&body).map_err(|e| {
+                self.worker.kill();
+                internal(format!("unpack worker sent an unreadable message: {e}"))
+            })
+        }
+
+        /// Fill `buf` with one `read` per readable `poll`, checking cancel and the deadline
+        /// before each, so a worker that sends a byte and stalls holds nothing up.
+        fn fill(&mut self, buf: &mut [u8]) -> Result<(), BackendError> {
+            let mut got = 0;
+            while got < buf.len() {
+                if self.cancel.load(Ordering::Relaxed) {
+                    self.worker.kill();
+                    return Err(map_store_error(StoreError::Cancelled));
+                }
+                let now = Instant::now();
+                if now >= self.deadline {
+                    self.worker.kill();
+                    return Err(BackendError::DeadlineExceeded(format!(
+                        "the unpack worker ran longer than {} s",
+                        self.timeout.as_secs()
+                    )));
+                }
+                match poll_readable(self.ipc.as_raw_fd(), (self.deadline - now).min(POLL_SLICE)) {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        self.worker.kill();
+                        return Err(internal(format!("polling the unpack worker: {e}")));
+                    }
+                }
+                // A plain `read`: no control buffer, so any fd the worker attaches is dropped.
+                match self.ipc.read(&mut buf[got..]) {
+                    Ok(0) => return Err(self.ended()),
+                    Ok(n) => got += n,
+                    Err(e) if matches!(e.kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock) => {}
+                    Err(e) => {
+                        self.worker.kill();
+                        return Err(internal(format!("reading from the unpack worker: {e}")));
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        /// The worker closed its socket (or could not be written to): reap it and say why.
+        /// Reads the cgroup's OOM count before the worker (and its cgroup) is dropped.
+        fn ended(&mut self) -> BackendError {
+            let exit = match self.worker.wait_for(EXIT_GRACE) {
+                Ok(Some(exit)) => Some(exit),
+                _ => {
+                    self.worker.kill();
+                    self.worker.wait(false).ok().flatten()
+                }
+            };
+            if !self.worker.killed_by_us() && self.worker.oom_killed() {
+                return BackendError::ResourceExhausted(format!(
+                    "the unpack worker ran out of memory (memory.max {} bytes)",
+                    self.memory_max
+                ));
+            }
+            internal(format!("unpack worker ended without a reply ({exit:?})"))
+        }
+
+        /// After `Done`: the worker must exit 0 on its own, promptly.
+        fn finish(&mut self) -> Result<(), BackendError> {
+            match self.worker.wait_for(EXIT_GRACE) {
+                Ok(Some(ChildExit::Exited(0))) => Ok(()),
+                Ok(Some(exit)) => Err(internal(format!("unpack worker reported Done but ended with {exit:?}"))),
+                Ok(None) => {
+                    self.worker.kill();
+                    Err(internal("unpack worker did not exit after Done"))
+                }
+                Err(e) => Err(internal(format!("reaping the unpack worker: {e}"))),
+            }
+        }
+    }
+
+    /// Hand `session`'s worker a fresh subvolume `target_name`, let it write, then seal.
+    fn write_target(store: &TreeStore, target_name: &str, mut session: Session<'_>) -> Result<PersistProof, BackendError> {
+        let path = store.create_import_target(target_name).map_err(map_store_error)?;
+        let res = (|| {
+            session.send_write(&path)?;
+            match session.recv()? {
+                FromWorker::Done => session.finish(),
+                FromWorker::Failed { kind, message } => Err(failed(kind, &message)),
+                other => Err(unexpected(&other)),
+            }
+        })();
+        // Reap the worker, close the socket, remove its cgroup: nothing can write any more.
+        drop(session);
+        match res {
+            Ok(()) => store
+                .seal_import_target(target_name)
+                .map(|p| p.into_parts().1)
+                .map_err(map_store_error),
+            Err(e) => {
+                let _ = store.destroy_subvolume(&path);
+                Err(e)
+            }
+        }
+    }
+
+    /// `ImportTar` through a worker: unpack `input` into a new sealed subvolume `target_name`.
+    pub(crate) fn import_tar(
+        settings: &UnpackSettings,
+        store: &TreeStore,
+        target_name: &str,
+        input: &File,
+        opts: &TarImportOptions,
+        cancel: &AtomicBool,
+    ) -> Result<PersistProof, BackendError> {
+        let session = Session::start(settings, input, Job::Tar(opts.into()), max_from_worker_frame(0), cancel)?;
+        write_target(store, target_name, session)
+    }
+
+    /// An `ImportOci` whose worker finished pass 1 and waits for its target.
+    pub(crate) struct OciSession<'a> {
+        store: &'a TreeStore,
+        session: Session<'a>,
+        summary: OciPlanSummary,
+    }
+
+    /// Start an `ImportOci` worker on `spool` and wait for its validated plan summary.
+    pub(crate) fn start_oci<'a>(
+        settings: &UnpackSettings,
+        store: &'a TreeStore,
+        spool: &File,
+        platform: &OciPlatform,
+        opts: &OciImportOptions,
+        cancel: &'a AtomicBool,
+    ) -> Result<OciSession<'a>, BackendError> {
+        let job = Job::Oci {
+            opts: opts.into(),
+            platform: platform.into(),
+        };
+        let mut session = Session::start(settings, spool, job, max_from_worker_frame(opts.max_json_bytes), cancel)?;
+        match session.recv()? {
+            FromWorker::Planned(summary) => {
+                summary
+                    .validate()
+                    .map_err(|e| internal(format!("unpack worker sent an invalid plan: {e}")))?;
+                Ok(OciSession { store, session, summary })
+            }
+            FromWorker::Failed { kind, message } => Err(failed(kind, &message)),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::mem::discriminant;
+
+        use super::*;
+
+        #[test]
+        fn worker_failures_map_like_in_process_errors() {
+            for kind in [
+                FailKind::UnsafeTarEntry,
+                FailKind::InvalidImage,
+                FailKind::NoSpace,
+                FailKind::Cancelled,
+                FailKind::Io,
+            ] {
+                let direct = failed(kind, "boom");
+                let via_store = map_store_error(kind.into_error("boom"));
+                assert_eq!(discriminant(&direct), discriminant(&via_store), "{kind:?}");
+                assert!(direct.to_string().ends_with("unpack worker: boom"), "{direct}");
+            }
+            let long = "é".repeat(MAX_FAILURE_MESSAGE);
+            let BackendError::Internal(m) = failed(FailKind::Io, &long) else { unreachable!() };
+            assert!(m.len() <= MAX_FAILURE_MESSAGE + "unpack worker: ".len());
+        }
+    }
+
+    impl OciImportSession for OciSession<'_> {
+        fn summary(&self) -> &OciPlanSummary {
+            &self.summary
+        }
+
+        fn write(self: Box<Self>, target_path: &Path) -> Result<PersistProof, BackendError> {
+            let name = crate::backend::target_name(target_path)?;
+            let OciSession { store, session, .. } = *self;
+            write_target(store, name, session)
+        }
+    }
+}

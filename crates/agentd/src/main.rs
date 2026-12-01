@@ -21,13 +21,17 @@ use agentd::backend::{
     InMemorySandboxBackend, LocalDevTreeBackend, NamespaceSandboxBackend, NamespaceSandboxConfig,
     ProductionRecoveryHooks, SandboxBackend, TreeBackend, TreeStoreBackend,
 };
-use agentd::service::AgentdService;
+use agentd::service::{AgentdService, DEFAULT_MAX_CONCURRENT_TAR_IMPORTS};
+use agentd::unpack::UnpackSettings;
+use aos_sandbox::unpack_worker::UnpackWorkerConfig;
 use agentd::transport::{serve_uds, DEFAULT_SOCKET_PATH};
 
 /// How often expired world leases are looked for (pure memory unless one is due).
 const LEASE_REAP_INTERVAL: Duration = Duration::from_secs(1);
 /// How often expired pins, deferred deletions, quarantine and old records are collected.
 const GC_INTERVAL: Duration = Duration::from_secs(30);
+/// How long an unpack worker may take from `clone3` to `execve`.
+const UNPACK_SPAWN_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum BackendMode {
@@ -104,6 +108,19 @@ struct Cli {
     /// Maximum decompressed `ImportOci` layer bytes in MiB, per pass over the layers.
     #[arg(long, default_value_t = 8192)]
     max_oci_unpacked_mib: u64,
+    /// Static `aos-unpack` worker binary that parses every `ImportTar` / `ImportOci` stream in
+    /// `production` mode (default: `aos-unpack` next to the `agentd` executable).
+    #[arg(long)]
+    unpack_worker_bin: Option<PathBuf>,
+    /// Memory limit in MiB of each unpack worker's cgroup (no swap).
+    #[arg(long, default_value_t = 1024)]
+    unpack_memory_max_mib: u64,
+    /// Wall-clock limit in seconds on each unpack worker.
+    #[arg(long, default_value_t = 3600)]
+    unpack_timeout_secs: u64,
+    /// How many `ImportTar` requests may run at once; more are refused.
+    #[arg(long, default_value_t = DEFAULT_MAX_CONCURRENT_TAR_IMPORTS)]
+    max_concurrent_tar_imports: usize,
 }
 
 #[tokio::main]
@@ -174,6 +191,27 @@ async fn main() -> Result<()> {
                     cli.guest_agent.unwrap_or_else(|| PathBuf::from("/sbin/init")),
                 ),
             };
+            let worker_bin = match cli.unpack_worker_bin {
+                Some(p) => p,
+                None => std::env::current_exe()?
+                    .parent()
+                    .map(|d| d.join("aos-unpack"))
+                    .ok_or_else(|| anyhow!("agentd executable has no parent directory"))?,
+            };
+            let unpack = UnpackSettings {
+                worker: UnpackWorkerConfig {
+                    worker_bin,
+                    cgroup_root: cli.cgroup_root.clone(),
+                    epoch: meta.daemon_epoch().get(),
+                    memory_max: cli.unpack_memory_max_mib.saturating_mul(1024 * 1024),
+                    spawn_timeout: UNPACK_SPAWN_TIMEOUT,
+                },
+                timeout: Duration::from_secs(cli.unpack_timeout_secs),
+            };
+            if let Err(e) = unpack.precheck() {
+                eprintln!("agentd: warning: ImportTar and ImportOci are unavailable: {e}");
+            }
+
             let mut sbx_cfg = NamespaceSandboxConfig::new(meta.daemon_epoch());
             sbx_cfg.guest_agent = guest_source;
             sbx_cfg.cgroup_root = cli.cgroup_root;
@@ -187,7 +225,8 @@ async fn main() -> Result<()> {
                     .then_some(cli.world_cpu_max_percent),
             };
 
-            let tree: Arc<dyn TreeBackend> = Arc::new(TreeStoreBackend::new(store));
+            let tree: Arc<dyn TreeBackend> =
+                Arc::new(TreeStoreBackend::new(store).with_unpack_worker(unpack));
             let sandbox: Arc<dyn SandboxBackend> = Arc::new(NamespaceSandboxBackend::new(sbx_cfg));
             (meta, summary, tree, sandbox)
         }
@@ -214,7 +253,8 @@ async fn main() -> Result<()> {
     .with_oci_limits(
         cli.max_oci_mib.saturating_mul(1024 * 1024),
         cli.max_oci_unpacked_mib.saturating_mul(1024 * 1024),
-    );
+    )
+    .with_max_concurrent_tar_imports(cli.max_concurrent_tar_imports);
 
     let reaper = service.clone();
     tokio::spawn(async move {

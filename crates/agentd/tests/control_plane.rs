@@ -8,13 +8,15 @@
 //! * Real Unix `0600` UDS transport end-to-end test (`#[cfg(unix)]`) verifying permissions, symlink
 //!   refusal, and clean socket teardown.
 
+mod unpack_support;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use agentd::backend::{
-    build_ustar_archive, InMemorySandboxBackend, LocalDevTreeBackend, SandboxBackend,
+    build_ustar_archive, ImportInput, InMemorySandboxBackend, LocalDevTreeBackend, SandboxBackend,
     SandboxExecRequest, SandboxExecResult, SandboxOutputChunk, SpawnWorldSpec,
     TreeBackend, ValidatedPatchBundle,
 };
@@ -884,6 +886,11 @@ async fn tree_store_backend_and_production_recovery_hooks_roundtrip() {
     use agentd::backend::{ProductionRecoveryHooks, TreeStoreBackend};
     use aos_store::{TreeStore, TreeStoreConfig};
 
+    // ImportTar on the production backend runs only through the unpack worker.
+    if !unpack_support::can_unpack("TreeStoreBackend roundtrip") {
+        return;
+    }
+    let cgroup = unpack_support::TestCgroup::new("treestore-prod-hooks");
     let env = TestEnv::new("treestore-prod-hooks");
     let store = TreeStore::open(TreeStoreConfig::for_testing(&env.cfg.pool_root)).unwrap();
     let hooks = Box::new(ProductionRecoveryHooks::new(
@@ -899,7 +906,7 @@ async fn tree_store_backend_and_production_recovery_hooks_roundtrip() {
         env.clock.clone(),
     )
     .unwrap();
-    let tree = Arc::new(TreeStoreBackend::new(store));
+    let tree = Arc::new(TreeStoreBackend::new(store).with_unpack_worker(cgroup.settings(engine.daemon_epoch().get())));
     let sandbox = Arc::new(InMemorySandboxBackend::new());
     let svc = AgentdService::new(engine, tree, sandbox);
 
@@ -1549,8 +1556,13 @@ struct HookedExport {
 }
 
 impl TreeBackend for HookedExport {
-    fn import_tar(&self, target: &Path, tar: &[u8]) -> Result<PersistProof, BackendError> {
-        self.inner.import_tar(target, tar)
+    fn import_tar(
+        &self,
+        target: &Path,
+        input: &ImportInput,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<PersistProof, BackendError> {
+        self.inner.import_tar(target, input, cancel)
     }
     fn create_writable_clone(&self, base: &Path, w: WorldId) -> Result<PathBuf, BackendError> {
         self.inner.create_writable_clone(base, w)

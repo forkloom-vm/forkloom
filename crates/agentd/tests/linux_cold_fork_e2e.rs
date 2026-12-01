@@ -29,6 +29,8 @@
 #![cfg(target_os = "linux")]
 #![forbid(unsafe_code)]
 
+mod unpack_support;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -142,6 +144,8 @@ impl E2eHarness {
             .arg(&self.tmpfs_dir)
             .arg("--cgroup-root")
             .arg(&self.cgroup_root)
+            .arg("--unpack-worker-bin")
+            .arg(unpack_support::worker_bin())
             .arg("--ballast-mib")
             .arg("32")
             .arg("--world-memory-max-mib")

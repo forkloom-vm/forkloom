@@ -1,14 +1,15 @@
 //! `FrameService.ImportOci` over a real tonic transport, on the production `TreeStoreBackend`
-//! with a plain-directory test pool.
+//! with a plain-directory test pool and the isolated unpack worker.
 //!
-//! Tests that unpack need root (files are chowned to image owners) and print `skipping`
-//! otherwise; the rejection, concurrency and disconnect tests run as any user.
+//! Tests that reach the worker need root and print `skipping` otherwise; the header and label
+//! checks, which answer before the worker is needed, run as any user.
 
 #![cfg(target_os = "linux")]
 #![allow(clippy::result_large_err)]
 
 #[path = "../../aos-store/tests/oci_fixture/mod.rs"]
 mod oci_fixture;
+mod unpack_support;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -28,6 +29,7 @@ use aos_meta::{FsArtifactBackend, ManualClock, MetaConfig, MetaEngine};
 use aos_store::{TreeStore, TreeStoreConfig};
 use aos_types::BootId;
 use oci_fixture::{Image, Layer, RawTar, sha256_hex};
+use unpack_support::{TestCgroup, can_unpack};
 use tonic::transport::Channel;
 use tonic::{Code, Status};
 
@@ -39,6 +41,7 @@ struct Env {
     cfg: MetaConfig,
     tmpfs: PathBuf,
     clock: Arc<ManualClock>,
+    cgroup: TestCgroup,
 }
 
 impl Env {
@@ -58,6 +61,7 @@ impl Env {
             cfg,
             tmpfs,
             clock: Arc::new(ManualClock::new(1_760_000_000_000)),
+            cgroup: TestCgroup::new(tag),
         }
     }
 
@@ -71,7 +75,15 @@ impl Env {
         let (engine, _) =
             MetaEngine::open_and_recover(self.cfg.clone(), BootId::parse(BOOT).unwrap(), hooks, self.clock.clone())
                 .unwrap();
-        AgentdService::new(engine, Arc::new(TreeStoreBackend::new(store)), Arc::new(InMemorySandboxBackend::new()))
+        let tree = TreeStoreBackend::new(store).with_unpack_worker(self.cgroup.settings(engine.daemon_epoch().get()));
+        AgentdService::new(engine, Arc::new(tree), Arc::new(InMemorySandboxBackend::new()))
+    }
+
+    /// Nothing of a finished import is left: no worker cgroup, no object.
+    fn assert_no_leftovers(&self) {
+        assert_eq!(self.cgroup.leftover_workers(), Vec::<PathBuf>::new());
+        let objects: Vec<_> = std::fs::read_dir(self.cfg.pool_root.join("objects")).unwrap().collect();
+        assert!(objects.is_empty(), "{objects:?}");
     }
 
     fn dev_service(&self) -> AgentdService {
@@ -171,11 +183,6 @@ async fn import(client: &mut FrameServiceClient<Channel>, h: ImportOciHeader, ar
         .map(tonic::Response::into_inner)
 }
 
-fn is_root() -> bool {
-    let out = std::process::Command::new("id").arg("-u").output().unwrap();
-    String::from_utf8_lossy(&out.stdout).trim() == "0"
-}
-
 fn layer(f: impl FnOnce(&mut RawTar)) -> Vec<u8> {
     let mut t = RawTar::default();
     f(&mut t);
@@ -186,6 +193,7 @@ fn image(marker: &str) -> Image {
     Image::new(vec![Layer::gzip(layer(|t| {
         t.dir("etc/")
             .file("etc/marker", marker.as_bytes())
+            .file_owned("etc/owned", b"o", 0o640, 1000, 1000)
             .symlink("bin/sh", "/bin/busybox")
             .header(&oci_fixture::Hdr::new("dev/console", b'3'));
     }))])
@@ -217,8 +225,7 @@ async fn frames(client: &mut FrameServiceClient<Channel>, owner: &str) -> Vec<pr
 
 #[tokio::test]
 async fn import_oci_commits_a_frame_labelled_with_its_digests() {
-    if !is_root() {
-        eprintln!("skipping ImportOci commit test: needs root to chown files to image owners");
+    if !can_unpack("ImportOci commit test") {
         return;
     }
     let env = Env::new("commit");
@@ -254,13 +261,17 @@ async fn import_oci_commits_a_frame_labelled_with_its_digests() {
     assert_eq!(got.state, proto::FrameStateKind::FrameStateCommitted as i32);
     let object = env.cfg.pool_root.join("objects").join(&got.objects[0]);
     assert_eq!(std::fs::read(object.join("etc/marker")).unwrap(), b"one");
+    // Image owners land on disk unshifted (R-009 design-final §十一.6).
+    let owned = std::fs::metadata(object.join("etc/owned")).unwrap();
+    use std::os::unix::fs::MetadataExt;
+    assert_eq!((owned.uid(), owned.gid(), owned.mode() & 0o7777), (1000, 1000, 0o640));
+    assert_eq!(env.cgroup.leftover_workers(), Vec::<PathBuf>::new());
     conn.close().await;
 }
 
 #[tokio::test]
 async fn replays_survive_a_restart_and_conflicts_are_caught_there_too() {
-    if !is_root() {
-        eprintln!("skipping ImportOci replay test: needs root to chown files to image owners");
+    if !can_unpack("ImportOci replay test") {
         return;
     }
     let env = Env::new("replay");
@@ -295,11 +306,16 @@ async fn replays_survive_a_restart_and_conflicts_are_caught_there_too() {
     let other = import(&mut conn.client, with_key(), &image("b").build().archive).await.unwrap_err();
     assert_eq!(other.code(), Code::AlreadyExists, "{other:?}");
     assert_eq!(frames(&mut conn.client, "bob").await.len(), 1);
+    // The replay's worker (stopped after pass 1) is gone too.
+    assert_eq!(env.cgroup.leftover_workers(), Vec::<PathBuf>::new());
     conn.close().await;
 }
 
 #[tokio::test]
 async fn a_rejected_image_leaves_no_frame_and_no_object() {
+    if !can_unpack("ImportOci rejection test") {
+        return;
+    }
     let env = Env::new("reject");
     let svc = env.service();
     let mut conn = connect(&svc).await;
@@ -307,8 +323,7 @@ async fn a_rejected_image_leaves_no_frame_and_no_object() {
     assert_eq!(err.code(), Code::InvalidArgument, "{err:?}");
     assert!(err.message().contains("digest mismatch"), "{err:?}");
     assert!(frames(&mut conn.client, "carol").await.is_empty());
-    let objects: Vec<_> = std::fs::read_dir(env.cfg.pool_root.join("objects")).unwrap().collect();
-    assert!(objects.is_empty(), "{objects:?}");
+    env.assert_no_leftovers();
     conn.close().await;
 }
 
@@ -452,6 +467,9 @@ fn open_import(
 
 #[tokio::test]
 async fn a_second_import_is_refused_while_one_is_running() {
+    if !can_unpack("ImportOci concurrency test") {
+        return;
+    }
     let env = Env::new("concurrent");
     let svc = env.service();
     let mut conn = connect(&svc).await;
@@ -472,6 +490,9 @@ async fn a_second_import_is_refused_while_one_is_running() {
 
 #[tokio::test]
 async fn a_client_that_disconnects_mid_stream_leaves_nothing_behind() {
+    if !can_unpack("ImportOci disconnect test") {
+        return;
+    }
     let env = Env::new("disconnect");
     let svc = env.service();
     let mut conn = connect(&svc).await;
@@ -493,7 +514,6 @@ async fn a_client_that_disconnects_mid_stream_leaves_nothing_behind() {
     let e = last.expect("the permit was never released");
     assert_eq!(e.code(), Code::InvalidArgument, "{e:?}");
     assert!(frames(&mut conn.client, "hal").await.is_empty());
-    let objects: Vec<_> = std::fs::read_dir(env.cfg.pool_root.join("objects")).unwrap().collect();
-    assert!(objects.is_empty(), "{objects:?}");
+    env.assert_no_leftovers();
     conn.close().await;
 }

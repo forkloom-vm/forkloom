@@ -217,6 +217,12 @@ pub enum BackendError {
     /// Target world session not found in runtime driver.
     #[error("world session not running: {0}")]
     WorldNotRunning(WorldId),
+    /// The host cannot run this operation as configured (e.g. no unpack worker).
+    #[error("failed precondition: {0}")]
+    FailedPrecondition(String),
+    /// The operation ran past its time limit.
+    #[error("deadline exceeded: {0}")]
+    DeadlineExceeded(String),
     /// Underlying I/O or internal backend failure.
     #[error("backend error: {0}")]
     Internal(String),
@@ -240,6 +246,12 @@ impl From<BackendError> for Status {
             }
             BackendError::WorldNotRunning(id) => {
                 simple_status(Code::FailedPrecondition, ErrorCode::WorldNotRunning, msg, id.to_string())
+            }
+            BackendError::FailedPrecondition(_) => {
+                simple_status(Code::FailedPrecondition, ErrorCode::DriverUnavailable, msg, "")
+            }
+            BackendError::DeadlineExceeded(_) => {
+                simple_status(Code::DeadlineExceeded, ErrorCode::Internal, msg, "")
             }
             BackendError::Internal(_) => {
                 simple_status(Code::Internal, ErrorCode::Internal, msg, "")
