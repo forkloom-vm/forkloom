@@ -372,7 +372,8 @@ async fn a_bad_header_is_refused_before_any_data_is_read() {
             lease_ttl_ms,
         })
     };
-    let cases: Vec<(&str, Box<dyn Fn(&mut ImportOciHeader)>, Code)> = vec![
+    type Edit = Box<dyn Fn(&mut ImportOciHeader)>;
+    let cases: Vec<(&str, Edit, Code)> = vec![
         ("empty owner", Box::new(|h| h.owner.clear()), Code::InvalidArgument),
         ("zero pin lease", Box::new(move |h| h.pin = pin("p", "jo", 0)), Code::InvalidArgument),
         ("pin of another owner", Box::new(move |h| h.pin = pin("p", "kim", 1000)), Code::PermissionDenied),
