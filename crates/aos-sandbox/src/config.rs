@@ -260,7 +260,12 @@ pub const DEFAULT_DEV_TMPFS_AGENT_PATH: &str = "/dev/.forkloom-guest";
 /// `/dev` tmpfs, so the rootfs needs none. Any other path under `/dev` would land in that tmpfs
 /// without a mountpoint, or on one of its own entries, and is rejected.
 pub fn dev_tmpfs_agent_name(path: &std::path::Path) -> Result<Option<&str>, SandboxError> {
-    let Some(rest) = path.to_str().and_then(|p| p.strip_prefix("/dev")) else {
+    let Some(path_str) = path.to_str() else {
+        return Err(SandboxError::InvalidConfig(format!(
+            "agent mount path must be UTF-8: {path:?}"
+        )));
+    };
+    let Some(rest) = path_str.strip_prefix("/dev") else {
         return Ok(None);
     };
     if !rest.is_empty() && !rest.starts_with('/') {
@@ -269,6 +274,9 @@ pub fn dev_tmpfs_agent_name(path: &std::path::Path) -> Result<Option<&str>, Sand
     let name = rest.strip_prefix('/').unwrap_or(rest);
     if name.is_empty()
         || name.contains('/')
+        || name.contains('\0')
+        || name == "."
+        || name == ".."
         || name == "shm"
         || DEV_NODES.contains(&name)
     {
