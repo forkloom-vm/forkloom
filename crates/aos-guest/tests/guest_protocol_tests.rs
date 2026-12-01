@@ -332,7 +332,11 @@ fn cgroup_controller_freeze_poll_and_subcgroup_lifecycle() {
                 == "1"
             {
                 thread::sleep(Duration::from_millis(15));
-                fs::write(root_bg.join("cgroup.events"), "populated 1\nfrozen 1\n").unwrap();
+                // Replace the file in one step: `fs::write` truncates first, and the poller
+                // could read the empty file in between.
+                let tmp = root_bg.join("cgroup.events.tmp");
+                fs::write(&tmp, "populated 1\nfrozen 1\n").unwrap();
+                fs::rename(&tmp, root_bg.join("cgroup.events")).unwrap();
                 break;
             }
             thread::sleep(Duration::from_millis(2));
