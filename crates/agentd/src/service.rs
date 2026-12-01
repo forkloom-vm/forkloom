@@ -766,6 +766,7 @@ fn hash_opt_timeline(h: &mut blake3::Hasher, tl: Option<&TimelineTarget>) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn import_tar_request_digest(
     owner: &str,
     durability: MetaDurability,

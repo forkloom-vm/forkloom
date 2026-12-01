@@ -326,6 +326,18 @@ mod linux {
         }
     }
 
+    impl OciImportSession for OciSession<'_> {
+        fn summary(&self) -> &OciPlanSummary {
+            &self.summary
+        }
+
+        fn write(self: Box<Self>, target_path: &Path) -> Result<PersistProof, BackendError> {
+            let name = crate::backend::target_name(target_path)?;
+            let OciSession { store, session, .. } = *self;
+            write_target(store, name, session)
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use std::mem::discriminant;
@@ -349,18 +361,6 @@ mod linux {
             let long = "é".repeat(MAX_FAILURE_MESSAGE);
             let BackendError::Internal(m) = failed(FailKind::Io, &long) else { unreachable!() };
             assert!(m.len() <= MAX_FAILURE_MESSAGE + "unpack worker: ".len());
-        }
-    }
-
-    impl OciImportSession for OciSession<'_> {
-        fn summary(&self) -> &OciPlanSummary {
-            &self.summary
-        }
-
-        fn write(self: Box<Self>, target_path: &Path) -> Result<PersistProof, BackendError> {
-            let name = crate::backend::target_name(target_path)?;
-            let OciSession { store, session, .. } = *self;
-            write_target(store, name, session)
         }
     }
 }

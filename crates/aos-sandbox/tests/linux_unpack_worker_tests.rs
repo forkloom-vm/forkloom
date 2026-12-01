@@ -94,7 +94,7 @@ fn the_worker_sandbox_refuses_what_a_compromised_worker_would_try() {
     let mut w = UnpackWorker::spawn(&s.cfg, None, &[]).unwrap();
     let pid = w.pid();
     let uid = host_uid(pid);
-    assert!(uid >= DEFAULT_USERNS_HOST_BASE && uid % 65536 == 0, "worker runs as host uid {uid}");
+    assert!(uid >= DEFAULT_USERNS_HOST_BASE && uid.is_multiple_of(65536), "worker runs as host uid {uid}");
     let cg = w.cgroup().to_path_buf();
     assert_eq!(fs::read_to_string(cg.join("pids.max")).unwrap().trim(), "1");
     assert_eq!(fs::read_to_string(cg.join("cgroup.procs")).unwrap().trim(), pid.to_string());
