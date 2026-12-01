@@ -432,8 +432,46 @@ impl TreeStore {
         res
     }
 
+    /// Create the empty subvolume `pool_root/objects/<target_name>` for a caller that fills it
+    /// by other means (the isolated unpack worker), then seals it with
+    /// [`Self::seal_import_target`] or removes it with [`Self::destroy_subvolume`].
+    pub fn create_import_target(&self, target_name: &str) -> Result<PathBuf> {
+        validate_single_name(target_name)?;
+        let objects_dir = self.objects_dir();
+        let dst = objects_dir.join(target_name);
+        if path_exists_nofollow(&dst)? {
+            return Err(StoreError::AlreadyExists { path: dst });
+        }
+        self.create_empty_subvolume(&objects_dir, target_name)?;
+        Ok(dst)
+    }
+
+    /// Seal a subvolume made by [`Self::create_import_target`] read-only and `fsync` it, as
+    /// [`Self::import_tar_named`] does. Call it only once nothing can write to it any more. On
+    /// failure the subvolume is destroyed before returning `Err`.
+    pub fn seal_import_target(&self, target_name: &str) -> Result<Persisted<SubvolHandle>> {
+        validate_single_name(target_name)?;
+        let dst = self.objects_dir().join(target_name);
+        let res = (|| -> Result<Persisted<SubvolHandle>> {
+            self.seal_subvolume_readonly(&dst)?;
+            let proof = PersistProof::fsync_subvolume(&dst).map_err(|e| {
+                StoreError::io_or_enospc(format!("fsync_subvolume {}", dst.display()), e)
+            })?;
+            let object = ManagedObject::parse_name(target_name);
+            Ok(Persisted::new(
+                SubvolHandle::new(dst.clone(), target_name.to_owned(), object, true),
+                proof,
+            ))
+        })();
+        if res.is_err() {
+            let _ = self.destroy_subvolume(&dst);
+        }
+        res
+    }
+
     /// Anonymous `O_TMPFILE` file in the pool root for spooling an incoming OCI archive. It has
-    /// no name, so a crash leaves nothing behind for recovery to find.
+    /// no name, so a crash leaves nothing behind for recovery to find, and `O_EXCL` keeps it
+    /// from ever being linked into the pool.
     pub fn create_spool_file(&self) -> Result<fs::File> {
         #[cfg(target_os = "linux")]
         {
@@ -442,7 +480,7 @@ impl TreeStore {
                 .read(true)
                 .write(true)
                 .mode(0o600)
-                .custom_flags(libc::O_TMPFILE)
+                .custom_flags(libc::O_TMPFILE | libc::O_EXCL)
                 .open(&self.pool_root)
                 .map_err(|e| {
                     StoreError::io_or_enospc(

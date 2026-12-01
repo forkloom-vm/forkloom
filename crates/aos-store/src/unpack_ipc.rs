@@ -114,6 +114,16 @@ impl FailKind {
     }
 }
 
+/// The `Failed` reply for `err`, its message already cut to [`MAX_FAILURE_MESSAGE`] so a long
+/// entry name cannot push the frame past the parent's cap.
+#[must_use]
+pub fn failure(err: &StoreError) -> FromWorker {
+    FromWorker::Failed {
+        kind: FailKind::of(err),
+        message: truncate(&err.to_string(), MAX_FAILURE_MESSAGE),
+    }
+}
+
 fn truncate(s: &str, max: usize) -> String {
     if s.len() <= max {
         return s.to_owned();
