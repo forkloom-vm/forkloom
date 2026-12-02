@@ -30,8 +30,8 @@ struct Scratch {
 
 impl Scratch {
     fn new(tag: &str) -> Option<Self> {
-        if linux_sys::current_euid_egid().0 != 0 {
-            eprintln!("skipping unpack worker test: needs root");
+        if !cfg!(target_arch = "x86_64") || linux_sys::current_euid_egid().0 != 0 {
+            eprintln!("skipping unpack worker test: needs root on x86_64");
             return None;
         }
         let bin = worker_bin();
@@ -134,6 +134,7 @@ fn the_worker_sandbox_refuses_what_a_compromised_worker_would_try() {
         ("open 0000 file O_RDONLY", "errno 13"),
         ("linkat flags 0", "ok"),
         ("linkat AT_EMPTY_PATH", "errno 1"),
+        ("linkat from outside the target", "errno 18"),
         ("openat .. stays at target root", "true"),
         ("sendmsg", "errno 1"),
         ("prctl", "errno 1"),

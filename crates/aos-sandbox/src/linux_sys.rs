@@ -1424,7 +1424,7 @@ pub fn recv_with_fds(sock: RawFd, buf: &mut [u8]) -> io::Result<(usize, Vec<Owne
         while !cm.is_null() {
             if (*cm).cmsg_level == libc::SOL_SOCKET && (*cm).cmsg_type == libc::SCM_RIGHTS {
                 let data = libc::CMSG_DATA(cm);
-                let len = (*cm).cmsg_len as usize - (data as usize - cm as usize);
+                let len = ((*cm).cmsg_len as usize).saturating_sub(data as usize - cm as usize);
                 for i in 0..len / mem::size_of::<RawFd>() {
                     let mut fd: RawFd = -1;
                     ptr::copy_nonoverlapping(

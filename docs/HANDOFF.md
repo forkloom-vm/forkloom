@@ -191,6 +191,9 @@ python3 -m venv ~/work/forkloom-vm/venv
      - setuid/setgid 位的剥离只靠 worker 自身代码。将来出现不设 `no_new_privs` 的执行方式（例如 Exec 按镜像 `User` 运行时改变做法）或 Phase 2 微虚拟机时，先在 `agentd` 封存前补一遍剥离 setuid 的扫描；
      - 池空间：worker 可写满池，与 World 相同，靠压舱文件与超时缓解；
      - `export_patch` 的目录递归扫描在极深的树上可能栈溢出（原有问题，worker 写出的树与 World 产出的树同样适用）。
+     - 起 worker 与建目标挂载的失败一律返回 `FailedPrecondition`，宿主 id 段用尽这类暂时的容量问题应改为 `ResourceExhausted`，其余意外错误为 `Internal`（R-010-C4 / N1）；
+     - 测试还没有直接断言宿主 id 段已归还：`aos-sandbox` 可提供只读的占用计数，在串行测试前后比较（R-010-C3 / N3）；
+     - `memory.max` 默认值（门禁 6）是在 ext4 目标上测的，在裸金属 Btrfs 池压测时重跑 `gate6_memory_peak_*` 留档（R-010-C5）。
 5. **Track B 裸金属基准补采（待租用 Stage 1 裸金属主机）**：在非嵌套裸金属 NVMe 主机补采 `F0-1/F0-2/F0-5/F0-6` 与 Phase 1/2 可外发权威延迟及 16 路克隆 `PSS` 基线。
 
 > **备忘**：按 `AGENTS.md` 现行编制，主会话（`Arch-Zero`）负责研发，`fsck` 由创始人在外部调用 Gemini 系模型评审（主审 `gemini-4-carbon-high`，第二意见 `gemini-4-neon-high`），写代码与评审的模型来自不同厂商。`ARCHITECTURE_V2.md` 第七节（v2.2 补强）与 `meta/forkloom.redb` 独立 `ext4/XFS` 分盘定论已在 Phase 1 `v0.1.0` 生产代码中 100% 落地验证。

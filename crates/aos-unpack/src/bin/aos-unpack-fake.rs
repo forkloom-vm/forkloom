@@ -93,6 +93,16 @@ mod linux {
                 hang();
             }
             "exit-silent" => {}
+            "close-hang" => {
+                drop(ipc);
+                hang();
+            }
+            "done-hang" => {
+                planned(&mut ipc);
+                wait_write(&mut ipc);
+                send(&mut ipc, &FromWorker::Done);
+                hang();
+            }
             "hang-on-write" => {
                 planned(&mut ipc);
                 wait_write(&mut ipc);

@@ -225,11 +225,12 @@ mod linux {
         /// The worker closed its socket (or could not be written to): reap it and say why.
         /// Reads the cgroup's OOM count before the worker (and its cgroup) is dropped.
         fn ended(&mut self) -> BackendError {
-            let exit = match self.worker.wait_for(EXIT_GRACE) {
-                Ok(Some(exit)) => Some(exit),
-                _ => {
+            let exit = match self.wait_exit() {
+                Ok(Some(exit)) => exit,
+                Ok(None) => return self.stalled("unpack worker closed its socket but did not exit"),
+                Err(e) => {
                     self.worker.kill();
-                    self.worker.wait(false).ok().flatten()
+                    return e;
                 }
             };
             if !self.worker.killed_by_us() && self.worker.oom_killed() {
@@ -243,14 +244,46 @@ mod linux {
 
         /// After `Done`: the worker must exit 0 on its own, promptly.
         fn finish(&mut self) -> Result<(), BackendError> {
-            match self.worker.wait_for(EXIT_GRACE) {
-                Ok(Some(ChildExit::Exited(0))) => Ok(()),
-                Ok(Some(exit)) => Err(internal(format!("unpack worker reported Done but ended with {exit:?}"))),
-                Ok(None) => {
-                    self.worker.kill();
-                    Err(internal("unpack worker did not exit after Done"))
+            match self.wait_exit()? {
+                Some(ChildExit::Exited(0)) => Ok(()),
+                Some(exit) => Err(internal(format!("unpack worker reported Done but ended with {exit:?}"))),
+                None => Err(self.stalled("unpack worker did not exit after Done")),
+            }
+        }
+
+        /// Reap the worker if it exits within [`EXIT_GRACE`], never waiting past the deadline
+        /// or once the request is cancelled (R-010-C2). `None` while it still runs.
+        fn wait_exit(&mut self) -> Result<Option<ChildExit>, BackendError> {
+            let until = (Instant::now() + EXIT_GRACE).min(self.deadline);
+            loop {
+                if let Some(exit) = self
+                    .worker
+                    .wait(true)
+                    .map_err(|e| internal(format!("reaping the unpack worker: {e}")))?
+                {
+                    return Ok(Some(exit));
                 }
-                Err(e) => Err(internal(format!("reaping the unpack worker: {e}"))),
+                if self.cancel.load(Ordering::Relaxed) || Instant::now() >= until {
+                    return Ok(None);
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        /// The worker would not exit: kill it, and say whether the request was cancelled, ran
+        /// out of time, or the worker simply hung (`what`).
+        fn stalled(&mut self, what: &str) -> BackendError {
+            self.worker.kill();
+            let _ = self.worker.wait(false);
+            if self.cancel.load(Ordering::Relaxed) {
+                map_store_error(StoreError::Cancelled)
+            } else if Instant::now() >= self.deadline {
+                BackendError::DeadlineExceeded(format!(
+                    "the unpack worker ran longer than {} s",
+                    self.timeout.as_secs()
+                ))
+            } else {
+                internal(what)
             }
         }
     }

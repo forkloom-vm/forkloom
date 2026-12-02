@@ -32,7 +32,7 @@ use aos_types::BootId;
 use oci_fixture::{Image, Layer, RawTar};
 use tonic::transport::Channel;
 use tonic::{Code, Status};
-use unpack_support::{TestCgroup, fake_worker_bin, is_root, worker_bin};
+use unpack_support::{TestCgroup, fake_worker_bin, is_root, worker_bin, worker_platform};
 
 const BOOT: &str = "55555555-5555-4555-8555-555555555555";
 const MIB: u64 = 1024 * 1024;
@@ -47,8 +47,8 @@ struct Env {
 impl Env {
     /// `None` (after printing `skipping`) unless root; as root, both worker binaries must exist.
     fn new(tag: &str) -> Option<Self> {
-        if !is_root() {
-            eprintln!("skipping unpack worker test {tag}: needs root");
+        if !worker_platform() || !is_root() {
+            eprintln!("skipping unpack worker test {tag}: needs root on Linux x86_64");
             return None;
         }
         for bin in [worker_bin(), fake_worker_bin()] {
@@ -277,16 +277,25 @@ async fn replies_a_worker_must_not_send_are_refused_and_leave_nothing_behind() {
 }
 
 #[tokio::test]
-async fn a_worker_that_stalls_mid_frame_runs_into_the_deadline() {
+async fn a_worker_that_stalls_runs_into_the_deadline() {
     let Some(env) = Env::new("stall") else { return };
     let svc = env.service(fake_worker_bin(), 64 * MIB, Duration::from_secs(2));
     let mut conn = connect(&svc).await;
-    let started = Instant::now();
-    let e = import_oci(&mut conn.client, "oci", &fake("one-byte-hang")).await.unwrap_err();
-    assert_eq!(e.code(), Code::DeadlineExceeded, "{e:?}");
-    let e = import_tar(&mut conn.client, "tar", &fake("one-byte-hang")).await.unwrap_err();
-    assert_eq!(e.code(), Code::DeadlineExceeded, "{e:?}");
-    assert!(started.elapsed() < Duration::from_secs(20), "took {:?}", started.elapsed());
+    // Stalled mid-frame; closed its socket but kept running; sent Done but kept running. The
+    // last two must not wait out the 5 s exit grace past the 2 s deadline (R-010-C2).
+    for mode in ["one-byte-hang", "close-hang", "done-hang"] {
+        for oci in [true, false] {
+            let started = Instant::now();
+            let e = if oci {
+                import_oci(&mut conn.client, "oci", &fake(mode)).await.map(|_| ())
+            } else {
+                import_tar(&mut conn.client, "tar", &fake(mode)).await.map(|_| ())
+            }
+            .unwrap_err();
+            assert_eq!(e.code(), Code::DeadlineExceeded, "{mode} oci={oci}: {e:?}");
+            assert!(started.elapsed() < Duration::from_secs(4), "{mode} oci={oci} took {:?}", started.elapsed());
+        }
+    }
     env.assert_clean(&mut conn.client, "oci", "oci stall").await;
     env.assert_clean(&mut conn.client, "tar", "tar stall").await;
     conn.close().await;

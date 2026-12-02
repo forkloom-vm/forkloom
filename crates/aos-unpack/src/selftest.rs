@@ -115,6 +115,13 @@ pub fn probes(root: &OwnedFd, ipc: RawFd) -> Vec<(String, String)> {
             );
         }
 
+        // A hard link from the worker's own root into the target crosses mounts: EXDEV.
+        let (exe, l3) = (c("/aos-unpack"), c("cross-mount"));
+        put(
+            "linkat from outside the target",
+            outcome(libc::linkat(libc::AT_FDCWD, exe.as_ptr(), r, l3.as_ptr(), 0) as libc::c_long),
+        );
+
         // ".." from the target root must stay at the root.
         let dotdot = c("..");
         let up = libc::openat(r, dotdot.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC);
