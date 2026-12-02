@@ -176,6 +176,7 @@ python3 -m venv ~/work/forkloom-vm/venv
    - `sdk/typescript`：`live_e2e.test.ts` 在外部传入 `FORKLOOM_LIVE_SOCKET` 模式下使用独立临时目录初始化 `baseDir` 并显式关闭临时文件描述符；`sync-proto` 在仓库之外跳过同步，使 `sdk/typescript` 可单独打包。
    - `aos-sandbox`：启用 `CLONE_NEWCGROUP`；`aos-guest` 与工作负载分属不同 cgroup（`w-<id>/agent` 与 `workload`）。
    - `agentd`：`CreateWorld` / `DestroyWorld` / `ExportPatch` 的同步 I/O 及并发拆除的等待移出 tokio 工作线程；接入 Firecracker 前让 `world_to_proto` 返回 World 实际的 `DriverKind`。
+   - `agentd`：`API_MINOR` 仍为 1，`v0.1.2` 新增 `ImportOci` 时没有提升，客户端无法凭握手判断对端是否支持；下次新增 `forkloom.v1` RPC 或字段时一并提升，并在测试里断言（R-011-C1）。
    - `aos-meta` / `aos-store`：隔离宽限期跨重启保持单调计时；清理文件名非 UTF-8 或含 `\` 的隔离对象。
    - `aos-store` 测试：R6 满池实机测试的前半段没有真正走到"池满时释放压舱文件再重试"的分支，需要另行构造元数据空间耗尽的场景（R-006-N1）。
    - OCI 导入：

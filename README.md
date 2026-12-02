@@ -21,6 +21,7 @@ forkloom/
 │   ├── aos-sandbox/           # NamespaceDriver (cold fork) & FirecrackerDriver (hot fork)
 │   ├── aos-gw/                # Isolated zero-trust egress & credential injection gateway
 │   ├── aos-guest/             # Static musl PID-1 guest agent (cgroup freeze, vsock reseed)
+│   ├── aos-unpack/            # Static musl worker that unpacks ImportTar / ImportOci input in isolation
 │   ├── agentd/                # Host control daemon (gRPC over Unix Domain Socket)
 │   └── aos-cli/               # Command-line interface (`aos`)
 ├── guest-image/               # Guest Linux kernel (.config >= 5.18), Inspector initramfs & GPLv2 compliance scripts

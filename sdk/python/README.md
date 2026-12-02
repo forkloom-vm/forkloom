@@ -89,3 +89,6 @@ argv = [*image.image_config.entrypoint, *image.image_config.cmd]
 
 agentd needs `--backend production` and, for images without the agent inside,
 `--guest-agent-host-bin /path/to/aos-guest`.
+On the production backend, agentd must also run as root on x86_64 with cgroup v2
+and needs `aos-unpack` next to it (or `--unpack-worker-bin`); otherwise
+`ImportTar` and `ImportOci` fail with `FAILED_PRECONDITION`.
