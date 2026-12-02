@@ -328,11 +328,13 @@ fn agent_mount_path_under_dev_must_be_a_single_new_name() {
     for outside in ["/sbin/init", "/usr/bin/aos-guest", "/device", "/devx/agent"] {
         assert_eq!(dev_tmpfs_agent_name(Path::new(outside)).unwrap(), None, "{outside}");
     }
+    for bad in ["/dev/.", "/dev/..", "/dev/a\0"] {
+        assert!(dev_tmpfs_agent_name(Path::new(bad)).is_err(), "{bad:?} must be rejected");
+    }
+    // A non-UTF-8 path can only be spelled with Unix's byte-string `OsStr`.
+    #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
-        for bad in ["/dev/.", "/dev/..", "/dev/a\0"] {
-            assert!(dev_tmpfs_agent_name(Path::new(bad)).is_err(), "{bad:?} must be rejected");
-        }
         let not_utf8 = Path::new(std::ffi::OsStr::from_bytes(b"/dev/x\xff"));
         assert!(dev_tmpfs_agent_name(not_utf8).is_err());
     }
