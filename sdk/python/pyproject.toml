@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "forkloom-vm"
-version = "0.1.1a0"
+version = "0.1.2a0"
 description = "Thin Python gRPC client for Forkloom stateful sandbox & VM forking runtime"
 readme = "README.md"
 license = { text = "Apache-2.0" }

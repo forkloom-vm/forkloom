@@ -1,6 +1,6 @@
 # 跨设备研发交接与进度基线（Handoff & Progress State）
 
-> **最新同步状态**：当前版本 **`v0.1.1`**（安全修复版；Rust crate `0.1.1-alpha.0`，Python `forkloom-vm` `0.1.1a0`，TypeScript `@forkloom-vm/sdk` `0.1.1-alpha.0`）。`v0.1.0` 发布后的加固评审查出了沙箱隔离与控制面的问题，其中包括 P0；`v0.1.1` 已全部修复（见第二节第 7 项），**请勿再使用 `v0.1.0`**。各批修复均经红队 `fsck` 外部评审通过后合入，并在原生 Linux / WSL2（`wsl -d Forkloom-Dev`，Ubuntu 24.04，Linux `6.18.58.1-WSL2`）完成实机验证。下一里程碑：**Phase 2 — Firecracker Live Hot-Fork Engine（`v0.5`）**。
+> **最新同步状态**：当前版本 **`v0.1.2`**（Rust crate `0.1.2-alpha.0`，Python `forkloom-vm` `0.1.2a0`，TypeScript `@forkloom-vm/sdk` `0.1.2-alpha.0`）。`v0.1.2` 新增 OCI 镜像导入，并把 `ImportTar` / `ImportOci` 的解包移入隔离进程 `aos-unpack`（见第二节第 8 项）。**升级注意**：生产后端的两种导入现在需要 root、x86_64、cgroup v2，以及与 `agentd` 同目录的 `aos-unpack`（或 `--unpack-worker-bin`），否则返回 `FailedPrecondition`；非 root 部署的 `ImportTar` 不再可用。`v0.1.0` 发布后的加固评审查出了沙箱隔离与控制面的问题，其中包括 P0，`v0.1.1` 起已全部修复（见第二节第 7 项），**请勿再使用 `v0.1.0`**。各批修复均经红队 `fsck` 外部评审通过后合入，并在原生 Linux / WSL2（`wsl -d Forkloom-Dev`，Ubuntu 24.04，Linux `6.18.58.1-WSL2`）完成实机验证。下一里程碑：**Phase 2 — Firecracker Live Hot-Fork Engine（`v0.5`）**。
 
 ---
 
@@ -80,7 +80,7 @@ python3 -m venv ~/work/forkloom-vm/venv
 
 ### 5. 在新电脑上无缝唤醒分级特战队（IDE 无关）
 在原生 Linux / WSL2 环境直接打开 `~/work/forkloom-vm/forkloom`（支持 Antigravity Swarm / Antigravity IDE / Cursor / VS Code 等任意客户端）。根目录的 `AGENTS.md` 会自动注入五条工程红线与 5 个角色（`fsck` 外部评审 / `Arch-Zero` / `Forge` / `Mach` / `Scout`；原 `SDK` 并入 `Mach`，`monitor` 已取消）。直接对主控会话说：
-> **“请阅读 `AGENTS.md` 和 `docs/HANDOFF.md`，按 `Arch-Zero` 总控身份接手项目，基于 `v0.1.1` 冷分叉基线启动 Phase 2（Firecracker 热分叉引擎 `v0.5`）。”**
+> **“请阅读 `AGENTS.md` 和 `docs/HANDOFF.md`，按 `Arch-Zero` 总控身份接手项目，基于 `v0.1.2` 冷分叉基线启动 Phase 2（Firecracker 热分叉引擎 `v0.5`）。”**
 
 ---
 
@@ -138,7 +138,7 @@ python3 -m venv ~/work/forkloom-vm/venv
    - **控制面**：租约到期的 World 自动回收；`CreateWorld` 幂等键持久化；销毁 World 时直接结束执行中的 Exec，不再等它自行结束；支持后台常驻进程（detached Exec，`api_minor = 1`）；Exec 超时上限 1 小时；同一 World 的拆除串行执行。
    - **存储与恢复**：周期 GC（按批限额，删除失败计入预算）；R6 能隔离只读子卷（`v0.1.0` 做不到），隔离全程保持只读，池满时也能完成；隔离宽限期同时按墙钟与单调时钟计算；池满且压舱文件已用掉时仍可重启。
    - **SDK**：两个包均可安装，TS 依赖由 `package-lock.json` 锁定；实机测试不留残留。
-8. **OCI 镜像导入（R-007）**：
+8. **`v0.1.2`：OCI 镜像导入（R-007、R-008）与隔离解包（R-009、R-010）**：
    - **接口与用法**：`FrameService.ImportOci`、`aos frame import-oci <布局目录或 tar>`、SDK `import_oci` / `importOci`。
      - 输入是 OCI 镜像布局，例如 `skopeo copy docker://alpine:3.20 oci:alpine:3.20` 的输出；
      - 多平台镜像默认选 linux/本机架构；
