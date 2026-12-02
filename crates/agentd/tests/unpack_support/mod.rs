@@ -31,12 +31,28 @@ pub fn fake_worker_bin() -> PathBuf {
 }
 
 pub fn is_root() -> bool {
-    let out = std::process::Command::new("id").arg("-u").output().unwrap();
-    String::from_utf8_lossy(&out.stdout).trim() == "0"
+    #[cfg(target_os = "linux")]
+    {
+        aos_sandbox::linux_sys::current_euid_egid().0 == 0
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
 }
 
-/// Whether this test can run the worker: `false` (after printing `skipping`) when not root.
+/// Whether the worker can run on this platform at all (as `unpack_worker_unavailable` checks).
+pub fn worker_platform() -> bool {
+    cfg!(all(target_os = "linux", target_arch = "x86_64"))
+}
+
+/// Whether this test can run the worker: `false` (after printing `skipping`) off Linux x86_64
+/// or when not root.
 pub fn can_unpack(what: &str) -> bool {
+    if !worker_platform() {
+        eprintln!("skipping {what}: the unpack worker needs Linux on x86_64");
+        return false;
+    }
     if !is_root() {
         eprintln!("skipping {what}: the unpack worker needs root");
         return false;

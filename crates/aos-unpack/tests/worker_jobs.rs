@@ -37,8 +37,8 @@ struct Scratch {
 
 impl Scratch {
     fn new(tag: &str) -> Option<Self> {
-        if linux_sys::current_euid_egid().0 != 0 {
-            eprintln!("skipping unpack worker job test: needs root");
+        if !cfg!(target_arch = "x86_64") || linux_sys::current_euid_egid().0 != 0 {
+            eprintln!("skipping unpack worker job test: needs root on x86_64");
             return None;
         }
         let bin = worker_bin();
