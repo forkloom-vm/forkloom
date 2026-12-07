@@ -54,6 +54,27 @@ pub fn wait_cgroup_empty(cg: &Path, timeout: Duration) -> io::Result<bool> {
     }
 }
 
+/// Remove `cg` and every cgroup below it, deepest first. Only call it once `cg` is empty:
+/// `rmdir` of a populated cgroup fails with `EBUSY`, which is returned. A missing directory is
+/// already removed.
+pub fn remove_cgroup_tree(cg: &Path) -> io::Result<()> {
+    let entries = match fs::read_dir(cg) {
+        Ok(e) => e,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            remove_cgroup_tree(&entry.path())?;
+        }
+    }
+    match fs::remove_dir(cg) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
 /// Write `cgroup.kill` (when populated) and wait up to `timeout` for `cg` to empty. Fails
 /// with `TimedOut` when something is still there.
 pub fn kill_cgroup_and_wait(cg: &Path, timeout: Duration) -> io::Result<()> {

@@ -1248,24 +1248,34 @@ impl RecoveryHooks for ProductionRecoveryHooks {
     }
 
     fn kill_stale_epochs(&mut self, current: EpochId) -> io::Result<()> {
-        // 1. R2: Terminate and remove any `<cgroup_root>/epoch-<n>` cgroups where `n < current`.
-        if self.cgroup_root.exists()
-            && let Ok(entries) = fs::read_dir(&self.cgroup_root)
-        {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-                    continue;
-                };
-                let Some(num_str) = name.strip_prefix("epoch-") else {
-                    continue;
-                };
-                let Ok(epoch_num) = num_str.parse::<u64>() else {
-                    continue;
-                };
-                if epoch_num < current.get() {
-                    kill_and_remove_epoch_cgroup_tree(&path);
-                }
+        // 1. R2: kill every `<cgroup_root>/epoch-<n>` with `n < current`, wait until it reports
+        //    `populated 0`, then remove its cgroups deepest first. Any failure stops recovery:
+        //    agentd must not start while processes of an old epoch may still run.
+        let entries = match fs::read_dir(&self.cgroup_root) {
+            Ok(entries) => Some(entries),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        for entry in entries.into_iter().flatten() {
+            let path = entry?.path();
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let Some(num_str) = name.strip_prefix("epoch-") else {
+                continue;
+            };
+            let Ok(epoch_num) = num_str.parse::<u64>() else {
+                continue;
+            };
+            if epoch_num < current.get() {
+                aos_sandbox::cgroup_wait::kill_cgroup_and_wait(&path, self.stale_kill_timeout)
+                    .and_then(|()| aos_sandbox::cgroup_wait::remove_cgroup_tree(&path))
+                    .map_err(|e| {
+                        io::Error::new(
+                            e.kind(),
+                            format!("R2: stale cgroup {}: {e}", path.display()),
+                        )
+                    })?;
             }
         }
 
@@ -1296,38 +1306,6 @@ impl RecoveryHooks for ProductionRecoveryHooks {
     fn purge_quarantined(&mut self, path: &Path) -> io::Result<()> {
         self.tree_hooks.purge_quarantined(path)
     }
-}
-
-fn kill_and_remove_epoch_cgroup_tree(epoch_dir: &Path) {
-    let _ = fs::write(epoch_dir.join("cgroup.kill"), b"1\n");
-    let _ = fs::write(epoch_dir.join("cgroup.freeze"), b"0\n");
-    if let Ok(children) = fs::read_dir(epoch_dir) {
-        for child in children.flatten() {
-            let child_path = child.path();
-            if child_path.is_dir() {
-                let _ = fs::write(child_path.join("cgroup.kill"), b"1\n");
-                let _ = fs::write(child_path.join("cgroup.freeze"), b"0\n");
-                let _ = fs::write(child_path.join("cgroup.kill"), b"1\n");
-                for _ in 0..50 {
-                    let empty = fs::read_to_string(child_path.join("cgroup.procs"))
-                        .map(|s| s.trim().is_empty())
-                        .unwrap_or(true);
-                    // `rmdir` fails while a nested cgroup (the world's `exec`) still exists.
-                    for nested in fs::read_dir(&child_path).into_iter().flatten().flatten() {
-                        if nested.path().is_dir() {
-                            let _ = fs::remove_dir(nested.path());
-                        }
-                    }
-                    if empty && fs::remove_dir(&child_path).is_ok() {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                let _ = fs::remove_dir(&child_path);
-            }
-        }
-    }
-    let _ = fs::remove_dir(epoch_dir);
 }
 
 /// Configuration for [`NamespaceSandboxBackend`].
