@@ -20,7 +20,9 @@ use clap::{Parser, ValueEnum};
 use agentd::backend::{
     InMemorySandboxBackend, LocalDevTreeBackend, NamespaceSandboxBackend, NamespaceSandboxConfig,
     ProductionRecoveryHooks, SandboxBackend, TreeBackend, TreeStoreBackend,
+    DEFAULT_STALE_KILL_TIMEOUT,
 };
+use agentd::host_lock::{acquire_host_lock, DEFAULT_HOST_LOCK_PATH};
 use agentd::service::{AgentdService, DEFAULT_MAX_CONCURRENT_TAR_IMPORTS};
 use agentd::unpack::UnpackSettings;
 use aos_sandbox::unpack_worker::UnpackWorkerConfig;
@@ -121,11 +123,29 @@ struct Cli {
     /// How many `ImportTar` requests may run at once; more are refused.
     #[arg(long, default_value_t = DEFAULT_MAX_CONCURRENT_TAR_IMPORTS)]
     max_concurrent_tar_imports: usize,
+    /// Host-wide lock taken in `production` mode before the pool is opened: one `agentd` per
+    /// host (change it only for tests that run several instances).
+    #[arg(long, default_value = DEFAULT_HOST_LOCK_PATH)]
+    host_lock: PathBuf,
+    /// How long R2 waits, in seconds, for a stale epoch's cgroup to empty after `cgroup.kill`;
+    /// if it does not, `agentd` refuses to start.
+    #[arg(long, default_value_t = DEFAULT_STALE_KILL_TIMEOUT.as_secs())]
+    stale_kill_timeout_secs: u64,
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    // Production mode: the host lock comes before anything touches the pool or the metadata
+    // (lock order host, then pool; R0 and R2 run inside `open_and_recover`). Held (open) for
+    // the life of the process.
+    let host_lock = match cli.backend {
+        BackendMode::Production => Some(
+            acquire_host_lock(&cli.host_lock)
+                .map_err(|e| anyhow!("host lock {}: {e}", cli.host_lock.display()))?,
+        ),
+        BackendMode::Dev => None,
+    };
     std::fs::create_dir_all(&cli.tmpfs_dir)?;
 
     let mut cfg = MetaConfig::new(&cli.meta_dir, &cli.pool_dir);
@@ -174,7 +194,8 @@ async fn main() -> Result<()> {
             }
             let hooks: Box<dyn RecoveryHooks> = Box::new(
                 ProductionRecoveryHooks::new(store.clone(), &cli.tmpfs_dir, &cli.cgroup_root)
-                    .with_gateway_fence(gateway_fence.clone()),
+                    .with_gateway_fence(gateway_fence.clone())
+                    .with_stale_kill_timeout(Duration::from_secs(cli.stale_kill_timeout_secs)),
             );
             let (meta, summary) =
                 MetaEngine::open_and_recover(cfg, boot_id, hooks, Arc::new(SystemClock))
@@ -310,10 +331,12 @@ async fn main() -> Result<()> {
         cli.socket.display(),
         service.daemon_epoch()
     );
-    serve_uds(&cli.socket, service, async {
+    let served = serve_uds(&cli.socket, service, async {
         let _ = tokio::signal::ctrl_c().await;
     })
-    .await
+    .await;
+    drop(host_lock);
+    served
 }
 
 fn current_boot_id() -> Result<BootId> {

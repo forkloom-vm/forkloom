@@ -115,6 +115,11 @@ impl E2eHarness {
         })
     }
 
+    /// Per-harness host lock, so parallel tests do not contend for `/run/forkloom/host.lock`.
+    fn host_lock(&self) -> PathBuf {
+        self.base_dir.join("run/host.lock")
+    }
+
     fn start_agentd(&mut self, agentd_bin: &Path) {
         self.start_agentd_with(agentd_bin, &[]);
     }
@@ -144,6 +149,8 @@ impl E2eHarness {
             .arg(&self.tmpfs_dir)
             .arg("--cgroup-root")
             .arg(&self.cgroup_root)
+            .arg("--host-lock")
+            .arg(self.host_lock())
             .arg("--unpack-worker-bin")
             .arg(unpack_support::worker_bin())
             .arg("--ballast-mib")
@@ -444,6 +451,41 @@ fn wait_until(what: &str, secs: u64, mut cond: impl FnMut() -> bool) {
         assert!(std::time::Instant::now() < deadline, "timed out: {what}");
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// One production agentd per host (R-012 design §4.4, C14/N8): a second instance on another
+/// pool is refused before it opens its pool or runs any recovery.
+#[test]
+fn live_a_second_agentd_on_the_host_lock_is_refused_before_touching_its_pool() {
+    let Some(mut h) = E2eHarness::new() else {
+        return;
+    };
+    let agentd = PathBuf::from(env!("CARGO_BIN_EXE_agentd"));
+    h.start_agentd(&agentd);
+
+    let other = h.base_dir.join("other");
+    let out = Command::new(&agentd)
+        .args(["--backend", "production", "--allow-same-fs", "--allow-non-btrfs"])
+        .arg("--socket")
+        .arg(other.join("run/agentd.sock"))
+        .arg("--meta-dir")
+        .arg(other.join("meta"))
+        .arg("--pool-dir")
+        .arg(other.join("pool"))
+        .arg("--tmpfs-dir")
+        .arg(other.join("volatile"))
+        .arg("--cgroup-root")
+        .arg(&h.cgroup_root)
+        .arg("--host-lock")
+        .arg(h.host_lock())
+        .output()
+        .expect("spawn second agentd");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "the second agentd must exit");
+    assert!(stderr.contains("another agentd on this host"), "{stderr}");
+    assert!(!other.join("pool").exists(), "it must not have opened its pool");
+    assert!(!other.join("meta").exists(), "it must not have opened its metadata");
+    assert!(h.sock_path.exists(), "the first agentd keeps serving");
 }
 
 /// A real image, pulled with `skopeo copy docker://alpine:3.20 oci:<dir>:3.20`, goes through
