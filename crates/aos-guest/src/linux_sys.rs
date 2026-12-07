@@ -518,21 +518,23 @@ pub fn bring_up_loopback() -> io::Result<()> {
     Ok(())
 }
 
-/// Best-effort PID-1 virtual filesystem mounts (`/proc`, `/sys`, `/dev`, `/sys/fs/cgroup`).
-pub fn mount_pid1_filesystems() {
-    let mounts: [(&str, &str, &str, libc::c_ulong); 4] = [
-        ("proc", "/proc", "proc", libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC),
-        ("sysfs", "/sys", "sysfs", libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC),
-        ("devtmpfs", "/dev", "devtmpfs", libc::MS_NOSUID),
-        (
-            "cgroup2",
-            "/sys/fs/cgroup",
-            "cgroup2",
-            libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
-        ),
-    ];
+/// The PID-1 virtual filesystems, in mount order.
+const PID1_MOUNTS: [(&str, &str, &str, libc::c_ulong); 4] = [
+    ("proc", "/proc", "proc", libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC),
+    ("sysfs", "/sys", "sysfs", libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC),
+    ("devtmpfs", "/dev", "devtmpfs", libc::MS_NOSUID),
+    (
+        "cgroup2",
+        "/sys/fs/cgroup",
+        "cgroup2",
+        libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+    ),
+];
 
-    for (src, target, fstype, flags) in mounts {
+/// Best-effort PID-1 virtual filesystem mounts (`/proc`, `/sys`, `/dev`, `/sys/fs/cgroup`).
+/// Namespace worlds only: the host has already mounted them there.
+pub fn mount_pid1_filesystems() {
+    for (src, target, fstype, flags) in PID1_MOUNTS {
         let _ = std::fs::create_dir_all(target);
         let (Ok(c_src), Ok(c_target), Ok(c_fstype)) = (
             CString::new(src),
@@ -552,6 +554,131 @@ pub fn mount_pid1_filesystems() {
             )
         };
     }
+}
+
+fn mount_raw(src: &str, target: &str, fstype: Option<&str>, flags: libc::c_ulong) -> io::Result<()> {
+    let cstr = |s: &str| CString::new(s).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e));
+    let (c_src, c_target) = (cstr(src)?, cstr(target)?);
+    let c_fstype = fstype.map(cstr).transpose()?;
+    // SAFETY: NUL-terminated strings that outlive the call; a null fstype is allowed.
+    let rc = unsafe {
+        libc::mount(
+            c_src.as_ptr(),
+            c_target.as_ptr(),
+            c_fstype.as_ref().map_or(ptr::null(), |c| c.as_ptr()),
+            flags,
+            ptr::null(),
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        let e = io::Error::last_os_error();
+        Err(io::Error::new(e.kind(), format!("mount {src} on {target}: {e}")))
+    }
+}
+
+fn path_cstr(p: &str) -> io::Result<CString> {
+    CString::new(p).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
+}
+
+/// Switch from the initramfs to the ext4 root filesystem on `dev` (`--root-device`, R-012
+/// design §4.4). The canonical `switch_root` order:
+/// 1. devtmpfs on the initramfs `/dev` (for the device node), `dev` mounted on `/newroot`;
+/// 2. the initramfs `/dev` unmounted, the initramfs `/init` (this binary; the running image is
+///    unaffected) removed so the initramfs keeps no file content;
+/// 3. `chdir /newroot`, `mount --move . /`, `chroot .`, `chdir /`;
+/// 4. `/proc`, `/sys` and `/dev` made plain directories in the new root (missing ones created,
+///    symlinks and non-directories replaced), then [`mount_pid1_filesystems_strict`].
+///
+/// The root is mounted without `nosuid`, `nodev` or `noexec`: it is an ordinary image whose
+/// programs must run as usual (R-012 design §4.7). Any error is fatal to the caller (PID 1),
+/// which ends the VM before the host's handshake.
+pub fn switch_to_root_device(dev: &str) -> io::Result<()> {
+    match mount_raw("devtmpfs", "/dev", Some("devtmpfs"), libc::MS_NOSUID) {
+        Err(e) if e.raw_os_error() != Some(libc::EBUSY) => return Err(e),
+        _ => {}
+    }
+    let _ = std::fs::create_dir("/newroot");
+    // virtio-blk probes synchronously before init runs, but allow the node a moment.
+    let mut tries = 0;
+    loop {
+        match mount_raw(dev, "/newroot", Some("ext4"), 0) {
+            Ok(()) => break,
+            Err(e) if e.kind() == io::ErrorKind::NotFound && tries < 100 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let dev_c = path_cstr("/dev")?;
+    // SAFETY: NUL-terminated path; nothing of ours is open on the initramfs devtmpfs.
+    if unsafe { libc::umount2(dev_c.as_ptr(), 0) } != 0 {
+        let e = io::Error::last_os_error();
+        return Err(io::Error::new(e.kind(), format!("umount initramfs /dev: {e}")));
+    }
+    match std::fs::remove_file("/init") {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    std::env::set_current_dir("/newroot")?;
+    mount_raw(".", "/", None, libc::MS_MOVE)?;
+    let dot = path_cstr(".")?;
+    // SAFETY: NUL-terminated path.
+    if unsafe { libc::chroot(dot.as_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    std::env::set_current_dir("/")?;
+    for dir in ["/proc", "/sys", "/dev"] {
+        prepare_mountpoint(dir)?;
+    }
+    mount_pid1_filesystems_strict()
+}
+
+/// Make `path` an empty-or-existing directory to mount on: create it when missing, replace a
+/// symlink or non-directory with a fresh `0755` directory, keep a directory as is. Only this
+/// world's disk is touched, before any workload runs.
+fn prepare_mountpoint(path: &str) -> io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_dir() => return Ok(()),
+        Ok(_) => std::fs::remove_file(path)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    std::fs::create_dir(path)?;
+    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+}
+
+/// [`mount_pid1_filesystems`], failing on the first mount that does not succeed.
+pub fn mount_pid1_filesystems_strict() -> io::Result<()> {
+    for (src, target, fstype, flags) in PID1_MOUNTS {
+        mount_raw(src, target, Some(fstype), flags)?;
+    }
+    Ok(())
+}
+
+/// Make sure fds 0..=2 are open, filling any closed one with `/dev/null`, so later opens (the
+/// vsock listener, device files) never land on them and get stderr written into them.
+pub fn ensure_std_fds_open() -> io::Result<()> {
+    for fd in 0..=2 {
+        // SAFETY: `fcntl(F_GETFD)` only inspects the descriptor table.
+        if unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0 {
+            continue;
+        }
+        let null = OpenOptions::new().read(true).write(true).open("/dev/null")?;
+        let raw = null.as_raw_fd();
+        if raw == fd {
+            // The lowest free number is the one we need; keep it open.
+            mem::forget(null);
+        } else {
+            // SAFETY: both are valid descriptors; `dup2` takes no pointers.
+            if unsafe { libc::dup2(raw, fd) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Attach a `pre_exec` hook moving the forked child into the cgroup whose `cgroup.procs` the

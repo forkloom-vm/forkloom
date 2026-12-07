@@ -21,6 +21,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut no_cgroup = false;
     let mut exec_cgroup_fds: Option<[i32; 3]> = None;
     let mut pid1_mode = std::process::id() == 1;
+    let mut root_device: Option<String> = None;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -62,9 +63,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--pid1" => {
                 pid1_mode = true;
             }
+            "--root-device" => {
+                let val = args
+                    .next()
+                    .ok_or("missing value for --root-device")?;
+                root_device = Some(val);
+            }
             "--help" | "-h" => {
                 eprintln!(
-                    "aos-guest [--vsock-port PORT | --socketpair-fd FD] [--workload-cgroup PATH] [--no-cgroup] [--exec-cgroup-fds PROCS_FD,KILL_FD,DETACHED_FD] [--pid1]"
+                    "aos-guest [--vsock-port PORT | --socketpair-fd FD] [--workload-cgroup PATH] [--no-cgroup] [--exec-cgroup-fds PROCS_FD,KILL_FD,DETACHED_FD] [--pid1] [--root-device DEV]"
                 );
                 return Ok(());
             }
@@ -74,8 +81,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    if let Some(dev) = &root_device {
+        // Firecracker: we are the initramfs's /init. Any failure exits PID 1, which ends the
+        // VM before the host's handshake (R-012 design §4.4).
+        if std::process::id() != 1 {
+            return Err("--root-device is only valid as PID 1".into());
+        }
+        linux_sys::switch_to_root_device(dev)?;
+        linux_sys::ensure_std_fds_open()?;
+    }
+
     if pid1_mode {
-        linux_sys::mount_pid1_filesystems();
+        if root_device.is_none() {
+            linux_sys::mount_pid1_filesystems();
+        }
         if let Err(err) = linux_sys::bring_up_loopback() {
             eprintln!("aos-guest: warning: failed to bring up loopback interface lo: {err}");
         }

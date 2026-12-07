@@ -15,6 +15,7 @@ This directory holds reproducible build scripts, kernel configuration fragments,
 | `required-kconfig.txt` | Mandatory Kconfig assertions checked by `build-kernel.sh` after `make olddefconfig` so no required symbol can be silently dropped. |
 | `build-kernel.sh` | Reproducible `vmlinux` builder with `SOURCE_DATE_EPOCH` determinism, `olddefconfig` verification, and GPL-2.0-only compliance manifest generation. |
 | `build-inspector-initramfs.sh` | Reproducible `inspector.cpio.zst` builder (`cpio --reproducible -R 0:0` + `zstd`) with zero network tools and license/checksum manifest generation. |
+| `build-guest-initramfs.sh` | Deterministic `aos-guest-initramfs.cpio.zst` for Firecracker worlds: `aos-guest` itself is `/init` and switches to the world's ext4 disk (`--root-device`). |
 | `build-mke2fs.sh` | Static musl `mke2fs` (e2fsprogs 1.47.4, pinned SHA-256) that `agentd` runs inside the `MaterializeBlock` worker sandbox. |
 
 ---
@@ -116,6 +117,24 @@ kernel.org's signed `sha256sums.asc` (pinned in the script), and builds only `mk
 Pass the binary and its printed SHA-256 to `agentd` as `--mkfs-ext4-bin` and
 `--mkfs-ext4-sha256`. Forkloom does not ship this binary; anyone redistributing it must meet
 GPL-2.0 for e2fsprogs (corresponding source: the upstream tarball recorded in `manifest.json`).
+
+### 5. Build the Firecracker world initramfs
+
+```bash
+cargo build --release --target x86_64-unknown-linux-musl -p aos-guest --bin aos-guest
+cd guest-image
+./build-guest-initramfs.sh
+```
+
+The archive holds `/dev`, `/dev/console` (c 5:1), `/dev/null` (c 1:3), `/newroot` and the static
+`aos-guest` as `/init`, nothing else. It is written byte by byte in `newc` format (no root needed
+for the device nodes, fixed timestamps and inode numbers) and compressed with zstd. The kernel
+passes the arguments after `--` on its command line to `/init`, e.g.
+`... rdinit=/init 8250.nr_uarts=0 -- --root-device /dev/vda --vsock-port 5000`. `aos-guest`
+mounts the disk, moves it to `/`, mounts `/proc`, `/sys`, `/dev` and `/sys/fs/cgroup` (exiting on
+any failure, which ends the VM), and serves the host over vsock. `/dev/null` is there because with
+the serial console off PID 1 starts with fds 0..=2 closed, and the Rust runtime fills them from
+`/dev/null` before `main`. Outputs go to `guest-image/dist/initramfs/`; pin the printed SHA-256.
 
 ---
 
