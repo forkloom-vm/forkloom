@@ -152,6 +152,7 @@ mod linux {
             let bin_mnt = linux_sys::clone_detached_mount(&bin, true)
                 .map_err(|e| early(SandboxError::spawn("clone_worker_binary_mount", e)))?;
             let plan = WorkerLaunchPlan::new(
+                "aos-unpack",
                 bin_mnt.as_raw_fd(),
                 vec![CAP_CHOWN, CAP_FOWNER],
                 args,

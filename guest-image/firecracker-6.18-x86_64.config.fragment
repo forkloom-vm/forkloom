@@ -1,11 +1,11 @@
-# Forkloom minimal Firecracker x86_64 guest kernel fragment (Linux >= 5.18, target 6.6 LTS)
+# Forkloom minimal Firecracker x86_64 guest kernel fragment (Linux >= 5.18, target 6.18 LTS)
 #
 # Merged onto Firecracker's upstream microvm x86_64 base config (or x86_64_defconfig)
 # via `scripts/kconfig/merge_config.sh` + `make olddefconfig`.
 #
 # Every critical symbol AND its parent Kconfig dependencies are explicitly pinned
 # so `make olddefconfig` never silently drops a required feature. Verified against
-# Linux 6.6 LTS Kconfig rules and verified by `build-kernel.sh` using
+# Linux 6.18 LTS Kconfig rules and verified by `build-kernel.sh` using
 # `required-kconfig.txt`.
 
 # ---------------------------------------------------------------------------
@@ -20,9 +20,9 @@ CONFIG_NO_HZ_IDLE=y
 CONFIG_HIGH_RES_TIMERS=y
 # Moduleless static vmlinux (all required drivers built-in; zero module loading overhead)
 # CONFIG_MODULES is not set
-# Linux 6.6 x86_64 `drivers/acpi/Kconfig` requires CONFIG_PCI=y for CONFIG_ACPI=y
-# (which in turn gates CONFIG_VMGENID=y). Keep PCI enabled in Kconfig while
-# disabling VIRTIO_PCI so Firecracker devices stay strictly on virtio-mmio.
+# Linux 6.6 x86_64 required CONFIG_PCI=y for CONFIG_ACPI=y (which gates CONFIG_VMGENID=y);
+# 6.18 no longer does, but PCI stays on so the resolved config only moves with the kernel.
+# VIRTIO_PCI stays off so Firecracker devices stay strictly on virtio-mmio.
 CONFIG_PCI=y
 # CONFIG_VIRTIO_PCI is not set
 CONFIG_PRINTK=y

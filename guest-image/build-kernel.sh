@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Reproducible minimal Firecracker x86_64 Linux 6.6 LTS kernel builder.
+# Reproducible minimal Firecracker x86_64 Linux 6.18 LTS kernel builder.
 #
 # Produces:
 #   <OUT_DIR>/vmlinux
@@ -11,21 +11,27 @@
 #
 # Usage:
 #   ./build-kernel.sh
-#   KERNEL_VERSION=6.6.87 KERNEL_SHA256=<sha256> ./build-kernel.sh
-#   KERNEL_TARBALL=/path/to/linux-6.6.87.tar.xz BASE_CONFIG=/path/to/fc.config ./build-kernel.sh
+#   KERNEL_VERSION=6.18.67 KERNEL_SHA256=<sha256> ./build-kernel.sh
+#   KERNEL_TARBALL=/path/to/linux-6.18.67.tar.xz BASE_CONFIG=/path/to/fc.config ./build-kernel.sh
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
-KERNEL_VERSION="${KERNEL_VERSION:-6.6.87}"
+KERNEL_VERSION="${KERNEL_VERSION:-6.18.67}"
 KERNEL_MAJOR="${KERNEL_VERSION%%.*}"
 KERNEL_TARBALL_URL="${KERNEL_TARBALL_URL:-https://cdn.kernel.org/pub/linux/kernel/v${KERNEL_MAJOR}.x/linux-${KERNEL_VERSION}.tar.xz}"
 KERNEL_TARBALL="${KERNEL_TARBALL:-}"
-KERNEL_SHA256="${KERNEL_SHA256:-}"
+# Default digest from the signed sha256sums.asc on kernel.org (v6.x); applies only to the
+# default KERNEL_VERSION. Set KERNEL_SHA256 yourself when building another version.
+if [[ "${KERNEL_VERSION}" == "6.18.67" ]]; then
+  KERNEL_SHA256="${KERNEL_SHA256:-5101aecb9198c8153f6915b5f5186333b8e5f01b7f19ae465f39c14dc3a0a54c}"
+else
+  KERNEL_SHA256="${KERNEL_SHA256:-}"
+fi
 BASE_CONFIG="${BASE_CONFIG:-}"
 PATCH_DIR="${PATCH_DIR:-}"
-FRAGMENT_PATH="${FRAGMENT_PATH:-${SCRIPT_DIR}/firecracker-6.6-x86_64.config.fragment}"
+FRAGMENT_PATH="${FRAGMENT_PATH:-${SCRIPT_DIR}/firecracker-6.18-x86_64.config.fragment}"
 REQUIRED_KCONFIG="${REQUIRED_KCONFIG:-${SCRIPT_DIR}/required-kconfig.txt}"
 WORK_DIR="${WORK_DIR:-${SCRIPT_DIR}/.build-kernel}"
 OUT_DIR="${OUT_DIR:-${SCRIPT_DIR}/dist/kernel}"

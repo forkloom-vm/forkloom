@@ -15,10 +15,12 @@
 #![cfg_attr(not(target_os = "linux"), forbid(unsafe_code))]
 #![deny(unsafe_code)]
 
+pub mod cgroup_wait;
 pub mod client;
 pub mod config;
 pub mod driver;
 pub mod error;
+pub mod materialize_worker;
 pub mod namespace;
 pub mod seccomp;
 pub mod unpack_worker;

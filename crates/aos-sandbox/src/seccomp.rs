@@ -241,6 +241,8 @@ enum Label {
     LinkatCheck,
     FcntlCheck,
     ProtCheck,
+    ArchPrctlCheck,
+    Enotty,
 }
 
 /// Minimal forward-only cBPF assembler: every jump names a label or falls through.
@@ -516,6 +518,146 @@ pub fn build_x86_64_unpack_worker_filter() -> Vec<SockFilter> {
     for (label, ret) in [
         (Allow, SECCOMP_RET_ALLOW),
         (Eperm, ret_errno(EPERM)),
+        (Kill, SECCOMP_RET_KILL_PROCESS),
+    ] {
+        a.label(label);
+        a.stmt(BPF_RET | BPF_K, ret);
+    }
+    a.finish()
+}
+
+/// x86_64 numbers of the syscalls the materialize filter names that [`worker_nr`] lacks.
+pub mod mkfs_nr {
+    pub const OPEN: u32 = 2;
+    pub const STAT: u32 = 4;
+    pub const LSTAT: u32 = 6;
+    pub const PWRITE64: u32 = 18;
+    pub const ACCESS: u32 = 21;
+    pub const GETPID: u32 = 39;
+    pub const UNAME: u32 = 63;
+    pub const FSYNC: u32 = 74;
+    pub const CHDIR: u32 = 80;
+    pub const READLINK: u32 = 89;
+    pub const GETPPID: u32 = 110;
+    pub const PRCTL: u32 = 157;
+    pub const ARCH_PRCTL: u32 = 158;
+    pub const LGETXATTR: u32 = 192;
+    pub const LLISTXATTR: u32 = 195;
+    pub const GETDENTS64: u32 = 217;
+    pub const SET_TID_ADDRESS: u32 = 218;
+    pub const FALLOCATE: u32 = 285;
+}
+
+/// `ARCH_SET_FS`: the only `arch_prctl` a static musl binary makes (thread pointer setup).
+pub const ARCH_SET_FS: u32 = 0x1002;
+/// `ENOTTY`.
+pub const ENOTTY: u32 = 25;
+
+/// Syscalls the static `mke2fs` may make with any arguments (R-012 design §4.2).
+///
+/// The set `strace` recorded for `mke2fs -d` over a tree with every inode kind, xattrs, sparse
+/// and large files, deep and `0700`/`0000` directories, on success and on a full disk
+/// (gate G7), plus `write`, `exit` and `rt_sigreturn`, which reach nothing new.
+pub const MATERIALIZE_ALLOWED: &[u32] = &[
+    worker_nr::READ,
+    worker_nr::WRITE,
+    worker_nr::WRITEV,
+    worker_nr::PREAD64,
+    mkfs_nr::PWRITE64,
+    worker_nr::LSEEK,
+    worker_nr::CLOSE,
+    mkfs_nr::OPEN,
+    mkfs_nr::STAT,
+    mkfs_nr::LSTAT,
+    worker_nr::FSTAT,
+    mkfs_nr::ACCESS,
+    mkfs_nr::READLINK,
+    mkfs_nr::CHDIR,
+    mkfs_nr::GETDENTS64,
+    mkfs_nr::LGETXATTR,
+    mkfs_nr::LLISTXATTR,
+    mkfs_nr::FALLOCATE,
+    mkfs_nr::FSYNC,
+    worker_nr::BRK,
+    worker_nr::MUNMAP,
+    worker_nr::GETRANDOM,
+    mkfs_nr::UNAME,
+    mkfs_nr::GETPID,
+    mkfs_nr::GETPPID,
+    worker_nr::GETUID,
+    worker_nr::GETEUID,
+    worker_nr::GETGID,
+    worker_nr::GETEGID,
+    mkfs_nr::SET_TID_ADDRESS,
+    worker_nr::EXECVE,
+    worker_nr::RT_SIGRETURN,
+    worker_nr::EXIT,
+    worker_nr::EXIT_GROUP,
+];
+
+/// Compile the filter the materialize worker `execve`s `mke2fs` under (R-012 design §4.2).
+///
+/// An allowlist: everything else gets `unlisted` (`ret_errno(EPERM)` in production;
+/// [`SECCOMP_RET_KILL_PROCESS`] in gate runs, so an omission cannot pass unnoticed). With
+/// conditions or fixed answers:
+/// - `ioctl` -> `ENOTTY`, the answer a regular file gives to the block-device and terminal
+///   probes `mke2fs` makes (`FS_IOC_GETFLAGS` failing just leaves the inode flags at 0);
+/// - `prctl` -> `EPERM` (only `PR_GET_DUMPABLE` is ever asked; the environment is empty anyway);
+/// - `mmap` / `mprotect` only without `PROT_EXEC` (the binary is static, not PIE);
+/// - `fcntl` only with the commands in [`UNPACK_WORKER_FCNTL_CMDS`];
+/// - `arch_prctl` only `ARCH_SET_FS`.
+///
+/// No `socket`, `clone*`/`fork`, mount family, `unshare`/`setns`, xattr writes, `mknod`,
+/// `link`/`symlink`/`unlink`/`rename`, `ptrace`, `keyctl`, `bpf`, `io_uring`, `prlimit64`.
+pub fn build_x86_64_materialize_filter(unlisted: u32) -> Vec<SockFilter> {
+    use Label::*;
+    const JEQ: u16 = BPF_JMP | BPF_JEQ | BPF_K;
+    const LD: u16 = BPF_LD | BPF_W | BPF_ABS;
+    let hi = |arg: u32| OFF_ARG0_LO + 8 * arg + 4;
+    let lo = |arg: u32| OFF_ARG0_LO + 8 * arg;
+    let mut a = Asm::default();
+
+    a.stmt(LD, OFF_ARCH);
+    a.jump(JEQ, AUDIT_ARCH_X86_64, None, Some(Kill));
+    a.stmt(LD, OFF_NR);
+    a.jump(BPF_JMP | BPF_JGE | BPF_K, X32_SYSCALL_BIT, Some(Kill), None);
+
+    for &sys_nr in MATERIALIZE_ALLOWED {
+        a.jump(JEQ, sys_nr, Some(Allow), None);
+    }
+    a.jump(JEQ, nr::IOCTL, Some(Enotty), None);
+    a.jump(JEQ, mkfs_nr::PRCTL, Some(Eperm), None);
+    a.jump(JEQ, worker_nr::FCNTL, Some(FcntlCheck), None);
+    a.jump(JEQ, worker_nr::MMAP, Some(ProtCheck), None);
+    a.jump(JEQ, worker_nr::MPROTECT, Some(ProtCheck), None);
+    a.jump(JEQ, mkfs_nr::ARCH_PRCTL, Some(ArchPrctlCheck), None);
+    a.stmt(BPF_RET | BPF_K, unlisted);
+
+    a.label(FcntlCheck);
+    a.stmt(LD, hi(1));
+    a.jump(JEQ, 0, None, Some(Eperm));
+    a.stmt(LD, lo(1));
+    for &cmd in UNPACK_WORKER_FCNTL_CMDS {
+        a.jump(JEQ, cmd, Some(Allow), None);
+    }
+    a.stmt(BPF_RET | BPF_K, ret_errno(EPERM));
+
+    a.label(ProtCheck);
+    a.stmt(LD, hi(2));
+    a.jump(JEQ, 0, None, Some(Eperm));
+    a.stmt(LD, lo(2));
+    a.jump(BPF_JMP | BPF_JSET | BPF_K, PROT_EXEC, Some(Eperm), Some(Allow));
+
+    a.label(ArchPrctlCheck);
+    a.stmt(LD, hi(0));
+    a.jump(JEQ, 0, None, Some(Eperm));
+    a.stmt(LD, lo(0));
+    a.jump(JEQ, ARCH_SET_FS, Some(Allow), Some(Eperm));
+
+    for (label, ret) in [
+        (Allow, SECCOMP_RET_ALLOW),
+        (Eperm, ret_errno(EPERM)),
+        (Enotty, ret_errno(ENOTTY)),
         (Kill, SECCOMP_RET_KILL_PROCESS),
     ] {
         a.label(label);

@@ -132,6 +132,8 @@ pub enum ChildStage {
     SetGroups = 24,
     WorkerPrctl = 25,
     WorkerRoot = 26,
+    WorkerMount = 27,
+    WorkerRecvMounts = 28,
 }
 
 impl ChildStage {
@@ -163,6 +165,8 @@ impl ChildStage {
             24 => "setgroups",
             25 => "worker_prctl",
             26 => "worker_root",
+            27 => "worker_mount",
+            28 => "worker_recv_mounts",
             _ => "unknown_child_stage",
         }
     }
@@ -393,6 +397,48 @@ pub fn clone_detached_mount(path: &Path, readonly: bool) -> io::Result<OwnedFd> 
         },
     )?;
     Ok(mnt)
+}
+
+/// Like [`clone_detached_mount`], but of the file or directory `fd` refers to
+/// (`open_tree(fd, "", OPEN_TREE_CLONE | AT_EMPTY_PATH)`), so no path is resolved again.
+pub fn clone_detached_mount_fd(fd: RawFd, readonly: bool) -> io::Result<OwnedFd> {
+    // SAFETY: the empty path with `AT_EMPTY_PATH` targets `fd`; no pointer outlives the call.
+    let mnt = unsafe {
+        libc::syscall(
+            SYS_OPEN_TREE,
+            fd,
+            c"".as_ptr(),
+            OPEN_TREE_CLONE | (libc::O_CLOEXEC | libc::AT_EMPTY_PATH) as libc::c_uint,
+        )
+    };
+    if mnt < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the kernel just returned this fd and nothing else owns it.
+    let mnt = unsafe { OwnedFd::from_raw_fd(mnt as RawFd) };
+    mount_setattr_fd(
+        mnt.as_raw_fd(),
+        &MountAttr {
+            attr_set: if readonly { MOUNT_ATTR_RDONLY } else { 0 },
+            attr_clr: 0,
+            propagation: libc::MS_PRIVATE,
+            userns_fd: 0,
+        },
+    )?;
+    Ok(mnt)
+}
+
+/// Set `nosuid`, `nodev` and `noexec` on a detached mount.
+pub fn lock_down_mount(mnt_fd: RawFd) -> io::Result<()> {
+    mount_setattr_fd(
+        mnt_fd,
+        &MountAttr {
+            attr_set: MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOEXEC,
+            attr_clr: 0,
+            propagation: 0,
+            userns_fd: 0,
+        },
+    )
 }
 
 /// Apply the id mapping of `userns_fd` to a detached mount.
@@ -1033,45 +1079,80 @@ pub const WORKER_IPC_FD: RawFd = 3;
 /// Fd number of the read-only input inside the worker.
 pub const WORKER_INPUT_FD: RawFd = 4;
 
-/// Pre-allocated launch plan for the unpack worker, built in the parent before `clone3`.
+/// What a worker mount point is: an empty file or an empty directory in the worker's root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerMountPoint {
+    File,
+    Dir,
+}
+
+/// Pre-allocated launch plan for a worker (`aos-unpack`, the materialize `mke2fs`), built in
+/// the parent before `clone3`.
 pub struct WorkerLaunchPlan {
-    /// Detached read-only mount of the worker binary, moved onto `/aos-unpack` in the child.
-    pub binary_mount_fd: RawFd,
+    /// In-sandbox path of the program (`/<name>`), also `argv[0]`.
+    pub exec_path: CString,
+    /// Detached mounts the child attaches before `pivot_root`: `(fd, path in the new root,
+    /// kind)`. The program's own read-only mount comes first, at `exec_path`.
+    pub mounts: Vec<(RawFd, CString, WorkerMountPoint)>,
+    /// Mount points for detached mounts the parent sends over the IPC socket (`SCM_RIGHTS`, in
+    /// this order) once the child's user namespace exists, e.g. an idmapped source tree.
+    pub late_mounts: Vec<(CString, WorkerMountPoint)>,
     /// Capabilities (bit numbers) kept in the bounding, permitted and effective sets.
     pub keep_caps: Vec<u32>,
     pub argv_storage: Vec<CString>,
     pub argv_ptrs: Vec<*const libc::c_char>,
     pub envp_ptrs: Vec<*const libc::c_char>,
-    /// Baseline filter installed right before `execve`.
+    /// Filter installed right before `execve`.
     pub seccomp_filter: Vec<SockFilter>,
+    /// Keep the IPC socket as fd [`WORKER_IPC_FD`] and the input as [`WORKER_INPUT_FD`];
+    /// otherwise the program gets only fds 0..=2.
+    pub keep_ipc: bool,
+    /// The program's fd 2 (a pipe the parent drains); `/dev/null` when `None`.
+    pub stderr_fd: Option<RawFd>,
+    /// `RLIMIT_FSIZE` (soft = hard). `SIGXFSZ` is then ignored, so a write past the limit
+    /// fails with `EFBIG` instead of killing the program.
+    pub fsize_limit: Option<u64>,
 }
 
 impl WorkerLaunchPlan {
-    /// Build a plan; `argv[0]` is set to the in-sandbox path.
+    /// Build a plan for the program mounted from `binary_mount_fd` at `/<name>`. Set the other
+    /// fields as needed.
     pub fn new(
+        name: &str,
         binary_mount_fd: RawFd,
         keep_caps: Vec<u32>,
         args: &[&str],
         seccomp_filter: Vec<SockFilter>,
     ) -> io::Result<Self> {
-        let mut argv_storage = vec![CString::from(WORKER_EXEC_PATH)];
+        let cstr = |s: &str| CString::new(s).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e));
+        if name.is_empty() || name.contains('/') {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("bad worker program name {name:?}")));
+        }
+        let exec_path = cstr(&format!("/{name}"))?;
+        let mut argv_storage = vec![exec_path.clone()];
         for a in args {
-            argv_storage.push(CString::new(*a).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?);
+            argv_storage.push(cstr(a)?);
         }
         let mut argv_ptrs: Vec<*const libc::c_char> = argv_storage.iter().map(|s| s.as_ptr()).collect();
         argv_ptrs.push(ptr::null());
         Ok(Self {
-            binary_mount_fd,
+            mounts: vec![(binary_mount_fd, exec_path.clone(), WorkerMountPoint::File)],
+            exec_path,
+            late_mounts: Vec::new(),
             keep_caps,
             argv_storage,
             argv_ptrs,
             envp_ptrs: vec![ptr::null()],
             seccomp_filter,
+            keep_ipc: true,
+            stderr_fd: None,
+            fsize_limit: None,
         })
     }
 }
 
-const WORKER_EXEC_PATH: &std::ffi::CStr = c"/aos-unpack";
+/// Most detached mounts the parent may send after the go signal.
+pub const MAX_LATE_MOUNTS: usize = 4;
 
 unsafe fn child_keep_only_caps(keep: &[u32]) -> i32 {
     // SAFETY: `prctl` and `SYS_capset` are async-signal-safe syscalls operating on stack PODs.
@@ -1131,6 +1212,88 @@ unsafe fn child_place_fd(fd: RawFd, target: RawFd) -> i32 {
     }
 }
 
+/// Create an empty mount point at `path` in the current directory's tree and attach `mnt_fd`.
+unsafe fn child_attach_at(err_wr_fd: RawFd, mnt_fd: RawFd, path: &CString, kind: WorkerMountPoint) {
+    // SAFETY: raw syscalls on a path from the pre-allocated plan; `fail_child` diverges.
+    unsafe {
+        // Paths are absolute in the new root; here the root is still the host's, so use them
+        // relative to the tmpfs we stand in.
+        let rel = path.as_ptr().add(1);
+        let rc = match kind {
+            WorkerMountPoint::File => {
+                let fd = libc::open(rel, libc::O_CREAT | libc::O_EXCL | libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC, 0o444);
+                if fd >= 0 {
+                    libc::close(fd);
+                    0
+                } else {
+                    -1
+                }
+            }
+            WorkerMountPoint::Dir => libc::mkdir(rel, 0o755),
+        };
+        if rc != 0 {
+            fail_child(err_wr_fd, ChildStage::WorkerMount, raw_errno());
+        }
+        if child_move_mount(mnt_fd, rel) != 0 {
+            fail_child(err_wr_fd, ChildStage::WorkerMount, raw_errno());
+        }
+    }
+}
+
+/// Receive up to `fds.len()` descriptors (`MSG_CMSG_CLOEXEC`) in one message on `sock`.
+/// Returns how many arrived, or `-errno`.
+unsafe fn child_recv_fds(sock: RawFd, fds: &mut [RawFd; MAX_LATE_MOUNTS]) -> i32 {
+    // SAFETY: every buffer lives on this stack frame; `recvmsg` and the CMSG accessors make no
+    // allocation.
+    unsafe {
+        let mut byte = [0u8; 1];
+        let mut iov = libc::iovec {
+            iov_base: byte.as_mut_ptr().cast::<libc::c_void>(),
+            iov_len: 1,
+        };
+        // Room for MAX_LATE_MOUNTS fds, 8-byte aligned.
+        let mut cbuf = [0u64; 8];
+        let mut msg: libc::msghdr = mem::zeroed();
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cbuf.as_mut_ptr().cast::<libc::c_void>();
+        msg.msg_controllen = mem::size_of_val(&cbuf) as _;
+        let n = loop {
+            let n = libc::recvmsg(sock, &mut msg, libc::MSG_CMSG_CLOEXEC);
+            if n < 0 && raw_errno() == libc::EINTR {
+                continue;
+            }
+            break n;
+        };
+        if n < 0 {
+            return -raw_errno();
+        }
+        if n == 0 || msg.msg_flags & libc::MSG_CTRUNC != 0 {
+            return -libc::EPROTO;
+        }
+        let mut count = 0usize;
+        let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+        while !cmsg.is_null() {
+            if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+                let data = libc::CMSG_DATA(cmsg).cast::<RawFd>();
+                let len = (*cmsg).cmsg_len as usize - libc::CMSG_LEN(0) as usize;
+                for i in 0..len / mem::size_of::<RawFd>() {
+                    let fd = ptr::read_unaligned(data.add(i));
+                    if count < fds.len() {
+                        fds[count] = fd;
+                        count += 1;
+                    } else {
+                        libc::close(fd);
+                        return -libc::EPROTO;
+                    }
+                }
+            }
+            cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+        }
+        count as i32
+    }
+}
+
 unsafe fn run_worker_child_setup(
     plan: &WorkerLaunchPlan,
     ipc_fd: RawFd,
@@ -1169,7 +1332,7 @@ unsafe fn run_worker_child_setup(
         }
 
         // New root: a tiny tmpfs over this namespace's private copy of `/tmp`, holding only
-        // the worker binary.
+        // the program and the plan's mounts.
         child_make_root_private(err_wr_fd);
         let fstype_tmpfs = c"tmpfs";
         let base = c"/tmp";
@@ -1186,18 +1349,22 @@ unsafe fn run_worker_child_setup(
         if libc::chdir(base.as_ptr()) != 0 {
             fail_child(err_wr_fd, ChildStage::ChdirRootfs, raw_errno());
         }
-        let bin = c"aos-unpack";
-        let fd = libc::open(
-            bin.as_ptr(),
-            libc::O_CREAT | libc::O_EXCL | libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            0o555,
-        );
-        if fd < 0 {
-            fail_child(err_wr_fd, ChildStage::BindAgentBinary, raw_errno());
+        for (fd, path, kind) in &plan.mounts {
+            child_attach_at(err_wr_fd, *fd, path, *kind);
         }
-        libc::close(fd);
-        if child_move_mount(plan.binary_mount_fd, bin.as_ptr()) != 0 {
-            fail_child(err_wr_fd, ChildStage::BindAgentBinary, raw_errno());
+        if !plan.late_mounts.is_empty() {
+            let mut fds = [-1 as RawFd; MAX_LATE_MOUNTS];
+            let n = child_recv_fds(ipc_fd, &mut fds);
+            if n < 0 {
+                fail_child(err_wr_fd, ChildStage::WorkerRecvMounts, -n);
+            }
+            if n as usize != plan.late_mounts.len() {
+                fail_child(err_wr_fd, ChildStage::WorkerRecvMounts, libc::EPROTO);
+            }
+            for (i, (path, kind)) in plan.late_mounts.iter().enumerate() {
+                child_attach_at(err_wr_fd, fds[i], path, *kind);
+                libc::close(fds[i]);
+            }
         }
         // Fresh `/dev/null` for fds 0..=2, opened before the host tree goes away.
         let null_fd = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC);
@@ -1234,32 +1401,61 @@ unsafe fn run_worker_child_setup(
             fail_child(err_wr_fd, ChildStage::DupControlFd, raw_errno());
         }
         let err_wr_fd = err_hi;
-        let ipc_hi = high(ipc_fd);
         let null_hi = high(null_fd);
-        let input_hi = match input_fd {
+        let stderr_hi = match plan.stderr_fd {
             Some(fd) => high(fd),
             None => null_hi,
         };
-        if ipc_hi < 0 || null_hi < 0 || input_hi < 0 {
+        if null_hi < 0 || stderr_hi < 0 {
             fail_child(err_wr_fd, ChildStage::DupControlFd, raw_errno());
         }
-        for (src, dst) in [(null_hi, 0), (null_hi, 1), (null_hi, 2), (ipc_hi, WORKER_IPC_FD), (input_hi, WORKER_INPUT_FD)] {
+        let first_closed = if plan.keep_ipc {
+            let ipc_hi = high(ipc_fd);
+            let input_hi = match input_fd {
+                Some(fd) => high(fd),
+                None => null_hi,
+            };
+            if ipc_hi < 0 || input_hi < 0 {
+                fail_child(err_wr_fd, ChildStage::DupControlFd, raw_errno());
+            }
+            for (src, dst) in [(ipc_hi, WORKER_IPC_FD), (input_hi, WORKER_INPUT_FD)] {
+                let rc = child_place_fd(src, dst);
+                if rc != 0 {
+                    fail_child(err_wr_fd, ChildStage::DupControlFd, rc);
+                }
+            }
+            WORKER_INPUT_FD + 1
+        } else {
+            3
+        };
+        for (src, dst) in [(null_hi, 0), (null_hi, 1), (stderr_hi, 2)] {
             let rc = child_place_fd(src, dst);
             if rc != 0 {
                 fail_child(err_wr_fd, ChildStage::DupControlFd, rc);
             }
         }
-        // Everything from 5 up (the error pipe included) closes on `execve`.
-        if libc::syscall(
-            SYS_CLOSE_RANGE,
-            (WORKER_INPUT_FD + 1) as libc::c_uint,
-            u32::MAX as libc::c_uint,
-            CLOSE_RANGE_CLOEXEC,
-        ) != 0
+        // Everything above the program's fds (the error pipe included) closes on `execve`.
+        if libc::syscall(SYS_CLOSE_RANGE, first_closed as libc::c_uint, u32::MAX as libc::c_uint, CLOSE_RANGE_CLOEXEC) != 0
         {
             fail_child(err_wr_fd, ChildStage::CloseRange, raw_errno());
         }
 
+        if let Some(limit) = plan.fsize_limit {
+            let fsize = libc::rlimit {
+                rlim_cur: limit as libc::rlim_t,
+                rlim_max: limit as libc::rlim_t,
+            };
+            if libc::setrlimit(libc::RLIMIT_FSIZE, &fsize) != 0 {
+                fail_child(err_wr_fd, ChildStage::WorkerPrctl, raw_errno());
+            }
+            // An ignored disposition survives `execve`: past the limit, writes fail with
+            // `EFBIG` rather than the default `SIGXFSZ` death.
+            let mut ign: libc::sigaction = mem::zeroed();
+            ign.sa_sigaction = libc::SIG_IGN;
+            if libc::sigaction(libc::SIGXFSZ, &ign, ptr::null_mut()) != 0 {
+                fail_child(err_wr_fd, ChildStage::WorkerPrctl, raw_errno());
+            }
+        }
         let no_core = libc::rlimit {
             rlim_cur: 0,
             rlim_max: 0,
@@ -1281,7 +1477,7 @@ unsafe fn run_worker_child_setup(
         if libc::syscall(SYS_SECCOMP, SECCOMP_SET_MODE_FILTER, 0 as libc::c_uint, &fprog as *const SockFprog) != 0 {
             fail_child(err_wr_fd, ChildStage::InstallSeccomp, raw_errno());
         }
-        libc::execve(WORKER_EXEC_PATH.as_ptr(), plan.argv_ptrs.as_ptr(), plan.envp_ptrs.as_ptr());
+        libc::execve(plan.exec_path.as_ptr(), plan.argv_ptrs.as_ptr(), plan.envp_ptrs.as_ptr());
         fail_child(err_wr_fd, ChildStage::ExecGuest, raw_errno());
     }
 }

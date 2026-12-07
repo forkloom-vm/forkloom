@@ -12,3 +12,5 @@ Thumbs.db
 /sdk/python/__pycache__/
 /sdk/typescript/node_modules/
 /sdk/typescript/dist/
+/guest-image/dist/
+/guest-image/.build-*/

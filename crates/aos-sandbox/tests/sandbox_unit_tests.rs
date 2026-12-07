@@ -110,6 +110,69 @@ fn unpack_worker_allowlist_allows_only_its_calls_and_checks_arguments() {
 }
 
 #[test]
+fn materialize_filter_allows_only_the_measured_set_and_checks_arguments() {
+    use aos_sandbox::seccomp::{
+        ARCH_SET_FS, ENOTTY, MATERIALIZE_ALLOWED, build_x86_64_materialize_filter, mkfs_nr as m, worker_nr as w,
+    };
+    let eperm = ret_errno(EPERM);
+    let hi = 1u64 << 32;
+    for unlisted in [eperm, SECCOMP_RET_KILL_PROCESS] {
+        let f = build_x86_64_materialize_filter(unlisted);
+        let eval = |nr: u32, args: [u64; 6]| eval_filter(&f, &SeccompData::x86_64(nr, args)).unwrap();
+
+        for &nr in MATERIALIZE_ALLOWED {
+            assert_eq!(eval(nr, [0; 6]), SECCOMP_RET_ALLOW, "nr {nr}");
+        }
+        // Never listed: sockets, process creation, mounts, namespaces, xattr writes, device
+        // nodes, link/unlink/rename, ptrace, keys, bpf, io_uring, prlimit64, kill, truncate.
+        for nr in [41 /* socket */, 42 /* connect */, nr::CLONE, nr::CLONE3, 57 /* fork */, 58 /* vfork */,
+            nr::MOUNT, nr::UMOUNT2, nr::PIVOT_ROOT, nr::OPEN_TREE, nr::MOVE_MOUNT, nr::FSOPEN, nr::UNSHARE,
+            nr::SETNS, 188 /* setxattr */, 189 /* lsetxattr */, 190 /* fsetxattr */, 197 /* removexattr */,
+            133 /* mknod */, 259 /* mknodat */, 86 /* link */, w::LINKAT, w::SYMLINKAT, 87 /* unlink */,
+            263 /* unlinkat */, 82 /* rename */, 316 /* renameat2 */, nr::PTRACE, nr::KEYCTL, nr::ADD_KEY,
+            nr::BPF, nr::IO_URING_SETUP, 298 /* perf_event_open */, 323 /* userfaultfd */, nr::PRLIMIT64,
+            62 /* kill */, 76 /* truncate */, 77 /* ftruncate */, w::SENDMSG, w::RECVMSG, w::OPENAT, w::MKDIRAT]
+        {
+            assert_eq!(eval(nr, [0; 6]), unlisted, "nr {nr}");
+        }
+        // Fixed answers.
+        for cmd in [0x8008_6601u64 /* FS_IOC_GETFLAGS */, 0x8008_1272 /* BLKGETSIZE64 */, 0x5413 /* TIOCGWINSZ */,
+            0xC020_660B /* FS_IOC_FIEMAP */, 0x4004_9409 /* FICLONE */]
+        {
+            assert_eq!(eval(nr::IOCTL, [3, cmd, 0, 0, 0, 0]), ret_errno(ENOTTY), "ioctl {cmd:#x}");
+        }
+        assert_eq!(eval(m::PRCTL, [3 /* PR_GET_DUMPABLE */, 0, 0, 0, 0, 0]), eperm);
+        // fcntl cmd (args[1]): F_GETFD..F_SETFL only.
+        for cmd in [1, 2, 3, 4] {
+            assert_eq!(eval(w::FCNTL, [0, cmd, 0, 0, 0, 0]), SECCOMP_RET_ALLOW, "fcntl {cmd}");
+        }
+        for cmd in [0 /* F_DUPFD */, 1030 /* F_DUPFD_CLOEXEC */, 1024 /* F_SETLEASE */, hi | 1] {
+            assert_eq!(eval(w::FCNTL, [0, cmd, 0, 0, 0, 0]), eperm, "fcntl {cmd:#x}");
+        }
+        // mmap / mprotect prot (args[2]): no PROT_EXEC.
+        for nr in [w::MMAP, w::MPROTECT] {
+            assert_eq!(eval(nr, [0, 4096, 3, 0, 0, 0]), SECCOMP_RET_ALLOW);
+            assert_eq!(eval(nr, [0, 4096, 4, 0, 0, 0]), eperm);
+            assert_eq!(eval(nr, [0, 4096, hi | 3, 0, 0, 0]), eperm);
+        }
+        // arch_prctl: ARCH_SET_FS only.
+        assert_eq!(eval(m::ARCH_PRCTL, [u64::from(ARCH_SET_FS), 0, 0, 0, 0, 0]), SECCOMP_RET_ALLOW);
+        for code in [0x1001u64 /* ARCH_SET_GS */, 0x1003 /* ARCH_GET_FS */, hi | u64::from(ARCH_SET_FS)] {
+            assert_eq!(eval(m::ARCH_PRCTL, [code, 0, 0, 0, 0, 0]), eperm, "arch_prctl {code:#x}");
+        }
+        // Wrong architecture or x32 ABI: kill.
+        let i386 = SeccompData {
+            nr: 0,
+            arch: 0x4000_0003,
+            instruction_pointer: 0,
+            args: [0; 6],
+        };
+        assert_eq!(eval_filter(&f, &i386).unwrap(), SECCOMP_RET_KILL_PROCESS);
+        assert_eq!(eval(0x4000_0000, [0; 6]), SECCOMP_RET_KILL_PROCESS);
+    }
+}
+
+#[test]
 fn seccomp_filter_btrfs_ioctl_returns_eopnotsupp_not_kill() {
     let filter = build_x86_64_baseline_filter();
 
