@@ -316,6 +316,8 @@ impl TreeStore {
     ///
     /// Returns `Ok(true)` if the ballast file existed and was removed, `Ok(false)` if already absent.
     pub fn release_ballast(&self) -> Result<bool> {
+        #[cfg(test)]
+        crate::test_fault::record("release_ballast");
         let path = self.ballast_path();
         match fs::remove_file(&path) {
             Ok(()) => {}
@@ -1204,3 +1206,7 @@ fn clear_readonly_recursive(path: &Path) {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tree_store_tests.rs"]
+mod tests;

@@ -23,6 +23,8 @@ pub mod oci;
 pub mod openat2;
 pub mod patch;
 pub mod safe_tar;
+#[cfg(test)]
+mod test_fault;
 pub mod tree_store;
 pub mod unpack_ipc;
 
