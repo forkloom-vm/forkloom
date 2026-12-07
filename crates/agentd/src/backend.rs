@@ -1196,7 +1196,11 @@ pub struct ProductionRecoveryHooks {
     tree_hooks: TreeStoreRecoveryHooks,
     cgroup_root: PathBuf,
     gateway_fence: Option<Arc<aos_gw::EpochFenceRegistry>>,
+    stale_kill_timeout: Duration,
 }
+
+/// Default upper bound for R2 to see a stale epoch cgroup empty (`--stale-kill-timeout-secs`).
+pub const DEFAULT_STALE_KILL_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl ProductionRecoveryHooks {
     /// Construct production recovery hooks for `store`, `volatile_root`, and `cgroup_root`.
@@ -1211,7 +1215,16 @@ impl ProductionRecoveryHooks {
             tree_hooks,
             cgroup_root: cgroup_root.into(),
             gateway_fence: None,
+            stale_kill_timeout: DEFAULT_STALE_KILL_TIMEOUT,
         }
+    }
+
+    /// How long R2 waits for a stale epoch cgroup to report `populated 0` after `cgroup.kill`
+    /// before it fails recovery.
+    #[must_use]
+    pub fn with_stale_kill_timeout(mut self, timeout: Duration) -> Self {
+        self.stale_kill_timeout = timeout;
+        self
     }
 
     /// Attach a shared [`aos_gw::EpochFenceRegistry`] so R2 recovery advances the gateway epoch
