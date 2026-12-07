@@ -102,15 +102,15 @@ impl<K: StorageKind> StoreObject<K> {
     }
 }
 
-impl SubvolHandle {
-    /// Convert a [`Persisted<SubvolHandle>`] whose subvolume has a canonical [`ManagedObject`]
-    /// name (`f-<frame>-subvol`) into a [`Persisted<ManagedObject>`] ready for
-    /// [`aos_meta::CommitProofBundle::with_persisted`].
+impl<K: StorageKind> StoreObject<K> {
+    /// Convert a [`Persisted<SubvolHandle>`] or [`Persisted<BlockImageHandle>`] whose object has
+    /// a canonical [`ManagedObject`] name (`f-<frame>-subvol`, `f-<frame>-disk.img`) into a
+    /// [`Persisted<ManagedObject>`] ready for [`aos_meta::CommitProofBundle::with_persisted`].
     pub fn into_managed_proof(persisted: Persisted<Self>) -> Result<Persisted<ManagedObject>> {
         let (handle, proof) = persisted.into_parts();
         let obj = handle.object.ok_or_else(|| StoreError::InvalidName {
             name: handle.name.clone(),
-            reason: "subvolume does not have a canonical ManagedObject name".into(),
+            reason: "object does not have a canonical ManagedObject name".into(),
         })?;
         Ok(Persisted::new(obj, proof))
     }

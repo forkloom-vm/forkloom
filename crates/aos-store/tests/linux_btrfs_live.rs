@@ -693,3 +693,43 @@ fn oci_import_of_a_real_alpine_layout() {
     assert_eq!(fs::metadata(root.join("tmp")).unwrap().mode() & 0o7777, 0o1777);
     store.destroy_subvolume(&root).unwrap();
 }
+
+/// A world disk is a reflink of the sealed frame image (R-012 design §4.3): no extra data
+/// space until either side is written, and the frame image stays intact.
+#[test]
+#[ignore = "requires root + real Btrfs loop device (run inside WSL Forkloom-Dev)"]
+fn block_store_clones_a_world_disk_with_ficlone() {
+    let pool = TempBtrfsPool::create("ficlone", 512, "noatime");
+    let bs = aos_store::BlockStore::new(
+        TreeStore::open(TreeStoreConfig::new(pool.mnt()).with_ballast_bytes(0)).unwrap(),
+    );
+    let frame = FrameId::random();
+    let size = 64 * MIB;
+    let f = bs.create_image_target(frame, size).unwrap();
+    let data = vec![0x5au8; 32 * MIB as usize];
+    std::os::unix::fs::FileExt::write_all_at(&f, &data, 0).unwrap();
+    f.sync_all().unwrap();
+    drop(f);
+    drop(bs.seal_image(frame, size).unwrap());
+
+    let used = |p: &Path| {
+        let out = run("btrfs", &["filesystem", "du", "--raw", "-s", p.to_str().unwrap()]);
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let world = bs.clone_image_for_world(frame, "w-reflink", 4242).unwrap();
+    let du = used(world.path());
+    // `btrfs filesystem du` columns: Total, Exclusive, Set shared, Filename.
+    let exclusive: u64 = du.lines().last().unwrap().split_whitespace().nth(1).unwrap().parse().unwrap();
+    assert_eq!(exclusive, 0, "the clone shares every extent:\n{du}");
+    assert_eq!(fs::read(world.path()).unwrap()[..data.len()], data[..]);
+
+    std::os::unix::fs::FileExt::write_all_at(
+        &OpenOptions::new().write(true).open(world.path()).unwrap(),
+        b"guest wrote this",
+        0,
+    )
+    .unwrap();
+    assert_eq!(fs::read(bs.frame_image_path(frame)).unwrap()[..16], data[..16]);
+    bs.destroy_image(world.path()).unwrap();
+    bs.destroy_image(&bs.frame_image_path(frame)).unwrap();
+}

@@ -1170,7 +1170,7 @@ impl RecoveryHooks for TreeStoreRecoveryHooks {
     }
 }
 
-fn validate_single_name(name: &str) -> Result<()> {
+pub(crate) fn validate_single_name(name: &str) -> Result<()> {
     if name.is_empty()
         || name.len() > 255
         || name == "."

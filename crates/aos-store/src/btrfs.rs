@@ -304,7 +304,7 @@ pub mod linux_impl {
     use std::path::Path;
     use std::process::Command;
 
-    use nix::{ioctl_none, ioctl_read, ioctl_write_ptr};
+    use nix::{ioctl_none, ioctl_read, ioctl_write_int, ioctl_write_ptr};
 
     use super::{
         BTRFS_FIRST_FREE_OBJECTID, BTRFS_SUBVOL_RDONLY, BTRFS_SUPER_MAGIC, BtrfsIoctlVolArgs,
@@ -323,6 +323,8 @@ pub mod linux_impl {
         ioctl_read!(btrfs_subvol_getflags, 0x94, 25, u64);
         ioctl_write_ptr!(btrfs_subvol_setflags, 0x94, 26, u64);
         ioctl_write_ptr!(btrfs_snap_destroy_v2, 0x94, 63, BtrfsIoctlVolArgsV2);
+        // FICLONE = _IOW(0x94, 9, int); the argument is the source fd itself.
+        ioctl_write_int!(ficlone, 0x94, 9);
     }
 
     fn cvt<T>(r: nix::Result<T>) -> io::Result<T> {
@@ -346,6 +348,14 @@ pub mod linux_impl {
         } else {
             Err(io::Error::last_os_error())
         }
+    }
+
+    /// `FICLONE`: make `dst` share all of `src`'s extents (a reflink copy).
+    pub fn ficlone(dst: &File, src: &File) -> io::Result<()> {
+        let src_fd = std::ffi::c_ulong::try_from(src.as_raw_fd())
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        // SAFETY: both are valid open fds; `FICLONE` takes the source fd by value.
+        cvt(unsafe { raw::ficlone(dst.as_raw_fd(), src_fd) }).map(|_| ())
     }
 
     /// `BTRFS_IOC_SYNC`: commit the current Btrfs transaction.

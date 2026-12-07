@@ -16,6 +16,8 @@
 
 #![deny(unsafe_code)]
 
+#[cfg(target_os = "linux")]
+pub mod block_store;
 pub mod btrfs;
 pub mod error;
 pub mod kind;
@@ -28,6 +30,8 @@ mod test_fault;
 pub mod tree_store;
 pub mod unpack_ipc;
 
+#[cfg(target_os = "linux")]
+pub use block_store::{BlockStore, WORLD_DISK_SUFFIX};
 pub use error::{Result, StoreError, is_enospc};
 pub use kind::{BlockImageHandle, StorageKind, StoreObject, SubvolHandle};
 pub use oci::{
