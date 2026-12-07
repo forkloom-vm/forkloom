@@ -367,6 +367,18 @@ pub fn dup_above_control_fd(fd: RawFd) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(new) })
 }
 
+/// `umount2(path, UMOUNT_NOFOLLOW)`: unmount the top mount at `path`, never following a trailing
+/// symlink and never lazily (`EBUSY` is returned, not hidden).
+pub fn umount_nofollow(path: &Path) -> io::Result<()> {
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    // SAFETY: `c_path` is a valid NUL-terminated string that outlives the call.
+    if unsafe { libc::umount2(c_path.as_ptr(), libc::UMOUNT_NOFOLLOW) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Clone the mount at `path` (never following a trailing symlink) into a detached, private mount.
 ///
 /// Private propagation keeps the sandbox's own sub-mounts out of the host mount namespace.

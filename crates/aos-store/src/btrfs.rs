@@ -188,52 +188,66 @@ pub fn unescape_mountinfo_field(raw: &str) -> String {
 #[must_use]
 pub fn find_mount_for_path(mountinfo: &str, canonical_path: &Path) -> Option<MountInfoEntry> {
     let mut best: Option<(usize, MountInfoEntry)> = None;
-    for line in mountinfo.lines() {
-        let Some((pre, post)) = line.split_once(" - ") else {
-            continue;
-        };
-        let pre_fields: Vec<&str> = pre.split(' ').collect();
-        if pre_fields.len() < 6 {
+    for entry in parse_mountinfo(mountinfo) {
+        if !canonical_path.starts_with(&entry.mount_point) {
             continue;
         }
-        let post_fields: Vec<&str> = post.split(' ').collect();
-        if post_fields.len() < 3 {
-            continue;
-        }
-        let mp_str = unescape_mountinfo_field(pre_fields[4]);
-        let mp = PathBuf::from(&mp_str);
-        if !canonical_path.starts_with(&mp) {
-            continue;
-        }
-        let depth = mp.components().count();
+        let depth = entry.mount_point.components().count();
         let replace = match &best {
             None => true,
             Some((best_depth, _)) => depth >= *best_depth,
         };
         if replace {
-            let mount_options = pre_fields[5]
-                .split(',')
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-                .collect();
-            let fs_type = post_fields[0].to_owned();
-            let super_options = post_fields[2]
-                .split(',')
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-                .collect();
-            best = Some((
-                depth,
-                MountInfoEntry {
-                    mount_point: mp,
-                    mount_options,
-                    fs_type,
-                    super_options,
-                },
-            ));
+            best = Some((depth, entry));
         }
     }
     best.map(|(_, e)| e)
+}
+
+/// Parse every well-formed line of `/proc/self/mountinfo` text, in order. Malformed lines are
+/// skipped.
+#[must_use]
+pub fn parse_mountinfo(mountinfo: &str) -> Vec<MountInfoEntry> {
+    mountinfo.lines().filter_map(parse_mountinfo_line).collect()
+}
+
+fn parse_mountinfo_line(line: &str) -> Option<MountInfoEntry> {
+    let (pre, post) = line.split_once(" - ")?;
+    let pre_fields: Vec<&str> = pre.split(' ').collect();
+    if pre_fields.len() < 6 {
+        return None;
+    }
+    let post_fields: Vec<&str> = post.split(' ').collect();
+    if post_fields.len() < 3 {
+        return None;
+    }
+    let options = |s: &str| {
+        s.split(',')
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect()
+    };
+    Some(MountInfoEntry {
+        mount_point: PathBuf::from(unescape_mountinfo_field(pre_fields[4])),
+        mount_options: options(pre_fields[5]),
+        fs_type: post_fields[0].to_owned(),
+        super_options: options(post_fields[2]),
+    })
+}
+
+/// Mount points at or below `root` (compared component by component) in the order they must
+/// be unmounted: deepest first, and for mounts stacked on the same path the later `mountinfo`
+/// line (the one on top) first. A stacked mount appears once per layer.
+#[must_use]
+pub fn unmount_order_at_or_below(mountinfo: &str, root: &Path) -> Vec<PathBuf> {
+    let mut found: Vec<(usize, usize, PathBuf)> = parse_mountinfo(mountinfo)
+        .into_iter()
+        .enumerate()
+        .filter(|(_, e)| e.mount_point.starts_with(root))
+        .map(|(line, e)| (e.mount_point.components().count(), line, e.mount_point))
+        .collect();
+    found.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+    found.into_iter().map(|(_, _, mp)| mp).collect()
 }
 
 /// Outcome of interpreting `btrfs qgroup show <pool_root>`.
@@ -573,6 +587,41 @@ mod tests {
         // Later overmount at identical mount point takes precedence, and `noautodefrag` is NOT `autodefrag`.
         let over = find_mount_for_path(sample, Path::new("/var/lib/forkloom/overmount")).unwrap();
         assert!(!over.has_autodefrag());
+    }
+
+    #[test]
+    fn unmount_order_is_deepest_first_and_top_of_stack_first() {
+        let sample = "\
+22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw
+30 22 0:30 / /run rw shared:18 - tmpfs tmpfs rw
+40 30 0:40 / /run/forkloom/jail rw - tmpfs tmpfs rw,mode=700
+44 40 0:41 / /run/forkloom/jail rw - tmpfs tmpfs rw
+41 44 8:1 /img /run/forkloom/jail/firecracker/w-a/root/disk.img rw - btrfs /dev/loop0 rw
+42 44 0:4 net:[4026532] /run/forkloom/jail/netns/w-a rw - nsfs nsfs rw
+43 41 8:1 /other /run/forkloom/jail/firecracker/w-a/root/disk.img rw - btrfs /dev/loop0 rw
+45 30 0:42 / /run/forkloom/jail2 rw - tmpfs tmpfs rw
+46 44 0:43 / /run/forkloom/jail/odd\\040dir rw - tmpfs tmpfs rw
+";
+        let order = unmount_order_at_or_below(sample, Path::new("/run/forkloom/jail"));
+        let s: Vec<_> = order.iter().map(|p| p.to_str().unwrap()).collect();
+        assert_eq!(
+            s,
+            [
+                // deepest: the overmount (43) before the mount under it (41)
+                "/run/forkloom/jail/firecracker/w-a/root/disk.img",
+                "/run/forkloom/jail/firecracker/w-a/root/disk.img",
+                "/run/forkloom/jail/netns/w-a",
+                "/run/forkloom/jail/odd dir",
+                // the jail root itself, stacked twice: top first
+                "/run/forkloom/jail",
+                "/run/forkloom/jail",
+            ]
+        );
+        assert_eq!(
+            unmount_order_at_or_below(sample, Path::new("/run/forkloom/jail/netns")),
+            [PathBuf::from("/run/forkloom/jail/netns/w-a")]
+        );
+        assert!(unmount_order_at_or_below(sample, Path::new("/nowhere")).is_empty());
     }
 
     #[test]

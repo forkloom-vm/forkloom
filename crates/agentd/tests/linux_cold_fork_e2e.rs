@@ -151,6 +151,8 @@ impl E2eHarness {
             .arg(&self.cgroup_root)
             .arg("--host-lock")
             .arg(self.host_lock())
+            .arg("--fc-jail-root")
+            .arg(self.base_dir.join("run/jail"))
             .arg("--unpack-worker-bin")
             .arg(unpack_support::worker_bin())
             .arg("--ballast-mib")

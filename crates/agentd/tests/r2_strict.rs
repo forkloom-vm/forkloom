@@ -66,6 +66,76 @@ fn an_unreadable_populated_flag_fails_r2() {
         .expect_err("a cgroup.events without a populated line is an error");
 }
 
+fn is_root() -> bool {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata("/proc/self").is_ok_and(|m| m.uid() == 0)
+}
+
+fn mount(args: &[&str]) {
+    let st = std::process::Command::new("mount").args(args).status().unwrap();
+    assert!(st.success(), "mount {args:?}");
+}
+
+fn mounts_below(root: &std::path::Path) -> Vec<String> {
+    let root = root.to_str().unwrap();
+    fs::read_to_string("/proc/self/mountinfo")
+        .unwrap()
+        .lines()
+        .filter(|l| l.split(' ').nth(4).is_some_and(|mp| mp == root || mp.starts_with(&format!("{root}/"))))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// R2 step 2 (R-012 design §4.6): every mount under the jail root, stacked ones included, and
+/// the root itself come off without `MNT_DETACH`; a busy mount fails recovery; the directory
+/// is deleted afterwards.
+#[test]
+fn r2_unmounts_the_jail_root_strictly_and_removes_it() {
+    if !is_root() {
+        eprintln!("skipped: needs root");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let jail = tmp.path().join("jail");
+    fs::create_dir(&jail).unwrap();
+    let j = |p: &str| jail.join(p).to_str().unwrap().to_owned();
+    mount(&["-t", "tmpfs", "-o", "mode=0700,size=8m", "tmpfs", &j("")]);
+    mount(&["--make-private", &j("")]);
+    fs::create_dir_all(jail.join("firecracker/w-a/root")).unwrap();
+    fs::create_dir_all(jail.join("netns")).unwrap();
+    fs::create_dir(jail.join("odd dir")).unwrap();
+    for f in ["firecracker/w-a/root/disk.img", "netns/w-a"] {
+        fs::write(jail.join(f), b"").unwrap();
+    }
+    let src = tmp.path().join("disk-src");
+    fs::write(&src, b"disk").unwrap();
+    let src2 = tmp.path().join("disk-src2");
+    fs::write(&src2, b"disk2").unwrap();
+    let disk = j("firecracker/w-a/root/disk.img");
+    mount(&["--bind", src.to_str().unwrap(), &disk]);
+    mount(&["--bind", src2.to_str().unwrap(), &disk]);
+    mount(&["--bind", "/proc/self/ns/net", &j("netns/w-a")]);
+    mount(&["-t", "tmpfs", "-o", "size=1m", "tmpfs", &j("odd dir")]);
+    assert_eq!(mounts_below(&jail).len(), 5);
+
+    let mut h = hooks(tmp.path(), Duration::from_millis(50)).with_fc_jail_root(&jail);
+    let busy = fs::File::create(jail.join("odd dir/held")).unwrap();
+    let err = h
+        .kill_stale_epochs(EpochId::new(2).unwrap())
+        .expect_err("a busy mount under the jail root must fail R2");
+    assert!(err.to_string().contains("odd dir"), "{err}");
+    assert!(!mounts_below(&jail).is_empty(), "the busy mount and the root are still there");
+    drop(busy);
+
+    h.kill_stale_epochs(EpochId::new(2).unwrap()).unwrap();
+    assert_eq!(mounts_below(&jail), Vec::<String>::new());
+    assert!(!jail.exists(), "the jail root directory is removed");
+    assert_eq!(fs::read(&src).unwrap(), b"disk", "bind sources are untouched");
+
+    // Nothing there (a host reboot, or a run with the driver off): nothing to do.
+    h.kill_stale_epochs(EpochId::new(2).unwrap()).unwrap();
+}
+
 #[test]
 fn the_current_and_newer_epochs_are_left_alone() {
     let tmp = tempfile::tempdir().unwrap();

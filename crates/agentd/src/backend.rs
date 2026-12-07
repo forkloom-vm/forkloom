@@ -1187,8 +1187,8 @@ impl TreeBackend for TreeStoreBackend {
 
 /// Composite [`aos_meta::RecoveryHooks`] combining:
 /// * **R2**: Gateway epoch fence advancement ([`aos_gw::EpochFenceRegistry::advance_epoch`]),
-///   stale-epoch cgroup v2 `cgroup.kill` (`<cgroup_root>/epoch-<n>` for `n < current`), and
-///   stale writable world subvolume reclamation under `pool_root/worlds/`;
+///   stale-epoch cgroup v2 `cgroup.kill` (`<cgroup_root>/epoch-<n>` for `n < current`), the
+///   Firecracker jail root's teardown, and stale world reclamation under `pool_root/worlds/`;
 /// * **R3–R6**: Btrfs subvolume and volatile artifact cleanup via [`TreeStoreRecoveryHooks`].
 #[derive(Debug, Clone)]
 pub struct ProductionRecoveryHooks {
@@ -1197,6 +1197,8 @@ pub struct ProductionRecoveryHooks {
     cgroup_root: PathBuf,
     gateway_fence: Option<Arc<aos_gw::EpochFenceRegistry>>,
     stale_kill_timeout: Duration,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fc_jail_root: Option<PathBuf>,
 }
 
 /// Default upper bound for R2 to see a stale epoch cgroup empty (`--stale-kill-timeout-secs`).
@@ -1216,7 +1218,17 @@ impl ProductionRecoveryHooks {
             cgroup_root: cgroup_root.into(),
             gateway_fence: None,
             stale_kill_timeout: DEFAULT_STALE_KILL_TIMEOUT,
+            fc_jail_root: None,
         }
+    }
+
+    /// Have R2 unmount and delete the Firecracker jail root `root` (and every mount below it)
+    /// after the stale epochs are gone. `agentd` always sets it in production mode, also when
+    /// the Firecracker driver is off; without it R2 leaves the jail root alone (tests).
+    #[must_use]
+    pub fn with_fc_jail_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.fc_jail_root = Some(root.into());
+        self
     }
 
     /// How long R2 waits for a stale epoch cgroup to report `populated 0` after `cgroup.kill`
@@ -1279,7 +1291,19 @@ impl RecoveryHooks for ProductionRecoveryHooks {
             }
         }
 
-        // 2. Reclaim any leftover writable world subvolumes from prior epochs under `pool/worlds/`.
+        // 2. R2: unmount everything under the Firecracker jail root and the root itself (non-lazy,
+        //    deepest first, stacked mounts top first; `EBUSY` fails recovery), then delete it.
+        //    Step 1 already proved every jailer and Firecracker process gone. This runs whether
+        //    or not the Firecracker driver is enabled this time.
+        #[cfg(target_os = "linux")]
+        if let Some(jail) = &self.fc_jail_root {
+            aos_sandbox::jail_mounts::remove_jail_root(jail).map_err(|e| {
+                io::Error::new(e.kind(), format!("R2: jail root {}: {e}", jail.display()))
+            })?;
+        }
+
+        // 3. Reclaim leftover world disks and subvolumes under `pool/worlds/`, after step 2 so
+        //    no bind mount still pins a disk image's space.
         let worlds_dir = self.store.worlds_dir();
         if worlds_dir.exists()
             && let Ok(entries) = fs::read_dir(&worlds_dir)

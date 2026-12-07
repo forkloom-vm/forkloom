@@ -12,6 +12,7 @@ use aos_gw::{AuditStore, EpochFenceRegistry};
 use aos_meta::{FsArtifactBackend, MetaConfig, MetaEngine, RecoveryHooks, SystemClock};
 use aos_sandbox::{
     GuestAgentSource, ResourceLimits, DEFAULT_CGROUP_SLICE_ROOT, DEFAULT_DEV_TMPFS_AGENT_PATH,
+    DEFAULT_FC_JAIL_ROOT,
 };
 use aos_store::{TreeStore, TreeStoreConfig};
 use aos_types::{BootId, EpochId};
@@ -131,6 +132,10 @@ struct Cli {
     /// if it does not, `agentd` refuses to start.
     #[arg(long, default_value_t = DEFAULT_STALE_KILL_TIMEOUT.as_secs())]
     stale_kill_timeout_secs: u64,
+    /// Firecracker jail root (a dedicated tmpfs). In `production` mode R2 unmounts and removes
+    /// whatever an earlier run left there, whether or not the Firecracker driver is enabled.
+    #[arg(long, default_value = DEFAULT_FC_JAIL_ROOT)]
+    fc_jail_root: PathBuf,
 }
 
 #[tokio::main]
@@ -195,7 +200,8 @@ async fn main() -> Result<()> {
             let hooks: Box<dyn RecoveryHooks> = Box::new(
                 ProductionRecoveryHooks::new(store.clone(), &cli.tmpfs_dir, &cli.cgroup_root)
                     .with_gateway_fence(gateway_fence.clone())
-                    .with_stale_kill_timeout(Duration::from_secs(cli.stale_kill_timeout_secs)),
+                    .with_stale_kill_timeout(Duration::from_secs(cli.stale_kill_timeout_secs))
+                    .with_fc_jail_root(&cli.fc_jail_root),
             );
             let (meta, summary) =
                 MetaEngine::open_and_recover(cfg, boot_id, hooks, Arc::new(SystemClock))

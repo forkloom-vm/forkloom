@@ -15,6 +15,10 @@ use crate::error::SandboxError;
 /// Default host cgroup v2 slice root for Forkloom sandboxes (`ARCHITECTURE_V2.md` §4.2 R2).
 pub const DEFAULT_CGROUP_SLICE_ROOT: &str = "/sys/fs/cgroup/forkloom.slice";
 
+/// Default Firecracker jail root: a dedicated tmpfs the driver mounts after recovery and R2
+/// unmounts and removes (R-012 design §4.4, §4.6).
+pub const DEFAULT_FC_JAIL_ROOT: &str = "/run/forkloom/jail";
+
 /// Default handshake timeout waiting for the spawned `aos-guest` `Pong`.
 pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 

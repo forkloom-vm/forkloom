@@ -10,6 +10,7 @@ publish = false
 
 [dependencies]
 aos-guest = { path = "../aos-guest" }
+aos-store = { path = "../aos-store" }
 aos-types = { path = "../aos-types" }
 serde.workspace = true
 serde_json.workspace = true

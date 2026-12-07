@@ -183,6 +183,7 @@ name = "aos-sandbox"
 version = "0.1.2-alpha.0"
 dependencies = [
  "aos-guest",
+ "aos-store",
  "aos-types",
  "libc",
  "serde",
