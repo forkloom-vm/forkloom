@@ -189,6 +189,7 @@ impl MetaEngine {
                 labels: req.labels.clone(),
                 fencing_token: FencingToken::FIRST,
                 state: WorldState::Running { epoch: self.epoch },
+                driver: req.driver.clone(),
             };
             tables::put_json(&mut worlds, &world_id.to_base32(), &rec)?;
             let hold = Hold::WorldBase {

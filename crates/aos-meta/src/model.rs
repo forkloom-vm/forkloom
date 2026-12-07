@@ -607,6 +607,15 @@ pub struct WorldRecord {
     pub fencing_token: FencingToken,
     /// Lifecycle state.
     pub state: WorldState,
+    /// Driver the world was created with ([`CreateWorldRequest::driver`](crate::CreateWorldRequest),
+    /// `"namespace"` or `"firecracker"`). Records written before this field existed are
+    /// namespace worlds.
+    #[serde(default = "namespace_driver")]
+    pub driver: String,
+}
+
+fn namespace_driver() -> String {
+    "namespace".to_owned()
 }
 
 // ============================================================================ idempotency / quarantine

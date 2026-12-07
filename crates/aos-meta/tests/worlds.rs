@@ -66,6 +66,36 @@ fn create_world_replay_after_crash_returns_the_lost_original() {
     assert!(e.collect_garbage(T0 + ttl).unwrap().idempotency_purged >= 1);
 }
 
+/// The driver is persisted with the world (R-012 design §4.1 item 6), so a lost world still
+/// reports it after a restart; records written before the field existed are namespace worlds.
+#[test]
+fn the_driver_is_persisted_and_old_records_read_as_namespace() {
+    let (h, mut e, f) = setup("world-driver");
+    let mut req = world_req(f, &[]);
+    req.driver = "firecracker".into();
+    let fc = e.create_world(&req, None).unwrap();
+    assert_eq!(fc.driver, "firecracker");
+    let ns = e.create_world(&world_req(f, &[]), None).unwrap();
+    drop(e);
+
+    let (e, _) = h.open(boot_a());
+    let driver_of = |id| {
+        e.worlds()
+            .unwrap()
+            .into_iter()
+            .find(|w| w.world_id == id)
+            .unwrap()
+            .driver
+    };
+    assert_eq!(driver_of(fc.world_id), "firecracker");
+    assert_eq!(driver_of(ns.world_id), "namespace");
+
+    let mut old = serde_json::to_value(&fc).unwrap();
+    old.as_object_mut().unwrap().remove("driver");
+    let old: aos_meta::WorldRecord = serde_json::from_value(old).unwrap();
+    assert_eq!(old.driver, "namespace");
+}
+
 #[test]
 fn fencing_token_fences_out_the_previous_executor() {
     let (h, mut e, f) = setup("fence-token");

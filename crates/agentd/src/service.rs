@@ -538,13 +538,11 @@ impl AgentdService {
     }
 
     fn world_to_proto(&self, rec: &WorldRecord) -> WorldInfo {
-        let driver = self
-            .inner
-            .live_worlds
-            .lock()
-            .unwrap()
-            .get(&rec.world_id)
-            .map_or(DriverKind::Namespace, |w| w.driver);
+        // The persisted driver, so destroyed and lost worlds report it too.
+        let driver = match rec.driver.as_str() {
+            "firecracker" => DriverKind::Firecracker,
+            _ => DriverKind::Namespace,
+        };
         let (state, origin_epoch, lost_in_epoch, ended_at_ms, end_reason) = match &rec.state {
             WorldState::Running { epoch } => (
                 WorldStateKind::WorldStateRunning,
