@@ -250,6 +250,15 @@ pub mod linux_impl {
         if rc == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
     }
 
+    /// `unlinkat(parent_fd, leaf, 0)` for a single component `leaf`: removes a non-directory
+    /// entry (a symlink itself, never its target).
+    pub fn unlink_in_dir(parent_fd: &OwnedFd, leaf: &str) -> io::Result<()> {
+        let c = single_component(leaf)?;
+        // SAFETY: `parent_fd` is a valid directory fd; `c` is one NUL-terminated component.
+        let rc = unsafe { libc::unlinkat(parent_fd.as_raw_fd(), c.as_ptr(), 0) };
+        if rc == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+    }
+
     /// `fchown(fd, uid, gid)`.
     pub fn fchown_fd(fd: &impl AsRawFd, uid: u32, gid: u32) -> io::Result<()> {
         // SAFETY: `fd` is a valid open descriptor.

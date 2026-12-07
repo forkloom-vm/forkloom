@@ -671,6 +671,7 @@ impl TreeStore {
     /// * On Linux Btrfs: clears `BTRFS_SUBVOL_RDONLY` if set, calls `BTRFS_IOC_SNAP_DESTROY_V2`
     ///   (falling back to v1 on `ENOTTY`), and if `ENOSPC` occurs, automatically releases the
     ///   emergency `ballast` file and retries once.
+    /// * Anything that is not a directory goes through [`Self::destroy_file_object`].
     pub fn destroy_subvolume(&self, path: &Path) -> Result<()> {
         let (name, _in_objects) = self.validate_managed_subvol_path(path, true)?;
         let md = match fs::symlink_metadata(path) {
@@ -681,11 +682,7 @@ impl TreeStore {
 
         // Never follow symlinks: if a quarantined entry is itself a symlink, just unlink it.
         if md.file_type().is_symlink() || !md.is_dir() {
-            match fs::remove_file(path) {
-                Ok(()) => return Ok(()),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-                Err(e) => return Err(StoreError::io(format!("removing {}", path.display()), e)),
-            }
+            return self.destroy_file_object(path);
         }
 
         let parent = path.parent().ok_or_else(|| StoreError::OutsidePool {
@@ -704,6 +701,87 @@ impl TreeStore {
         remove_dir_tree_clearing_readonly(path)?;
         let _ = PersistProof::fsync_dir(parent);
         Ok(())
+    }
+
+    /// Delete a non-directory entry inside `pool_root/{objects,worlds,quarantine}/...` (a disk
+    /// or memory image, a VM state file, a quarantined file or symlink): `unlinkat` beneath the
+    /// pool root, releasing the ballast and retrying once on `ENOSPC`, then `fsync` of the parent
+    /// directory so the delete is durable (R-012 design §4.3). `NotFound` counts as deleted.
+    pub fn destroy_file_object(&self, path: &Path) -> Result<()> {
+        let (leaf, _) = self.validate_managed_subvol_path(path, true)?;
+        let dir = path
+            .strip_prefix(&self.pool_root)
+            .ok()
+            .and_then(Path::parent)
+            .and_then(|p| {
+                p.components()
+                    .map(|c| c.as_os_str().to_str())
+                    .collect::<Option<Vec<_>>>()
+            })
+            .ok_or_else(|| StoreError::InvalidName {
+                name: path.display().to_string(),
+                reason: "non-UTF-8 pool directory".into(),
+            })?
+            .join("/");
+        let mut deleted = false;
+        self.retry_once_without_ballast(|| match self.unlink_in_pool(&dir, &leaf) {
+            Ok(()) => {
+                deleted = true;
+                Ok(())
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(StoreError::io_or_enospc(
+                format!("unlinking {}", path.display()),
+                e,
+            )),
+        })?;
+        if deleted {
+            self.fsync_pool_dir(&dir)?;
+        }
+        Ok(())
+    }
+
+    /// `unlinkat` of `leaf` in the pool directory `dir` (relative, `/`-separated), resolved
+    /// beneath the pool root without following symlinks.
+    fn unlink_in_pool(&self, dir: &str, leaf: &str) -> io::Result<()> {
+        #[cfg(test)]
+        if crate::test_fault::take_enospc() {
+            crate::test_fault::record(format!("unlink {dir}/{leaf}: ENOSPC"));
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        #[cfg(target_os = "linux")]
+        let res = {
+            use crate::openat2::linux_impl as at;
+            let root = at::open_root_dir(&self.pool_root)?;
+            at::unlink_in_dir(&at::open_dir_in_root(&root, dir)?, leaf)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let res = fs::remove_file(self.pool_root.join(dir).join(leaf));
+        #[cfg(test)]
+        if res.is_ok() {
+            crate::test_fault::record(format!("unlink {dir}/{leaf}"));
+        }
+        res
+    }
+
+    /// `fsync` the pool directory `dir` (relative, `/`-separated).
+    fn fsync_pool_dir(&self, dir: &str) -> Result<()> {
+        #[cfg(test)]
+        crate::test_fault::record(format!("fsync_dir {dir}"));
+        let fail = |e| StoreError::io_or_enospc(format!("fsync of pool directory {dir}"), e);
+        #[cfg(target_os = "linux")]
+        {
+            use crate::openat2::linux_impl as at;
+            let root = at::open_root_dir(&self.pool_root).map_err(fail)?;
+            fs::File::from(at::open_dir_in_root(&root, dir).map_err(fail)?)
+                .sync_all()
+                .map_err(fail)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            PersistProof::fsync_dir(&self.pool_root.join(dir)).map_err(fail)?;
+            Ok(())
+        }
     }
 
     /// Compute a zero-trust diff between `base` and `target`, wrap in `Untrusted<RawPatchBundle>`,
@@ -1029,14 +1107,12 @@ impl RecoveryHooks for TreeStoreRecoveryHooks {
 
     fn destroy_pool_object(&mut self, path: &Path, object: &ManagedObject) -> io::Result<()> {
         match object.kind {
-            ObjectKind::TreeSubvol => self
-                .store
-                .destroy_subvolume(path)
-                .map_err(|e| io::Error::other(e.to_string())),
+            ObjectKind::TreeSubvol => self.store.destroy_subvolume(path),
             ObjectKind::DiskImage | ObjectKind::MemImage | ObjectKind::VmState => {
-                aos_meta::hooks::remove_path(path)
+                self.store.destroy_file_object(path)
             }
         }
+        .map_err(|e| io::Error::other(e.to_string()))
     }
 
     fn destroy_volatile_object(&mut self, object: &ManagedObject) -> io::Result<()> {
