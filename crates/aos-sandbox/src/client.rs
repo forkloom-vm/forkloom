@@ -325,7 +325,8 @@ mod tests {
 
     #[test]
     fn post_fork_reseed_sends_entropy_clock_and_world_and_reads_the_ack() {
-        let at = UNIX_EPOCH + Duration::new(1_700_000_000, 123);
+        // A multiple of 100 ns: Windows keeps SystemTime in 100 ns units.
+        let at = UNIX_EPOCH + Duration::new(1_700_000_000, 1_200);
         let (r, req) = exchange(ack(true), |c| {
             c.post_fork_reseed([9; RESEED_ENTROPY_LEN], at, true, Some("w-1".into()))
         });
@@ -351,7 +352,7 @@ mod tests {
             panic!("sent {req:?}");
         };
         assert_eq!(entropy.as_slice(), &[9; RESEED_ENTROPY_LEN]);
-        assert_eq!((wall_time_secs, wall_time_nanos), (1_700_000_000, 123));
+        assert_eq!((wall_time_secs, wall_time_nanos), (1_700_000_000, 1_200));
         assert!(kill_external_tcp);
         assert_eq!(unfreeze_timeout_ms, None);
         assert_eq!(world_id.as_deref(), Some("w-1"));
