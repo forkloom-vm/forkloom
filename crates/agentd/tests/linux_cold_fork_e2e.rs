@@ -1093,3 +1093,91 @@ fn live_linux_btrfs_namespace_agentd_and_aos_cli_cold_fork_e2e() {
         "expected ERROR_CODE_OUTCOME_UNKNOWN, got: {unk_err}"
     );
 }
+
+/// `MaterializeBlock` with the pinned static `mke2fs` (R-012 S1): refused while the binary is
+/// not pinned, then a sealed ext4 image whose identity is derived from the new frame id and
+/// which holds the source tree. Needs `FORKLOOM_MKE2FS` (the guest-image build's `mke2fs`).
+#[test]
+fn live_materialize_block_builds_a_sealed_ext4_image_of_a_tree_frame() {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::MetadataExt;
+
+    let Some(mkfs) = std::env::var_os("FORKLOOM_MKE2FS").map(PathBuf::from) else {
+        eprintln!("skipping: FORKLOOM_MKE2FS is not set");
+        return;
+    };
+    let Some(mut h) = E2eHarness::new() else { return };
+    let aos = build_aos();
+    let agentd_bin = PathBuf::from(env!("CARGO_BIN_EXE_agentd"));
+    let mkfs_arg = mkfs.to_str().unwrap().to_owned();
+
+    // Not pinned: unavailable, and nothing is left behind.
+    h.start_agentd_with(&agentd_bin, &["--mkfs-ext4-bin", &mkfs_arg]);
+    let tar = h.base_dir.join("hello.tar");
+    fs::write(
+        &tar,
+        agentd::backend::build_ustar_archive(&[("hello.txt", b"materialized\n")]),
+    )
+    .unwrap();
+    let (ok, out, err) = run_aos(&aos, &h.sock_path, &["--json", "frame", "import", tar.to_str().unwrap()]);
+    assert!(ok, "aos frame import failed: {err}");
+    let src = serde_json::from_str::<serde_json::Value>(&out).unwrap()["frame_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (ok, _, err) = run_aos(
+        &aos,
+        &h.sock_path,
+        &["frame", "materialize-block", &src, "--disk-size-mib", "64"],
+    );
+    assert!(!ok && err.contains("DRIVER_UNAVAILABLE"), "{err}");
+
+    let sha: String = Sha256::digest(fs::read(&mkfs).unwrap())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    h.start_agentd_with(
+        &agentd_bin,
+        &["--mkfs-ext4-bin", &mkfs_arg, "--mkfs-ext4-sha256", &sha],
+    );
+    let (ok, out, err) = run_aos(
+        &aos,
+        &h.sock_path,
+        &["--json", "frame", "materialize-block", &src, "--disk-size-mib", "64", "--timeline", "disk"],
+    );
+    assert!(ok, "aos frame materialize-block failed: {err}");
+    let json: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(json["parent_frame_id"].as_str(), Some(src.as_str()));
+    assert_eq!(json["disk_size_bytes"].as_u64(), Some(64 * 1024 * 1024));
+    let frame = json["frame_id"].as_str().unwrap().to_owned();
+
+    let image = h.pool_dir.join("objects").join(format!("f-{frame}-disk.img"));
+    let md = fs::metadata(&image).unwrap();
+    assert_eq!(md.len(), 64 * 1024 * 1024);
+    assert_eq!(md.mode() & 0o7777, 0o444);
+    assert_eq!((md.uid(), md.gid(), md.nlink()), (0, 0, 1));
+
+    let (uuid, hash_seed) =
+        agentd::materialize::filesystem_ids(frame.parse::<aos_types::FrameId>().unwrap());
+    let header = Command::new("dumpe2fs").arg("-h").arg(&image).output().unwrap();
+    let header = String::from_utf8_lossy(&header.stdout);
+    let field = |name: &str| {
+        header
+            .lines()
+            .find_map(|l| l.strip_prefix(name))
+            .map(|v| v.trim().to_owned())
+            .unwrap_or_else(|| panic!("{name} missing:\n{header}"))
+    };
+    assert_eq!(field("Filesystem UUID:"), uuid);
+    assert_eq!(field("Directory Hash Seed:"), hash_seed);
+    assert_eq!(field("Filesystem state:"), "clean");
+
+    let cat = Command::new("debugfs")
+        .args(["-R", "cat /hello.txt"])
+        .arg(&image)
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&cat.stdout), "materialized\n");
+    let fsck = Command::new("e2fsck").args(["-fn"]).arg(&image).status().unwrap();
+    assert!(fsck.success(), "e2fsck found problems");
+}

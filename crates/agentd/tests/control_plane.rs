@@ -1673,3 +1673,272 @@ async fn gc_reclaims_a_deferred_frame_once_its_world_is_gone() {
     get().await.expect_err("reclaimed");
     assert_eq!(std::fs::read_dir(env.cfg.objects_dir()).unwrap().count(), 0);
 }
+
+// ---- MaterializeBlock (R-012 S1) on the dev backend: a sparse placeholder image ----
+
+const MIB: u64 = 1024 * 1024;
+
+fn materialize_req(frame: &str, disk_size_mib: u64, request_id: Option<&str>) -> proto::MaterializeBlockRequest {
+    proto::MaterializeBlockRequest {
+        owner: "bob".into(),
+        frame_id: frame.into(),
+        disk_size_mib,
+        idempotency_key: request_id.map(|r| IdempotencyKey {
+            owner: "bob".into(),
+            request_id: r.into(),
+        }),
+        ..Default::default()
+    }
+}
+
+fn error_code(err: &tonic::Status) -> i32 {
+    decode_error_detail(err).unwrap().code
+}
+
+async fn frame_count(svc: &AgentdService) -> usize {
+    svc.list_frames(Request::new(ListFramesRequest {
+        owner: "bob".into(),
+        include_non_committed: true,
+        ..Default::default()
+    }))
+    .await
+    .unwrap()
+    .into_inner()
+    .frames
+    .len()
+}
+
+#[tokio::test]
+async fn materialize_block_commits_a_disk_image_frame_with_pin_and_timeline() {
+    let env = TestEnv::new("materialize");
+    let svc = env.boot_service();
+    let base = import_base(&svc, "bob").await;
+    let mut req = materialize_req(&base, 0, None);
+    req.labels = HashMap::from([("role".to_owned(), "rootfs".to_owned())]);
+    req.pin = Some(PinSpec {
+        pin_id: "keep".into(),
+        owner: "bob".into(),
+        lease_ttl_ms: 60_000,
+    });
+    req.timeline_name = "main".into();
+    let res = svc.materialize_block(Request::new(req)).await.unwrap().into_inner();
+
+    assert_eq!(res.disk_size_bytes, 8192 * MIB);
+    let frame = res.frame.unwrap();
+    assert_eq!(frame.parent_frame_id, base);
+    assert!(frame.disk_clean);
+    assert_eq!(frame.state, proto::FrameStateKind::FrameStateCommitted as i32);
+    assert_eq!(frame.labels.get("role").map(String::as_str), Some("rootfs"));
+    assert_eq!(frame.objects.len(), 1);
+    assert!(frame.objects[0].ends_with("disk.img"), "{:?}", frame.objects);
+    assert!(frame.holds.iter().any(|h| h.detail.contains("keep")), "{:?}", frame.holds);
+    assert_eq!(res.timeline.unwrap().head_frame_id, frame.frame_id);
+    let image = env.cfg.objects_dir().join(&frame.objects[0]);
+    assert_eq!(std::fs::metadata(image).unwrap().len(), 8192 * MIB);
+
+    // A DiskImage frame has no tree to materialize.
+    let err = svc
+        .materialize_block(Request::new(materialize_req(&frame.frame_id, 1, None)))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(frame_count(&svc).await, 2);
+}
+
+#[tokio::test]
+async fn materialize_block_rejects_bad_requests_without_leaving_a_frame() {
+    let env = TestEnv::new("materialize-bad");
+    let svc = env.boot_service().with_max_disk_size_mib(64);
+    let base = import_base(&svc, "bob").await;
+
+    let err = svc
+        .materialize_block(Request::new(materialize_req(&base, 65, None)))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    // 0 means the 8192 MiB default, which is above this agentd's limit.
+    let err = svc
+        .materialize_block(Request::new(materialize_req(&base, 0, None)))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+    let mut req = materialize_req(&base, 1, None);
+    req.labels = HashMap::from([("oci.manifest-digest".to_owned(), "x".to_owned())]);
+    let err = svc.materialize_block(Request::new(req)).await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+    let err = svc
+        .materialize_block(Request::new(materialize_req("not-a-frame", 1, None)))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+    let missing = aos_types::FrameId::random().to_string();
+    let err = svc
+        .materialize_block(Request::new(materialize_req(&missing, 1, None)))
+        .await
+        .unwrap_err();
+    assert_eq!(error_code(&err), ErrorCode::FrameNotFound as i32);
+
+    let mut req = materialize_req(&base, 1, None);
+    req.owner = "eve".into();
+    let err = svc.materialize_block(Request::new(req)).await.unwrap_err();
+    assert_eq!(error_code(&err), ErrorCode::OwnerMismatch as i32);
+
+    assert_eq!(frame_count(&svc).await, 1);
+    svc.materialize_block(Request::new(materialize_req(&base, 64, None)))
+        .await
+        .expect("at the limit");
+}
+
+#[tokio::test]
+async fn materialize_block_replays_its_key_and_rejects_another_size_even_after_restart() {
+    let env = TestEnv::new("materialize-idem");
+    let svc = env.boot_service();
+    let base = import_base(&svc, "bob").await;
+    let first = svc
+        .materialize_block(Request::new(materialize_req(&base, 16, Some("m1"))))
+        .await
+        .unwrap()
+        .into_inner();
+    let id = first.frame.unwrap().frame_id;
+    let again = svc
+        .materialize_block(Request::new(materialize_req(&base, 16, Some("m1"))))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(again.frame.unwrap().frame_id, id);
+    let err = svc
+        .materialize_block(Request::new(materialize_req(&base, 32, Some("m1"))))
+        .await
+        .unwrap_err();
+    assert_eq!(error_code(&err), ErrorCode::IdempotencyConflict as i32);
+    drop(svc);
+
+    // The in-process digest is gone; the image size still tells the sizes apart.
+    let svc = env.boot_service();
+    let err = svc
+        .materialize_block(Request::new(materialize_req(&base, 32, Some("m1"))))
+        .await
+        .unwrap_err();
+    assert_eq!(error_code(&err), ErrorCode::IdempotencyConflict as i32);
+    let replay = svc
+        .materialize_block(Request::new(materialize_req(&base, 16, Some("m1"))))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(replay.frame.unwrap().frame_id, id);
+    assert_eq!(replay.disk_size_bytes, 16 * MIB);
+    assert_eq!(frame_count(&svc).await, 2);
+}
+
+#[tokio::test]
+async fn materialize_block_needs_a_backend_that_supports_it() {
+    let env = TestEnv::new("materialize-unsupported");
+    let svc = env.boot_service_on(
+        Arc::new(HookedExport {
+            inner: LocalDevTreeBackend::new(env.root.join("worlds")),
+            during: Callback::default(),
+        }),
+        Arc::new(InMemorySandboxBackend::new()),
+    );
+    let base = import_base(&svc, "bob").await;
+    let err = svc
+        .materialize_block(Request::new(materialize_req(&base, 1, None)))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(error_code(&err), ErrorCode::DriverUnavailable as i32);
+    assert_eq!(frame_count(&svc).await, 1);
+}
+
+/// Runs `during` after each image was written, before it is returned.
+struct HookedMaterialize {
+    inner: LocalDevTreeBackend,
+    during: Callback,
+}
+
+impl TreeBackend for HookedMaterialize {
+    fn import_tar(
+        &self,
+        target: &Path,
+        input: &ImportInput,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<PersistProof, BackendError> {
+        self.inner.import_tar(target, input, cancel)
+    }
+    fn create_writable_clone(&self, base: &Path, w: WorldId) -> Result<PathBuf, BackendError> {
+        self.inner.create_writable_clone(base, w)
+    }
+    fn snapshot_readonly(&self, live: &Path, to: &Path) -> Result<PersistProof, BackendError> {
+        self.inner.snapshot_readonly(live, to)
+    }
+    fn destroy_subvolume(&self, path: &Path) -> Result<(), BackendError> {
+        self.inner.destroy_subvolume(path)
+    }
+    fn export_patch(&self, base: &Path, to: &Path) -> Result<ValidatedPatchBundle, BackendError> {
+        self.inner.export_patch(base, to)
+    }
+    fn materialize_precheck(&self) -> Result<(), BackendError> {
+        self.inner.materialize_precheck()
+    }
+    fn materialize_block(
+        &self,
+        src: &Path,
+        target: &Path,
+        frame: aos_types::FrameId,
+        disk_size: u64,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<PersistProof, BackendError> {
+        let proof = self.inner.materialize_block(src, target, frame, disk_size, cancel);
+        if let Some(f) = self.during.lock().unwrap().take() {
+            f();
+        }
+        proof
+    }
+}
+
+#[tokio::test]
+async fn deleting_the_source_during_materialize_block_is_deferred() {
+    let env = TestEnv::new("materialize-race");
+    let during = Callback::default();
+    let svc = env.boot_service_on(
+        Arc::new(HookedMaterialize {
+            inner: LocalDevTreeBackend::new(env.root.join("worlds")),
+            during: during.clone(),
+        }),
+        Arc::new(InMemorySandboxBackend::new()),
+    );
+    let base = import_base(&svc, "bob").await;
+    let (s, f) = (svc.clone(), base.clone());
+    *during.lock().unwrap() = Some(Box::new(move || {
+        let (s, f) = (s.clone(), f.clone());
+        std::thread::spawn(move || {
+            tokio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(s.delete_frame(Request::new(DeleteFrameRequest {
+                    owner: "bob".into(),
+                    frame_id: f,
+                    ..Default::default()
+                })))
+                .unwrap();
+        })
+        .join()
+        .unwrap();
+    }));
+    // The Preparing child holds its source, so the delete is deferred, not carried out.
+    svc.materialize_block(Request::new(materialize_req(&base, 1, Some("m"))))
+        .await
+        .expect("the source stayed intact");
+    let src = svc
+        .get_frame(Request::new(GetFrameRequest {
+            frame_id: base.clone(),
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .frame
+        .unwrap();
+    assert!(src.marked_for_reclaim, "{src:?}");
+}

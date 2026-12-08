@@ -24,6 +24,10 @@ use agentd::backend::{
     DEFAULT_STALE_KILL_TIMEOUT,
 };
 use agentd::host_lock::{acquire_host_lock, DEFAULT_HOST_LOCK_PATH};
+use agentd::materialize::{
+    default_mkfs_bin, MaterializeSettings, DEFAULT_MATERIALIZE_TIMEOUT, DEFAULT_MAX_DISK_SIZE_MIB,
+};
+use aos_sandbox::materialize_worker::MaterializeConfig;
 use agentd::service::{AgentdService, DEFAULT_MAX_CONCURRENT_TAR_IMPORTS};
 use agentd::unpack::UnpackSettings;
 use aos_sandbox::unpack_worker::UnpackWorkerConfig;
@@ -35,6 +39,10 @@ const LEASE_REAP_INTERVAL: Duration = Duration::from_secs(1);
 const GC_INTERVAL: Duration = Duration::from_secs(30);
 /// How long an unpack worker may take from `clone3` to `execve`.
 const UNPACK_SPAWN_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a materialize worker may take from `clone3` to `execve`.
+const MATERIALIZE_SPAWN_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a reaped materialize worker's cgroup may take to empty.
+const MATERIALIZE_REAP_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum BackendMode {
@@ -136,6 +144,23 @@ struct Cli {
     /// whatever an earlier run left there, whether or not the Firecracker driver is enabled.
     #[arg(long, default_value = DEFAULT_FC_JAIL_ROOT)]
     fc_jail_root: PathBuf,
+    /// Static `mke2fs` that `MaterializeBlock` runs in its isolated worker in `production` mode
+    /// (default: `mke2fs` next to the `agentd` executable).
+    #[arg(long)]
+    mkfs_ext4_bin: Option<PathBuf>,
+    /// SHA-256 (hex) that `--mkfs-ext4-bin` must have; `MaterializeBlock` is unavailable
+    /// without it.
+    #[arg(long)]
+    mkfs_ext4_sha256: Option<String>,
+    /// Memory limit in MiB of each materialize worker's cgroup (no swap).
+    #[arg(long, default_value_t = 1024)]
+    materialize_memory_max_mib: u64,
+    /// Wall-clock limit in seconds on each materialize worker.
+    #[arg(long, default_value_t = DEFAULT_MATERIALIZE_TIMEOUT.as_secs())]
+    materialize_timeout_secs: u64,
+    /// Largest `MaterializeBlock.disk_size_mib` accepted.
+    #[arg(long, default_value_t = DEFAULT_MAX_DISK_SIZE_MIB)]
+    max_disk_size_mib: u64,
 }
 
 #[tokio::main]
@@ -238,6 +263,27 @@ async fn main() -> Result<()> {
             if let Err(e) = unpack.precheck() {
                 eprintln!("agentd: warning: ImportTar and ImportOci are unavailable: {e}");
             }
+            let mkfs_bin = match cli.mkfs_ext4_bin {
+                Some(p) => p,
+                None => default_mkfs_bin()
+                    .ok_or_else(|| anyhow!("agentd executable has no parent directory"))?,
+            };
+            let materialize = MaterializeSettings {
+                worker: MaterializeConfig {
+                    mkfs_bin,
+                    cgroup_root: cli.cgroup_root.clone(),
+                    epoch: meta.daemon_epoch().get(),
+                    memory_max: cli.materialize_memory_max_mib.saturating_mul(1024 * 1024),
+                    spawn_timeout: MATERIALIZE_SPAWN_TIMEOUT,
+                    reap_timeout: MATERIALIZE_REAP_TIMEOUT,
+                    kill_on_unlisted_syscall: false,
+                },
+                mkfs_sha256: cli.mkfs_ext4_sha256,
+                timeout: Duration::from_secs(cli.materialize_timeout_secs),
+            };
+            if let Err(e) = materialize.precheck() {
+                eprintln!("agentd: warning: MaterializeBlock is unavailable: {e}");
+            }
 
             let mut sbx_cfg = NamespaceSandboxConfig::new(meta.daemon_epoch());
             sbx_cfg.guest_agent = guest_source;
@@ -253,7 +299,11 @@ async fn main() -> Result<()> {
             };
 
             let tree: Arc<dyn TreeBackend> =
-                Arc::new(TreeStoreBackend::new(store).with_unpack_worker(unpack));
+                Arc::new(
+                    TreeStoreBackend::new(store)
+                        .with_unpack_worker(unpack)
+                        .with_materialize_worker(materialize),
+                );
             let sandbox: Arc<dyn SandboxBackend> = Arc::new(NamespaceSandboxBackend::new(sbx_cfg));
             (meta, summary, tree, sandbox)
         }
@@ -281,7 +331,8 @@ async fn main() -> Result<()> {
         cli.max_oci_mib.saturating_mul(1024 * 1024),
         cli.max_oci_unpacked_mib.saturating_mul(1024 * 1024),
     )
-    .with_max_concurrent_tar_imports(cli.max_concurrent_tar_imports);
+    .with_max_concurrent_tar_imports(cli.max_concurrent_tar_imports)
+    .with_max_disk_size_mib(cli.max_disk_size_mib);
 
     let reaper = service.clone();
     tokio::spawn(async move {

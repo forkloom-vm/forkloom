@@ -30,10 +30,11 @@ use aos_store::{
 };
 use std::sync::atomic::AtomicBool;
 use aos_types::patch_path::{BaseKind, BaseTree, PatchEntry, PatchPathValidator, PatchSet};
-use aos_types::{EpochId, PersistProof, Untrusted, WorldId};
+use aos_types::{EpochId, FrameId, PersistProof, Untrusted, WorldId};
 use tokio::sync::mpsc;
 
 use crate::error::BackendError;
+use crate::materialize::MaterializeSettings;
 use crate::proto::{BoundedOutput, DriverKind, OutputStreamKind};
 use crate::unpack::UnpackSettings;
 
@@ -193,6 +194,33 @@ pub trait TreeBackend: Send + Sync {
         let _ = (spool, platform, opts, cancel);
         Err(oci_unsupported())
     }
+
+    /// Whether `MaterializeBlock` can run here; checked before T1.
+    fn materialize_precheck(&self) -> Result<(), BackendError> {
+        Err(materialize_unsupported())
+    }
+
+    /// Write an ext4 image of the sealed tree at `src_path` into a new sealed file at
+    /// `target_path` (the `DiskImage` object of `frame`) of exactly `disk_size` bytes and
+    /// return its [`PersistProof`] (`ProofKind::FileAndParent`). Nothing is left at
+    /// `target_path` on failure. Stops early once `cancel` is set.
+    fn materialize_block(
+        &self,
+        src_path: &Path,
+        target_path: &Path,
+        frame: FrameId,
+        disk_size: u64,
+        cancel: &AtomicBool,
+    ) -> Result<PersistProof, BackendError> {
+        let _ = (src_path, target_path, frame, disk_size, cancel);
+        Err(materialize_unsupported())
+    }
+}
+
+fn materialize_unsupported() -> BackendError {
+    BackendError::FailedPrecondition(
+        "MaterializeBlock needs the production tree backend with --mkfs-ext4-bin".into(),
+    )
 }
 
 fn oci_unsupported() -> BackendError {
@@ -525,6 +553,40 @@ impl TreeBackend for LocalDevTreeBackend {
         extract_ustar_safely(target_path, tar_bytes)?;
         PersistProof::fsync_subvolume(target_path)
             .map_err(|e| BackendError::Internal(format!("fsync_subvolume {}: {e}", target_path.display())))
+    }
+
+    fn materialize_precheck(&self) -> Result<(), BackendError> {
+        Ok(())
+    }
+
+    /// Development stand-in: a sparse file of `disk_size` bytes, not a filesystem (the dev
+    /// backend has no Firecracker driver to boot it). Lets the control plane's
+    /// `MaterializeBlock` path run anywhere.
+    fn materialize_block(
+        &self,
+        src_path: &Path,
+        target_path: &Path,
+        _frame: FrameId,
+        disk_size: u64,
+        _cancel: &AtomicBool,
+    ) -> Result<PersistProof, BackendError> {
+        if !src_path.is_dir() {
+            return Err(BackendError::InvalidArgument(format!(
+                "{} is not a frame tree",
+                src_path.display()
+            )));
+        }
+        let io_err = |e: io::Error| {
+            BackendError::Internal(format!("dev image {}: {e}", target_path.display()))
+        };
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(target_path)
+            .map_err(io_err)?;
+        file.set_len(disk_size).map_err(io_err)?;
+        drop(file);
+        PersistProof::fsync_file_and_parent(target_path).map_err(io_err)
     }
 
     fn create_writable_clone(
@@ -947,6 +1009,7 @@ pub struct TreeStoreBackend {
     tar_opts: TarImportOptions,
     patch_opts: ExportPatchOptions,
     unpack: Option<UnpackSettings>,
+    materialize: Option<MaterializeSettings>,
 }
 
 impl TreeStoreBackend {
@@ -957,6 +1020,7 @@ impl TreeStoreBackend {
             tar_opts: TarImportOptions::default(),
             patch_opts: ExportPatchOptions::default(),
             unpack: None,
+            materialize: None,
         }
     }
 
@@ -971,6 +1035,7 @@ impl TreeStoreBackend {
             tar_opts,
             patch_opts,
             unpack: None,
+            materialize: None,
         }
     }
 
@@ -985,6 +1050,17 @@ impl TreeStoreBackend {
         self.unpack
             .as_ref()
             .ok_or_else(|| BackendError::FailedPrecondition("no unpack worker is configured".into()))
+    }
+
+    /// Run `MaterializeBlock` through the isolated materialize worker configured by `settings`.
+    #[must_use]
+    pub fn with_materialize_worker(mut self, settings: MaterializeSettings) -> Self {
+        self.materialize = Some(settings);
+        self
+    }
+
+    fn materialize_settings(&self) -> Result<&MaterializeSettings, BackendError> {
+        self.materialize.as_ref().ok_or_else(materialize_unsupported)
     }
 
     /// Underlying [`TreeStore`].
@@ -1062,6 +1138,40 @@ impl TreeBackend for TreeStoreBackend {
         {
             let _ = (settings, spool, platform, opts, cancel);
             Err(BackendError::FailedPrecondition("the unpack worker needs Linux".into()))
+        }
+    }
+
+    fn materialize_precheck(&self) -> Result<(), BackendError> {
+        self.materialize_settings()?.precheck()
+    }
+
+    fn materialize_block(
+        &self,
+        src_path: &Path,
+        target_path: &Path,
+        frame: FrameId,
+        disk_size: u64,
+        cancel: &AtomicBool,
+    ) -> Result<PersistProof, BackendError> {
+        let settings = self.materialize_settings()?;
+        #[cfg(target_os = "linux")]
+        {
+            // The source must be a sealed frame subvolume of this pool.
+            let src = self.store.open_subvolume(src_path).map_err(map_store_error)?;
+            if !src.is_readonly() || src.object().is_none() {
+                return Err(BackendError::InvalidArgument(format!(
+                    "{} is not a sealed frame tree",
+                    src_path.display()
+                )));
+            }
+            crate::materialize::materialize(
+                settings, &self.store, src_path, target_path, frame, disk_size, cancel,
+            )
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (settings, src_path, target_path, frame, disk_size, cancel);
+            Err(BackendError::FailedPrecondition("the materialize worker needs Linux".into()))
         }
     }
 

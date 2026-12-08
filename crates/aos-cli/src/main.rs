@@ -24,7 +24,7 @@ use aos_cli::proto::{
     DeleteTimelineRequest, DestroyWorldRequest, DriverKind, ExecRequest, ExportPatchRequest,
     FencingToken, FrameDurability, GetFrameRequest, GetWorldRequest, IdempotencyKey,
     ImportOciHeader, ImportOciRequest, ImportTarHeader, ImportTarRequest, ListFramesRequest,
-    NegotiateVersionRequest,
+    MaterializeBlockRequest, NegotiateVersionRequest,
     OutputStreamKind, PinFrameRequest, PinSpec, RenewPinRequest, RenewWorldLeaseRequest,
 };
 use aos_cli::{DEFAULT_SOCKET_PATH, SUPPORTED_API_MAJOR};
@@ -132,6 +132,26 @@ enum FrameCmd {
         /// `os/arch[/variant]`; default: linux/<host architecture>.
         #[arg(long, default_value = "")]
         platform: String,
+        #[arg(long = "label", value_parser = parse_label_kv)]
+        labels: Vec<(String, String)>,
+        #[arg(long)]
+        pin_id: Option<String>,
+        #[arg(long, default_value_t = 3_600_000)]
+        pin_ttl_ms: u64,
+        #[arg(long, default_value = "")]
+        timeline: String,
+        #[arg(long, default_value = "")]
+        expected_old: String,
+        #[arg(long)]
+        request_id: Option<String>,
+    },
+    /// Build a sealed ext4 disk image of a committed tree frame, as a new frame whose parent is
+    /// that frame (for Firecracker worlds).
+    MaterializeBlock {
+        frame_id: String,
+        /// Sparse image size in MiB; 0 lets agentd choose (8192).
+        #[arg(long, default_value_t = 0)]
+        disk_size_mib: u64,
         #[arg(long = "label", value_parser = parse_label_kv)]
         labels: Vec<(String, String)>,
         #[arg(long)]
@@ -541,6 +561,49 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                         if !cfg.user.is_empty() {
                             println!("image user {:?} is not applied: Exec runs as root", cfg.user);
                         }
+                    }
+                }
+                FrameCmd::MaterializeBlock {
+                    frame_id,
+                    disk_size_mib,
+                    labels,
+                    pin_id,
+                    pin_ttl_ms,
+                    timeline,
+                    expected_old,
+                    request_id,
+                } => {
+                    let resp = c
+                        .materialize_block(MaterializeBlockRequest {
+                            owner: cli.owner.clone(),
+                            frame_id,
+                            disk_size_mib,
+                            labels: labels_map(labels),
+                            pin: make_pin(&cli.owner, pin_id, pin_ttl_ms),
+                            timeline_name: timeline,
+                            expected_old_timeline_head: expected_old,
+                            idempotency_key: make_idem(&cli.owner, request_id),
+                        })
+                        .await
+                        .map_err(|s| anyhow!("{}", format_status(&s)))?
+                        .into_inner();
+                    let f = resp.frame.context("missing frame in MaterializeBlockResponse")?;
+                    if cli.json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "frame_id": f.frame_id,
+                                "owner": f.owner,
+                                "parent_frame_id": f.parent_frame_id,
+                                "disk_size_bytes": resp.disk_size_bytes,
+                                "timeline": resp.timeline.map(|t| t.name),
+                            }))?
+                        );
+                    } else {
+                        println!(
+                            "materialized frame {} from {} ({} bytes)",
+                            f.frame_id, f.parent_frame_id, resp.disk_size_bytes
+                        );
                     }
                 }
                 FrameCmd::List {

@@ -50,6 +50,7 @@ use crate::proto::{
 };
 use crate::{API_MAJOR, API_MINOR};
 
+mod materialize;
 mod oci;
 mod tar;
 pub use oci::{DEFAULT_MAX_OCI_SPOOL_BYTES, LABEL_CONFIG_DIGEST, LABEL_MANIFEST_DIGEST};
@@ -100,6 +101,8 @@ struct AgentdInner {
     tar_permits: Arc<tokio::sync::Semaphore>,
     max_oci_spool_bytes: u64,
     oci_opts: aos_store::OciImportOptions,
+    /// Upper bound on `MaterializeBlock.disk_size_mib`.
+    max_disk_size_mib: u64,
     live_worlds: Mutex<HashMap<WorldId, LiveWorldMeta>>,
     /// Per-`(owner, request_id)` async locks serializing in-flight idempotent RPCs.
     idem_locks: Mutex<HashMap<IdemKey, Arc<AsyncMutex<()>>>>,
@@ -186,6 +189,7 @@ impl AgentdService {
                 tar_permits: Arc::new(tokio::sync::Semaphore::new(DEFAULT_MAX_CONCURRENT_TAR_IMPORTS)),
                 max_oci_spool_bytes: DEFAULT_MAX_OCI_SPOOL_BYTES,
                 oci_opts: aos_store::OciImportOptions::default(),
+                max_disk_size_mib: crate::materialize::DEFAULT_MAX_DISK_SIZE_MIB,
                 live_worlds: Mutex::new(HashMap::new()),
                 idem_locks: Mutex::new(HashMap::new()),
                 idem_digests: Mutex::new(HashMap::new()),
@@ -235,6 +239,15 @@ impl AgentdService {
         let inner = Arc::get_mut(&mut self.inner)
             .expect("AgentdService::with_max_concurrent_tar_imports must be called before cloning the service");
         inner.tar_permits = Arc::new(tokio::sync::Semaphore::new(n));
+        self
+    }
+
+    /// Set the largest `MaterializeBlock.disk_size_mib` accepted (`--max-disk-size-mib`).
+    #[must_use]
+    pub fn with_max_disk_size_mib(mut self, mib: u64) -> Self {
+        let inner = Arc::get_mut(&mut self.inner)
+            .expect("AgentdService::with_max_disk_size_mib must be called before cloning the service");
+        inner.max_disk_size_mib = mib;
         self
     }
 
@@ -905,6 +918,13 @@ impl FrameService for AgentdService {
         request: Request<Streaming<proto::ImportOciRequest>>,
     ) -> Result<Response<proto::ImportOciResponse>, Status> {
         self.import_oci_stream(request).await
+    }
+
+    async fn materialize_block(
+        &self,
+        request: Request<proto::MaterializeBlockRequest>,
+    ) -> Result<Response<proto::MaterializeBlockResponse>, Status> {
+        self.materialize_block_rpc(request).await
     }
 
     async fn get_frame(
