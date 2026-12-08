@@ -103,4 +103,36 @@ mod tests {
         assert!(resolve_parent(&base.join("run/..")).is_err());
         fs::remove_dir_all(&base).unwrap();
     }
+
+    /// R-013-C10: a caller of the public `unmount_all_at_or_below` may name the root through
+    /// a symlinked parent; the mounts must still be found under the resolved path.
+    #[test]
+    fn unmount_all_resolves_a_symlinked_parent_itself() {
+        if crate::linux_sys::current_euid_egid().0 != 0 {
+            eprintln!("skipping: needs root to mount");
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("jail-unmount-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("run/jail")).unwrap();
+        symlink(base.join("run"), base.join("var-run")).unwrap();
+        let real = fs::canonicalize(base.join("run/jail")).unwrap();
+        crate::linux_sys::mount_private_tmpfs(&real, 1).unwrap();
+
+        let got = unmount_all_at_or_below(&base.join("var-run/jail"));
+        if !matches!(got, Ok(1)) {
+            let _ = umount_nofollow(&real);
+        }
+        assert_eq!(
+            got.unwrap(),
+            1,
+            "the tmpfs under the resolved path is unmounted"
+        );
+        assert_eq!(
+            unmount_all_at_or_below(&base.join("none/jail")).unwrap(),
+            0,
+            "a missing parent has nothing mounted below it"
+        );
+        fs::remove_dir_all(&base).unwrap();
+    }
 }
