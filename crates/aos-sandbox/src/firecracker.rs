@@ -1156,6 +1156,24 @@ mod tests {
     }
 
     #[test]
+    fn a_content_length_near_usize_max_is_refused_not_wrapped() {
+        // R-013-N1: head + 4 + len must not wrap around past the cap.
+        let head = "HTTP/1.1 200 OK\r\nContent-Length: ";
+        for len in [usize::MAX, usize::MAX - (head.len() + 20 + 4) + 1] {
+            let data = format!("{head}{len:0>20}\r\n\r\nxyz");
+            let mut r = Trickle {
+                data: data.as_bytes(),
+                step: 4096,
+            };
+            assert_eq!(
+                read_api_response(&mut r).unwrap_err().kind(),
+                io::ErrorKind::InvalidData,
+                "Content-Length {len}"
+            );
+        }
+    }
+
+    #[test]
     fn the_request_carries_its_body_length() {
         let req = api_request("PUT", "/actions", r#"{"action_type":"InstanceStart"}"#);
         let text = String::from_utf8(req).unwrap();
