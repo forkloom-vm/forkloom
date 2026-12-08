@@ -102,10 +102,18 @@ impl Env {
         assert!(live.is_empty(), "{what}: frames left {live:?}");
     }
 
-    /// Wait up to 10 s for [`Self::assert_clean`]'s conditions on disk.
-    async fn wait_clean_on_disk(&self) {
+    /// Wait up to 10 s for [`Self::assert_clean`]'s conditions: the files and the cgroup go
+    /// first, the Preparing record a little later.
+    async fn wait_clean(&self, client: &mut FrameServiceClient<Channel>, owner: &str) {
         let deadline = Instant::now() + Duration::from_secs(10);
-        while (!self.objects().is_empty() || !self.cgroup.leftover_workers().is_empty()) && Instant::now() < deadline {
+        while Instant::now() < deadline {
+            let live = frames(client, owner).await.into_iter().any(|f| {
+                f.state == proto::FrameStateKind::FrameStatePreparing as i32
+                    || f.state == proto::FrameStateKind::FrameStateCommitted as i32
+            });
+            if !live && self.objects().is_empty() && self.cgroup.leftover_workers().is_empty() {
+                return;
+            }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
@@ -324,7 +332,7 @@ async fn a_client_that_leaves_during_pass_2_gets_its_worker_killed() {
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(env.cgroup.leftover_workers().len(), 1, "one worker hangs in pass 2");
         call.abort();
-        env.wait_clean_on_disk().await;
+        env.wait_clean(&mut conn.client, "gone").await;
         env.assert_clean(&mut conn.client, "gone", if oci { "ImportOci" } else { "ImportTar" }).await;
     }
     conn.close().await;
