@@ -1574,10 +1574,13 @@ impl NamespaceSandboxConfig {
     }
 }
 
-/// Production [`SandboxBackend`] wrapping [`aos_sandbox::NamespaceDriver`].
+/// Production [`SandboxBackend`] wrapping [`aos_sandbox::NamespaceDriver`] and, when enabled,
+/// [`aos_sandbox::firecracker::FirecrackerDriver`]; each world goes to the driver it asked for.
 pub struct NamespaceSandboxBackend {
     driver: NamespaceDriver,
     cfg: NamespaceSandboxConfig,
+    #[cfg(target_os = "linux")]
+    firecracker: Option<aos_sandbox::firecracker::FirecrackerDriver>,
     worlds: Mutex<HashMap<WorldId, NamespaceWorld>>,
 }
 
@@ -1593,8 +1596,35 @@ impl NamespaceSandboxBackend {
         Self {
             driver: NamespaceDriver::new(),
             cfg,
+            #[cfg(target_os = "linux")]
+            firecracker: None,
             worlds: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Also run `FIRECRACKER` worlds, on `driver` (already initialized after recovery).
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub fn with_firecracker(mut self, driver: aos_sandbox::firecracker::FirecrackerDriver) -> Self {
+        self.firecracker = Some(driver);
+        self
+    }
+
+    #[cfg(target_os = "linux")]
+    fn spawn_firecracker(&self, spec: &SpawnWorldSpec) -> Result<WorldHandle, BackendError> {
+        let driver = self.firecracker.as_ref().ok_or_else(|| {
+            BackendError::DriverUnavailable("the firecracker driver is not enabled".to_owned())
+        })?;
+        driver
+            .spawn(spec.world_id, &spec.rootfs_path)
+            .map_err(|e| map_sandbox_error(spec.world_id, e))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn spawn_firecracker(&self, _spec: &SpawnWorldSpec) -> Result<WorldHandle, BackendError> {
+        Err(BackendError::DriverUnavailable(
+            "the firecracker driver needs Linux".to_owned(),
+        ))
     }
 
     fn get_world(&self, world_id: WorldId) -> Result<Arc<Mutex<WorldHandle>>, BackendError> {
@@ -1609,10 +1639,25 @@ impl NamespaceSandboxBackend {
 
 impl SandboxBackend for NamespaceSandboxBackend {
     fn enabled_drivers(&self) -> Vec<String> {
-        vec![self.driver.driver_name().to_owned()]
+        let mut drivers = vec![self.driver.driver_name().to_owned()];
+        #[cfg(target_os = "linux")]
+        if self.firecracker.is_some() {
+            drivers.push("firecracker".to_owned());
+        }
+        drivers
     }
 
     fn spawn_world(&self, spec: SpawnWorldSpec) -> Result<(), BackendError> {
+        if spec.driver == DriverKind::Firecracker {
+            // The boot runs without the worlds lock held.
+            let handle = self.spawn_firecracker(&spec)?;
+            let world = NamespaceWorld {
+                cgroup: handle.info().cgroup_path.clone(),
+                handle: Arc::new(Mutex::new(handle)),
+            };
+            self.worlds.lock().unwrap().insert(spec.world_id, world);
+            return Ok(());
+        }
         if spec.driver != DriverKind::Namespace && spec.driver != DriverKind::Unspecified {
             return Err(BackendError::DriverUnavailable(format!(
                 "driver {:?} is not supported by NamespaceSandboxBackend",

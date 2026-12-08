@@ -27,6 +27,7 @@ use agentd::host_lock::{acquire_host_lock, DEFAULT_HOST_LOCK_PATH};
 use agentd::materialize::{
     default_mkfs_bin, MaterializeSettings, DEFAULT_MATERIALIZE_TIMEOUT, DEFAULT_MAX_DISK_SIZE_MIB,
 };
+use aos_sandbox::firecracker::{FirecrackerConfig, DEFAULT_FC_HANDSHAKE_TIMEOUT};
 use aos_sandbox::materialize_worker::MaterializeConfig;
 use agentd::service::{AgentdService, DEFAULT_MAX_CONCURRENT_TAR_IMPORTS};
 use agentd::unpack::UnpackSettings;
@@ -161,6 +162,41 @@ struct Cli {
     /// Largest `MaterializeBlock.disk_size_mib` accepted.
     #[arg(long, default_value_t = DEFAULT_MAX_DISK_SIZE_MIB)]
     max_disk_size_mib: u64,
+    /// `firecracker` v1.18.0 for `FIRECRACKER` worlds in `production` mode (default:
+    /// `firecracker` next to the `agentd` executable).
+    #[arg(long)]
+    firecracker_bin: Option<PathBuf>,
+    /// `jailer` v1.18.0 (default: `jailer` next to the `agentd` executable).
+    #[arg(long)]
+    jailer_bin: Option<PathBuf>,
+    /// Guest kernel (`vmlinux`) of `FIRECRACKER` worlds; the driver is off without it.
+    #[arg(long)]
+    guest_kernel: Option<PathBuf>,
+    /// SHA-256 (hex) that `--guest-kernel` must have; the driver is off without it.
+    #[arg(long)]
+    guest_kernel_sha256: Option<String>,
+    /// Guest initramfs with `aos-guest` as `/init` (`guest-image/build-guest-initramfs.sh`).
+    #[arg(long)]
+    guest_initrd: Option<PathBuf>,
+    /// SHA-256 (hex) that `--guest-initrd` must have; the driver is off without it.
+    #[arg(long)]
+    guest_initrd_sha256: Option<String>,
+    /// Size cap in MiB of the Firecracker jail tmpfs (`--fc-jail-root`).
+    #[arg(long, default_value_t = 1024)]
+    fc_jail_size_mib: u64,
+    /// vCPUs of every `FIRECRACKER` world.
+    #[arg(long, default_value_t = 1)]
+    fc_vcpus: u32,
+    /// Guest memory in MiB of every `FIRECRACKER` world.
+    #[arg(long, default_value_t = 512)]
+    fc_mem_mib: u64,
+    /// Added to `--fc-mem-mib` for the world cgroup's `memory.max` (Firecracker's own memory).
+    #[arg(long, default_value_t = 128)]
+    fc_vmm_overhead_mib: u64,
+    /// How long, in seconds, a `FIRECRACKER` world may take from `InstanceStart` to the guest's
+    /// first answer.
+    #[arg(long, default_value_t = DEFAULT_FC_HANDSHAKE_TIMEOUT.as_secs())]
+    fc_handshake_timeout_secs: u64,
 }
 
 #[tokio::main]
@@ -285,6 +321,35 @@ async fn main() -> Result<()> {
                 eprintln!("agentd: warning: MaterializeBlock is unavailable: {e}");
             }
 
+            let next_to_agentd = |name: &str| -> Result<PathBuf> {
+                std::env::current_exe()?
+                    .parent()
+                    .map(|d| d.join(name))
+                    .ok_or_else(|| anyhow!("agentd executable has no parent directory"))
+            };
+            let fc_cfg = FirecrackerConfig {
+                firecracker_bin: match cli.firecracker_bin {
+                    Some(p) => p,
+                    None => next_to_agentd("firecracker")?,
+                },
+                jailer_bin: match cli.jailer_bin {
+                    Some(p) => p,
+                    None => next_to_agentd("jailer")?,
+                },
+                kernel: cli.guest_kernel.unwrap_or_default(),
+                kernel_sha256: cli.guest_kernel_sha256,
+                initrd: cli.guest_initrd.unwrap_or_default(),
+                initrd_sha256: cli.guest_initrd_sha256,
+                jail_root: cli.fc_jail_root.clone(),
+                jail_size_mib: cli.fc_jail_size_mib,
+                vcpus: cli.fc_vcpus,
+                mem_mib: cli.fc_mem_mib,
+                vmm_overhead_mib: cli.fc_vmm_overhead_mib,
+                cgroup_root: cli.cgroup_root.clone(),
+                epoch: meta.daemon_epoch(),
+                handshake_timeout: Duration::from_secs(cli.fc_handshake_timeout_secs),
+            };
+
             let mut sbx_cfg = NamespaceSandboxConfig::new(meta.daemon_epoch());
             sbx_cfg.guest_agent = guest_source;
             sbx_cfg.cgroup_root = cli.cgroup_root;
@@ -304,7 +369,10 @@ async fn main() -> Result<()> {
                         .with_unpack_worker(unpack)
                         .with_materialize_worker(materialize),
                 );
-            let sandbox: Arc<dyn SandboxBackend> = Arc::new(NamespaceSandboxBackend::new(sbx_cfg));
+            let sandbox = NamespaceSandboxBackend::new(sbx_cfg);
+            // After recovery: R2 has removed any jail root an earlier run left mounted.
+            let sandbox = with_firecracker(sandbox, fc_cfg);
+            let sandbox: Arc<dyn SandboxBackend> = Arc::new(sandbox);
             (meta, summary, tree, sandbox)
         }
     };
@@ -394,6 +462,30 @@ async fn main() -> Result<()> {
     .await;
     drop(host_lock);
     served
+}
+
+/// Enable `FIRECRACKER` worlds when the host, the pinned binaries and the guest kernel and
+/// initramfs pass the driver's checks; otherwise warn and run without them.
+#[cfg(target_os = "linux")]
+fn with_firecracker(sandbox: NamespaceSandboxBackend, cfg: FirecrackerConfig) -> NamespaceSandboxBackend {
+    if cfg.kernel.as_os_str().is_empty() || cfg.initrd.as_os_str().is_empty() {
+        eprintln!(
+            "agentd: warning: FIRECRACKER worlds are unavailable: --guest-kernel and --guest-initrd are not set"
+        );
+        return sandbox;
+    }
+    match aos_sandbox::firecracker::FirecrackerDriver::init(cfg) {
+        Ok(driver) => sandbox.with_firecracker(driver),
+        Err(e) => {
+            eprintln!("agentd: warning: FIRECRACKER worlds are unavailable: {e}");
+            sandbox
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn with_firecracker(sandbox: NamespaceSandboxBackend, _cfg: FirecrackerConfig) -> NamespaceSandboxBackend {
+    sandbox
 }
 
 fn current_boot_id() -> Result<BootId> {

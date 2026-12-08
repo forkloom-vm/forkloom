@@ -190,6 +190,9 @@ impl E2eHarness {
 impl Drop for E2eHarness {
     fn drop(&mut self) {
         self.stop_agentd();
+        // A killed agentd leaves its Firecracker jail tmpfs mounted (the next start's R2 would
+        // remove it); after the cgroups below are empty nothing holds it.
+        let jail = self.base_dir.join("run/jail");
         if self.cgroup_root.exists() {
             if let Ok(entries) = fs::read_dir(&self.cgroup_root) {
                 for e in entries.flatten() {
@@ -212,6 +215,7 @@ impl Drop for E2eHarness {
             }
             let _ = fs::remove_dir(&self.cgroup_root);
         }
+        let _ = aos_sandbox::jail_mounts::remove_jail_root(&jail);
         if self.mounted {
             for _ in 0..10 {
                 if Command::new("umount")
@@ -1201,4 +1205,250 @@ fn live_materialize_block_builds_a_sealed_ext4_image_of_a_tree_frame() {
         .filter(|n| n.ends_with("disk.img"))
         .collect();
     assert_eq!(images, vec![format!("f-{frame}-disk.img")]);
+}
+
+// ---- Firecracker worlds (R-012 design §4.4, §4.6, §4.8) ----
+//
+// Root, `/dev/kvm` and the pinned assets only: `FORKLOOM_FC_LIVE=1` with `FORKLOOM_MKE2FS`,
+// `FORKLOOM_FC_BIN_DIR`, `FORKLOOM_GUEST_KERNEL` and `FORKLOOM_GUEST_INITRD` (see
+// `aos-sandbox/tests/linux_firecracker_tests.rs`). Without `FORKLOOM_FC_LIVE=1` they do nothing.
+
+fn sha256_hex(path: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(fs::read(path).unwrap())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// `agentd` flags enabling MaterializeBlock and FIRECRACKER worlds, or `None` to skip.
+fn firecracker_flags() -> Option<Vec<String>> {
+    if std::env::var("FORKLOOM_FC_LIVE").as_deref() != Ok("1") {
+        eprintln!("skipping: FORKLOOM_FC_LIVE is not 1");
+        return None;
+    }
+    let env = |n: &str| PathBuf::from(std::env::var_os(n).unwrap_or_else(|| panic!("needs {n}")));
+    let (mkfs, bins) = (env("FORKLOOM_MKE2FS"), env("FORKLOOM_FC_BIN_DIR"));
+    let (kernel, initrd) = (env("FORKLOOM_GUEST_KERNEL"), env("FORKLOOM_GUEST_INITRD"));
+    let s = |p: &Path| p.to_str().unwrap().to_owned();
+    Some(vec![
+        "--mkfs-ext4-bin".into(),
+        s(&mkfs),
+        "--mkfs-ext4-sha256".into(),
+        sha256_hex(&mkfs),
+        "--firecracker-bin".into(),
+        s(&bins.join("firecracker")),
+        "--jailer-bin".into(),
+        s(&bins.join("jailer")),
+        "--guest-kernel".into(),
+        s(&kernel),
+        "--guest-kernel-sha256".into(),
+        sha256_hex(&kernel),
+        "--guest-initrd".into(),
+        s(&initrd),
+        "--guest-initrd-sha256".into(),
+        sha256_hex(&initrd),
+        "--fc-jail-size-mib".into(),
+        "256".into(),
+        "--fc-mem-mib".into(),
+        "256".into(),
+        "--fc-handshake-timeout-secs".into(),
+        "30".into(),
+    ])
+}
+
+fn json_of(out: &str) -> serde_json::Value {
+    serde_json::from_str(out).unwrap_or_else(|e| panic!("bad JSON ({e}): {out}"))
+}
+
+/// Start agentd with Firecracker, import the Alpine fixture (`FORKLOOM_OCI_ALPINE_DIR`) and
+/// materialize it; returns `(aos, tree frame id, block frame id)`.
+fn start_with_block_frame(h: &mut E2eHarness, flags: &[String]) -> (PathBuf, String, String) {
+    let aos = build_aos();
+    let args: Vec<&str> = flags.iter().map(String::as_str).collect();
+    h.start_agentd_with(&PathBuf::from(env!("CARGO_BIN_EXE_agentd")), &args);
+    let (ok, out, err) = run_aos(&aos, &h.sock_path, &["--json", "version"]);
+    assert!(ok, "{err}");
+    let drivers = json_of(&out)["enabled_drivers"].clone();
+    assert!(
+        drivers.as_array().unwrap().iter().any(|d| d == "firecracker"),
+        "firecracker not enabled: {drivers}\n{}",
+        fs::read_to_string(h.base_dir.join("agentd.log")).unwrap_or_default()
+    );
+    let layout = PathBuf::from(
+        std::env::var_os("FORKLOOM_OCI_ALPINE_DIR").expect("FORKLOOM_FC_LIVE=1 needs FORKLOOM_OCI_ALPINE_DIR"),
+    );
+    let (ok, out, err) = run_aos(
+        &aos,
+        &h.sock_path,
+        &["--json", "frame", "import-oci", layout.to_str().unwrap()],
+    );
+    assert!(ok, "import-oci: {err}");
+    let tree = json_of(&out)["frame_id"].as_str().unwrap().to_owned();
+    let (ok, out, err) = run_aos(
+        &aos,
+        &h.sock_path,
+        &["--json", "frame", "materialize-block", &tree, "--disk-size-mib", "128"],
+    );
+    assert!(ok, "materialize-block: {err}");
+    let block = json_of(&out)["frame_id"].as_str().unwrap().to_owned();
+    (aos, tree, block)
+}
+
+fn create_fc_world(aos: &Path, h: &E2eHarness, base: &str, ttl_ms: &str) -> (String, String) {
+    let (ok, out, err) = run_aos(
+        aos,
+        &h.sock_path,
+        &[
+            "--json", "world", "create", "--base", base, "--driver", "firecracker",
+            "--lease-ttl-ms", ttl_ms,
+        ],
+    );
+    assert!(
+        ok,
+        "world create --driver firecracker: {err}\n{}",
+        fs::read_to_string(h.base_dir.join("agentd.log")).unwrap_or_default()
+    );
+    let json = json_of(&out);
+    (
+        json["world_id"].as_str().unwrap().to_owned(),
+        json["fencing_token"].as_u64().unwrap().to_string(),
+    )
+}
+
+/// `aos world exec --no-stream --json`; returns the result JSON.
+fn fc_exec(aos: &Path, h: &E2eHarness, wid: &str, fence: &str, extra: &[&str], script: &str) -> serde_json::Value {
+    let mut args = vec!["--json", "world", "exec", wid, "--fence", fence, "--no-stream"];
+    args.extend_from_slice(extra);
+    args.extend_from_slice(&["--", "/bin/sh", "-c", script]);
+    let (_, out, err) = run_aos(aos, &h.sock_path, &args);
+    serde_json::from_str(&out).unwrap_or_else(|_| panic!("exec {script:?}: {err}"))
+}
+
+fn jail_mount_count(jail: &Path) -> usize {
+    fs::read_to_string("/proc/self/mountinfo")
+        .unwrap()
+        .lines()
+        .filter(|l| l.split(' ').nth(4) == Some(jail.to_str().unwrap()))
+        .count()
+}
+
+fn dir_entries(dir: &Path) -> Vec<String> {
+    fs::read_dir(dir)
+        .map(|it| {
+            it.map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn live_firecracker_world_execs_and_is_destroyed_or_reaped() {
+    let Some(flags) = firecracker_flags() else { return };
+    let Some(mut h) = E2eHarness::new() else { return };
+    let (aos, _, block) = start_with_block_frame(&mut h, &flags);
+    let jail = h.base_dir.join("run/jail");
+    let (wid, fence) = create_fc_world(&aos, &h, &block, "600000");
+    let disk = h.pool_dir.join("worlds").join(format!("w-{wid}.disk.img"));
+    assert!(disk.exists());
+
+    let r = fc_exec(&aos, &h, &wid, &fence, &[], "cat /etc/alpine-release; echo hi > /root/m; cat /root/m");
+    assert_eq!(r["exit_code"], 0, "{r}");
+    assert!(r["stdout"]["head"].as_str().unwrap().ends_with("hi\n"), "{r}");
+
+    // Output truncation.
+    let r = fc_exec(&aos, &h, &wid, &fence, &["--max-output-bytes", "1024"], "head -c 100000 /dev/zero | tr '\\0' x");
+    assert_eq!(r["stdout"]["truncated"], true, "{r}");
+    assert_eq!(r["stdout"]["total_bytes"], 100_000, "{r}");
+
+    // Timeout.
+    let r = fc_exec(&aos, &h, &wid, &fence, &["--timeout-ms", "1000"], "sleep 30");
+    assert_eq!(r["timed_out"], true, "{r}");
+
+    // A background process of an Exec does not outlive it; a detached one does.
+    let r = fc_exec(&aos, &h, &wid, &fence, &[], "sleep 301 & echo started");
+    assert_eq!(r["exit_code"], 0, "{r}");
+    let (ok, _, err) = run_aos(
+        &aos,
+        &h.sock_path,
+        &["world", "exec", &wid, "--fence", &fence, "--detach", "--", "sleep", "302"],
+    );
+    assert!(ok, "detach: {err}");
+    let r = fc_exec(&aos, &h, &wid, &fence, &[], "sleep 1; ps -o args | grep -c '^sleep 30[12]' ; ps -o args | grep '^sleep 30'");
+    let out = r["stdout"]["head"].as_str().unwrap().to_owned();
+    assert!(out.contains("sleep 302") && !out.contains("sleep 301"), "{out}");
+
+    let (ok, _, err) = run_aos(&aos, &h.sock_path, &["world", "destroy", &wid, "--fence", &fence]);
+    assert!(ok, "destroy: {err}");
+    assert!(!disk.exists(), "world disk deleted");
+    assert_eq!(dir_entries(&jail.join("firecracker")), Vec::<String>::new());
+    assert_eq!(dir_entries(&jail.join("netns")), Vec::<String>::new());
+
+    // Lease expiry reclaims a Firecracker world the same way.
+    let (wid2, _) = create_fc_world(&aos, &h, &block, "1500");
+    let disk2 = h.pool_dir.join("worlds").join(format!("w-{wid2}.disk.img"));
+    wait_until("lease reaper ends the Firecracker world", 30, || !disk2.exists());
+    wait_until("its jail is gone", 10, || dir_entries(&jail.join("firecracker")).is_empty());
+    assert_eq!(dir_entries(&jail.join("netns")), Vec::<String>::new());
+    assert_eq!(jail_mount_count(&jail), 1);
+}
+
+#[test]
+fn live_kill_9_during_a_firecracker_world_and_a_materialize_leaves_nothing_after_restart() {
+    let Some(flags) = firecracker_flags() else { return };
+    let Some(mut h) = E2eHarness::new() else { return };
+    let (aos, tree, block) = start_with_block_frame(&mut h, &flags);
+    let args: Vec<&str> = flags.iter().map(String::as_str).collect();
+    let agentd_bin = PathBuf::from(env!("CARGO_BIN_EXE_agentd"));
+    let jail = h.base_dir.join("run/jail");
+    let (wid, fence) = create_fc_world(&aos, &h, &block, "600000");
+    let (ok, _, err) = run_aos(
+        &aos,
+        &h.sock_path,
+        &["world", "exec", &wid, "--fence", &fence, "--detach", "--", "sleep", "600"],
+    );
+    assert!(ok, "{err}");
+    let epoch1 = h.cgroup_root.join("epoch-1");
+    let vm_pids = fs::read_to_string(epoch1.join(format!("w-{wid}/cgroup.procs"))).unwrap();
+    assert!(!vm_pids.trim().is_empty());
+
+    // kill -9 agentd while the VM runs; restart in the same boot.
+    h.start_agentd_with(&agentd_bin, &args);
+    assert!(!epoch1.exists(), "R2 removed the old epoch's cgroups");
+    for pid in vm_pids.split_whitespace() {
+        assert!(!Path::new("/proc").join(pid).exists(), "Firecracker pid {pid} survived R2");
+    }
+    assert_eq!(jail_mount_count(&jail), 1, "a fresh jail tmpfs, not stacked on the old one");
+    assert_eq!(dir_entries(&jail.join("firecracker")), Vec::<String>::new());
+    assert_eq!(dir_entries(&jail.join("netns")), Vec::<String>::new());
+    assert_eq!(dir_entries(&h.pool_dir.join("worlds")), Vec::<String>::new(), "world disk reclaimed");
+    let (ok, _, _) = run_aos(&aos, &h.sock_path, &["world", "exec", &wid, "--fence", &fence, "--", "true"]);
+    assert!(!ok, "the world is lost");
+
+    // kill -9 agentd while the materialize worker runs (a large image takes a while).
+    let images_before = dir_entries(&h.pool_dir.join("objects"))
+        .into_iter()
+        .filter(|n| n.ends_with("disk.img"))
+        .count();
+    let mut mat = Command::new(&aos)
+        .arg("--socket")
+        .arg(&h.sock_path)
+        .args(["--owner", "e2e", "frame", "materialize-block", &tree, "--disk-size-mib", "8192"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let epoch2 = h.cgroup_root.join("epoch-2");
+    wait_until("the materialize worker runs", 20, || {
+        dir_entries(&epoch2).iter().any(|n| !n.starts_with("w-") && !n.contains('.'))
+    });
+    h.start_agentd_with(&agentd_bin, &args);
+    let _ = mat.wait();
+    assert!(!epoch2.exists(), "R2 removed the worker's cgroup");
+    let images_after = dir_entries(&h.pool_dir.join("objects"))
+        .into_iter()
+        .filter(|n| n.ends_with("disk.img"))
+        .count();
+    assert_eq!(images_after, images_before, "R3 deleted the half-written image");
+    assert_eq!(jail_mount_count(&jail), 1);
 }
