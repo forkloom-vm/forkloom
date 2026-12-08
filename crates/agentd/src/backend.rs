@@ -236,6 +236,27 @@ pub trait TreeBackend: Send + Sync {
     }
 }
 
+/// The disk and staging files of the Firecracker world whose disk is `disk`
+/// (`worlds/w-<id>.disk.img` with `w-<id>.mem.snap` and `w-<id>.vmstate.snap`, R-014 §六).
+pub fn firecracker_world_files(
+    disk: &Path,
+) -> Result<aos_sandbox::firecracker::WorldFiles, BackendError> {
+    let stem = disk
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.strip_suffix(aos_store::WORLD_DISK_SUFFIX))
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            BackendError::InvalidArgument(format!("{} is not a world disk", disk.display()))
+        })?;
+    let dir = disk.parent().unwrap_or(Path::new(""));
+    Ok(aos_sandbox::firecracker::WorldFiles {
+        disk: disk.to_path_buf(),
+        mem_staging: dir.join(format!("{stem}{}", aos_store::WORLD_MEM_STAGING_SUFFIX)),
+        vmstate_staging: dir.join(format!("{stem}{}", aos_store::WORLD_VMSTATE_STAGING_SUFFIX)),
+    })
+}
+
 fn world_disk_unsupported() -> BackendError {
     BackendError::FailedPrecondition("this tree backend has no world disks".into())
 }
@@ -1049,6 +1070,7 @@ pub fn map_sandbox_error(world_id: WorldId, err: SandboxError) -> BackendError {
         SandboxError::WorldDestroyed => BackendError::WorldNotRunning(world_id),
         SandboxError::ResourceExhausted(msg) => BackendError::ResourceExhausted(msg),
         SandboxError::SpawnFailed { .. }
+        | SandboxError::SnapshotFailed { .. }
         | SandboxError::Cgroup { .. }
         | SandboxError::HandshakeFailed(_)
         | SandboxError::ProtocolViolation(_)
@@ -1291,10 +1313,17 @@ impl TreeBackend for TreeStoreBackend {
                     base_image.display()
                 )));
             }
-            block
-                .clone_image_for_world(base_frame, &format!("w-{world_id}"), 0)
+            let world = format!("w-{world_id}");
+            let disk = block
+                .clone_image_for_world(base_frame, &world, 0)
                 .map(|h| h.path().to_path_buf())
-                .map_err(map_store_error)
+                .map_err(map_store_error)?;
+            // The staging files go with the disk (R-014 design §六).
+            if let Err(e) = block.create_world_staging(&world) {
+                let _ = block.destroy_image(&disk);
+                return Err(map_store_error(e));
+            }
+            Ok(disk)
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -1303,8 +1332,16 @@ impl TreeBackend for TreeStoreBackend {
         }
     }
 
+    /// Deletes the staging files with the disk; tries all three.
     fn destroy_world_disk(&self, path: &Path) -> Result<(), BackendError> {
-        self.store.destroy_file_object(path).map_err(map_store_error)
+        let files = firecracker_world_files(path)?;
+        let mut first = None;
+        for p in [&files.disk, &files.mem_staging, &files.vmstate_staging] {
+            if let Err(e) = self.store.destroy_file_object(p) {
+                first.get_or_insert(e);
+            }
+        }
+        first.map_or(Ok(()), |e| Err(map_store_error(e)))
     }
 
     fn export_patch(
@@ -1628,8 +1665,9 @@ impl NamespaceSandboxBackend {
         let driver = self.firecracker.as_ref().ok_or_else(|| {
             BackendError::DriverUnavailable("the firecracker driver is not enabled".to_owned())
         })?;
+        let files = firecracker_world_files(&spec.rootfs_path)?;
         driver
-            .spawn(spec.world_id, &spec.rootfs_path)
+            .spawn(spec.world_id, &files)
             .map_err(|e| map_sandbox_error(spec.world_id, e))
     }
 

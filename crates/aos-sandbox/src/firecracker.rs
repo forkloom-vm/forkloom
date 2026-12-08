@@ -20,6 +20,8 @@ pub const GUEST_VSOCK_PORT: u32 = 5000;
 pub const GUEST_CID: u32 = 3;
 /// Default wait for the guest's first `Ping` after `InstanceStart` (kernel boot included).
 pub const DEFAULT_FC_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default deadline of `FreezeAndSync`, `snapshot/create` and `snapshot/load` (R-014 D5).
+pub const DEFAULT_FC_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(120);
 /// Longest `v.sock` handshake reply line accepted, newline included.
 pub const MAX_VSOCK_REPLY: usize = 64;
 /// Largest Firecracker API response accepted (head and body together).
@@ -54,8 +56,25 @@ pub struct FirecrackerConfig {
     pub cgroup_root: PathBuf,
     /// `agentd`'s current epoch.
     pub epoch: aos_types::EpochId,
-    /// Wait for the guest's first `Ping` after `InstanceStart`.
+    /// Wait for the guest's first `Ping` after `InstanceStart`, and for the reconnect,
+    /// `Ping` and `PostForkReseed` after a snapshot is taken or loaded (R-014 D4).
     pub handshake_timeout: Duration,
+    /// Deadline of `FreezeAndSync`, `snapshot/create` and `snapshot/load`
+    /// (`--fc-snapshot-timeout-secs`, R-014 D5).
+    pub snapshot_timeout: Duration,
+}
+
+/// The files of one Firecracker World in the pool: its disk and the two staging files its
+/// Firecracker writes snapshots into (R-014 design §六). All are handed to the World's host id
+/// while it runs and back to root when it is destroyed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorldFiles {
+    /// `worlds/w-<id>.disk.img`.
+    pub disk: PathBuf,
+    /// `worlds/w-<id>.mem.snap`.
+    pub mem_staging: PathBuf,
+    /// `worlds/w-<id>.vmstate.snap`.
+    pub vmstate_staging: PathBuf,
 }
 
 /// Kernel command line of every World: serial off, the initramfs's `/init` is `aos-guest`,
@@ -296,7 +315,7 @@ pub use linux_impl::FirecrackerDriver;
 #[cfg(target_os = "linux")]
 mod linux_impl {
     use std::fs::{self, File, OpenOptions};
-    use std::io::{self, Write};
+    use std::io::{self, Read, Write};
     use std::os::fd::{AsRawFd, OwnedFd};
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
     use std::os::unix::net::UnixStream;
@@ -304,10 +323,11 @@ mod linux_impl {
     use std::process::Command;
     use std::sync::{Arc, Mutex, PoisonError};
     use std::thread;
-    use std::time::{Duration, Instant};
+    use std::time::{Duration, Instant, SystemTime};
 
-    use aos_guest::AgentState;
+    use aos_guest::{AgentState, RESEED_ENTROPY_LEN};
     use aos_store::openat2::linux_impl::open_child_path_nofollow;
+    use aos_store::{BlockStore, MAX_VMSTATE_BYTES, SnapshotSizes, SnapshotTargets, StoreError};
     use aos_types::WorldId;
 
     use super::*;
@@ -315,7 +335,7 @@ mod linux_impl {
     use crate::client::GuestRpcClient;
     use crate::config::{
         ExecOutputChunk, ExecReply, ExecRequest, FreezeOptions, FreezeReply, PingReply,
-        ResourceLimits, WorldInfo,
+        ResourceLimits, VmCheckpoint, WorldInfo,
     };
     use crate::driver::{WorldBackend, WorldHandle};
     use crate::error::SandboxError;
@@ -417,6 +437,9 @@ mod linux_impl {
         cfg: FirecrackerConfig,
         /// Jail tmpfs bytes one World needs: the jailer's copy of `firecracker` plus a margin.
         world_jail_bytes: u64,
+        /// What snapshots taken here depend on; an error if `/proc/cpuinfo` lacks a field, so
+        /// no snapshot is taken or restored on such a host (S1 cold boots still work).
+        fingerprint: Result<VmFingerprint, String>,
     }
 
     impl FirecrackerDriver {
@@ -438,6 +461,19 @@ mod linux_impl {
                 cfg.initrd_sha256.as_deref(),
                 "--guest-initrd-sha256",
             )?;
+
+            // The digests of the bytes just verified, lowercase whatever case the pins use.
+            let fingerprint = fs::read_to_string("/proc/cpuinfo")
+                .map_err(|e| format!("/proc/cpuinfo: {e}"))
+                .and_then(|c| cpu_identity_sha256(&c))
+                .map(|cpu_id_sha256| VmFingerprint {
+                    firecracker_version: FIRECRACKER_VERSION.to_owned(),
+                    kernel_sha256: hex(&Sha256::digest(&kernel)),
+                    initrd_sha256: hex(&Sha256::digest(&initrd)),
+                    vcpus: cfg.vcpus,
+                    mem_mib: cfg.mem_mib,
+                    cpu_id_sha256,
+                });
 
             let world_jail_bytes = fs::metadata(&cfg.firecracker_bin)?.len() + JAIL_WORLD_MARGIN;
             let need = kernel.len() as u64 + initrd.len() as u64 + world_jail_bytes;
@@ -496,12 +532,64 @@ mod linux_impl {
             Ok(Self {
                 cfg,
                 world_jail_bytes,
+                fingerprint,
             })
         }
 
-        /// Cold-boot World `world_id` from its disk image `disk` (a regular file in the pool,
-        /// handed to the World's host uid here) and wait for the guest's `Ping`.
-        pub fn spawn(&self, world_id: WorldId, disk: &Path) -> Result<WorldHandle, SandboxError> {
+        /// What a snapshot taken on this host depends on (R-014 D3); an error when the host
+        /// CPU identity cannot be read.
+        pub fn fingerprint(&self) -> Result<VmFingerprint, SandboxError> {
+            self.fingerprint.clone().map_err(|e| {
+                SandboxError::InvalidConfig(format!("this host cannot take VM snapshots: {e}"))
+            })
+        }
+
+        /// Bytes of guest memory of every World.
+        fn mem_bytes(&self) -> u64 {
+            self.cfg.mem_mib.saturating_mul(1 << 20)
+        }
+
+        /// Cold-boot World `world_id` from its disk image and wait for the guest's `Ping`.
+        /// `files` are regular files in the pool, handed to the World's host uid here.
+        pub fn spawn(
+            &self,
+            world_id: WorldId,
+            files: &WorldFiles,
+        ) -> Result<WorldHandle, SandboxError> {
+            self.start(world_id, files, None)
+        }
+
+        /// Restore World `world_id` from a snapshot frame (R-014 design §五 steps 2–7): its
+        /// disk in `files` is already a copy of the frame's, `frame_mem` and `frame_vmstate`
+        /// are the frame's sealed objects. They must be root-owned `0444` regular files with
+        /// one link and the snapshot sizes; they are bound read-only into the chroot. The
+        /// caller has checked the frame's fingerprint against [`Self::fingerprint`].
+        pub fn restore(
+            &self,
+            world_id: WorldId,
+            files: &WorldFiles,
+            frame_mem: &Path,
+            frame_vmstate: &Path,
+        ) -> Result<WorldHandle, SandboxError> {
+            self.fingerprint()?;
+            let mem = open_frame_object(frame_mem, self.mem_bytes(), self.mem_bytes())?;
+            let vmstate = open_frame_object(frame_vmstate, 1, MAX_VMSTATE_BYTES)?;
+            self.start(
+                world_id,
+                files,
+                Some(Restore {
+                    mem: &mem,
+                    vmstate: &vmstate,
+                }),
+            )
+        }
+
+        fn start(
+            &self,
+            world_id: WorldId,
+            files: &WorldFiles,
+            restore: Option<Restore<'_>>,
+        ) -> Result<WorldHandle, SandboxError> {
             let ids = HostIdRange::claim()?;
             let h = ids.first_id();
             let name = format!("w-{world_id}");
@@ -514,9 +602,11 @@ mod linux_impl {
                 dir: cfg.jail_root.join("firecracker").join(&name),
                 netns: cfg.jail_root.join("netns").join(&name),
                 disk: None,
+                staging: Vec::new(),
+                disk_size: 0,
                 jailer: None,
             };
-            match self.boot(&mut world, &name, h, disk) {
+            match self.boot(&mut world, world_id, &name, h, files, restore) {
                 Ok(conn) => {
                     let info = WorldInfo {
                         world_id,
@@ -534,7 +624,10 @@ mod linux_impl {
                             conn,
                             world,
                             Some(ids),
+                            h,
                             cfg.handshake_timeout,
+                            cfg.snapshot_timeout,
+                            self.mem_bytes(),
                         ),
                     )))
                 }
@@ -550,10 +643,13 @@ mod linux_impl {
         fn boot(
             &self,
             world: &mut WorldPaths,
+            world_id: WorldId,
             name: &str,
             h: u32,
-            disk: &Path,
+            files: &WorldFiles,
+            restore: Option<Restore<'_>>,
         ) -> Result<VsockConn, SandboxError> {
+            let disk = files.disk.as_path();
             let cfg = &self.cfg;
             let avail = linux_sys::statvfs_available(&cfg.jail_root)?;
             if avail < self.world_jail_bytes {
@@ -584,8 +680,20 @@ mod linux_impl {
             // it, and this size bounds `fsize` and every later snapshot of the World.
             let disk_size = md.len();
             world.disk = Some(disk.to_path_buf());
+            world.disk_size = disk_size;
             std::os::unix::fs::fchown(&disk_file, Some(h), Some(h))?;
             disk_file.set_permissions(fs::Permissions::from_mode(0o600))?;
+
+            // The staging files Firecracker writes snapshots into (R-014 design §六), checked
+            // and handed to H like the disk.
+            let mut staging = Vec::with_capacity(2);
+            for path in [&files.mem_staging, &files.vmstate_staging] {
+                let f = open_singly_linked(path, true, "open_staging_file")?;
+                world.staging.push(path.clone());
+                std::os::unix::fs::fchown(&f, Some(h), Some(h))?;
+                f.set_permissions(fs::Permissions::from_mode(0o600))?;
+                staging.push(f);
+            }
 
             // The World cgroup, limits in place before the jailer is born in it.
             let epoch_dir = world.cgroup.parent().expect("world cgroup has a parent");
@@ -602,21 +710,36 @@ mod linux_impl {
             fs::create_dir(&world.cgroup).map_err(|e| SandboxError::cgroup(&world.cgroup, e))?;
             write_cgroup_limits(&world.cgroup, &limits)?;
 
-            // The chroot with its three bind mounts, and the netns file.
+            // The chroot with its bind mounts, and the netns file. A cold boot binds the
+            // verified kernel and initramfs; a restore binds the frame's memory and `vmstate`
+            // read-only instead.
             let root = world.dir.join("root");
             fs::create_dir(&world.dir)?;
             fs::create_dir(&root)?;
             let boot_dir = cfg.jail_root.join("boot");
-            for (src, target) in [
-                (None, "disk.img"),
-                (Some(boot_dir.join("vmlinux")), "vmlinux"),
-                (Some(boot_dir.join("initrd")), "initrd"),
-            ] {
+            let mut binds = vec![
+                (Bind::Fd(&disk_file, false), "disk.img"),
+                (Bind::Fd(&staging[0], false), &SNAPSHOT_STAGING_MEM[1..]),
+                (Bind::Fd(&staging[1], false), &SNAPSHOT_STAGING_VMSTATE[1..]),
+            ];
+            match &restore {
+                None => binds.extend([
+                    (Bind::Path(boot_dir.join("vmlinux")), "vmlinux"),
+                    (Bind::Path(boot_dir.join("initrd")), "initrd"),
+                ]),
+                Some(r) => binds.extend([
+                    (Bind::Fd(r.mem, true), &RESTORE_MEM[1..]),
+                    (Bind::Fd(r.vmstate, true), &RESTORE_VMSTATE[1..]),
+                ]),
+            }
+            for (src, target) in binds {
                 let target = root.join(target);
                 File::create_new(&target)?;
                 match src {
-                    None => linux_sys::clone_detached_mount_fd(disk_file.as_raw_fd(), false),
-                    Some(src) => linux_sys::clone_detached_mount(&src, true),
+                    Bind::Fd(f, readonly) => {
+                        linux_sys::clone_detached_mount_fd(f.as_raw_fd(), readonly)
+                    }
+                    Bind::Path(src) => linux_sys::clone_detached_mount(&src, true),
                 }
                 .and_then(|m| linux_sys::lock_down_mount(m.as_raw_fd()).map(|()| m))
                 .and_then(|m| linux_sys::attach_detached_mount(m.as_raw_fd(), &target))
@@ -624,7 +747,7 @@ mod linux_impl {
                     SandboxError::spawn("bind_into_chroot", format!("{}: {e}", target.display()))
                 })?;
             }
-            drop(disk_file);
+            drop((disk_file, staging));
             OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -697,6 +820,27 @@ mod linux_impl {
                 thread::sleep(POLL);
             }
 
+            if restore.is_some() {
+                api_call(
+                    &root_fd,
+                    h,
+                    "PUT",
+                    "/snapshot/load",
+                    &snapshot_load_body().to_string(),
+                    cfg.snapshot_timeout,
+                )
+                .map_err(|e| SandboxError::spawn("snapshot_load", e.to_string()))?;
+                let deadline = Instant::now() + cfg.handshake_timeout;
+                return reseed_guest(
+                    world,
+                    &root_fd,
+                    h,
+                    deadline,
+                    true,
+                    Some(world_id.to_string()),
+                );
+            }
+
             let api =
                 |method: &str, path: &str, body: serde_json::Value| -> Result<(), SandboxError> {
                     api_call(&root_fd, h, method, path, &body.to_string(), API_TIMEOUT).map_err(
@@ -739,55 +883,155 @@ mod linux_impl {
                 serde_json::json!({"action_type": "InstanceStart"}),
             )?;
 
-            self.handshake(world, &root_fd, h)
-        }
-
-        /// Connect to the guest through `v.sock` until it answers `Ping` as `Ready`, failing
-        /// early once the VM has ended (cgroup `populated 0`).
-        fn handshake(
-            &self,
-            world: &mut WorldPaths,
-            root_fd: &OwnedFd,
-            h: u32,
-        ) -> Result<VsockConn, SandboxError> {
-            let deadline = Instant::now() + self.cfg.handshake_timeout;
-            let mut last = String::from("no attempt");
-            loop {
-                world.reap_jailer()?;
-                if !cgroup_populated(&world.cgroup)
-                    .map_err(|e| SandboxError::cgroup(&world.cgroup, e))?
-                {
-                    return Err(SandboxError::HandshakeFailed(format!(
-                        "the guest exited before the handshake: the VM ended ({last})"
-                    )));
-                }
-                let left = deadline.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    return Err(SandboxError::HandshakeFailed(format!(
-                        "no guest answer within {:?} ({last})",
-                        self.cfg.handshake_timeout
-                    )));
-                }
-                let attempt = Instant::now() + left.min(VSOCK_ATTEMPT_TIMEOUT);
-                match vsock_connect(root_fd, h, attempt) {
-                    Ok(sock) => {
-                        let mut conn = VsockConn::new(sock)?;
-                        // The first Ping gets what is left of the handshake (R-013-C6).
-                        let pong = conn
-                            .until(Some(deadline), |c| c.ping(HANDSHAKE_NONCE))
-                            .map_err(|e| SandboxError::HandshakeFailed(e.to_string()))?;
-                        if pong.state != AgentState::Ready {
-                            return Err(SandboxError::HandshakeFailed(format!(
-                                "expected the guest Ready, got {:?}",
-                                pong.state
-                            )));
-                        }
-                        return Ok(conn);
-                    }
-                    Err(e) => last = e.to_string(),
-                }
-                thread::sleep(Duration::from_millis(50));
+            let deadline = Instant::now() + cfg.handshake_timeout;
+            let (conn, pong) = connect_guest(world, &root_fd, h, deadline)?;
+            if pong.state != AgentState::Ready {
+                return Err(SandboxError::HandshakeFailed(format!(
+                    "expected the guest Ready, got {:?}",
+                    pong.state
+                )));
             }
+            Ok(conn)
+        }
+    }
+
+    /// What a restore binds into the chroot besides the disk and staging files.
+    #[derive(Clone, Copy)]
+    struct Restore<'a> {
+        mem: &'a File,
+        vmstate: &'a File,
+    }
+
+    /// The source of one bind mount into a chroot.
+    enum Bind<'a> {
+        /// An open file, read-only or not.
+        Fd(&'a File, bool),
+        /// A root-owned path, always read-only.
+        Path(PathBuf),
+    }
+
+    /// Open `path` (`O_NOFOLLOW`), read-write or read-only, and require a regular file with
+    /// one link.
+    fn open_singly_linked(
+        path: &Path,
+        write: bool,
+        stage: &'static str,
+    ) -> Result<File, SandboxError> {
+        let f = OpenOptions::new()
+            .read(true)
+            .write(write)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)
+            .map_err(|e| SandboxError::spawn(stage, format!("{}: {e}", path.display())))?;
+        let md = f.metadata()?;
+        if !md.is_file() || md.nlink() != 1 {
+            return Err(SandboxError::spawn(
+                stage,
+                format!("{} is not a singly linked regular file", path.display()),
+            ));
+        }
+        Ok(f)
+    }
+
+    /// Open a sealed frame object for a restore: a root-owned `0444` regular file with one
+    /// link of `min..=max` bytes.
+    fn open_frame_object(path: &Path, min: u64, max: u64) -> Result<File, SandboxError> {
+        let f = open_singly_linked(path, false, "open_frame_object")?;
+        let md = f.metadata()?;
+        let problem = if md.uid() != 0 || md.gid() != 0 {
+            Some(format!("owned by {}:{}, expected 0:0", md.uid(), md.gid()))
+        } else if md.mode() & 0o7777 != 0o444 {
+            Some(format!("mode {:o}, expected 444", md.mode() & 0o7777))
+        } else if !(min..=max).contains(&md.len()) {
+            Some(format!("{} bytes, expected {min}..={max}", md.len()))
+        } else {
+            None
+        };
+        match problem {
+            Some(p) => Err(SandboxError::spawn(
+                "open_frame_object",
+                format!("{}: {p}", path.display()),
+            )),
+            None => Ok(f),
+        }
+    }
+
+    /// 64 bytes from the host's `/dev/urandom` for `PostForkReseed`.
+    fn host_entropy() -> io::Result<[u8; RESEED_ENTROPY_LEN]> {
+        let mut buf = [0u8; RESEED_ENTROPY_LEN];
+        File::open("/dev/urandom")?.read_exact(&mut buf)?;
+        Ok(buf)
+    }
+
+    /// Reconnect to a guest whose workload is frozen (a snapshot was just taken or loaded):
+    /// its first `Ping` must say `Frozen` (nothing ran since), then `PostForkReseed` must thaw
+    /// it, all by `deadline` (R-014 design §四 step 3.7, §五 step 6).
+    fn reseed_guest(
+        world: &mut WorldPaths,
+        root_fd: &OwnedFd,
+        h: u32,
+        deadline: Instant,
+        kill_external_tcp: bool,
+        world_id: Option<String>,
+    ) -> Result<VsockConn, SandboxError> {
+        let (mut conn, pong) = connect_guest(world, root_fd, h, deadline)?;
+        if !matches!(pong.state, AgentState::Frozen { .. }) {
+            return Err(SandboxError::HandshakeFailed(format!(
+                "expected the guest Frozen after a snapshot, got {:?}",
+                pong.state
+            )));
+        }
+        let entropy = host_entropy()?;
+        let ack = conn
+            .until(Some(deadline), |c| {
+                c.post_fork_reseed(entropy, SystemTime::now(), kill_external_tcp, world_id)
+            })
+            .map_err(|e| SandboxError::HandshakeFailed(format!("PostForkReseed: {e}")))?;
+        if !ack.unfrozen {
+            return Err(SandboxError::HandshakeFailed(
+                "the guest acknowledged PostForkReseed but stayed frozen".into(),
+            ));
+        }
+        Ok(conn)
+    }
+
+    /// Connect to the guest through `v.sock` until it answers a first `Ping` by `deadline`,
+    /// failing early once the VM has ended (cgroup `populated 0`).
+    fn connect_guest(
+        world: &mut WorldPaths,
+        root_fd: &OwnedFd,
+        h: u32,
+        deadline: Instant,
+    ) -> Result<(VsockConn, PingReply), SandboxError> {
+        let mut last = String::from("no attempt");
+        loop {
+            world.reap_jailer()?;
+            if !cgroup_populated(&world.cgroup)
+                .map_err(|e| SandboxError::cgroup(&world.cgroup, e))?
+            {
+                return Err(SandboxError::HandshakeFailed(format!(
+                    "the guest exited before the handshake: the VM ended ({last})"
+                )));
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(SandboxError::HandshakeFailed(format!(
+                    "no guest answer by the handshake deadline ({last})"
+                )));
+            }
+            let attempt = Instant::now() + left.min(VSOCK_ATTEMPT_TIMEOUT);
+            match vsock_connect(root_fd, h, attempt) {
+                Ok(sock) => {
+                    let mut conn = VsockConn::new(sock)?;
+                    // The first Ping gets what is left of the handshake (R-013-C6).
+                    let pong = conn
+                        .until(Some(deadline), |c| c.ping(HANDSHAKE_NONCE))
+                        .map_err(|e| SandboxError::HandshakeFailed(e.to_string()))?;
+                    return Ok((conn, pong));
+                }
+                Err(e) => last = e.to_string(),
+            }
+            thread::sleep(Duration::from_millis(50));
         }
     }
 
@@ -918,6 +1162,10 @@ mod linux_impl {
         netns: PathBuf,
         /// The World disk once it was handed to H.
         disk: Option<PathBuf>,
+        /// The staging files handed to H so far.
+        staging: Vec<PathBuf>,
+        /// Bytes of the disk, read while root owned it.
+        disk_size: u64,
         /// The jailer while not yet reaped.
         jailer: Option<i32>,
     }
@@ -946,7 +1194,7 @@ mod linux_impl {
 
         /// Design §4.4 "destroy" steps 1–2: `cgroup.kill` and `populated 0`, reap the jailer,
         /// remove the cgroup, unmount (non-lazy, deepest first) and delete the chroot tree and
-        /// the netns file; hand the disk back to root.
+        /// the netns file; hand the disk and staging files back to root (R-014 N2).
         fn teardown(&mut self) -> Result<(), SandboxError> {
             kill_cgroup_and_wait(&self.cgroup, KILL_TIMEOUT)
                 .map_err(|e| SandboxError::cgroup(&self.cgroup, e))?;
@@ -966,20 +1214,29 @@ mod linux_impl {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
                 _ => {}
             }
-            // Back to root before H's id range is released: the caller deletes the disk later,
-            // and a failure there must not leave a file owned by an id that gets reused.
-            if let Some(disk) = &self.disk {
-                match OpenOptions::new()
+            // Back to root before H's id range is released: the caller deletes the files later,
+            // and a failure there must not leave a file owned by an id that gets reused. Every
+            // file is tried; the first error is returned.
+            let mut first = None;
+            for path in self.disk.iter().chain(&self.staging) {
+                let res = OpenOptions::new()
                     .read(true)
                     .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                    .open(disk)
-                {
-                    Ok(f) => std::os::unix::fs::fchown(&f, Some(0), Some(0))?,
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e.into()),
+                    .open(path)
+                    .and_then(|f| std::os::unix::fs::fchown(&f, Some(0), Some(0)));
+                match res {
+                    Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                        first.get_or_insert(e);
+                    }
+                    _ => {}
                 }
             }
-            Ok(())
+            first.map_or(Ok(()), |e| Err(e.into()))
+        }
+
+        /// The chroot of the running World.
+        fn open_root(&self) -> io::Result<OwnedFd> {
+            linux_sys::open_dir_nofollow_cloexec(&self.dir.join("root"))
         }
     }
 
@@ -1090,29 +1347,42 @@ mod linux_impl {
 
     struct FirecrackerWorldBackend {
         info: WorldInfo,
-        conn: VsockConn,
+        /// `None` once a snapshot closed it and no reseed opened a new one.
+        conn: Option<VsockConn>,
         world: WorldPaths,
         host_ids: Option<HostIdRange>,
-        /// Longest wait for a `Pong`.
+        /// The World's host id `H`.
+        h: u32,
+        /// Longest wait for a `Pong`; also the reconnect after a snapshot (R-014 D4).
         ping_timeout: Duration,
+        /// Deadline of `FreezeAndSync` and `snapshot/create` (R-014 D5).
+        snapshot_timeout: Duration,
+        mem_bytes: u64,
         poisoned: bool,
         destroyed: bool,
     }
 
     impl FirecrackerWorldBackend {
+        #[allow(clippy::too_many_arguments)]
         fn new(
             info: WorldInfo,
             conn: VsockConn,
             world: WorldPaths,
             host_ids: Option<HostIdRange>,
+            h: u32,
             ping_timeout: Duration,
+            snapshot_timeout: Duration,
+            mem_bytes: u64,
         ) -> Self {
             Self {
                 info,
-                conn,
+                conn: Some(conn),
                 world,
                 host_ids,
+                h,
                 ping_timeout,
+                snapshot_timeout,
+                mem_bytes,
                 poisoned: false,
                 destroyed: false,
             }
@@ -1122,7 +1392,7 @@ mod linux_impl {
             if self.destroyed {
                 return Err(SandboxError::WorldDestroyed);
             }
-            if self.poisoned {
+            if self.poisoned || self.conn.is_none() {
                 return Err(SandboxError::ProtocolViolation(
                     "the v.sock connection was poisoned after an I/O or timeout error".into(),
                 ));
@@ -1145,6 +1415,100 @@ mod linux_impl {
             }
             r
         }
+
+        fn conn(&mut self) -> Result<&mut VsockConn, SandboxError> {
+            self.check_usable()?;
+            Ok(self.conn.as_mut().expect("checked by check_usable"))
+        }
+
+        /// Step 3.1: `FreezeAndSync` by the snapshot deadline. A guest `Error` means the guest
+        /// rolled back to `Ready`; a transport, codec or protocol error poisons (R-014 N3).
+        fn freeze_for_snapshot(&mut self, opts: FreezeOptions) -> Result<bool, SandboxError> {
+            let at = Instant::now() + self.snapshot_timeout;
+            let r = self.conn()?.until(Some(at), |c| c.freeze_and_sync(opts));
+            Ok(self.poison_on_transport_error(r)?.disk_clean)
+        }
+
+        /// Steps 3.3–3.5 while the guest is frozen and its connection closed. Sets `paused`
+        /// once the VM is paused.
+        fn snapshot_frozen(
+            &self,
+            root_fd: &OwnedFd,
+            store: &BlockStore,
+            targets: &SnapshotTargets,
+            sizes: SnapshotSizes,
+            paused: &mut bool,
+        ) -> Result<(), SandboxError> {
+            let failed = |stage, e: io::Error| SandboxError::SnapshotFailed {
+                stage,
+                message: e.to_string(),
+            };
+            api_call(
+                root_fd,
+                self.h,
+                "PATCH",
+                "/vm",
+                r#"{"state":"Paused"}"#,
+                API_TIMEOUT,
+            )
+            .map_err(|e| failed("pause", e))?;
+            *paused = true;
+            api_call(
+                root_fd,
+                self.h,
+                "PUT",
+                "/snapshot/create",
+                &snapshot_create_body().to_string(),
+                self.snapshot_timeout,
+            )
+            .map_err(|e| failed("snapshot_create", e))?;
+            store
+                .capture_world(&format!("w-{}", self.info.world_id), self.h, targets, sizes)
+                .map_err(|e| match e {
+                    StoreError::NoSpace { .. } => SandboxError::ResourceExhausted(e.to_string()),
+                    other => SandboxError::SnapshotFailed {
+                        stage: "capture",
+                        message: other.to_string(),
+                    },
+                })
+        }
+
+        /// Step 3.7: resume the VM if it was paused, reconnect and thaw the guest with
+        /// `PostForkReseed(kill_external_tcp = false)` (R-014 D2).
+        fn resume_after_snapshot(
+            &mut self,
+            root_fd: &io::Result<OwnedFd>,
+            paused: bool,
+        ) -> Result<VsockConn, SandboxError> {
+            let root_fd = root_fd.as_ref().map_err(|e| SandboxError::SnapshotFailed {
+                stage: "resume",
+                message: format!("opening the chroot: {e}"),
+            })?;
+            if paused {
+                api_call(
+                    root_fd,
+                    self.h,
+                    "PATCH",
+                    "/vm",
+                    r#"{"state":"Resumed"}"#,
+                    API_TIMEOUT,
+                )
+                .map_err(|e| SandboxError::SnapshotFailed {
+                    stage: "resume",
+                    message: e.to_string(),
+                })?;
+            }
+            let deadline = Instant::now() + self.ping_timeout;
+            let world_id = self.info.world_id.to_string();
+            reseed_guest(
+                &mut self.world,
+                root_fd,
+                self.h,
+                deadline,
+                false,
+                Some(world_id),
+            )
+        }
     }
 
     impl WorldBackend for FirecrackerWorldBackend {
@@ -1153,9 +1517,8 @@ mod linux_impl {
         }
 
         fn ping(&mut self, nonce: u64) -> Result<PingReply, SandboxError> {
-            self.check_usable()?;
             let at = Instant::now() + self.ping_timeout;
-            let r = self.conn.until(Some(at), |c| c.ping(nonce));
+            let r = self.conn()?.until(Some(at), |c| c.ping(nonce));
             self.poison_on_transport_error(r)
         }
 
@@ -1164,12 +1527,11 @@ mod linux_impl {
             req: ExecRequest,
             on_chunk: &mut dyn FnMut(ExecOutputChunk),
         ) -> Result<ExecReply, SandboxError> {
-            self.check_usable()?;
             // The whole Exec, not each read, ends by timeout + grace.
             let at = req
                 .timeout
                 .map(|t| Instant::now() + t.saturating_add(EXEC_SOCKET_TIMEOUT_GRACE));
-            let r = self.conn.until(at, |c| c.exec_streaming(req, on_chunk));
+            let r = self.conn()?.until(at, |c| c.exec_streaming(req, on_chunk));
             self.poison_on_transport_error(r)
         }
 
@@ -1185,12 +1547,64 @@ mod linux_impl {
             ))
         }
 
+        fn checkpoint_vm(
+            &mut self,
+            store: &BlockStore,
+            targets: &SnapshotTargets,
+            freeze: FreezeOptions,
+        ) -> Result<VmCheckpoint, SandboxError> {
+            let disk_clean = self.freeze_for_snapshot(freeze)?;
+            // 3.2: the snapshot must not carry a live connection; the guest is frozen and
+            // waits for a new one.
+            if let Some(conn) = self.conn.take() {
+                let _ = conn.sock.shutdown(std::net::Shutdown::Both);
+            }
+            let sizes = SnapshotSizes {
+                disk: self.world.disk_size,
+                mem: self.mem_bytes,
+            };
+            let root_fd = self.world.open_root();
+            let mut paused = false;
+            let snapshot = match &root_fd {
+                Ok(fd) => self.snapshot_frozen(fd, store, targets, sizes, &mut paused),
+                Err(e) => Err(SandboxError::SnapshotFailed {
+                    stage: "open_chroot",
+                    message: e.to_string(),
+                }),
+            };
+            // 3.6 on success (D10), and on every failure so no snapshot is left behind (N2).
+            let truncated = store.truncate_world_staging(&format!("w-{}", self.info.world_id));
+            match self.resume_after_snapshot(&root_fd, paused) {
+                Ok(conn) => self.conn = Some(conn),
+                Err(e) => {
+                    // D11: the World stays up but unusable until DestroyWorld.
+                    self.poisoned = true;
+                    return Err(match snapshot {
+                        Err(first) => first,
+                        Ok(()) => e,
+                    });
+                }
+            }
+            snapshot?;
+            truncated.map_err(|e| SandboxError::SnapshotFailed {
+                stage: "truncate_staging",
+                message: e.to_string(),
+            })?;
+            Ok(VmCheckpoint {
+                disk_clean,
+                disk_bytes: sizes.disk,
+                mem_bytes: sizes.mem,
+            })
+        }
+
         fn destroy(&mut self) -> Result<(), SandboxError> {
             if self.destroyed {
                 return Ok(());
             }
             self.destroyed = true;
-            let _ = self.conn.sock.shutdown(std::net::Shutdown::Both);
+            if let Some(conn) = &self.conn {
+                let _ = conn.sock.shutdown(std::net::Shutdown::Both);
+            }
             let res = self.world.teardown();
             if let (Err(_), Some(ids)) = (&res, &self.host_ids) {
                 ids.keep_reserved();
@@ -1223,6 +1637,7 @@ mod linux_impl {
                 cgroup_root: "/sys/fs/cgroup/forkloom.slice".into(),
                 epoch: aos_types::EpochId::new(3).unwrap(),
                 handshake_timeout: Duration::from_secs(10),
+                snapshot_timeout: Duration::from_secs(120),
             }
         }
 
@@ -1303,6 +1718,8 @@ mod linux_impl {
                 dir: "/nonexistent/dir".into(),
                 netns: "/nonexistent/netns".into(),
                 disk: None,
+                staging: Vec::new(),
+                disk_size: 0,
                 jailer: None,
             };
             FirecrackerWorldBackend::new(
@@ -1310,8 +1727,70 @@ mod linux_impl {
                 VsockConn::new(sock).unwrap(),
                 world,
                 None,
+                300_000,
                 ping_timeout,
+                // The tests below use the ping timeout as the snapshot deadline.
+                ping_timeout,
+                512 << 20,
             )
+        }
+
+        /// R-014 N3: a `FreezeAndSync` that never gets an answer ends at the snapshot deadline
+        /// and poisons the handle; nothing else may use the connection afterwards.
+        #[test]
+        fn a_silent_guest_freeze_ends_at_the_snapshot_deadline_and_poisons() {
+            let (a, b) = UnixStream::pair().unwrap();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_secs(3));
+                drop(b);
+            });
+            let mut be = backend_over(a, Duration::from_millis(500));
+            let start = Instant::now();
+            assert!(be.freeze_for_snapshot(FreezeOptions::disk_clean()).is_err());
+            assert!(start.elapsed() < Duration::from_secs(2));
+            assert!(be.poisoned);
+            assert!(be.ping(1).is_err());
+        }
+
+        /// R-014 N3: a guest that refuses `FreezeAndSync` has rolled back to `Ready`; the
+        /// handle stays usable.
+        #[test]
+        fn a_refused_freeze_leaves_the_handle_usable() {
+            use aos_guest::{
+                ErrorCode, FrameCodec, GuestResponse, RequestEnvelope, ResponseEnvelope,
+            };
+            let (a, b) = UnixStream::pair().unwrap();
+            thread::spawn(move || {
+                let codec = FrameCodec::default();
+                let (mut r, mut w) = (b.try_clone().unwrap(), b);
+                let req: RequestEnvelope = codec.read_frame(&mut r).unwrap().unwrap();
+                let resp = GuestResponse::Error {
+                    code: ErrorCode::InvalidStateTransition,
+                    message: "busy".into(),
+                };
+                codec
+                    .write_frame(&mut w, &ResponseEnvelope::new(req.req_id, resp))
+                    .unwrap();
+                thread::sleep(Duration::from_secs(1));
+            });
+            let mut be = backend_over(a, Duration::from_millis(500));
+            let err = be
+                .freeze_for_snapshot(FreezeOptions::disk_clean())
+                .unwrap_err();
+            assert!(matches!(err, SandboxError::GuestError { .. }), "{err:?}");
+            assert!(!be.poisoned);
+            assert!(be.conn.is_some());
+        }
+
+        #[test]
+        fn a_closed_connection_makes_the_handle_unusable() {
+            let (a, _b) = UnixStream::pair().unwrap();
+            let mut be = backend_over(a, Duration::from_millis(500));
+            be.conn = None;
+            assert!(matches!(
+                be.ping(1),
+                Err(SandboxError::ProtocolViolation(_))
+            ));
         }
 
         /// R-013-N2: a reply dribbled one byte at a time, each within the per-read timeout,

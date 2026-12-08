@@ -29,6 +29,12 @@ pub enum SandboxError {
     #[error("resource exhausted: {0}")]
     ResourceExhausted(String),
 
+    #[error("VM snapshot failed at stage '{stage}': {message}")]
+    SnapshotFailed {
+        stage: &'static str,
+        message: String,
+    },
+
     #[error("guest handshake timed out or failed: {0}")]
     HandshakeFailed(String),
 

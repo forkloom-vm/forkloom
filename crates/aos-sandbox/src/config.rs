@@ -399,6 +399,17 @@ pub struct PingReply {
     pub epoch_generation: u64,
 }
 
+/// A Firecracker snapshot taken by `WorldBackend::checkpoint_vm`: the sizes its objects were
+/// checked against, and whether the guest's `syncfs` succeeded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VmCheckpoint {
+    pub disk_clean: bool,
+    /// Bytes of the World disk, read when the World was started.
+    pub disk_bytes: u64,
+    /// Bytes of guest memory.
+    pub mem_bytes: u64,
+}
+
 /// What `aos-guest` reported for `PostForkReseed`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReseedReply {

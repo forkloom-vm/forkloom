@@ -7,6 +7,8 @@ use std::time::Duration;
 
 use aos_guest::ErrorCode;
 
+#[cfg(target_os = "linux")]
+use crate::config::VmCheckpoint;
 use crate::config::{
     ExecOutputChunk, ExecReply, ExecRequest, FreezeOptions, FreezeReply, PingReply, SpawnWorldSpec,
     WorldInfo,
@@ -33,6 +35,23 @@ pub trait WorldBackend: Send {
     /// Returns [`SandboxError::GuestError`] with [`ErrorCode::InvalidStateTransition`]
     /// if the world is not currently frozen.
     fn unfreeze(&mut self, timeout: Duration) -> Result<(), SandboxError>;
+
+    /// Snapshot a Firecracker World into `targets` (R-014 design §四 step 3): freeze the guest,
+    /// pause the VM, write the snapshot, capture the disk and staging files into `targets`
+    /// with `store`, truncate the staging files and resume the World. On success the World
+    /// runs again; on any error it either runs again or is poisoned.
+    #[cfg(target_os = "linux")]
+    fn checkpoint_vm(
+        &mut self,
+        store: &aos_store::BlockStore,
+        targets: &aos_store::SnapshotTargets,
+        freeze: FreezeOptions,
+    ) -> Result<VmCheckpoint, SandboxError> {
+        let _ = (store, targets, freeze);
+        Err(SandboxError::UnsupportedPlatform(
+            "only Firecracker worlds take VM snapshots",
+        ))
+    }
 
     /// Deterministically terminate all sandbox processes (`cgroup.kill`), reap child,
     /// and clean up cgroup/netns resources. Must be idempotent.
@@ -114,6 +133,18 @@ impl WorldHandle {
     pub fn unfreeze(&mut self, timeout: Duration) -> Result<(), SandboxError> {
         self.ensure_alive()?;
         self.backend.unfreeze(timeout)
+    }
+
+    /// See [`WorldBackend::checkpoint_vm`].
+    #[cfg(target_os = "linux")]
+    pub fn checkpoint_vm(
+        &mut self,
+        store: &aos_store::BlockStore,
+        targets: &aos_store::SnapshotTargets,
+        freeze: FreezeOptions,
+    ) -> Result<VmCheckpoint, SandboxError> {
+        self.ensure_alive()?;
+        self.backend.checkpoint_vm(store, targets, freeze)
     }
 
     /// Deterministically tear down the world (`cgroup.kill` + reap + cleanup).

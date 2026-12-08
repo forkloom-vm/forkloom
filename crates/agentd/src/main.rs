@@ -27,7 +27,9 @@ use agentd::host_lock::{acquire_host_lock, DEFAULT_HOST_LOCK_PATH};
 use agentd::materialize::{
     default_mkfs_bin, MaterializeSettings, DEFAULT_MATERIALIZE_TIMEOUT, DEFAULT_MAX_DISK_SIZE_MIB,
 };
-use aos_sandbox::firecracker::{FirecrackerConfig, DEFAULT_FC_HANDSHAKE_TIMEOUT};
+use aos_sandbox::firecracker::{
+    DEFAULT_FC_HANDSHAKE_TIMEOUT, DEFAULT_FC_SNAPSHOT_TIMEOUT, FirecrackerConfig,
+};
 use aos_sandbox::materialize_worker::MaterializeConfig;
 use agentd::service::{AgentdService, DEFAULT_MAX_CONCURRENT_TAR_IMPORTS};
 use agentd::unpack::UnpackSettings;
@@ -197,6 +199,10 @@ struct Cli {
     /// first answer.
     #[arg(long, default_value_t = DEFAULT_FC_HANDSHAKE_TIMEOUT.as_secs())]
     fc_handshake_timeout_secs: u64,
+    /// How long, in seconds, a `FIRECRACKER` world's `FreezeAndSync`, snapshot or snapshot load
+    /// may take.
+    #[arg(long, default_value_t = DEFAULT_FC_SNAPSHOT_TIMEOUT.as_secs())]
+    fc_snapshot_timeout_secs: u64,
 }
 
 #[tokio::main]
@@ -348,6 +354,7 @@ async fn main() -> Result<()> {
                 cgroup_root: cli.cgroup_root.clone(),
                 epoch: meta.daemon_epoch(),
                 handshake_timeout: Duration::from_secs(cli.fc_handshake_timeout_secs),
+                snapshot_timeout: Duration::from_secs(cli.fc_snapshot_timeout_secs),
             };
 
             let mut sbx_cfg = NamespaceSandboxConfig::new(meta.daemon_epoch());

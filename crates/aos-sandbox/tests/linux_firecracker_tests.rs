@@ -15,9 +15,9 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use aos_sandbox::firecracker::{FirecrackerConfig, FirecrackerDriver};
-use aos_sandbox::{DEFAULT_CGROUP_SLICE_ROOT, ExecRequest, SandboxError};
-use aos_types::{EpochId, WorldId};
+use aos_sandbox::firecracker::{FirecrackerConfig, FirecrackerDriver, WorldFiles};
+use aos_sandbox::{DEFAULT_CGROUP_SLICE_ROOT, ExecRequest, FreezeOptions, SandboxError};
+use aos_types::{EpochId, FrameId, WorldId};
 use sha2::{Digest, Sha256};
 
 fn env_path(name: &str) -> PathBuf {
@@ -92,16 +92,17 @@ impl Live {
             cgroup_root: Path::new(DEFAULT_CGROUP_SLICE_ROOT).join(format!("test-fc-{tag}-{pid}")),
             epoch: EpochId::new(7).unwrap(),
             handshake_timeout: Duration::from_secs(20),
+            snapshot_timeout: Duration::from_secs(120),
         };
         let driver = FirecrackerDriver::init(cfg.clone()).expect("driver init");
         Some(Self { driver, cfg, dir })
     }
 
-    /// A private copy of the test disk, as agentd's world disk would be.
-    fn world_disk(&self, name: &str) -> PathBuf {
+    /// A private copy of the test disk and two empty staging files, as agentd makes them.
+    fn world_disk(&self, name: &str) -> WorldFiles {
         let disk = self.dir.join(name);
         fs::copy(env_path("FORKLOOM_FC_TEST_DISK"), &disk).unwrap();
-        disk
+        staged(disk)
     }
 
     fn epoch_cgroup(&self) -> PathBuf {
@@ -119,6 +120,25 @@ impl Drop for Live {
         let _ = aos_sandbox::cgroup_wait::remove_cgroup_tree(&self.cfg.cgroup_root);
         let _ = fs::remove_dir_all(&self.dir);
     }
+}
+
+/// `disk` with two new empty `0600` staging files next to it.
+fn staged(disk: PathBuf) -> WorldFiles {
+    let files = WorldFiles {
+        mem_staging: disk.with_extension("mem.snap"),
+        vmstate_staging: disk.with_extension("vmstate.snap"),
+        disk,
+    };
+    for p in [&files.mem_staging, &files.vmstate_staging] {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(p)
+            .unwrap();
+    }
+    files
 }
 
 fn sh(handle: &mut aos_sandbox::WorldHandle, script: &str) -> (Option<i32>, String) {
@@ -159,15 +179,21 @@ fn live_firecracker_world_boots_runs_and_leaves_nothing() {
     }
 
     let world_id = WorldId::random();
-    let disk = live.world_disk("w.disk.img");
-    let mut handle = live.driver.spawn(world_id, &disk).expect("spawn");
+    let files = live.world_disk("w.disk.img");
+    let disk = &files.disk;
+    let mut handle = live.driver.spawn(world_id, &files).expect("spawn");
     let name = format!("w-{world_id}");
     let cg = live.epoch_cgroup().join(&name);
 
     // The disk now belongs to the World's host uid; Firecracker runs as that uid.
-    let h = fs::metadata(&disk).unwrap().uid();
+    let h = fs::metadata(disk).unwrap().uid();
     assert_ne!(h, 0);
-    assert_eq!(fs::metadata(&disk).unwrap().mode() & 0o777, 0o600);
+    assert_eq!(fs::metadata(disk).unwrap().mode() & 0o777, 0o600);
+    // So do the staging files its Firecracker writes snapshots into (R-014 design §六).
+    for p in [&files.mem_staging, &files.vmstate_staging] {
+        let md = fs::metadata(p).unwrap();
+        assert_eq!((md.uid(), md.mode() & 0o777), (h, 0o600), "{}", p.display());
+    }
     let pids: Vec<i32> = fs::read_to_string(cg.join("cgroup.procs"))
         .unwrap()
         .split_whitespace()
@@ -209,11 +235,14 @@ fn live_firecracker_world_boots_runs_and_leaves_nothing() {
     );
     assert!(!cg.exists(), "World cgroup removed");
     assert!(disk.exists(), "the disk is the caller's to delete");
-    assert_eq!(
-        fs::metadata(&disk).unwrap().uid(),
-        0,
-        "the disk is root's again before the id range is released"
-    );
+    for p in [disk, &files.mem_staging, &files.vmstate_staging] {
+        assert_eq!(
+            fs::metadata(p).unwrap().uid(),
+            0,
+            "{} is root's again before the id range is released",
+            p.display()
+        );
+    }
 }
 
 /// R-013-C1: with `--fc-jail-root` named through a symlinked parent (as `/var/run` → `/run`),
@@ -238,8 +267,8 @@ fn live_a_jail_root_behind_a_symlinked_parent_is_torn_down() {
     );
 
     let world_id = WorldId::random();
-    let disk = live.world_disk("w.disk.img");
-    let mut handle = live.driver.spawn(world_id, &disk).expect("spawn");
+    let files = live.world_disk("w.disk.img");
+    let mut handle = live.driver.spawn(world_id, &files).expect("spawn");
     let chroot = real_jail.join("firecracker").join(format!("w-{world_id}"));
     assert!(!mounts_at_or_below(&chroot).is_empty());
     let destroyed = handle.destroy();
@@ -280,10 +309,11 @@ fn live_a_disk_that_is_not_ext4_ends_the_vm_before_the_handshake() {
         .unwrap()
         .set_len(64 << 20)
         .unwrap();
+    let files = staged(disk);
     let world_id = WorldId::random();
     let err = live
         .driver
-        .spawn(world_id, &disk)
+        .spawn(world_id, &files)
         .err()
         .expect("spawn must fail");
     assert!(
@@ -322,6 +352,7 @@ fn live_init_refuses_a_wrong_kernel_digest_and_mounts_nothing() {
         cgroup_root: PathBuf::from(DEFAULT_CGROUP_SLICE_ROOT),
         epoch: EpochId::new(1).unwrap(),
         handshake_timeout: Duration::from_secs(5),
+        snapshot_timeout: Duration::from_secs(120),
     };
     let err = FirecrackerDriver::init(cfg.clone())
         .unwrap_err()
@@ -374,7 +405,7 @@ fn live_a_full_jail_tmpfs_refuses_the_world_with_resource_exhausted() {
         .expect("no room for a second World");
     assert!(matches!(err, SandboxError::ResourceExhausted(_)), "{err}");
     assert_eq!(
-        fs::metadata(&disk_b).unwrap().uid(),
+        fs::metadata(&disk_b.disk).unwrap().uid(),
         0,
         "refused before the disk changed hands"
     );
@@ -385,4 +416,170 @@ fn live_a_full_jail_tmpfs_refuses_the_world_with_resource_exhausted() {
         .spawn(WorldId::random(), &disk_b)
         .expect("room again after destroy");
     c.destroy().unwrap();
+}
+
+// ---- R-014: Checkpoint and restore of Firecracker worlds ----
+
+/// A pool under the live test directory, as agentd's would be.
+fn pool(live: &Live) -> aos_store::BlockStore {
+    let tree = aos_store::TreeStore::open(aos_store::TreeStoreConfig::for_testing(
+        live.dir.join("pool"),
+    ))
+    .unwrap();
+    aos_store::BlockStore::new(tree)
+}
+
+/// World `w-<id>`'s disk (a copy of the test disk) and staging files in `bs`'s pool.
+fn pool_world(bs: &aos_store::BlockStore, world_id: WorldId) -> WorldFiles {
+    let name = format!("w-{world_id}");
+    let disk = bs.world_image_path(&name).unwrap();
+    fs::copy(env_path("FORKLOOM_FC_TEST_DISK"), &disk).unwrap();
+    let [mem_staging, vmstate_staging] = bs.create_world_staging(&name).unwrap();
+    WorldFiles {
+        disk,
+        mem_staging,
+        vmstate_staging,
+    }
+}
+
+/// Snapshot `handle` into a new frame of `bs` and seal it.
+fn checkpoint(
+    bs: &aos_store::BlockStore,
+    handle: &mut aos_sandbox::WorldHandle,
+) -> Result<(FrameId, aos_store::SealedSnapshot), SandboxError> {
+    let frame = FrameId::random();
+    let targets = bs.create_snapshot_targets(frame).unwrap();
+    let cp = handle.checkpoint_vm(bs, &targets, FreezeOptions::disk_clean())?;
+    assert!(cp.disk_clean);
+    let sizes = aos_store::SnapshotSizes {
+        disk: cp.disk_bytes,
+        mem: cp.mem_bytes,
+    };
+    Ok((frame, bs.seal_snapshot(targets, sizes).unwrap()))
+}
+
+#[test]
+fn live_a_checkpoint_resumes_the_world_and_restores_into_an_isolated_clone() {
+    let Some(live) = Live::new("snap") else {
+        return;
+    };
+    let bs = pool(&live);
+    let src_id = WorldId::random();
+    let src_files = pool_world(&bs, src_id);
+    let mut src = live.driver.spawn(src_id, &src_files).expect("spawn");
+    assert_eq!(
+        sh(&mut src, "echo one > /m && sync && cat /m"),
+        (Some(0), "one".into())
+    );
+
+    let (frame, sealed) = checkpoint(&bs, &mut src).expect("checkpoint");
+    // The source runs on, and the staging files are empty again (D10).
+    assert_eq!(sh(&mut src, "cat /m"), (Some(0), "one".into()));
+    for p in [&src_files.mem_staging, &src_files.vmstate_staging] {
+        assert_eq!(fs::metadata(p).unwrap().len(), 0, "{}", p.display());
+    }
+    // A second Checkpoint of the same World after the truncation works too (R-014 N2).
+    assert_eq!(
+        sh(&mut src, "echo two > /m && sync && cat /m"),
+        (Some(0), "two".into())
+    );
+    checkpoint(&bs, &mut src).expect("second checkpoint");
+
+    // Restore the first frame into a new World: it sees the state at the first Checkpoint.
+    let clone_id = WorldId::random();
+    let clone_name = format!("w-{clone_id}");
+    drop(bs.clone_image_for_world(frame, &clone_name, 0).unwrap());
+    let [mem_staging, vmstate_staging] = bs.create_world_staging(&clone_name).unwrap();
+    let clone_files = WorldFiles {
+        disk: bs.world_image_path(&clone_name).unwrap(),
+        mem_staging,
+        vmstate_staging,
+    };
+    let mut clone = live
+        .driver
+        .restore(
+            clone_id,
+            &clone_files,
+            sealed.mem.value().path(),
+            sealed.vmstate.value().path(),
+        )
+        .expect("restore");
+    assert_eq!(sh(&mut clone, "cat /m"), (Some(0), "one".into()));
+    assert_eq!(
+        sh(&mut clone, "echo clone > /m && cat /m"),
+        (Some(0), "clone".into())
+    );
+    assert_eq!(sh(&mut src, "cat /m"), (Some(0), "two".into()));
+    // The frame's objects are untouched by either World.
+    for h in [&sealed.mem, &sealed.vmstate] {
+        let md = fs::metadata(h.value().path()).unwrap();
+        assert_eq!((md.uid(), md.mode() & 0o7777), (0, 0o444));
+    }
+
+    clone.destroy().unwrap();
+    src.destroy().unwrap();
+    for p in [
+        &src_files.disk,
+        &src_files.mem_staging,
+        &src_files.vmstate_staging,
+        &clone_files.disk,
+        &clone_files.mem_staging,
+        &clone_files.vmstate_staging,
+    ] {
+        assert_eq!(fs::metadata(p).unwrap().uid(), 0, "{}", p.display());
+    }
+}
+
+#[test]
+fn live_a_failed_checkpoint_resumes_the_world_and_empties_the_staging_files() {
+    let Some(live) = Live::new("snapfail") else {
+        return;
+    };
+    let bs = pool(&live);
+    let id = WorldId::random();
+    let files = pool_world(&bs, id);
+    let mut handle = live.driver.spawn(id, &files).expect("spawn");
+    let h = fs::metadata(&files.mem_staging).unwrap().uid();
+
+    // The staging file no longer belongs to the World: the snapshot or the capture fails.
+    std::os::unix::fs::chown(&files.mem_staging, Some(0), Some(0)).unwrap();
+    let err = checkpoint(&bs, &mut handle).expect_err("checkpoint must fail");
+    assert!(matches!(err, SandboxError::SnapshotFailed { .. }), "{err}");
+    assert_eq!(sh(&mut handle, "echo alive"), (Some(0), "alive".into()));
+    for p in [&files.mem_staging, &files.vmstate_staging] {
+        assert_eq!(fs::metadata(p).unwrap().len(), 0, "{}", p.display());
+    }
+
+    // Given back, the next Checkpoint works.
+    std::os::unix::fs::chown(&files.mem_staging, Some(h), Some(h)).unwrap();
+    checkpoint(&bs, &mut handle).expect("checkpoint after the failure");
+    handle.destroy().unwrap();
+}
+
+#[test]
+fn live_restore_refuses_objects_of_the_wrong_size_before_claiming_anything() {
+    let Some(live) = Live::new("snapbad") else {
+        return;
+    };
+    let bs = pool(&live);
+    let id = WorldId::random();
+    let files = pool_world(&bs, id);
+    let mut src = live.driver.spawn(id, &files).expect("spawn");
+    let (_, sealed) = checkpoint(&bs, &mut src).expect("checkpoint");
+    src.destroy().unwrap();
+
+    let clone_id = WorldId::random();
+    // The `vmstate` where the memory belongs.
+    let err = live
+        .driver
+        .restore(
+            clone_id,
+            &files,
+            sealed.vmstate.value().path(),
+            sealed.vmstate.value().path(),
+        )
+        .err()
+        .expect("restore must fail");
+    assert!(err.to_string().contains("open_frame_object"), "{err}");
+    assert!(!live.epoch_cgroup().join(format!("w-{clone_id}")).exists());
 }

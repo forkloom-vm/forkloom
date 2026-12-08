@@ -37,7 +37,7 @@ pub use config::{
     DEFAULT_HANDSHAKE_TIMEOUT,
     DEFAULT_USERNS_HOST_BASE,
     DEFAULT_USERNS_ID_COUNT, USERNS_HOST_RANGES, ExecOutputChunk, ExecReply, ExecRequest, FreezeOptions, FreezeReply,
-    GuestAgentSource, IdMapRange, NetnsMode, PingReply, ReseedReply, ResourceLimits, SeccompPolicy, SpawnWorldSpec,
+    GuestAgentSource, IdMapRange, NetnsMode, PingReply, ReseedReply, ResourceLimits, VmCheckpoint, SeccompPolicy, SpawnWorldSpec,
     WorldInfo,
 };
 pub use driver::{RpcWorldBackend, SandboxDriver, WorldBackend, WorldHandle};
