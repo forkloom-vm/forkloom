@@ -6,7 +6,7 @@
 #![allow(clippy::result_large_err)]
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -352,6 +352,16 @@ impl AgentdService {
     /// A concurrent call for the same world (a retried `DestroyWorld`, the lease reaper) waits
     /// for this one: the sandbox backend returns at once for a world it already dropped, and the
     /// rootfs must not be deleted while the sandbox is still being torn down.
+    /// Delete a world's writable root: a subvolume, or a Firecracker world's disk.
+    fn destroy_world_root(&self, driver: DriverKind, path: &Path) -> Result<(), BackendError> {
+        match driver {
+            DriverKind::Firecracker => self.inner.tree.destroy_world_disk(path),
+            DriverKind::Namespace | DriverKind::Unspecified => {
+                self.inner.tree.destroy_subvolume(path)
+            }
+        }
+    }
+
     fn teardown_world(&self, wid: WorldId) {
         let lock = self
             .inner
@@ -367,7 +377,7 @@ impl AgentdService {
         }
         let live = self.inner.live_worlds.lock().unwrap().remove(&wid);
         if let Some(live) = live
-            && let Err(e) = self.inner.tree.destroy_subvolume(&live.rootfs_path)
+            && let Err(e) = self.destroy_world_root(live.driver, &live.rootfs_path)
         {
             eprintln!("agentd: destroying rootfs of world {wid} failed: {e}");
         }
@@ -734,6 +744,19 @@ fn parse_pin(p: Option<proto::PinSpec>) -> Option<MetaPinSpec> {
 
 fn parse_labels(m: HashMap<String, String>) -> Labels {
     m.into_iter().collect()
+}
+
+/// C9: S1 cannot diff or capture block frames, and the host never mounts an image instead.
+fn reject_block_frame(op: &str, id: FrameId, objects: &[ManagedObject]) -> Result<(), Status> {
+    if objects.iter().any(|o| o.kind == ObjectKind::DiskImage) {
+        return Err(simple_status(
+            Code::Unimplemented,
+            ErrorCode::DriverUnavailable,
+            format!("{op} of DiskImage frame {id} is not available until S4"),
+            id.to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn hash_str(h: &mut blake3::Hasher, s: &str) {
@@ -1120,6 +1143,7 @@ impl FrameService for AgentdService {
                     target_id.to_string(),
                 ));
             }
+            reject_block_frame("ExportPatch", target_id, target_objs)?;
             // ARCHITECTURE_V2 §3.4 A6b: refuse patch extraction on frames not captured DiskClean.
             if !disk_clean {
                 return Err(simple_status(
@@ -1161,6 +1185,7 @@ impl FrameService for AgentdService {
                     base_id.to_string(),
                 ));
             }
+            reject_block_frame("ExportPatch", base_id, base_objs)?;
 
             let base_subvol = base_objs
                 .iter()
@@ -1297,20 +1322,30 @@ impl WorldService for AgentdService {
                 .frame(base_frame)
                 .map_err(map_meta_error)?
                 .ok_or_else(|| map_meta_error(aos_meta::MetaError::FrameNotFound(base_frame)))?;
-            let subvol = base_rec
+            let (kind, missing) = match driver {
+                DriverKind::Firecracker => (
+                    ObjectKind::DiskImage,
+                    "base frame has no DiskImage for a Firecracker world; MaterializeBlock it first",
+                ),
+                DriverKind::Namespace | DriverKind::Unspecified => (
+                    ObjectKind::TreeSubvol,
+                    "base frame has no TreeSubvol for Namespace cold fork",
+                ),
+            };
+            let base_obj = base_rec
                 .state
                 .objects()
                 .iter()
-                .find(|o| o.kind == ObjectKind::TreeSubvol)
+                .find(|o| o.kind == kind)
                 .ok_or_else(|| {
                     simple_status(
                         Code::FailedPrecondition,
                         ErrorCode::DriverUnavailable,
-                        "base frame has no TreeSubvol for Namespace cold fork",
+                        missing,
                         base_frame.to_string(),
                     )
                 })?;
-            let subvol_path = meta.config().objects_dir().join(subvol.name());
+            let subvol_path = meta.config().objects_dir().join(base_obj.name());
             let rec = meta
                 .create_world(&meta_req, idem.as_ref())
                 .map_err(map_meta_error)?;
@@ -1325,11 +1360,18 @@ impl WorldService for AgentdService {
             }
         };
 
-        let rootfs_path = match self
-            .inner
-            .tree
-            .create_writable_clone(&base_subvol_path, world_rec.world_id)
-        {
+        let created = match driver {
+            DriverKind::Firecracker => {
+                self.inner
+                    .tree
+                    .create_world_disk(&base_subvol_path, base_frame, world_rec.world_id)
+            }
+            DriverKind::Namespace | DriverKind::Unspecified => self
+                .inner
+                .tree
+                .create_writable_clone(&base_subvol_path, world_rec.world_id),
+        };
+        let rootfs_path = match created {
             Ok(p) => p,
             Err(e) => {
                 abort();
@@ -1341,7 +1383,7 @@ impl WorldService for AgentdService {
             driver,
             rootfs_path: rootfs_path.clone(),
         }) {
-            let _ = self.inner.tree.destroy_subvolume(&rootfs_path);
+            let _ = self.destroy_world_root(driver, &rootfs_path);
             abort();
             return Err(e.into());
         }
@@ -1349,7 +1391,7 @@ impl WorldService for AgentdService {
             self.bind_world_gateway_policy(world_rec.world_id, CapabilityPolicy::deny_all())
         {
             let _ = self.inner.sandbox.destroy_world(world_rec.world_id);
-            let _ = self.inner.tree.destroy_subvolume(&rootfs_path);
+            let _ = self.destroy_world_root(driver, &rootfs_path);
             abort();
             return Err(e);
         }
@@ -1665,6 +1707,15 @@ impl WorldService for AgentdService {
                 .ok_or_else(|| map_meta_error(aos_meta::MetaError::WorldNotFound(wid)))?;
             meta.check_world_mutation(wid, &req.owner, token)
                 .map_err(map_meta_error)?;
+            // C9: no Preparing frame and no idempotency record for a world S1 cannot capture.
+            if world_rec.driver == "firecracker" {
+                return Err(simple_status(
+                    Code::Unimplemented,
+                    ErrorCode::DriverUnavailable,
+                    format!("Checkpoint of Firecracker world {wid} is not available until S2"),
+                    wid.to_string(),
+                ));
+            }
             // Check live_worlds BEFORE calling meta.prepare_frame so a missing live session
             // never leaks a Preparing frame or PreparingParent hold!
             let live_rootfs = self

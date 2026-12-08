@@ -150,3 +150,17 @@ fn the_current_and_newer_epochs_are_left_alone() {
         assert!(!tmp.path().join(format!("cgroups/epoch-{n}/cgroup.kill")).exists());
     }
 }
+
+/// R2 step 3 (R-012 design §4.6): world disks left in `worlds/` go with the subvolumes.
+#[test]
+fn r2_reclaims_leftover_world_disks_and_trees() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut h = hooks(tmp.path(), Duration::from_millis(50));
+    let worlds = tmp.path().join("pool/worlds");
+    fs::write(worlds.join("w-a.disk.img"), b"disk").unwrap();
+    fs::create_dir_all(worlds.join("w-b/etc")).unwrap();
+    fs::write(worlds.join("w-b/etc/hostname"), b"b").unwrap();
+
+    h.kill_stale_epochs(EpochId::new(2).unwrap()).unwrap();
+    assert_eq!(fs::read_dir(&worlds).unwrap().count(), 0);
+}

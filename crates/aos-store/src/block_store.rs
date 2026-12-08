@@ -21,12 +21,10 @@ use aos_meta::{ManagedObject, ObjectKind};
 use aos_types::{FrameId, PersistProof, Persisted};
 
 use crate::error::{Result, StoreError};
+use crate::WORLD_DISK_SUFFIX;
 use crate::kind::BlockImageHandle;
 use crate::openat2::linux_impl as at;
 use crate::tree_store::{OBJECTS_DIR, TreeStore, WORLDS_DIR, validate_single_name};
-
-/// Suffix of a world's disk image under `worlds/`.
-pub const WORLD_DISK_SUFFIX: &str = ".disk.img";
 
 /// Disk images in a [`TreeStore`] pool.
 #[derive(Debug, Clone)]

@@ -31,8 +31,11 @@ pub mod tree_store;
 pub mod unpack_ipc;
 
 #[cfg(target_os = "linux")]
-pub use block_store::{BlockStore, WORLD_DISK_SUFFIX};
+pub use block_store::BlockStore;
 pub use error::{Result, StoreError, is_enospc};
+
+/// Suffix of a Firecracker world's disk image under `worlds/` (`w-<id>.disk.img`).
+pub const WORLD_DISK_SUFFIX: &str = ".disk.img";
 pub use kind::{BlockImageHandle, StorageKind, StoreObject, SubvolHandle};
 pub use oci::{
     DEFAULT_MAX_OCI_UNPACKED_BYTES, MAX_IMAGE_CONFIG_BYTES, MAX_IMAGE_CONFIG_ITEMS,

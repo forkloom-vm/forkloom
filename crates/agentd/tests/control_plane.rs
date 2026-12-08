@@ -2072,3 +2072,210 @@ async fn negotiate_version_reports_api_1_2() {
         .into_inner();
     assert_eq!((resp.api_major, resp.api_minor), (1, 2));
 }
+
+// ---- Firecracker worlds on the dev backend (R-012 §4.1, §4.5, C9) ----
+
+/// Reports the Firecracker driver as enabled and records each spawn; the VM itself is the
+/// in-memory sandbox. Fails spawns while `fail` is set.
+#[derive(Default)]
+struct FirecrackerStub {
+    inner: InMemorySandboxBackend,
+    spawned: Mutex<Vec<(DriverKind, PathBuf)>>,
+    fail: std::sync::atomic::AtomicBool,
+}
+
+impl SandboxBackend for FirecrackerStub {
+    fn enabled_drivers(&self) -> Vec<String> {
+        vec!["namespace".into(), "firecracker".into()]
+    }
+    fn spawn_world(&self, mut spec: SpawnWorldSpec) -> Result<(), BackendError> {
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(BackendError::Internal("injected spawn failure".into()));
+        }
+        self.spawned
+            .lock()
+            .unwrap()
+            .push((spec.driver, spec.rootfs_path.clone()));
+        spec.driver = DriverKind::Namespace;
+        self.inner.spawn_world(spec)
+    }
+    fn exec(
+        &self,
+        world_id: WorldId,
+        req: SandboxExecRequest,
+        tx: tokio::sync::mpsc::Sender<SandboxOutputChunk>,
+    ) -> Result<SandboxExecResult, BackendError> {
+        self.inner.exec(world_id, req, tx)
+    }
+    fn freeze_and_sync(&self, world_id: WorldId, sync: bool) -> Result<bool, BackendError> {
+        self.inner.freeze_and_sync(world_id, sync)
+    }
+    fn unfreeze(&self, world_id: WorldId) -> Result<(), BackendError> {
+        self.inner.unfreeze(world_id)
+    }
+    fn destroy_world(&self, world_id: WorldId) -> Result<(), BackendError> {
+        self.inner.destroy_world(world_id)
+    }
+}
+
+fn fc_create(base: &str) -> CreateWorldRequest {
+    CreateWorldRequest {
+        owner: "bob".into(),
+        base_frame_id: base.into(),
+        driver: DriverKind::Firecracker as i32,
+        lease_ttl_ms: 60_000,
+        ..Default::default()
+    }
+}
+
+async fn materialized(svc: &AgentdService, tree: &str) -> String {
+    svc.materialize_block(Request::new(materialize_req(tree, 4, None)))
+        .await
+        .unwrap()
+        .into_inner()
+        .frame
+        .unwrap()
+        .frame_id
+}
+
+fn world_entries(env: &TestEnv) -> Vec<String> {
+    match std::fs::read_dir(env.root.join("worlds")) {
+        Ok(rd) => rd
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn create_world_checks_the_base_frame_kind_against_the_driver() {
+    let env = TestEnv::new("fc-kinds");
+    let svc = env.boot_service_with(Arc::new(FirecrackerStub::default()));
+    let tree = import_base(&svc, "bob").await;
+    let disk = materialized(&svc, &tree).await;
+
+    let err = svc.create_world(Request::new(fc_create(&tree))).await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+    assert!(err.message().contains("MaterializeBlock"), "{}", err.message());
+
+    let mut ns = fc_create(&disk);
+    ns.driver = DriverKind::Namespace as i32;
+    let err = svc.create_world(Request::new(ns)).await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+    assert!(err.message().contains("TreeSubvol"), "{}", err.message());
+    assert_eq!(world_entries(&env), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_firecracker_world_gets_its_own_disk_until_it_is_destroyed() {
+    let env = TestEnv::new("fc-disk");
+    let sandbox = Arc::new(FirecrackerStub::default());
+    let svc = env.boot_service_with(sandbox.clone());
+    let tree = import_base(&svc, "bob").await;
+    let disk = materialized(&svc, &tree).await;
+
+    let w = svc
+        .create_world(Request::new(fc_create(&disk)))
+        .await
+        .unwrap()
+        .into_inner()
+        .world
+        .unwrap();
+    assert_eq!(w.driver, DriverKind::Firecracker as i32);
+    let name = format!("w-{}.disk.img", w.world_id);
+    assert_eq!(world_entries(&env), vec![name.clone()]);
+    let image = env.root.join("worlds").join(&name);
+    assert_eq!(std::fs::metadata(&image).unwrap().len(), 4 * MIB);
+    assert_eq!(
+        sandbox.spawned.lock().unwrap().clone(),
+        vec![(DriverKind::Firecracker, image)]
+    );
+
+    svc.destroy_world(Request::new(destroy_req(&w, None)))
+        .await
+        .unwrap();
+    assert_eq!(world_entries(&env), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_failed_firecracker_spawn_leaves_no_disk() {
+    let env = TestEnv::new("fc-spawn-fail");
+    let sandbox = Arc::new(FirecrackerStub::default());
+    let svc = env.boot_service_with(sandbox.clone());
+    let tree = import_base(&svc, "bob").await;
+    let disk = materialized(&svc, &tree).await;
+    sandbox.fail.store(true, Ordering::SeqCst);
+    svc.create_world(Request::new(fc_create(&disk)))
+        .await
+        .unwrap_err();
+    assert_eq!(world_entries(&env), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn checkpoint_of_a_firecracker_world_is_unimplemented_and_leaves_nothing() {
+    let env = TestEnv::new("fc-checkpoint");
+    let svc = env.boot_service_with(Arc::new(FirecrackerStub::default()));
+    let tree = import_base(&svc, "bob").await;
+    let disk = materialized(&svc, &tree).await;
+    let w = svc
+        .create_world(Request::new(fc_create(&disk)))
+        .await
+        .unwrap()
+        .into_inner()
+        .world
+        .unwrap();
+    let checkpoint = |request_id: &str| CheckpointRequest {
+        world_id: w.world_id.clone(),
+        owner: "bob".into(),
+        fencing_token: w.fencing_token,
+        durability: FrameDurability::Durable as i32,
+        idempotency_key: Some(IdempotencyKey {
+            owner: "bob".into(),
+            request_id: request_id.into(),
+        }),
+        ..Default::default()
+    };
+    let err = svc
+        .checkpoint(Request::new(checkpoint("cp")))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::Unimplemented);
+    assert_eq!(error_code(&err), ErrorCode::DriverUnavailable as i32);
+    assert_eq!(frame_count(&svc).await, 2);
+
+    // A stale fencing token is still refused first.
+    let mut stale = checkpoint("cp2");
+    stale.fencing_token = Some(FencingToken { value: 999 });
+    let err = svc.checkpoint(Request::new(stale)).await.unwrap_err();
+    assert_ne!(err.code(), tonic::Code::Unimplemented);
+}
+
+#[tokio::test]
+async fn export_patch_of_a_disk_image_frame_is_unimplemented() {
+    let env = TestEnv::new("fc-patch");
+    let svc = env.boot_service();
+    let tree = import_base(&svc, "bob").await;
+    let disk = materialized(&svc, &tree).await;
+    let export = |base: &str, target: &str| {
+        svc.export_patch(Request::new(ExportPatchRequest {
+            owner: "bob".into(),
+            base_frame_id: base.into(),
+            target_frame_id: target.into(),
+        }))
+    };
+    for (base, target) in [("", disk.as_str()), (disk.as_str(), tree.as_str())] {
+        let err = export(base, target).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unimplemented, "{base} -> {target}");
+        assert_eq!(error_code(&err), ErrorCode::DriverUnavailable as i32);
+    }
+    // The owner check still comes first.
+    let err = svc
+        .export_patch(Request::new(ExportPatchRequest {
+            owner: "eve".into(),
+            base_frame_id: String::new(),
+            target_frame_id: disk.clone(),
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(error_code(&err), ErrorCode::OwnerMismatch as i32);
+}

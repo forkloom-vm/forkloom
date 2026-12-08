@@ -215,6 +215,29 @@ pub trait TreeBackend: Send + Sync {
         let _ = (src_path, target_path, frame, disk_size, cancel);
         Err(materialize_unsupported())
     }
+
+    /// Make the disk of Firecracker world `world_id`: a `FICLONE` of the sealed image
+    /// `base_image` (the `DiskImage` object of `base_frame`), owned by root with mode `0600`
+    /// (the driver hands it to the world's host id). Returns its path.
+    fn create_world_disk(
+        &self,
+        base_image: &Path,
+        base_frame: FrameId,
+        world_id: WorldId,
+    ) -> Result<PathBuf, BackendError> {
+        let _ = (base_image, base_frame, world_id);
+        Err(world_disk_unsupported())
+    }
+
+    /// Delete a world disk made by [`Self::create_world_disk`] (`NotFound` is success).
+    fn destroy_world_disk(&self, path: &Path) -> Result<(), BackendError> {
+        let _ = path;
+        Err(world_disk_unsupported())
+    }
+}
+
+fn world_disk_unsupported() -> BackendError {
+    BackendError::FailedPrecondition("this tree backend has no world disks".into())
 }
 
 fn materialize_unsupported() -> BackendError {
@@ -360,6 +383,13 @@ impl LocalDevTreeBackend {
     #[must_use]
     pub fn world_path(&self, world_id: WorldId) -> PathBuf {
         self.worlds_root.join(format!("w-{world_id}"))
+    }
+
+    /// Where the disk of Firecracker world `world_id` lives.
+    #[must_use]
+    pub fn world_disk_path(&self, world_id: WorldId) -> PathBuf {
+        self.worlds_root
+            .join(format!("w-{world_id}{}", aos_store::WORLD_DISK_SUFFIX))
     }
 }
 
@@ -587,6 +617,36 @@ impl TreeBackend for LocalDevTreeBackend {
         file.set_len(disk_size).map_err(io_err)?;
         drop(file);
         PersistProof::fsync_file_and_parent(target_path).map_err(io_err)
+    }
+
+    /// Development stand-in: a new sparse file as long as the base image.
+    fn create_world_disk(
+        &self,
+        base_image: &Path,
+        _base_frame: FrameId,
+        world_id: WorldId,
+    ) -> Result<PathBuf, BackendError> {
+        let dst = self.world_disk_path(world_id);
+        let io_err = |e: io::Error| {
+            BackendError::Internal(format!("dev world disk {}: {e}", dst.display()))
+        };
+        let len = fs::metadata(base_image).map_err(io_err)?.len();
+        fs::create_dir_all(&self.worlds_root).map_err(io_err)?;
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dst)
+            .map_err(io_err)?;
+        file.set_len(len).map_err(io_err)?;
+        Ok(dst)
+    }
+
+    fn destroy_world_disk(&self, path: &Path) -> Result<(), BackendError> {
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(BackendError::Internal(format!("remove {}: {e}", path.display()))),
+        }
     }
 
     fn create_writable_clone(
@@ -1213,6 +1273,37 @@ impl TreeBackend for TreeStoreBackend {
 
     fn destroy_subvolume(&self, path: &Path) -> Result<(), BackendError> {
         self.store.destroy_subvolume(path).map_err(map_store_error)
+    }
+
+    fn create_world_disk(
+        &self,
+        base_image: &Path,
+        base_frame: FrameId,
+        world_id: WorldId,
+    ) -> Result<PathBuf, BackendError> {
+        #[cfg(target_os = "linux")]
+        {
+            let block = aos_store::BlockStore::new(self.store.clone());
+            if block.frame_image_path(base_frame) != base_image {
+                return Err(BackendError::InvalidArgument(format!(
+                    "{} is not the image of frame {base_frame}",
+                    base_image.display()
+                )));
+            }
+            block
+                .clone_image_for_world(base_frame, &format!("w-{world_id}"), 0)
+                .map(|h| h.path().to_path_buf())
+                .map_err(map_store_error)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (base_image, base_frame, world_id);
+            Err(BackendError::FailedPrecondition("world disks need Linux".into()))
+        }
+    }
+
+    fn destroy_world_disk(&self, path: &Path) -> Result<(), BackendError> {
+        self.store.destroy_file_object(path).map_err(map_store_error)
     }
 
     fn export_patch(
