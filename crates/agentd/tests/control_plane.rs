@@ -1942,3 +1942,133 @@ async fn deleting_the_source_during_materialize_block_is_deferred() {
         .unwrap();
     assert!(src.marked_for_reclaim, "{src:?}");
 }
+/// Writes the placeholder image, then fails as an out-of-space mkfs would.
+struct FailingMaterialize {
+    inner: LocalDevTreeBackend,
+}
+
+impl TreeBackend for FailingMaterialize {
+    fn import_tar(
+        &self,
+        target: &Path,
+        input: &ImportInput,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<PersistProof, BackendError> {
+        self.inner.import_tar(target, input, cancel)
+    }
+    fn create_writable_clone(&self, base: &Path, w: WorldId) -> Result<PathBuf, BackendError> {
+        self.inner.create_writable_clone(base, w)
+    }
+    fn snapshot_readonly(&self, live: &Path, to: &Path) -> Result<PersistProof, BackendError> {
+        self.inner.snapshot_readonly(live, to)
+    }
+    fn destroy_subvolume(&self, path: &Path) -> Result<(), BackendError> {
+        self.inner.destroy_subvolume(path)
+    }
+    fn export_patch(&self, base: &Path, to: &Path) -> Result<ValidatedPatchBundle, BackendError> {
+        self.inner.export_patch(base, to)
+    }
+    fn materialize_precheck(&self) -> Result<(), BackendError> {
+        Ok(())
+    }
+    fn materialize_block(
+        &self,
+        src: &Path,
+        target: &Path,
+        frame: aos_types::FrameId,
+        disk_size: u64,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<PersistProof, BackendError> {
+        drop(self.inner.materialize_block(src, target, frame, disk_size, cancel)?);
+        Err(BackendError::ResourceExhausted("disk_size_mib is too small".into()))
+    }
+}
+
+fn disk_images(env: &TestEnv) -> Vec<String> {
+    std::fs::read_dir(env.cfg.objects_dir())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with("disk.img"))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_failed_materialize_block_leaves_no_frame_no_image_and_a_free_key() {
+    let env = TestEnv::new("materialize-fail");
+    let svc = env.boot_service_on(
+        Arc::new(FailingMaterialize {
+            inner: LocalDevTreeBackend::new(env.root.join("worlds")),
+        }),
+        Arc::new(InMemorySandboxBackend::new()),
+    );
+    let base = import_base(&svc, "bob").await;
+    let err = svc
+        .materialize_block(Request::new(materialize_req(&base, 1, Some("m"))))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::ResourceExhausted);
+    assert_eq!(frame_count(&svc).await, 1);
+    assert_eq!(disk_images(&env), Vec::<String>::new());
+    drop(svc);
+
+    // The same key works once the backend does.
+    let svc = env.boot_service();
+    svc.materialize_block(Request::new(materialize_req(&base, 1, Some("m"))))
+        .await
+        .expect("the key was released");
+    assert_eq!(disk_images(&env).len(), 1);
+}
+
+#[tokio::test]
+async fn materialize_block_refuses_a_volatile_source() {
+    let env = TestEnv::new("materialize-volatile");
+    let svc = env.boot_service();
+    let volatile = import_tar_over_duplex(
+        &svc,
+        ImportTarHeader {
+            owner: "bob".into(),
+            durability: FrameDurability::Volatile as i32,
+            ..Default::default()
+        },
+        build_ustar_archive(&[("app.txt", b"ok\n")]),
+    )
+    .await
+    .unwrap()
+    .frame
+    .unwrap()
+    .frame_id;
+    let err = svc
+        .materialize_block(Request::new(materialize_req(&volatile, 1, None)))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err:?}");
+    assert_eq!(frame_count(&svc).await, 1);
+    assert_eq!(disk_images(&env), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn materialize_block_rejects_a_size_whose_byte_count_overflows() {
+    let env = TestEnv::new("materialize-overflow");
+    let svc = env.boot_service().with_max_disk_size_mib(u64::MAX);
+    let base = import_base(&svc, "bob").await;
+    let err = svc
+        .materialize_block(Request::new(materialize_req(&base, u64::MAX / 1024, None)))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    assert_eq!(frame_count(&svc).await, 1);
+}
+
+/// R-011-C1: every added `forkloom.v1` RPC or field bumps the minor version. 2 added
+/// `MaterializeBlock` (and covers `ImportOci`, which was added under 1).
+#[tokio::test]
+async fn negotiate_version_reports_api_1_2() {
+    let env = TestEnv::new("api-minor");
+    let svc = env.boot_service();
+    let resp = svc
+        .negotiate_version(Request::new(NegotiateVersionRequest::default()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!((resp.api_major, resp.api_minor), (1, 2));
+}

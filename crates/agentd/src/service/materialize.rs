@@ -42,7 +42,7 @@ impl BlockRequest {
         } else {
             r.disk_size_mib
         };
-        if disk_size_mib > max_mib {
+        if disk_size_mib > max_mib || disk_size_mib.checked_mul(MIB).is_none() {
             return Err(invalid(format!(
                 "disk_size_mib {disk_size_mib} exceeds this agentd's limit of {max_mib}"
             )));
@@ -152,6 +152,21 @@ impl AgentdService {
                 .map_err(map_meta_error)?
                 .ok_or_else(|| map_meta_error(aos_meta::MetaError::FrameNotFound(req.source)))?;
             let (src_owner, src_objs) = match &src.state {
+                FrameState::Committed {
+                    durability: MetaDurability::Volatile,
+                    ..
+                } => {
+                    // The image frame is Durable; its parent must outlive a reboot too.
+                    return Err(simple_status(
+                        Code::FailedPrecondition,
+                        ErrorCode::InvalidArgument,
+                        format!(
+                            "frame {} is Volatile; MaterializeBlock needs a Durable frame",
+                            req.source
+                        ),
+                        req.source.to_string(),
+                    ));
+                }
                 FrameState::Committed { owner, objects, .. } => {
                     (owner.as_str(), objects.as_slice())
                 }
@@ -302,7 +317,7 @@ impl AgentdService {
                 frame_id.to_string(),
             ));
         };
-        let size = std::fs::metadata(image_path)
+        let size = std::fs::symlink_metadata(image_path)
             .map_err(|e| Status::internal(format!("stat {}: {e}", image_path.display())))?
             .len();
         if size != req.disk_size_bytes() {

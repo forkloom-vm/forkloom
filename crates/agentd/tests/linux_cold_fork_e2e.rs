@@ -1180,4 +1180,25 @@ fn live_materialize_block_builds_a_sealed_ext4_image_of_a_tree_frame() {
     assert_eq!(String::from_utf8_lossy(&cat.stdout), "materialized\n");
     let fsck = Command::new("e2fsck").args(["-fn"]).arg(&image).status().unwrap();
     assert!(fsck.success(), "e2fsck found problems");
+
+    // A tree that does not fit: RESOURCE_EXHAUSTED naming the knob, and no image left behind.
+    let rootfs = prepare_clean_rootfs_tar(&h.base_dir);
+    let (ok, out, err) = run_aos(&aos, &h.sock_path, &["--json", "frame", "import", rootfs.to_str().unwrap()]);
+    assert!(ok, "aos frame import failed: {err}");
+    let big = serde_json::from_str::<serde_json::Value>(&out).unwrap()["frame_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (ok, _, err) = run_aos(
+        &aos,
+        &h.sock_path,
+        &["frame", "materialize-block", &big, "--disk-size-mib", "1"],
+    );
+    assert!(!ok && err.contains("RESOURCE_EXHAUSTED") && err.contains("disk_size_mib"), "{err}");
+    let images: Vec<_> = fs::read_dir(h.pool_dir.join("objects"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with("disk.img"))
+        .collect();
+    assert_eq!(images, vec![format!("f-{frame}-disk.img")]);
 }
