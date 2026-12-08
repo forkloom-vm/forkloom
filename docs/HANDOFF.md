@@ -1,6 +1,6 @@
 # 跨设备研发交接与进度基线（Handoff & Progress State）
 
-> **最新同步状态**：当前版本 **`v0.1.2`**（Rust crate `0.1.2-alpha.0`，Python `forkloom-vm` `0.1.2a0`，TypeScript `@forkloom-vm/sdk` `0.1.2-alpha.0`）。`v0.1.2` 新增 OCI 镜像导入，并把 `ImportTar` / `ImportOci` 的解包移入隔离进程 `aos-unpack`（见第二节第 8 项）。**升级注意**：生产后端的两种导入现在需要 root、x86_64、cgroup v2，以及与 `agentd` 同目录的 `aos-unpack`（或 `--unpack-worker-bin`），否则返回 `FailedPrecondition`；非 root 部署的 `ImportTar` 不再可用。`v0.1.0` 发布后的加固评审查出了沙箱隔离与控制面的问题，其中包括 P0，`v0.1.1` 起已全部修复（见第二节第 7 项），**请勿再使用 `v0.1.0`**。各批修复均经红队 `fsck` 外部评审通过后合入，并在原生 Linux / WSL2（`wsl -d Forkloom-Dev`，Ubuntu 24.04，Linux `6.18.58.1-WSL2`）完成实机验证。下一里程碑：**Phase 2 — Firecracker Live Hot-Fork Engine（`v0.5`）**，按 S1–S5 分五刀推进（R-012 设计）；第一刀 **S1：Firecracker 冷启动 World**（R-013）已实现，见第二节第 9 项，尚未发版。
+> **最新同步状态**：当前版本 **`v0.1.2`**（Rust crate `0.1.2-alpha.0`，Python `forkloom-vm` `0.1.2a0`，TypeScript `@forkloom-vm/sdk` `0.1.2-alpha.0`）。`v0.1.2` 新增 OCI 镜像导入，并把 `ImportTar` / `ImportOci` 的解包移入隔离进程 `aos-unpack`（见第二节第 8 项）。**升级注意**：生产后端的两种导入现在需要 root、x86_64、cgroup v2，以及与 `agentd` 同目录的 `aos-unpack`（或 `--unpack-worker-bin`），否则返回 `FailedPrecondition`；非 root 部署的 `ImportTar` 不再可用。`v0.1.0` 发布后的加固评审查出了沙箱隔离与控制面的问题，其中包括 P0，`v0.1.1` 起已全部修复（见第二节第 7 项），**请勿再使用 `v0.1.0`**。各批修复均经红队 `fsck` 外部评审通过后合入，并在原生 Linux / WSL2（`wsl -d Forkloom-Dev`，Ubuntu 24.04，Linux `6.18.58.1-WSL2`）完成实机验证。下一里程碑：**Phase 2 — Firecracker Live Hot-Fork Engine（`v0.5`）**，按 S1–S5 分五刀推进（R-012 设计）；第一刀 **S1：Firecracker 冷启动 World**（R-013）已实现，见第二节第 9 项；第二刀 **S2：Firecracker World 的 Durable 快照与恢复**（R-015）已实现，见第二节第 10 项；两者均尚未发版。
 
 ---
 
@@ -217,6 +217,28 @@ python3 -m venv ~/work/forkloom-vm/venv
      - jail 满时返回 `RESOURCE_EXHAUSTED`；
      - `kill -9` 后重启，不留进程、cgroup、挂载或 World 盘；
      - 两个 SDK 各有一条从 OCI 镜像启动 Firecracker World 的实机用例。
+10. **Phase 2 S2：Firecracker World 的 Durable 快照与恢复（R-014 设计，R-015 实现）**：
+   - **接口**（`api_minor = 3`）：
+     - Firecracker World 的 `Checkpoint`（`DURABLE`）生成一个快照 Frame，含 `DiskImage`、`MemImage`、`VmState` 三个对象，源 World 继续运行；`VOLATILE` 在建帧之前返回 `UNIMPLEMENTED`（S3）；
+     - 以快照 Frame 为 base 的 `CreateWorld`（`FIRECRACKER`）从快照恢复，返回时克隆已重播种并解冻；只有 `DiskImage` 的块 Frame 仍是冷启动；
+     - 新错误码 `ERROR_CODE_SNAPSHOT_INCOMPATIBLE`（21，`FAILED_PRECONDITION`）：快照 Frame 记录的指纹（Firecracker 版本、内核与 initramfs 摘要、`vcpus`、`mem_mib`、CPU 标识）与本机当前配置不一致，或 Frame 不是完整快照；在认领任何资源之前返回，消息列出不一致的项。SDK 对应 `SnapshotIncompatibleError`。升级 `agentd` 的客体资产或修改 `--fc-mem-mib` 后，旧快照 Frame 不能再恢复。
+   - **快照**：
+     - 顺序：客体 `FreezeAndSync` → 关闭 vsock → `Paused` → `snapshot/create` 写入 World 的暂存文件 → 仍在暂停中，把盘与两个暂存文件 `FICLONE` 成 root 所有的帧对象，克隆之后再校验大小 → 截断暂存文件 → `Resumed` → 重连 vsock → `PostForkReseed` 解冻源 World；
+     - 任一步失败都尽力恢复源 World 并删除未提交的帧；源 World 也恢复不了时句柄中毒，不自动销毁；
+     - `snapshot/create` 与 `snapshot/load` 的时限由 `--fc-snapshot-timeout-secs`（默认 120 s）设定；
+     - `Checkpoint` 整体在阻塞线程上运行（两种驱动都是）。
+   - **恢复**：新 jail、新宿主 id；`mem` 与 `vmstate` 以只读方式绑定进 chroot，盘是帧盘的 `FICLONE` 副本；`PostForkReseed` 注入宿主熵并校准时钟后才解冻。
+   - **World 文件**：每个 Firecracker World 在 `pool/worlds/` 有盘与两个暂存文件（`w-<id>.mem.snap`、`w-<id>.vmstate.snap`），销毁时一并删除；所有 Firecracker 进程带 `RLIMIT_FSIZE = max(盘大小, 内存字节数)`。
+   - **池空间**：每个 Durable 快照帧约占客体内存大小的池空间（内存全部分配），加上盘的差异部分。
+   - **实机验证**（真实启动 VM）：
+     - Checkpoint 后源 World 继续运行，暂存文件清空；同一 World 可连续 Checkpoint；
+     - 两个恢复出的 World 看到快照时的磁盘与后台进程，互不影响，随机数不同；对恢复出的 World 再快照、再恢复；
+     - 各 World 使用不同的宿主 id 段，销毁后归还；
+     - 改 `--fc-mem-mib` 后重启，恢复在认领任何资源之前被拒；
+     - 快照中途杀掉 Firecracker、快照中销毁 World、快照中 `kill -9 agentd` 重启，均不留 `Preparing` 帧、残缺帧或 World 残留；
+     - 200 轮"恢复 → Exec → 销毁"（每 10 轮穿插 Checkpoint 并换帧）的烤机，每轮检查无残留：`FORKLOOM_FC_SOAK=1`，轮数由 `FORKLOOM_FC_SOAK_ROUNDS` 设定，v0.5 发版前以 10000 轮手动跑一次（R-014 D8）；
+     - 两个 SDK 各有一条 Checkpoint → 恢复的实机用例。
+   - **S2 未支持**：`Volatile` 快照与预取器（S3）；块 Frame 的 `ExportPatch` 与 Inspector（S4）；网络（S5）。
 
 ---
 
@@ -227,8 +249,8 @@ python3 -m venv ~/work/forkloom-vm/venv
    - 进度：`BlockStore` 已在 S1 完成（第二节第 9 项）；`Inspector VM` 块级 Diff 属 S4。
 2. **`crates/aos-sandbox` `FirecrackerDriver` 热分叉与 `Volatile`/`Durable` 双档记忆帧（`Forge` 负责）**：
    - 严格按 `Guest FreezeAndSync -> VMM Paused -> Snapshot Create -> Disk FICLONE -> fsync -> VMM Resume -> PostForkReseed (VMGenID + 熵重种 + SOCK_DESTROY)` 顺序实现微虚拟机热快照与 O(1) `MAP_PRIVATE` 内存共享恢复；
-   - 进度：S1 冷启动 World 已完成；热快照与恢复属 S2（Durable）与 S3（Volatile）。
-   - XSAVE：Firecracker v1.18.0 + 6.18 客体在 AMD Zen 3 + Linux 6.18 宿主上不带 `noxsaves` 也能正常启动（R-012 门禁）；S2 实现快照恢复时，须在同类主机上复测 `#GP`。
+   - 进度：S1 冷启动 World 与 S2 Durable 热快照、恢复已完成（第二节第 9、10 项）；`Volatile` 属 S3。
+   - XSAVE：Firecracker v1.18.0 + 6.18 客体在 AMD Zen 3 + Linux 6.18 宿主上不带 `noxsaves` 也能正常启动（R-012 门禁）；S2 的快照恢复在同一主机上未见 `#GP`（R-014 门禁与 R-015 实机测试），其他 CPU 型号靠指纹拒绝。
 3. **`agentd` / `aos-cli` / SDK 热分叉编排与池水位保护（`Mach` 负责）**：
    - 在 `agentd` 接入 `FirecrackerDriver`（`--driver firecracker`）、`Volatile` `tmpfs` 配额水位监控与 `Durable` 异步晋升（Promotion）。
    - 进度：`agentd` 已接入 `FirecrackerDriver`（`CreateWorld` 的 `FIRECRACKER`）；`Volatile` 水位与晋升属 S3，网络槽位属 S5。
