@@ -178,6 +178,11 @@ class FrameServiceStub:
                 request_serializer=forkloom_dot_v1_dot_runtime__pb2.ImportOciRequest.SerializeToString,
                 response_deserializer=forkloom_dot_v1_dot_runtime__pb2.ImportOciResponse.FromString,
                 _registered_method=True)
+        self.MaterializeBlock = channel.unary_unary(
+                '/forkloom.v1.FrameService/MaterializeBlock',
+                request_serializer=forkloom_dot_v1_dot_runtime__pb2.MaterializeBlockRequest.SerializeToString,
+                response_deserializer=forkloom_dot_v1_dot_runtime__pb2.MaterializeBlockResponse.FromString,
+                _registered_method=True)
 
 
 class FrameServiceServicer:
@@ -252,6 +257,16 @@ class FrameServiceServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def MaterializeBlock(self, request, context):
+        """Write a committed tree frame into a new DURABLE frame holding only an ext4 disk image
+        (DiskImage, disk_clean), the base of Firecracker worlds. The image is written by an
+        isolated worker running a pinned static mke2fs; the host never mounts it. Shares the
+        ImportTar concurrency limit. API minor 2.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_FrameServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -304,6 +319,11 @@ def add_FrameServiceServicer_to_server(servicer, server):
                     servicer.ImportOci,
                     request_deserializer=forkloom_dot_v1_dot_runtime__pb2.ImportOciRequest.FromString,
                     response_serializer=forkloom_dot_v1_dot_runtime__pb2.ImportOciResponse.SerializeToString,
+            ),
+            'MaterializeBlock': grpc.unary_unary_rpc_method_handler(
+                    servicer.MaterializeBlock,
+                    request_deserializer=forkloom_dot_v1_dot_runtime__pb2.MaterializeBlockRequest.FromString,
+                    response_serializer=forkloom_dot_v1_dot_runtime__pb2.MaterializeBlockResponse.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -580,6 +600,33 @@ class FrameService:
             '/forkloom.v1.FrameService/ImportOci',
             forkloom_dot_v1_dot_runtime__pb2.ImportOciRequest.SerializeToString,
             forkloom_dot_v1_dot_runtime__pb2.ImportOciResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def MaterializeBlock(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/forkloom.v1.FrameService/MaterializeBlock',
+            forkloom_dot_v1_dot_runtime__pb2.MaterializeBlockRequest.SerializeToString,
+            forkloom_dot_v1_dot_runtime__pb2.MaterializeBlockResponse.FromString,
             options,
             channel_credentials,
             insecure,

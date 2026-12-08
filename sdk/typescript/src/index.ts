@@ -91,6 +91,8 @@ export {
   type IdempotencyKey,
   type ImportOciOptions,
   type ImportOciResponse,
+  type MaterializeBlockRequest,
+  type MaterializeBlockResponse,
   type OciImageConfig,
   type ImportTarOptions,
   type ImportTarResponse,

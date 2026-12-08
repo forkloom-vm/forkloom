@@ -78,6 +78,7 @@ class MockState:
     imported_header: pb.ImportTarHeader | None = None
     oci_header: pb.ImportOciHeader | None = None
     oci_bytes: bytes = b""
+    materialize_request: pb.MaterializeBlockRequest | None = None
     next_error: tuple[grpc.StatusCode, pb.ErrorDetail, bool, bool] | None = None
     exec_stream_error_after_first_chunk: tuple[grpc.StatusCode, pb.ErrorDetail] | None = None
     recorded_calls: list[str] = field(default_factory=list)
@@ -200,6 +201,17 @@ class MockAgentd(
             config_digest="sha256:" + "b" * 64,
             image_config=pb.OciImageConfig(cmd=["/bin/sh"], user="nobody"),
             skipped_special_entries=2,
+        )
+
+    def MaterializeBlock(
+        self, request: pb.MaterializeBlockRequest, context: grpc.ServicerContext
+    ) -> pb.MaterializeBlockResponse:
+        self.state.recorded_calls.append("MaterializeBlock")
+        self._maybe_fail(context)
+        self.state.materialize_request = request
+        return pb.MaterializeBlockResponse(
+            frame=self._sample_frame("frm_disk", request.owner),
+            disk_size_bytes=(request.disk_size_mib or 8192) * 1024 * 1024,
         )
 
     def GetFrame(
@@ -646,6 +658,30 @@ def test_import_oci_streams_the_archive_and_returns_the_image_config(
     assert resp.bytes_received == len(archive)
     assert list(resp.image_config.cmd) == ["/bin/sh"]
     assert resp.skipped_special_entries == 2
+
+
+def test_materialize_block_sends_every_field(mock_server: tuple[str, MockState]) -> None:
+    target, state = mock_server
+    with ForkloomClient.connect(target) as client:
+        resp = client.materialize_block(
+            "alice",
+            "frm_01",
+            disk_size_mib=64,
+            labels={"role": "rootfs"},
+            pin=pin_spec("p1", "alice", 60_000),
+            timeline_name="disks",
+            expected_old_timeline_head="frm_00",
+            idempotency_key=idempotency_key("alice", "m1"),
+        )
+    req = state.materialize_request
+    assert req is not None
+    assert (req.owner, req.frame_id, req.disk_size_mib) == ("alice", "frm_01", 64)
+    assert dict(req.labels) == {"role": "rootfs"}
+    assert req.pin.pin_id == "p1"
+    assert (req.timeline_name, req.expected_old_timeline_head) == ("disks", "frm_00")
+    assert req.idempotency_key.request_id == "m1"
+    assert resp.frame.frame_id == "frm_disk"
+    assert resp.disk_size_bytes == 64 * 1024 * 1024
 
 
 def test_version_skew_and_mandatory_handshake(mock_server: tuple[str, MockState]) -> None:

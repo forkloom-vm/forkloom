@@ -189,6 +189,30 @@ service FrameService {
   // merge run before T1 Preparing; only the merged result is unpacked before T2 Committed.
   // One import runs at a time; a second gets RESOURCE_EXHAUSTED.
   rpc ImportOci(stream ImportOciRequest) returns (ImportOciResponse);
+  // Write a committed tree frame into a new DURABLE frame holding only an ext4 disk image
+  // (DiskImage, disk_clean), the base of Firecracker worlds. The image is written by an
+  // isolated worker running a pinned static mke2fs; the host never mounts it. Shares the
+  // ImportTar concurrency limit. API minor 2.
+  rpc MaterializeBlock(MaterializeBlockRequest) returns (MaterializeBlockResponse);
+}
+
+message MaterializeBlockRequest {
+  string owner = 1;
+  // A committed frame of `owner` that holds a TreeSubvol; it becomes the new frame's parent.
+  string frame_id = 2;
+  // Size of the sparse image; 0 means 8192. Capped by agentd's --max-disk-size-mib.
+  uint64 disk_size_mib = 3;
+  map<string, string> labels = 4;
+  PinSpec pin = 5;
+  string timeline_name = 6;
+  string expected_old_timeline_head = 7;
+  IdempotencyKey idempotency_key = 8;
+}
+
+message MaterializeBlockResponse {
+  FrameInfo frame = 1;
+  TimelineInfo timeline = 2;
+  uint64 disk_size_bytes = 3;
 }
 
 message ImportTarHeader {

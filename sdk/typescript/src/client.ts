@@ -42,6 +42,8 @@ import {
   ImportTarResponse,
   ListFramesRequest,
   ListFramesResponse,
+  MaterializeBlockRequest,
+  MaterializeBlockResponse,
   NegotiateVersionRequest,
   NegotiateVersionResponse,
   OutputStreamKind,
@@ -521,6 +523,37 @@ export class ForkloomClient {
         }
       })();
     });
+  }
+
+  /**
+   * Build a sealed ext4 disk image of a committed tree Frame, as a new Frame whose parent is
+   * that Frame (`FrameService.MaterializeBlock`, API minor 2). For Firecracker worlds.
+   */
+  async materializeBlock(
+    req: MaterializeBlockRequest,
+    opts?: CallOptions,
+  ): Promise<MaterializeBlockResponse> {
+    await this.ensureNegotiated(opts);
+    const raw = await this.unary<any>(
+      this.frameClient,
+      "MaterializeBlock",
+      {
+        owner: req.owner,
+        frameId: req.frameId,
+        diskSizeMib: toUint64String(req.diskSizeMib ?? 0),
+        labels: req.labels ?? {},
+        pin: encodePin(req.pin),
+        timelineName: req.timelineName ?? "",
+        expectedOldTimelineHead: req.expectedOldTimelineHead ?? "",
+        idempotencyKey: encodeIdem(req.idempotencyKey),
+      },
+      opts,
+    );
+    return {
+      frame: mapFrame(raw?.frame),
+      timeline: mapTimeline(raw?.timeline),
+      diskSizeBytes: toBigInt(raw?.diskSizeBytes),
+    };
   }
 
   async getFrame(frameId: string, opts?: CallOptions): Promise<GetFrameResponse> {

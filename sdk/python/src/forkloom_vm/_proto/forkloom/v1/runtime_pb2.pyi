@@ -269,6 +269,43 @@ class BoundedOutput(_message.Message):
     truncated: bool
     def __init__(self, head: _Optional[bytes] = ..., tail: _Optional[bytes] = ..., total_bytes: _Optional[int] = ..., omitted_bytes: _Optional[int] = ..., truncated: _Optional[bool] = ...) -> None: ...
 
+class MaterializeBlockRequest(_message.Message):
+    __slots__ = ("owner", "frame_id", "disk_size_mib", "labels", "pin", "timeline_name", "expected_old_timeline_head", "idempotency_key")
+    class LabelsEntry(_message.Message):
+        __slots__ = ("key", "value")
+        KEY_FIELD_NUMBER: _ClassVar[int]
+        VALUE_FIELD_NUMBER: _ClassVar[int]
+        key: str
+        value: str
+        def __init__(self, key: _Optional[str] = ..., value: _Optional[str] = ...) -> None: ...
+    OWNER_FIELD_NUMBER: _ClassVar[int]
+    FRAME_ID_FIELD_NUMBER: _ClassVar[int]
+    DISK_SIZE_MIB_FIELD_NUMBER: _ClassVar[int]
+    LABELS_FIELD_NUMBER: _ClassVar[int]
+    PIN_FIELD_NUMBER: _ClassVar[int]
+    TIMELINE_NAME_FIELD_NUMBER: _ClassVar[int]
+    EXPECTED_OLD_TIMELINE_HEAD_FIELD_NUMBER: _ClassVar[int]
+    IDEMPOTENCY_KEY_FIELD_NUMBER: _ClassVar[int]
+    owner: str
+    frame_id: str
+    disk_size_mib: int
+    labels: _containers.ScalarMap[str, str]
+    pin: PinSpec
+    timeline_name: str
+    expected_old_timeline_head: str
+    idempotency_key: IdempotencyKey
+    def __init__(self, owner: _Optional[str] = ..., frame_id: _Optional[str] = ..., disk_size_mib: _Optional[int] = ..., labels: _Optional[_Mapping[str, str]] = ..., pin: _Optional[_Union[PinSpec, _Mapping]] = ..., timeline_name: _Optional[str] = ..., expected_old_timeline_head: _Optional[str] = ..., idempotency_key: _Optional[_Union[IdempotencyKey, _Mapping]] = ...) -> None: ...
+
+class MaterializeBlockResponse(_message.Message):
+    __slots__ = ("frame", "timeline", "disk_size_bytes")
+    FRAME_FIELD_NUMBER: _ClassVar[int]
+    TIMELINE_FIELD_NUMBER: _ClassVar[int]
+    DISK_SIZE_BYTES_FIELD_NUMBER: _ClassVar[int]
+    frame: FrameInfo
+    timeline: TimelineInfo
+    disk_size_bytes: int
+    def __init__(self, frame: _Optional[_Union[FrameInfo, _Mapping]] = ..., timeline: _Optional[_Union[TimelineInfo, _Mapping]] = ..., disk_size_bytes: _Optional[int] = ...) -> None: ...
+
 class ImportTarHeader(_message.Message):
     __slots__ = ("owner", "durability", "parent_frame_id", "labels", "pin", "timeline_name", "expected_old_timeline_head", "idempotency_key")
     class LabelsEntry(_message.Message):

@@ -211,6 +211,25 @@ export interface ImportOciResponse {
   skippedSpecialEntries: bigint;
 }
 
+export interface MaterializeBlockRequest {
+  owner: string;
+  /** A committed frame of `owner` holding a tree; it becomes the new frame's parent. */
+  frameId: string;
+  /** Sparse image size in MiB; 0 or unset lets agentd choose (8192). */
+  diskSizeMib?: Uint64Input;
+  labels?: Record<string, string>;
+  pin?: PinSpec;
+  timelineName?: string;
+  expectedOldTimelineHead?: string;
+  idempotencyKey?: IdempotencyKey;
+}
+
+export interface MaterializeBlockResponse {
+  frame: FrameInfo;
+  timeline?: TimelineInfo;
+  diskSizeBytes: bigint;
+}
+
 export interface GetFrameResponse {
   frame: FrameInfo;
 }

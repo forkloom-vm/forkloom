@@ -56,6 +56,7 @@ interface MockState {
   negotiateCalls: number;
   importedHeader: Record<string, unknown> | undefined;
   importedBytes: Buffer;
+  materializeRequest?: any;
   nextError: PendingError | undefined;
   execMidStreamError: PendingError | undefined;
   recordedCalls: string[];
@@ -150,6 +151,17 @@ function createMockServer(): Promise<{
   });
 
   server.addService(pkg.forkloom.v1.FrameService.service, {
+    MaterializeBlock(call: any, cb: any) {
+      state.recordedCalls.push("MaterializeBlock");
+      const err = popError();
+      if (err) return cb(err);
+      state.materializeRequest = call.request;
+      const mib = BigInt(call.request.diskSizeMib || "0") || 8192n;
+      cb(null, {
+        frame: sampleFrame("frm_disk", call.request.owner),
+        diskSizeBytes: (mib * 1024n * 1024n).toString(),
+      });
+    },
     ImportOci(call: any, cb: any) {
       state.recordedCalls.push("ImportOci");
       let header: Record<string, any> | undefined;
@@ -681,6 +693,35 @@ describe("@forkloom-vm/sdk", () => {
       assert.deepEqual(resp.imageConfig.cmd, ["/bin/sh"]);
       assert.equal(resp.imageConfig.user, "nobody");
       assert.equal(resp.skippedSpecialEntries, 2n);
+    } finally {
+      client.close();
+    }
+  });
+
+  it("sends every MaterializeBlock field and maps the response", async () => {
+    const client = new ForkloomClient({ target });
+    try {
+      const resp = await client.materializeBlock({
+        owner: "alice",
+        frameId: "frm_01",
+        diskSizeMib: 64,
+        labels: { role: "rootfs" },
+        pin: pinSpec("p1", "alice", 60_000),
+        timelineName: "disks",
+        expectedOldTimelineHead: "frm_00",
+        idempotencyKey: idempotencyKey("alice", "m1"),
+      });
+      const req = state.materializeRequest;
+      assert.equal(req.owner, "alice");
+      assert.equal(req.frameId, "frm_01");
+      assert.equal(String(req.diskSizeMib), "64");
+      assert.deepEqual({ ...req.labels }, { role: "rootfs" });
+      assert.equal(req.pin.pinId, "p1");
+      assert.equal(req.timelineName, "disks");
+      assert.equal(req.expectedOldTimelineHead, "frm_00");
+      assert.equal(req.idempotencyKey.requestId, "m1");
+      assert.equal(resp.frame.frameId, "frm_disk");
+      assert.equal(resp.diskSizeBytes, 64n * 1024n * 1024n);
     } finally {
       client.close();
     }

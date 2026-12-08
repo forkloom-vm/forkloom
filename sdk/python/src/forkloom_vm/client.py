@@ -315,6 +315,41 @@ class ForkloomClient:
         except grpc.RpcError as exc:
             raise decode_grpc_error(exc) from exc
 
+    def materialize_block(
+        self,
+        owner: str,
+        frame_id: str,
+        *,
+        disk_size_mib: int = 0,
+        labels: Mapping[str, str] | None = None,
+        pin: pb.PinSpec | None = None,
+        timeline_name: str = "",
+        expected_old_timeline_head: str = "",
+        idempotency_key: pb.IdempotencyKey | None = None,
+        timeout: float | None = None,
+    ) -> pb.MaterializeBlockResponse:
+        """Build a sealed ext4 disk image of a committed tree Frame (`FrameService.MaterializeBlock`).
+
+        The result is a new Frame whose parent is ``frame_id``, for Firecracker worlds.
+        ``disk_size_mib`` is the sparse image size; 0 lets the daemon choose (8192).
+        Needs API minor 2.
+        """
+        self._ensure_negotiated(timeout=timeout)
+        req = pb.MaterializeBlockRequest(
+            owner=owner,
+            frame_id=frame_id,
+            disk_size_mib=disk_size_mib,
+            labels=dict(labels) if labels else None,
+            pin=pin,
+            timeline_name=timeline_name,
+            expected_old_timeline_head=expected_old_timeline_head,
+            idempotency_key=idempotency_key,
+        )
+        try:
+            return self._frames.MaterializeBlock(req, timeout=self._effective_timeout(timeout))
+        except grpc.RpcError as exc:
+            raise decode_grpc_error(exc) from exc
+
     def get_frame(
         self,
         frame_id: str,
