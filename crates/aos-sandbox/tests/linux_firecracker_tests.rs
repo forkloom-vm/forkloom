@@ -40,6 +40,14 @@ fn mounts_at_or_below(root: &Path) -> Vec<PathBuf> {
     )
 }
 
+fn fc_live() -> bool {
+    if std::env::var("FORKLOOM_FC_LIVE").as_deref() == Ok("1") {
+        return true;
+    }
+    eprintln!("skipping Firecracker live test: FORKLOOM_FC_LIVE is not 1");
+    false
+}
+
 /// One driver with its own jail root, cgroup root and scratch directory.
 struct Live {
     driver: FirecrackerDriver,
@@ -53,8 +61,13 @@ impl Live {
     }
 
     fn with_jail_size(tag: &str, jail_size_mib: u64) -> Option<Self> {
-        if std::env::var("FORKLOOM_FC_LIVE").as_deref() != Ok("1") {
-            eprintln!("skipping Firecracker live test: FORKLOOM_FC_LIVE is not 1");
+        let pid = std::process::id();
+        let jail = PathBuf::from(format!("/run/forkloom-test/jail-{tag}-{pid}"));
+        Self::with(tag, jail_size_mib, jail)
+    }
+
+    fn with(tag: &str, jail_size_mib: u64, jail_root: PathBuf) -> Option<Self> {
+        if !fc_live() {
             return None;
         }
         let bins = env_path("FORKLOOM_FC_BIN_DIR");
@@ -71,7 +84,7 @@ impl Live {
             kernel,
             initrd_sha256: Some(sha256(&initrd)),
             initrd,
-            jail_root: PathBuf::from(format!("/run/forkloom-test/jail-{tag}-{pid}")),
+            jail_root,
             jail_size_mib,
             vcpus: 1,
             mem_mib: 256,
@@ -201,6 +214,57 @@ fn live_firecracker_world_boots_runs_and_leaves_nothing() {
         0,
         "the disk is root's again before the id range is released"
     );
+}
+
+/// R-013-C1: with `--fc-jail-root` named through a symlinked parent (as `/var/run` → `/run`),
+/// mountinfo lists the resolved path; destroying a World and removing the jail root must
+/// still find and unmount every mount.
+#[test]
+fn live_a_jail_root_behind_a_symlinked_parent_is_torn_down() {
+    if !fc_live() {
+        return;
+    }
+    let pid = std::process::id();
+    let real = PathBuf::from(format!("/run/forkloom-test/real-{pid}"));
+    let link = PathBuf::from(format!("/run/forkloom-test/link-{pid}"));
+    fs::create_dir_all(&real).unwrap();
+    let _ = fs::remove_file(&link);
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let real_jail = real.join("jail");
+    let live = Live::with("symlink", 256, link.join("jail")).unwrap();
+    assert!(
+        !mounts_at_or_below(&real_jail).is_empty(),
+        "jail tmpfs mounted"
+    );
+
+    let world_id = WorldId::random();
+    let disk = live.world_disk("w.disk.img");
+    let mut handle = live.driver.spawn(world_id, &disk).expect("spawn");
+    let chroot = real_jail.join("firecracker").join(format!("w-{world_id}"));
+    assert!(!mounts_at_or_below(&chroot).is_empty());
+    let destroyed = handle.destroy();
+    let left = mounts_at_or_below(&chroot);
+    let removed = aos_sandbox::jail_mounts::remove_jail_root(&link.join("jail"));
+    let jail_left = mounts_at_or_below(&real_jail);
+    if !jail_left.is_empty() {
+        // Leave the host clean even when the assertions below fail.
+        let _ = std::process::Command::new("umount")
+            .arg("-R")
+            .arg(&real_jail)
+            .status();
+    }
+    drop(live);
+    let _ = fs::remove_file(&link);
+    let _ = fs::remove_dir_all(&real);
+
+    destroyed.expect("destroy");
+    assert_eq!(
+        left,
+        Vec::<PathBuf>::new(),
+        "no mount left under the chroot"
+    );
+    removed.expect("remove the jail root through the link");
+    assert_eq!(jail_left, Vec::<PathBuf>::new());
 }
 
 #[test]

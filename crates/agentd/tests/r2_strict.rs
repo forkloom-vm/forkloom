@@ -136,6 +136,41 @@ fn r2_unmounts_the_jail_root_strictly_and_removes_it() {
     h.kill_stale_epochs(EpochId::new(2).unwrap()).unwrap();
 }
 
+/// R-013-C1: a jail root named through a symlinked parent (`/var/run` → `/run`) appears in
+/// mountinfo under its resolved path; R2 must still find and unmount everything below it.
+#[test]
+fn r2_unmounts_a_jail_root_named_through_a_symlinked_parent() {
+    if !is_root() {
+        eprintln!("skipped: needs root");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let real = tmp.path().join("run");
+    fs::create_dir(&real).unwrap();
+    std::os::unix::fs::symlink(&real, tmp.path().join("var-run")).unwrap();
+    let jail = real.join("jail");
+    fs::create_dir(&jail).unwrap();
+    let j = |p: &str| jail.join(p).to_str().unwrap().to_owned();
+    mount(&["-t", "tmpfs", "-o", "mode=0700,size=8m", "tmpfs", &j("")]);
+    mount(&["--make-private", &j("")]);
+    fs::create_dir(jail.join("netns")).unwrap();
+    fs::write(jail.join("netns/w-a"), b"").unwrap();
+    mount(&["--bind", "/proc/self/ns/net", &j("netns/w-a")]);
+    assert_eq!(mounts_below(&jail).len(), 2);
+
+    let mut h = hooks(tmp.path(), Duration::from_millis(50))
+        .with_fc_jail_root(tmp.path().join("var-run/jail"));
+    let r = h.kill_stale_epochs(EpochId::new(2).unwrap());
+    let left = mounts_below(&jail);
+    if !left.is_empty() {
+        // Leave the host clean even when the assertions below fail.
+        let _ = std::process::Command::new("umount").arg("-R").arg(&jail).status();
+    }
+    r.expect("R2 through the symlinked parent");
+    assert_eq!(left, Vec::<String>::new());
+    assert!(!jail.exists(), "the jail root directory is removed");
+}
+
 #[test]
 fn the_current_and_newer_epochs_are_left_alone() {
     let tmp = tempfile::tempdir().unwrap();
