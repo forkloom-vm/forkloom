@@ -203,8 +203,8 @@ pub fn read_vsock_reply<R: Read>(r: &mut R) -> io::Result<u32> {
 }
 
 /// Why the Firecracker driver cannot run on this host, if it cannot: not root, not x86-64,
-/// no cgroup v2, no `/dev/kvm` or `/dev/vhost-vsock`, or `firecracker`/`jailer` not at
-/// [`FIRECRACKER_VERSION`]. The kernel and initramfs digests are checked by
+/// no cgroup v2, no `/dev/kvm`, `firecracker`/`jailer` not at [`FIRECRACKER_VERSION`], or
+/// World sizes out of range. The kernel and initramfs digests are checked by
 /// [`FirecrackerDriver::init`].
 #[cfg(target_os = "linux")]
 pub fn host_unavailable(cfg: &FirecrackerConfig) -> Option<String> {
@@ -303,7 +303,17 @@ mod linux_impl {
         if cfg.vcpus == 0 || cfg.mem_mib == 0 {
             return Some("--fc-vcpus and --fc-mem-mib must be at least 1".into());
         }
+        if world_memory_max(cfg).is_none() {
+            return Some("--fc-mem-mib plus --fc-vmm-overhead-mib is too large".into());
+        }
         None
+    }
+
+    /// `memory.max` of a World cgroup in bytes; `None` on overflow (R-013-N7).
+    fn world_memory_max(cfg: &FirecrackerConfig) -> Option<u64> {
+        cfg.mem_mib
+            .checked_add(cfg.vmm_overhead_mib)?
+            .checked_mul(1 << 20)
     }
 
     fn hex(bytes: &[u8]) -> String {
@@ -503,7 +513,10 @@ mod linux_impl {
             // The World cgroup, limits in place before the jailer is born in it.
             let epoch_dir = world.cgroup.parent().expect("world cgroup has a parent");
             let limits = ResourceLimits {
-                memory_max_bytes: Some((cfg.mem_mib + cfg.vmm_overhead_mib) << 20),
+                // Checked by `init`; never run a World without the limit.
+                memory_max_bytes: Some(
+                    world_memory_max(cfg).ok_or_else(|| unavailable("World memory overflows"))?,
+                ),
                 pids_max: Some(WORLD_PIDS_MAX),
                 cpu_max_percent: Some(cfg.vcpus.saturating_mul(100)),
             };

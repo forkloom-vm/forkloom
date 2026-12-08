@@ -1505,13 +1505,26 @@ impl RecoveryHooks for ProductionRecoveryHooks {
         }
 
         // 3. Reclaim leftover world disks and subvolumes under `pool/worlds/`, after step 2 so
-        //    no bind mount still pins a disk image's space.
+        //    no bind mount still pins a disk image's space. A failure does not stop agentd
+        //    (it may need to run to free space) but is logged (R-013-C8/N5).
         let worlds_dir = self.store.worlds_dir();
-        if worlds_dir.exists()
-            && let Ok(entries) = fs::read_dir(&worlds_dir)
-        {
-            for entry in entries.flatten() {
-                let _ = self.store.destroy_subvolume(&entry.path());
+        if worlds_dir.exists() {
+            match fs::read_dir(&worlds_dir) {
+                Ok(entries) => {
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        if let Err(e) = self.store.destroy_subvolume(&path) {
+                            eprintln!(
+                                "agentd: warning: R2 could not reclaim {}: {e}",
+                                path.display()
+                            );
+                        }
+                    }
+                }
+                Err(e) => eprintln!(
+                    "agentd: warning: R2 could not list {}: {e}",
+                    worlds_dir.display()
+                ),
             }
         }
         Ok(())
