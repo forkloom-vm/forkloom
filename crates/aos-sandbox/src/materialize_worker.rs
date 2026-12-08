@@ -279,6 +279,12 @@ mod linux {
                 format!("materialize worker not reaped or its cgroup not empty{cause}"),
             ));
         }
+        // Back to root before H's range is released: if the caller then fails to seal or
+        // delete the image, no file is left owned by an id that gets reused (R-013-C7/N4).
+        if let Err(e) = fchown(job.out, Some(0), Some(0)) {
+            host_ids.keep_reserved();
+            return Err(SandboxError::spawn("chown_materialize_target_back", e));
+        }
         remove_cgroup(&cgroup);
         res.map_err(|(e, _)| e)
     }
