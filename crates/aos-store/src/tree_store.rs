@@ -779,8 +779,9 @@ impl TreeStore {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            PersistProof::fsync_dir(&self.pool_root.join(dir)).map_err(fail)?;
-            Ok(())
+            PersistProof::fsync_dir(&self.pool_root.join(dir))
+                .map(drop)
+                .map_err(fail)
         }
     }
 
