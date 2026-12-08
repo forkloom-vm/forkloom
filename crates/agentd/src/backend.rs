@@ -1639,12 +1639,12 @@ impl NamespaceSandboxBackend {
 
 impl SandboxBackend for NamespaceSandboxBackend {
     fn enabled_drivers(&self) -> Vec<String> {
-        let mut drivers = vec![self.driver.driver_name().to_owned()];
+        let namespace = self.driver.driver_name().to_owned();
         #[cfg(target_os = "linux")]
         if self.firecracker.is_some() {
-            drivers.push("firecracker".to_owned());
+            return vec![namespace, "firecracker".to_owned()];
         }
-        drivers
+        vec![namespace]
     }
 
     fn spawn_world(&self, spec: SpawnWorldSpec) -> Result<(), BackendError> {
