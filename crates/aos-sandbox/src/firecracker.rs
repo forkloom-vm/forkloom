@@ -340,7 +340,7 @@ mod linux_impl {
         /// mount the jail tmpfs (`MS_PRIVATE`) and copy the verified kernel and initramfs into
         /// it. Every World binds those copies read-only, so a later change to the files under
         /// `--guest-kernel`/`--guest-initrd` cannot reach a World unverified.
-        pub fn init(cfg: FirecrackerConfig) -> Result<Self, SandboxError> {
+        pub fn init(mut cfg: FirecrackerConfig) -> Result<Self, SandboxError> {
             if let Some(why) = host_unavailable(&cfg) {
                 return Err(unavailable(why));
             }
@@ -366,19 +366,23 @@ mod linux_impl {
                 )));
             }
 
+            // From here on the jail root is named as mountinfo names it, so every mount check,
+            // the jailer's `--chroot-base-dir` and each World's paths agree (R-013-C1).
+            fs::create_dir_all(&cfg.jail_root)?;
+            cfg.jail_root = crate::jail_mounts::resolve_parent(&cfg.jail_root)?
+                .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
             let jail = &cfg.jail_root;
-            let mountinfo = fs::read_to_string("/proc/self/mountinfo")?;
-            if !aos_store::btrfs::unmount_order_at_or_below(&mountinfo, jail).is_empty() {
-                return Err(unavailable(format!(
-                    "jail root {} is already mounted (crash recovery removes it)",
-                    jail.display()
-                )));
-            }
-            fs::create_dir_all(jail)?;
             let md = fs::symlink_metadata(jail)?;
             if !md.is_dir() {
                 return Err(unavailable(format!(
                     "jail root {} is not a directory",
+                    jail.display()
+                )));
+            }
+            let mountinfo = fs::read_to_string("/proc/self/mountinfo")?;
+            if !aos_store::btrfs::unmount_order_at_or_below(&mountinfo, jail).is_empty() {
+                return Err(unavailable(format!(
+                    "jail root {} is already mounted (crash recovery removes it)",
                     jail.display()
                 )));
             }
