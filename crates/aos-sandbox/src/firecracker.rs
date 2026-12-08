@@ -134,7 +134,10 @@ pub fn read_api_response<R: Read>(r: &mut R) -> io::Result<(u16, Vec<u8>)> {
                 .map_err(|_| bad(format!("bad Content-Length {:?}", v.trim())))?;
         }
     }
-    if head_end + 4 + len > MAX_API_RESPONSE {
+    if (head_end + 4)
+        .checked_add(len)
+        .is_none_or(|total| total > MAX_API_RESPONSE)
+    {
         return Err(bad(format!(
             "Firecracker API response body of {len} bytes is too long"
         )));
