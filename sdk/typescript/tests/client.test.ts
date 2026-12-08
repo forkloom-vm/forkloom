@@ -21,6 +21,7 @@ import {
   IdempotencyConflictError,
   NotNegotiatedError,
   OutcomeUnknownError,
+  SnapshotIncompatibleError,
   OutputStreamKind,
   SUPPORTED_API_MAJOR,
   TimelineCasMismatchError,
@@ -858,6 +859,14 @@ describe("@forkloom-vm/sdk", () => {
             resourceId: "frm_404",
           },
           Ctor: FrameNotFoundError,
+        },
+        {
+          grpcCode: grpc.status.FAILED_PRECONDITION,
+          detail: {
+            code: ErrorCode.SNAPSHOT_INCOMPATIBLE,
+            message: "frame cannot be restored: mem_mib differs",
+          },
+          Ctor: SnapshotIncompatibleError,
         },
       ];
 

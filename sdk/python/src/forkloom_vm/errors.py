@@ -190,6 +190,10 @@ class InternalError(ForkloomError):
     error_code = pb.ERROR_CODE_INTERNAL
 
 
+class SnapshotIncompatibleError(ForkloomError):
+    error_code = pb.ERROR_CODE_SNAPSHOT_INCOMPATIBLE
+
+
 ERROR_CODE_CLASSES: dict[int, type[ForkloomError]] = {
     pb.ERROR_CODE_WORLD_LOST: WorldLostError,
     pb.ERROR_CODE_OUTCOME_UNKNOWN: OutcomeUnknownError,
@@ -211,6 +215,7 @@ ERROR_CODE_CLASSES: dict[int, type[ForkloomError]] = {
     pb.ERROR_CODE_FRAME_MARKED_FOR_DELETION: FrameMarkedForDeletionError,
     pb.ERROR_CODE_PREPARED_FRAME_ABORTED: PreparedFrameAbortedError,
     pb.ERROR_CODE_INTERNAL: InternalError,
+    pb.ERROR_CODE_SNAPSHOT_INCOMPATIBLE: SnapshotIncompatibleError,
 }
 
 

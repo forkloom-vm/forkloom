@@ -33,6 +33,7 @@ from forkloom_vm import (
     NotNegotiatedError,
     OutcomeUnknownError,
     OutputStreamKind,
+    SnapshotIncompatibleError,
     TimelineCasMismatchError,
     UnsafePatchError,
     VersionSkewError,
@@ -789,6 +790,14 @@ def test_version_skew_and_mandatory_handshake(mock_server: tuple[str, MockState]
                 resource_id="frm_404",
             ),
             FrameNotFoundError,
+        ),
+        (
+            grpc.StatusCode.FAILED_PRECONDITION,
+            pb.ErrorDetail(
+                code=ErrorCode.ERROR_CODE_SNAPSHOT_INCOMPATIBLE,
+                message="frame cannot be restored: mem_mib differs",
+            ),
+            SnapshotIncompatibleError,
         ),
     ],
 )

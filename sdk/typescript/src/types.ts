@@ -69,6 +69,7 @@ export enum ErrorCode {
   FRAME_MARKED_FOR_DELETION = 18,
   PREPARED_FRAME_ABORTED = 19,
   INTERNAL = 20,
+  SNAPSHOT_INCOMPATIBLE = 21,
 }
 
 export interface IdempotencyKey {

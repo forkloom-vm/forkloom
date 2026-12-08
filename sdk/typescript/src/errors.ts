@@ -39,6 +39,7 @@ const CODE_TO_NAME: Record<ErrorCode, string> = {
   [ErrorCode.FRAME_MARKED_FOR_DELETION]: "ERROR_CODE_FRAME_MARKED_FOR_DELETION",
   [ErrorCode.PREPARED_FRAME_ABORTED]: "ERROR_CODE_PREPARED_FRAME_ABORTED",
   [ErrorCode.INTERNAL]: "ERROR_CODE_INTERNAL",
+  [ErrorCode.SNAPSHOT_INCOMPATIBLE]: "ERROR_CODE_SNAPSHOT_INCOMPATIBLE",
 };
 
 const NAME_TO_CODE = new Map<string, ErrorCode>();
@@ -303,6 +304,7 @@ export class PinNotFoundError extends ForkloomError {}
 export class FrameMarkedForDeletionError extends ForkloomError {}
 export class PreparedFrameAbortedError extends ForkloomError {}
 export class InternalError extends ForkloomError {}
+export class SnapshotIncompatibleError extends ForkloomError {}
 
 type ErrorCtor = new (message: string, init?: ForkloomErrorInit) => ForkloomError;
 
@@ -327,6 +329,7 @@ export const ERROR_CODE_CLASSES: Partial<Record<ErrorCode, ErrorCtor>> = {
   [ErrorCode.FRAME_MARKED_FOR_DELETION]: FrameMarkedForDeletionError,
   [ErrorCode.PREPARED_FRAME_ABORTED]: PreparedFrameAbortedError,
   [ErrorCode.INTERNAL]: InternalError,
+  [ErrorCode.SNAPSHOT_INCOMPATIBLE]: SnapshotIncompatibleError,
 };
 
 /**

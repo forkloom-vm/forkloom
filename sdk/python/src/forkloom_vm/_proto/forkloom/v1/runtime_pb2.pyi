@@ -62,6 +62,7 @@ class ErrorCode(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     ERROR_CODE_FRAME_MARKED_FOR_DELETION: _ClassVar[ErrorCode]
     ERROR_CODE_PREPARED_FRAME_ABORTED: _ClassVar[ErrorCode]
     ERROR_CODE_INTERNAL: _ClassVar[ErrorCode]
+    ERROR_CODE_SNAPSHOT_INCOMPATIBLE: _ClassVar[ErrorCode]
 FRAME_DURABILITY_UNSPECIFIED: FrameDurability
 FRAME_DURABILITY_DURABLE: FrameDurability
 FRAME_DURABILITY_VOLATILE: FrameDurability
@@ -100,6 +101,7 @@ ERROR_CODE_PIN_NOT_FOUND: ErrorCode
 ERROR_CODE_FRAME_MARKED_FOR_DELETION: ErrorCode
 ERROR_CODE_PREPARED_FRAME_ABORTED: ErrorCode
 ERROR_CODE_INTERNAL: ErrorCode
+ERROR_CODE_SNAPSHOT_INCOMPATIBLE: ErrorCode
 
 class NegotiateVersionRequest(_message.Message):
     __slots__ = ("client_name", "client_version", "supported_api_major")

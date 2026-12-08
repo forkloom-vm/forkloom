@@ -420,6 +420,36 @@ describe("TypeScript SDK Live agentd E2E", { skip: !isLiveE2e || !isLinux }, () 
       assert.match(alpine, /^\d/);
       assert.equal(marker, "fc-ok");
 
+      // A Checkpoint of the running world, restored into a new one (R-014).
+      const cp = await client.checkpoint({
+        worldId: world.worldId,
+        owner,
+        fencingToken: world.fencingToken,
+        idempotencyKey: idempotencyKey(owner, "cp-1"),
+      });
+      assert.equal(cp.frame.objects.length, 3, String(cp.frame.objects));
+      const { world: restored } = await client.createWorld({
+        owner,
+        baseFrameId: cp.frame.frameId,
+        driver: DriverKind.FIRECRACKER,
+        idempotencyKey: idempotencyKey(owner, "cw-2"),
+      });
+      const out = await client.execCollect({
+        worldId: restored.worldId,
+        owner,
+        fencingToken: restored.fencingToken,
+        argv: ["/bin/cat", "/root/out"],
+      });
+      assert.equal(out.exitCode, 0, Buffer.from(out.stderr.head).toString("utf8"));
+      assert.equal(Buffer.from(out.stdout.head).toString("utf8"), "fc-ok\n");
+      const dr = await client.destroyWorld({
+        worldId: restored.worldId,
+        owner,
+        fencingToken: restored.fencingToken,
+        idempotencyKey: idempotencyKey(owner, "dw-2"),
+      });
+      assert.equal(dr.world.state, "WORLD_STATE_DESTROYED");
+
       const dw = await client.destroyWorld({
         worldId: world.worldId,
         owner,

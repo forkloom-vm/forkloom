@@ -487,6 +487,23 @@ def test_live_firecracker_world_from_an_oci_image() -> None:
             assert lines[1][0].isdigit(), lines
             assert lines[2] == "fc-ok", lines
 
+            # A Checkpoint of the running world, restored into a new one (R-014).
+            cp = client.checkpoint(wid, owner, token, idempotency_key=idempotency_key(owner, "cp-1"))
+            assert len(cp.frame.objects) == 3, cp.frame.objects
+            restored = client.create_world(
+                owner,
+                cp.frame.frame_id,
+                driver=DriverKind.DRIVER_KIND_FIRECRACKER,
+                lease_ttl_ms=300_000,
+                idempotency_key=idempotency_key(owner, "cw-2"),
+            )
+            rid, rtoken = restored.world.world_id, restored.world.fencing_token
+            res = client.exec_collect(rid, owner, rtoken, ["/bin/cat", "/root/out"])
+            assert res.exit_code == 0, res.stderr.head
+            assert res.stdout.head == b"fc-ok\n", res.stdout.head
+            dw = client.destroy_world(rid, owner, rtoken, idempotency_key=idempotency_key(owner, "dw-2"))
+            assert dw.world.state == pb.WORLD_STATE_DESTROYED
+
             dw = client.destroy_world(wid, owner, token, idempotency_key=idempotency_key(owner, "dw-1"))
             assert dw.world.state == pb.WORLD_STATE_DESTROYED
     except Exception:

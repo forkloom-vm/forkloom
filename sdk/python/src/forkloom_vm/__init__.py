@@ -22,6 +22,7 @@ from .errors import (
     PinNotFoundError,
     PreparedFrameAbortedError,
     ResourceExhaustedError,
+    SnapshotIncompatibleError,
     TimelineCasMismatchError,
     TimelineNotFoundError,
     UnsafePatchError,
@@ -104,4 +105,5 @@ __all__ = [
     "FrameMarkedForDeletionError",
     "PreparedFrameAbortedError",
     "InternalError",
+    "SnapshotIncompatibleError",
 ]

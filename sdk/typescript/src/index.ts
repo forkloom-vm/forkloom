@@ -23,6 +23,7 @@ export {
   PinNotFoundError,
   PreparedFrameAbortedError,
   ResourceExhaustedError,
+  SnapshotIncompatibleError,
   TimelineCasMismatchError,
   TimelineNotFoundError,
   UnsafePatchError,
