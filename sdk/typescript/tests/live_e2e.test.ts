@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import {
   closeSync,
@@ -19,7 +20,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { release, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -64,6 +65,38 @@ function removeCgroupTree(dir: string): void {
 
 const isLiveE2e = process.env.FORKLOOM_LIVE_E2E === "1";
 const isLinux = process.platform === "linux";
+const isFcLive = process.env.FORKLOOM_FC_LIVE === "1";
+
+function sha256Hex(path: string): string {
+  return createHash("sha256").update(readFileSync(path)).digest("hex");
+}
+
+function requiredEnv(name: string): string {
+  const v = process.env[name];
+  if (!v) throw new Error(`FORKLOOM_FC_LIVE=1 needs ${name}`);
+  return v;
+}
+
+// agentd flags for the Firecracker driver, from the same variables as the Rust live tests.
+function firecrackerArgs(): string[] {
+  const mkfs = requiredEnv("FORKLOOM_MKE2FS");
+  const bins = requiredEnv("FORKLOOM_FC_BIN_DIR");
+  const kernel = requiredEnv("FORKLOOM_GUEST_KERNEL");
+  const initrd = requiredEnv("FORKLOOM_GUEST_INITRD");
+  return [
+    "--mkfs-ext4-bin", mkfs,
+    "--mkfs-ext4-sha256", sha256Hex(mkfs),
+    "--firecracker-bin", join(bins, "firecracker"),
+    "--jailer-bin", join(bins, "jailer"),
+    "--guest-kernel", kernel,
+    "--guest-kernel-sha256", sha256Hex(kernel),
+    "--guest-initrd", initrd,
+    "--guest-initrd-sha256", sha256Hex(initrd),
+    "--fc-jail-size-mib", "256",
+    "--fc-mem-mib", "256",
+    "--fc-handshake-timeout-secs", "30",
+  ];
+}
 
 describe("TypeScript SDK Live agentd E2E", { skip: !isLiveE2e || !isLinux }, () => {
   let sockPath = process.env.FORKLOOM_LIVE_SOCKET ?? "";
@@ -71,6 +104,7 @@ describe("TypeScript SDK Live agentd E2E", { skip: !isLiveE2e || !isLinux }, () 
   let poolDir = "";
   let imgPath = "";
   let cgroupRoot = "";
+  let jailRoot = "";
   let daemonProc: ChildProcess | undefined;
   let mounted = false;
 
@@ -92,6 +126,7 @@ describe("TypeScript SDK Live agentd E2E", { skip: !isLiveE2e || !isLinux }, () 
     imgPath = join(baseDir, "pool.btrfs.img");
     cgroupRoot = `/sys/fs/cgroup/forkloom.slice/ts-e2e-${pid}-${nanos}`;
     sockPath = join(baseDir, "run", "agentd.sock");
+    jailRoot = join(baseDir, "run", "jail");
 
     mkdirSync(poolDir, { recursive: true });
     mkdirSync(metaDir, { recursive: true });
@@ -136,6 +171,11 @@ describe("TypeScript SDK Live agentd E2E", { skip: !isLiveE2e || !isLinux }, () 
       tmpfsDir,
       "--cgroup-root",
       cgroupRoot,
+      // Keep the host lock and the Firecracker jail out of /run/forkloom.
+      "--host-lock",
+      join(baseDir, "run", "host.lock"),
+      "--fc-jail-root",
+      jailRoot,
       "--ballast-mib",
       "32",
       // ImportTar runs in the isolated unpack worker (static musl build).
@@ -145,6 +185,9 @@ describe("TypeScript SDK Live agentd E2E", { skip: !isLiveE2e || !isLinux }, () 
     ];
     if (existsSync(GUEST_AGENT)) {
       args.push("--guest-agent-host-bin", GUEST_AGENT);
+    }
+    if (isFcLive) {
+      args.push(...firecrackerArgs());
     }
 
     daemonProc = spawn(agentdBin, args, { stdio: ["ignore", logFile, logFile] });
@@ -176,6 +219,13 @@ describe("TypeScript SDK Live agentd E2E", { skip: !isLiveE2e || !isLinux }, () 
       } catch (e) {
         cgroupError = e;
       }
+    }
+    // The jail tmpfs (and any world mounts below it) outlives a killed agentd; its world disk
+    // binds keep the pool busy.
+    if (jailRoot && existsSync(jailRoot)) {
+      try {
+        execFileSync("umount", ["-R", jailRoot]);
+      } catch {}
     }
     if (mounted) {
       for (let i = 0; i < 10; i += 1) {
@@ -316,6 +366,67 @@ describe("TypeScript SDK Live agentd E2E", { skip: !isLiveE2e || !isLinux }, () 
 
       const elapsed = (performance.now() - t0) / 1000;
       console.log(`\n[AdvisoryWsl2] TypeScript live E2E completed in ${elapsed.toFixed(2)}s`);
+    } finally {
+      client.close();
+    }
+  });
+
+  it("runs a FIRECRACKER world from an OCI image", { skip: !isFcLive }, async () => {
+    if (!sockPath || !existsSync(sockPath)) {
+      return;
+    }
+    const layout = requiredEnv("FORKLOOM_OCI_ALPINE_DIR");
+    const owner = "ts-fc-live";
+    const client = await ForkloomClient.connect({ target: `unix://${sockPath}` });
+    try {
+      assert.ok(client.serverInfo!.enabledDrivers.includes("firecracker"));
+
+      const tarPath = join(baseDir, "alpine-oci.tar");
+      execFileSync("tar", ["--format=ustar", "-cf", tarPath, "-C", layout, "oci-layout", "index.json", "blobs"]);
+      const image = await client.importOci({
+        owner,
+        archive: readFileSync(tarPath),
+        timelineName: "images",
+      });
+      const block = await client.materializeBlock({
+        owner,
+        frameId: image.frame.frameId,
+        diskSizeMib: 128,
+        idempotencyKey: idempotencyKey(owner, "mb-1"),
+      });
+      assert.equal(block.diskSizeBytes, 128n << 20n);
+
+      const { world } = await client.createWorld({
+        owner,
+        baseFrameId: block.frame.frameId,
+        driver: DriverKind.FIRECRACKER,
+        idempotencyKey: idempotencyKey(owner, "cw-1"),
+      });
+
+      // The guest runs its own kernel (6.18), not the host's, and sees the image's files.
+      const res = await client.execCollect({
+        worldId: world.worldId,
+        owner,
+        fencingToken: world.fencingToken,
+        argv: ["/bin/sh", "-c", "uname -r; cat /etc/alpine-release; echo fc-ok > /root/out; cat /root/out"],
+      });
+      assert.equal(res.exitCode, 0, Buffer.from(res.stderr.head).toString("utf8"));
+      const [kernel = "", alpine = "", marker = ""] = Buffer.from(res.stdout.head)
+        .toString("utf8")
+        .trim()
+        .split("\n");
+      assert.match(kernel, /^6\.18\./);
+      assert.notEqual(kernel, release());
+      assert.match(alpine, /^\d/);
+      assert.equal(marker, "fc-ok");
+
+      const dw = await client.destroyWorld({
+        worldId: world.worldId,
+        owner,
+        fencingToken: world.fencingToken,
+        idempotencyKey: idempotencyKey(owner, "dw-1"),
+      });
+      assert.equal(dw.world.state, "WORLD_STATE_DESTROYED");
     } finally {
       client.close();
     }

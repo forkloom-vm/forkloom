@@ -116,3 +116,45 @@ agentd needs `--backend production` and, for images without the agent inside,
 On the production backend, agentd must also run as root on x86_64 with cgroup v2
 and needs `aos-unpack` next to it (or `--unpack-worker-bin`); otherwise
 `ImportTar` and `ImportOci` fail with `FAILED_PRECONDITION`.
+
+## Firecracker worlds
+
+A Firecracker world is a microVM that boots from a block Frame: a sealed ext4 disk image.
+`materializeBlock` builds one from a tree Frame, such as one from `importTar` or `importOci`;
+the new Frame's parent is that tree Frame. The world gets its own copy of the image, and Exec
+runs in the guest through the same calls as in a namespace world.
+
+```ts
+const block = await client.materializeBlock({
+  owner: "alice",
+  frameId: image.frame.frameId,
+  diskSizeMib: 2048,
+});
+const { world } = await client.createWorld({
+  owner: "alice",
+  baseFrameId: block.frame.frameId,
+  driver: DriverKind.FIRECRACKER,
+});
+const res = await client.execCollect({
+  worldId: world.worldId,
+  owner: "alice",
+  fencingToken: world.fencingToken,
+  argv: ["uname", "-r"],
+});
+await client.destroyWorld({ worldId: world.worldId, owner: "alice", fencingToken: world.fencingToken });
+```
+
+`diskSizeMib` is the size of the sparse image; 0 lets agentd choose (8192).
+
+`createWorld` with a tree Frame and the Firecracker driver, or a block Frame and the namespace
+driver, fails with `FAILED_PRECONDITION`. Not available yet: Checkpoint of a Firecracker world
+and ExportPatch of a block Frame fail with `UNIMPLEMENTED` and error code `DRIVER_UNAVAILABLE`.
+
+Every Firecracker world gets the vCPUs and memory set by agentd's `--fc-vcpus` and
+`--fc-mem-mib`. agentd enables the driver only when it runs as root on x86_64 with cgroup v2
+and `/dev/kvm`, finds Firecracker and jailer v1.18.0 next to it (or `--firecracker-bin`,
+`--jailer-bin`), and is given the guest kernel and initramfs with their SHA-256 digests
+(`--guest-kernel`, `--guest-kernel-sha256`, `--guest-initrd`, `--guest-initrd-sha256`).
+`MaterializeBlock` needs a static `mke2fs` and its digest (`--mkfs-ext4-bin`,
+`--mkfs-ext4-sha256`). Without the driver, `createWorld` with it fails with
+`DRIVER_UNAVAILABLE`; when it is on, `"firecracker"` is in `client.serverInfo.enabledDrivers`.

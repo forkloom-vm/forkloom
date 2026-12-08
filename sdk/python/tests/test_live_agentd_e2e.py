@@ -8,6 +8,7 @@ Gated on `FORKLOOM_LIVE_E2E=1` so offline unit tests remain fast and cross-platf
 from __future__ import annotations
 
 import concurrent.futures
+import hashlib
 import io
 import os
 import shutil
@@ -54,8 +55,9 @@ def remove_cgroup_tree(root: Path) -> None:
 class LiveAgentdHarness:
     """Manages an isolated live `agentd --backend production` daemon on Linux/WSL2."""
 
-    def __init__(self, workspace_root: Path) -> None:
+    def __init__(self, workspace_root: Path, extra_args: list[str] | None = None) -> None:
         self.workspace_root = workspace_root
+        self.extra_args = extra_args or []
         nanos = time.time_ns()
         pid = os.getpid()
         self.base_dir = Path(f"/tmp/forkloom-sdk-e2e-{pid}-{nanos}")
@@ -64,6 +66,7 @@ class LiveAgentdHarness:
         self.meta_dir = self.base_dir / "meta"
         self.tmpfs_dir = self.base_dir / "volatile"
         self.sock_path = self.base_dir / "run" / "agentd.sock"
+        self.jail_root = self.base_dir / "run" / "jail"
         self.cgroup_root = Path(f"/sys/fs/cgroup/forkloom.slice/sdk-e2e-{pid}-{nanos}")
         self.daemon_proc: subprocess.Popen[bytes] | None = None
         self.mounted: bool = False
@@ -121,6 +124,11 @@ class LiveAgentdHarness:
             str(self.tmpfs_dir),
             "--cgroup-root",
             str(self.cgroup_root),
+            # Keep the host lock and the Firecracker jail out of /run/forkloom.
+            "--host-lock",
+            str(self.base_dir / "run" / "host.lock"),
+            "--fc-jail-root",
+            str(self.jail_root),
             "--ballast-mib",
             "32",
             # ImportTar runs in the isolated unpack worker (static musl build).
@@ -132,6 +140,7 @@ class LiveAgentdHarness:
         ]
         if DEFAULT_GUEST_AGENT.is_file():
             cmd.extend(["--guest-agent-host-bin", str(DEFAULT_GUEST_AGENT)])
+        cmd.extend(self.extra_args)
 
         self.daemon_proc = subprocess.Popen(
             cmd,
@@ -186,6 +195,11 @@ class LiveAgentdHarness:
                 remove_cgroup_tree(self.cgroup_root)
             except OSError as e:
                 cgroup_error = e
+
+        # The jail tmpfs (and any world mounts below it) outlives a killed agentd; its world
+        # disk binds keep the pool busy.
+        if self.jail_root.exists():
+            subprocess.run(["umount", "-R", str(self.jail_root)], capture_output=True)
 
         # Unmount Btrfs loop
         if self.mounted:
@@ -382,6 +396,99 @@ def test_live_agentd_parallel_cold_fork_swe_bench() -> None:
         client.close()
         elapsed = time.perf_counter() - t0
         print(f"\n[AdvisoryWsl2] 4 concurrent cold forks completed in {elapsed:.2f}s")
+    except Exception:
+        harness.teardown(print_log_on_error=True)
+        raise
+    else:
+        harness.teardown(print_log_on_error=False)
+
+
+def sha256_hex(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def firecracker_args() -> list[str]:
+    """agentd flags for the Firecracker driver, from the same variables as the Rust live tests."""
+    env = {
+        n: Path(os.environ[n])
+        for n in ("FORKLOOM_MKE2FS", "FORKLOOM_FC_BIN_DIR", "FORKLOOM_GUEST_KERNEL", "FORKLOOM_GUEST_INITRD")
+    }
+    kernel, initrd, mkfs = env["FORKLOOM_GUEST_KERNEL"], env["FORKLOOM_GUEST_INITRD"], env["FORKLOOM_MKE2FS"]
+    return [
+        "--mkfs-ext4-bin", str(mkfs),
+        "--mkfs-ext4-sha256", sha256_hex(mkfs),
+        "--firecracker-bin", str(env["FORKLOOM_FC_BIN_DIR"] / "firecracker"),
+        "--jailer-bin", str(env["FORKLOOM_FC_BIN_DIR"] / "jailer"),
+        "--guest-kernel", str(kernel),
+        "--guest-kernel-sha256", sha256_hex(kernel),
+        "--guest-initrd", str(initrd),
+        "--guest-initrd-sha256", sha256_hex(initrd),
+        "--fc-jail-size-mib", "256",
+        "--fc-mem-mib", "256",
+        "--fc-handshake-timeout-secs", "30",
+    ]
+
+
+def oci_layout_tar(layout: Path) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        for entry in sorted(os.listdir(layout)):
+            tar.add(layout / entry, arcname=entry, recursive=True)
+    return buf.getvalue()
+
+
+@pytest.mark.skipif(
+    os.environ.get("FORKLOOM_LIVE_E2E") != "1" or os.environ.get("FORKLOOM_FC_LIVE") != "1",
+    reason="Live Firecracker test requires FORKLOOM_LIVE_E2E=1 and FORKLOOM_FC_LIVE=1",
+)
+def test_live_firecracker_world_from_an_oci_image() -> None:
+    if sys.platform != "linux":
+        pytest.skip("Live agentd production test requires Linux/WSL2")
+    layout = Path(os.environ["FORKLOOM_OCI_ALPINE_DIR"])
+
+    workspace_root = Path(__file__).resolve().parent.parent.parent.parent
+    harness = LiveAgentdHarness(workspace_root, extra_args=firecracker_args())
+    harness.setup()
+    try:
+        owner = "fc-live"
+        with ForkloomClient.connect(target=f"unix://{harness.sock_path}") as client:
+            assert client.server_info is not None
+            assert "firecracker" in client.server_info.enabled_drivers
+
+            image = client.import_oci(owner, oci_layout_tar(layout), timeline_name="images")
+            block = client.materialize_block(
+                owner,
+                image.frame.frame_id,
+                disk_size_mib=128,
+                idempotency_key=idempotency_key(owner, "mb-1"),
+            )
+            assert block.disk_size_bytes == 128 << 20
+
+            cw = client.create_world(
+                owner,
+                block.frame.frame_id,
+                driver=DriverKind.DRIVER_KIND_FIRECRACKER,
+                lease_ttl_ms=300_000,
+                idempotency_key=idempotency_key(owner, "cw-1"),
+            )
+            wid, token = cw.world.world_id, cw.world.fencing_token
+
+            # The guest runs its own kernel (6.18), not the host's, and sees the image's files.
+            res = client.exec_collect(
+                wid,
+                owner,
+                token,
+                ["/bin/sh", "-c", "uname -r; cat /etc/alpine-release; echo fc-ok > /root/out; cat /root/out"],
+            )
+            assert res.exit_code == 0, res.stderr.head
+            lines = res.stdout.head.decode("utf-8", errors="replace").split()
+            assert lines[0].startswith("6.18."), lines
+            assert lines[0] != os.uname().release
+            assert lines[1][0].isdigit(), lines
+            assert lines[2] == "fc-ok", lines
+
+            dw = client.destroy_world(wid, owner, token, idempotency_key=idempotency_key(owner, "dw-1"))
+            assert dw.world.state == pb.WORLD_STATE_DESTROYED
     except Exception:
         harness.teardown(print_log_on_error=True)
         raise
