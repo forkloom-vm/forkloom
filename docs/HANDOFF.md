@@ -1,6 +1,6 @@
 # 跨设备研发交接与进度基线（Handoff & Progress State）
 
-> **最新同步状态**：当前版本 **`v0.1.2`**（Rust crate `0.1.2-alpha.0`，Python `forkloom-vm` `0.1.2a0`，TypeScript `@forkloom-vm/sdk` `0.1.2-alpha.0`）。`v0.1.2` 新增 OCI 镜像导入，并把 `ImportTar` / `ImportOci` 的解包移入隔离进程 `aos-unpack`（见第二节第 8 项）。**升级注意**：生产后端的两种导入现在需要 root、x86_64、cgroup v2，以及与 `agentd` 同目录的 `aos-unpack`（或 `--unpack-worker-bin`），否则返回 `FailedPrecondition`；非 root 部署的 `ImportTar` 不再可用。`v0.1.0` 发布后的加固评审查出了沙箱隔离与控制面的问题，其中包括 P0，`v0.1.1` 起已全部修复（见第二节第 7 项），**请勿再使用 `v0.1.0`**。各批修复均经红队 `fsck` 外部评审通过后合入，并在原生 Linux / WSL2（`wsl -d Forkloom-Dev`，Ubuntu 24.04，Linux `6.18.58.1-WSL2`）完成实机验证。下一里程碑：**Phase 2 — Firecracker Live Hot-Fork Engine（`v0.5`）**。
+> **最新同步状态**：当前版本 **`v0.1.2`**（Rust crate `0.1.2-alpha.0`，Python `forkloom-vm` `0.1.2a0`，TypeScript `@forkloom-vm/sdk` `0.1.2-alpha.0`）。`v0.1.2` 新增 OCI 镜像导入，并把 `ImportTar` / `ImportOci` 的解包移入隔离进程 `aos-unpack`（见第二节第 8 项）。**升级注意**：生产后端的两种导入现在需要 root、x86_64、cgroup v2，以及与 `agentd` 同目录的 `aos-unpack`（或 `--unpack-worker-bin`），否则返回 `FailedPrecondition`；非 root 部署的 `ImportTar` 不再可用。`v0.1.0` 发布后的加固评审查出了沙箱隔离与控制面的问题，其中包括 P0，`v0.1.1` 起已全部修复（见第二节第 7 项），**请勿再使用 `v0.1.0`**。各批修复均经红队 `fsck` 外部评审通过后合入，并在原生 Linux / WSL2（`wsl -d Forkloom-Dev`，Ubuntu 24.04，Linux `6.18.58.1-WSL2`）完成实机验证。下一里程碑：**Phase 2 — Firecracker Live Hot-Fork Engine（`v0.5`）**，按 S1–S5 分五刀推进（R-012 设计）；第一刀 **S1：Firecracker 冷启动 World**（R-013）已实现，见第二节第 9 项，尚未发版。
 
 ---
 
@@ -24,7 +24,8 @@ sudo usermod -aG kvm,disk $USER
 # 安装 Rust 稳定版与 musl 静态目标
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
 ~/.cargo/bin/rustup target add x86_64-unknown-linux-musl
-# 安装官方 Firecracker & Jailer (v1.10.1+) 至 /usr/local/bin/
+# Firecracker 与 jailer v1.18.0：官方 release 包（核对 SHA-256），放到 /opt/firecracker-v1.18.0/ 或与 agentd 同目录。
+# 只用上游仍在支持期内的版本，v1.10 已停止支持（见第二节第 9 项"运维要求"）
 ```
 
 ### 3. 构建 `aos-guest` 并准备实机测试 rootfs（root 执行）
@@ -58,6 +59,20 @@ cargo build -p aos-unpack --locked --release --target x86_64-unknown-linux-musl 
 O=~/work/forkloom-vm/oci-fixtures; mkdir -p $O && cd $O
 skopeo copy --override-os linux --override-arch amd64 docker://docker.io/library/alpine:3.20 oci:alpine:3.20
 skopeo copy --override-os linux --override-arch amd64 docker://docker.io/library/python:3.12-slim oci:python:3.12-slim
+# Firecracker World（S1）的客体资产：静态 mke2fs、6.18 客体内核、以 aos-guest 为 /init 的 initramfs。
+# 前两个脚本下载 e2fsprogs 与 Linux 源码包并核对脚本内固定的 SHA-256；构建依赖见 guest-image/README.md。
+# 每个脚本在 OUT_DIR 写出 SHA256SUMS，agentd 用 --mkfs-ext4-sha256 / --guest-kernel-sha256 /
+# --guest-initrd-sha256 固定这些摘要。改动 aos-guest 后须重建 initramfs
+cd ~/work/forkloom-vm/forkloom
+OUT_DIR=$G/out/mke2fs guest-image/build-mke2fs.sh
+OUT_DIR=$G/out/kernel-6.18 guest-image/build-kernel.sh
+OUT_DIR=$G/out/initramfs AOS_GUEST_BIN=$G/out/aos-guest guest-image/build-guest-initramfs.sh
+# aos-sandbox 的 Firecracker 实机测试用一块 Alpine 单层 ext4 盘
+F=/var/lib/forkloom/fc-test; mkdir -p $F/root
+M=$(jq -r '.manifests[0].digest | sub("sha256:"; "")' $O/alpine/index.json)
+L=$(jq -r '.layers[0].digest | sub("sha256:"; "")' $O/alpine/blobs/sha256/$M)
+tar -xzf $O/alpine/blobs/sha256/$L -C $F/root
+$G/out/mke2fs/mke2fs -q -t ext4 -d $F/root $F/alpine.img 256M
 ```
 
 ### 4. 验证全仓编译与测试全绿（root 执行）
@@ -65,6 +80,12 @@ skopeo copy --override-os linux --override-arch amd64 docker://docker.io/library
 cd ~/work/forkloom-vm/forkloom
 export FORKLOOM_OCI_ALPINE_DIR=~/work/forkloom-vm/oci-fixtures/alpine
 export FORKLOOM_OCI_PYTHON_DIR=~/work/forkloom-vm/oci-fixtures/python
+# Firecracker 与 MaterializeBlock 的实机测试（Rust 与两个 SDK 共用；未设置时打印 skipping）
+export FORKLOOM_FC_LIVE=1 FORKLOOM_FC_BIN_DIR=/opt/firecracker-v1.18.0
+export FORKLOOM_MKE2FS=/var/lib/forkloom/guest-image/out/mke2fs/mke2fs
+export FORKLOOM_GUEST_KERNEL=/var/lib/forkloom/guest-image/out/kernel-6.18/vmlinux
+export FORKLOOM_GUEST_INITRD=/var/lib/forkloom/guest-image/out/initramfs/aos-guest-initramfs.cpio.zst
+export FORKLOOM_FC_TEST_DISK=/var/lib/forkloom/fc-test/alpine.img
 cargo test --workspace --locked --no-fail-fast 2>&1 | tee /tmp/forkloom-test.log
 grep -c skipping /tmp/forkloom-test.log   # 必须为 0
 cargo test -p aos-store --test linux_btrfs_live --locked -- --ignored
@@ -158,6 +179,44 @@ python3 -m venv ~/work/forkloom-vm/venv
      - 路径最长 3072 字节、最深 256 级。
    - **沙箱**：给了 `--guest-agent-host-bin` 时，`aos-guest` 默认挂到沙箱自己的 `/dev` tmpfs（`/dev/.forkloom-guest`），镜像里无需 `/sbin/init`。
    - **实机验证**：`alpine:3.20` 与多层的 `python:3.12-slim` 均能导入，并在 World 中运行。
+9. **Phase 2 S1：Firecracker 冷启动 World（R-012 设计，R-013 实现）**：
+   - **接口**：
+     - `FrameService.MaterializeBlock`（`api_minor = 2`）、`aos frame materialize-block`、SDK `materialize_block` / `materializeBlock`：把已提交的树 Frame 做成封存的 ext4 块镜像，作为它的子 Frame；
+     - `CreateWorld` 的 `FIRECRACKER` 以块 Frame 启动微虚拟机；树 Frame 只能起命名空间 World，块 Frame 只能起 Firecracker World；
+     - `GetWorld` 返回 World 持久化的驱动，重启后也一样。
+   - **物化**：在隔离 worker 中运行静态 `mke2fs`。
+     - 二进制由 `--mkfs-ext4-bin` 指定，SHA-256 由 `--mkfs-ext4-sha256` 固定；
+     - worker 有专用 seccomp 白名单、`RLIMIT_FSIZE`、内存上限（`--materialize-memory-max-mib`）与超时（`--materialize-timeout-secs`）；
+     - 稀疏镜像默认 8192 MiB，上限为 `--max-disk-size-mib`。
+   - **World**：
+     - 每个 World 拿到块镜像的 `FICLONE` 副本，属主是该 World 独占的宿主 uid；
+     - `jailer` 经 `clone3(CLONE_INTO_CGROUP)` 直接生在预建的 `epoch-<e>/w-<id>` cgroup 中，chroot 在专用 jail tmpfs 里（`--fc-jail-root`、`--fc-jail-size-mib`）；
+     - 每个 World 有独立的 netns 与 pid ns，Firecracker 以该 World 的宿主 uid 运行；
+     - 客体内核与 initramfs 按 SHA-256 固定（`--guest-kernel`、`--guest-kernel-sha256`、`--guest-initrd`、`--guest-initrd-sha256`），校验后复制进 jail，再只读绑定给各 World；
+     - `aos-guest` 是 initramfs 的 `/init`，切换到 World 根盘，经 vsock 握手（`--fc-handshake-timeout-secs`）后，与命名空间 World 走同一套 Exec 协议；
+     - 所有 World 的 vCPU 与内存相同（`--fc-vcpus`、`--fc-mem-mib`、`--fc-vmm-overhead-mib`）。
+   - **崩溃恢复**：
+     - 生产后端每台主机只跑一个 `agentd`（`--host-lock`）；
+     - R2 先等旧纪元 cgroup 清空，超过 `--stale-kill-timeout-secs` 则拒绝启动；
+     - 之后非惰性地卸载并删除 jail 根，再清理 World 盘。
+   - **启用条件**：
+     - root、x86_64、cgroup v2，且能读写 `/dev/kvm`；
+     - Firecracker 与 jailer v1.18.0（`--firecracker-bin`、`--jailer-bin`，默认在 `agentd` 同目录）；
+     - 客体内核与 initramfs 及其摘要；
+     - 任一项不满足时，`agentd` 打印警告并照常启动，只是不启用该驱动，`enabled_drivers` 里没有 `firecracker`。
+   - **S1 未支持**：
+     - Firecracker World 的 `Checkpoint`（S2）与块 Frame 的 `ExportPatch`（S4）返回 `UNIMPLEMENTED`；
+     - World 没有网络（S5）；
+     - Exec 一律以客体 root 运行，S1 不承诺客体内部的 uid 边界，安全边界在 KVM/Firecracker。
+   - **运维要求**：
+     - VM 逃逸依赖 KVM 与 Firecracker 的漏洞，必须停留在上游仍在支持期内的 Firecracker 版本并及时升级（上游 `docs/RELEASE_POLICY.md`：v1.18 至少支持到 2027-05-09，v1.10 已于 2025-05-07 停止支持）；
+     - 宿主内核同样要及时打补丁；
+     - 发版说明须重复这一要求。
+   - **实机验证**（真实启动 VM）：
+     - Exec、输出截断与超时、后台进程随 Exec 结束、租约到期回收；
+     - jail 满时返回 `RESOURCE_EXHAUSTED`；
+     - `kill -9` 后重启，不留进程、cgroup、挂载或 World 盘；
+     - 两个 SDK 各有一条从 OCI 镜像启动 Firecracker World 的实机用例。
 
 ---
 
@@ -165,18 +224,21 @@ python3 -m venv ~/work/forkloom-vm/venv
 
 1. **`crates/aos-store` `BlockStore` 与 `Inspector VM` 块级补丁提取（`Forge` 负责）**：
    - 实现 `BlockStore`（`StoreObject<Block>` Btrfs `FICLONE` 块镜像克隆、零宿主挂载铁律）与只读无网 `Inspector VM`（`inspector.cpio.zst`）块级 Diff 提取并接入 `Untrusted<RawPatchBundle>` -> `PatchPathValidator`。
+   - 进度：`BlockStore` 已在 S1 完成（第二节第 9 项）；`Inspector VM` 块级 Diff 属 S4。
 2. **`crates/aos-sandbox` `FirecrackerDriver` 热分叉与 `Volatile`/`Durable` 双档记忆帧（`Forge` 负责）**：
    - 严格按 `Guest FreezeAndSync -> VMM Paused -> Snapshot Create -> Disk FICLONE -> fsync -> VMM Resume -> PostForkReseed (VMGenID + 熵重种 + SOCK_DESTROY)` 顺序实现微虚拟机热快照与 O(1) `MAP_PRIVATE` 内存共享恢复；
-   - 在 AMD Zen 3 + Linux 6.18 宿主默认启用 `noxsaves` 或升级 Firecracker `v1.11+`（`KVM_GET_XSAVE2`）。
+   - 进度：S1 冷启动 World 已完成；热快照与恢复属 S2（Durable）与 S3（Volatile）。
+   - XSAVE：Firecracker v1.18.0 + 6.18 客体在 AMD Zen 3 + Linux 6.18 宿主上不带 `noxsaves` 也能正常启动（R-012 门禁）；S2 实现快照恢复时，须在同类主机上复测 `#GP`。
 3. **`agentd` / `aos-cli` / SDK 热分叉编排与池水位保护（`Mach` 负责）**：
    - 在 `agentd` 接入 `FirecrackerDriver`（`--driver firecracker`）、`Volatile` `tmpfs` 配额水位监控与 `Durable` 异步晋升（Promotion）。
+   - 进度：`agentd` 已接入 `FirecrackerDriver`（`CreateWorld` 的 `FIRECRACKER`）；`Volatile` 水位与晋升属 S3，网络槽位属 S5。
 4. **已登记的非阻塞 P2 演进项（Phase 2/3 收敛）**：
    - `aos-store`：`safe_tar` 在 `reject_dotgit=false` 时将常规文件/硬链接 `.git` 代理路径一并纳入整包大小写/Unicode-NFD 折叠冲突检查；`import_local_dir` 改为流式管道以限制超大本地工作区峰值 RSS。
    - `agentd` + `aos-gw`：Phase 3 启用强制加密审计时，在 `CreateWorld` 传播 `AuditStore::ensure_world` I/O 错误，并在启动恢复阶段自动清扫已 `Destroyed` 世界的残留 `.key` 槽位。
    - `sdk/typescript`：`live_e2e.test.ts` 在外部传入 `FORKLOOM_LIVE_SOCKET` 模式下使用独立临时目录初始化 `baseDir` 并显式关闭临时文件描述符；`sync-proto` 在仓库之外跳过同步，使 `sdk/typescript` 可单独打包。
    - `aos-sandbox`：启用 `CLONE_NEWCGROUP`；`aos-guest` 与工作负载分属不同 cgroup（`w-<id>/agent` 与 `workload`）。
-   - `agentd`：`CreateWorld` / `DestroyWorld` / `ExportPatch` 的同步 I/O 及并发拆除的等待移出 tokio 工作线程；接入 Firecracker 前让 `world_to_proto` 返回 World 实际的 `DriverKind`。
-   - `agentd`：`API_MINOR` 仍为 1，`v0.1.2` 新增 `ImportOci` 时没有提升，客户端无法凭握手判断对端是否支持；下次新增 `forkloom.v1` RPC 或字段时一并提升，并在测试里断言（R-011-C1）。
+   - `agentd`：`CreateWorld` / `DestroyWorld` / `ExportPatch` 的同步 I/O 及并发拆除的等待移出 tokio 工作线程。
+   - `agentd`：`API_MINOR` 已在 S1 新增 `MaterializeBlock` 时提升为 2，`control_plane.rs` 断言握手返回 `(1, 2)`（R-011-C1 已关闭）。
    - `aos-meta` / `aos-store`：隔离宽限期跨重启保持单调计时；清理文件名非 UTF-8 或含 `\` 的隔离对象。
    - `aos-store` 测试：R6 满池实机测试的前半段没有真正走到"池满时释放压舱文件再重试"的分支，需要另行构造元数据空间耗尽的场景（R-006-N1）。
    - OCI 导入：
@@ -189,12 +251,16 @@ python3 -m venv ~/work/forkloom-vm/venv
      - 合并树每个名字在内存里存两份，名字字节上限只按一份计（R-008-N6）；
      - 断连测试补一个确定性用例：后台任务退出前，第二个导入必定被拒绝（R-008-C4）。
    - 隔离解包（R-009 设计定稿的已接受缺口）：
-     - setuid/setgid 位的剥离只靠 worker 自身代码。将来出现不设 `no_new_privs` 的执行方式（例如 Exec 按镜像 `User` 运行时改变做法）或 Phase 2 微虚拟机时，先在 `agentd` 封存前补一遍剥离 setuid 的扫描；
+     - setuid/setgid 位的剥离只靠 worker 自身代码。`MaterializeBlock` 的 `mke2fs -d` 原样复制 setuid/setgid 位，Firecracker World 的根盘也不以 `nosuid` 挂载：正常镜像里的 `su`、`ping` 等需要这些位（R-012 设计第 4.7 节）。在支持非 root Exec（例如按镜像 `User` 运行）之前，决定是否扫描"源帧里本不该有的 setuid"；
      - 池空间：worker 可写满池，与 World 相同，靠压舱文件与超时缓解；
      - `export_patch` 的目录递归扫描在极深的树上可能栈溢出（原有问题，worker 写出的树与 World 产出的树同样适用）。
      - 起 worker 与建目标挂载的失败一律返回 `FailedPrecondition`，宿主 id 段用尽这类暂时的容量问题应改为 `ResourceExhausted`，其余意外错误为 `Internal`（R-010-C4 / N1）；
      - 测试还没有直接断言宿主 id 段已归还：`aos-sandbox` 可提供只读的占用计数，在串行测试前后比较（R-010-C3 / N3）；
      - `memory.max` 默认值（门禁 6）是在 ext4 目标上测的，在裸金属 Btrfs 池压测时重跑 `gate6_memory_peak_*` 留档（R-010-C5）。
+   - Firecracker S1（R-013 的已知缺口）：
+     - 客体在握手前退出时，`CreateWorld` 返回 `INTERNAL`，消息为 "the guest exited before the handshake"；是否换成更贴切的错误码待定；
+     - Firecracker 的 socket 被换成符号链接时拒绝连接，这一点只在真实 Unix socket 上做了单元测试，没有在 VM 启动途中实测替换；
+     - 测试 `agentd` `tests/unpack_worker.rs` 的 `a_client_that_leaves_during_pass_2_gets_its_worker_killed` 偶发失败（原有问题）：它只等磁盘上的文件消失，没等 Preparing 记录删除。
 5. **Track B 裸金属基准补采（待租用 Stage 1 裸金属主机）**：在非嵌套裸金属 NVMe 主机补采 `F0-1/F0-2/F0-5/F0-6` 与 Phase 1/2 可外发权威延迟及 16 路克隆 `PSS` 基线。
 
 > **备忘**：按 `AGENTS.md` 现行编制，主会话（`Arch-Zero`）负责研发，`fsck` 由创始人在外部调用 Gemini 系模型评审（主审 `gemini-4-carbon-high`，第二意见 `gemini-4-neon-high`），写代码与评审的模型来自不同厂商。`ARCHITECTURE_V2.md` 第七节（v2.2 补强）与 `meta/forkloom.redb` 独立 `ext4/XFS` 分盘定论已在 Phase 1 `v0.1.0` 生产代码中 100% 落地验证。
