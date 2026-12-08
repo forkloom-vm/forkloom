@@ -10,6 +10,8 @@ use std::io::{self, Read};
 use std::path::PathBuf;
 use std::time::Duration;
 
+use sha2::{Digest, Sha256};
+
 /// The Firecracker and jailer release the driver is tested against (`--version` must match).
 pub const FIRECRACKER_VERSION: &str = "v1.18.0";
 /// Guest vsock port `aos-guest` listens on.
@@ -202,6 +204,83 @@ pub fn read_vsock_reply<R: Read>(r: &mut R) -> io::Result<u32> {
         })
 }
 
+/// Where the World's Firecracker writes a snapshot inside its chroot (bound staging files).
+pub const SNAPSHOT_STAGING_VMSTATE: &str = "/snap.vmstate";
+/// See [`SNAPSHOT_STAGING_VMSTATE`].
+pub const SNAPSHOT_STAGING_MEM: &str = "/snap.mem";
+/// Where a restoring Firecracker reads the frame's `vmstate` inside its chroot (read-only bind).
+pub const RESTORE_VMSTATE: &str = "/vmstate";
+/// Where a restoring Firecracker reads the frame's memory inside its chroot (read-only bind).
+pub const RESTORE_MEM: &str = "/mem";
+
+/// What a Firecracker snapshot depends on (R-014 design §七, D3): a snapshot is restored only
+/// where every field is equal. `agentd` stores it with the frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VmFingerprint {
+    /// [`FIRECRACKER_VERSION`].
+    pub firecracker_version: String,
+    /// SHA-256 (lowercase hex) of the verified guest kernel.
+    pub kernel_sha256: String,
+    /// SHA-256 (lowercase hex) of the verified guest initramfs.
+    pub initrd_sha256: String,
+    /// vCPUs per World.
+    pub vcpus: u32,
+    /// Guest memory per World in MiB.
+    pub mem_mib: u64,
+    /// [`cpu_identity_sha256`] of this host.
+    pub cpu_id_sha256: String,
+}
+
+/// The `/proc/cpuinfo` fields that make up the host CPU identity, in hashing order.
+const CPU_ID_FIELDS: [&str; 5] = ["vendor_id", "cpu family", "model", "stepping", "flags"];
+
+/// SHA-256 (lowercase hex) of the first processor's `vendor_id`, `cpu family`, `model`,
+/// `stepping` and `flags` in `cpuinfo` (`/proc/cpuinfo`). Fails if any is missing or empty, so a
+/// host whose identity cannot be read never matches a snapshot (R-014 N3).
+pub fn cpu_identity_sha256(cpuinfo: &str) -> Result<String, String> {
+    let first = cpuinfo
+        .lines()
+        .take_while(|l| !l.trim().is_empty())
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.trim(), v.trim()))
+        .collect::<Vec<_>>();
+    let mut canonical = String::new();
+    for field in CPU_ID_FIELDS {
+        let value = first
+            .iter()
+            .find(|(k, _)| *k == field)
+            .map(|(_, v)| *v)
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| format!("/proc/cpuinfo has no {field:?} for the first processor"))?;
+        canonical.push_str(&format!("{field}: {value}\n"));
+    }
+    Ok(hex(&Sha256::digest(canonical.as_bytes())))
+}
+
+/// Body of `PUT /snapshot/create`: a full snapshot into the bound staging files.
+#[must_use]
+pub fn snapshot_create_body() -> serde_json::Value {
+    serde_json::json!({
+        "snapshot_type": "Full",
+        "snapshot_path": SNAPSHOT_STAGING_VMSTATE,
+        "mem_file_path": SNAPSHOT_STAGING_MEM,
+    })
+}
+
+/// Body of `PUT /snapshot/load`: the frame's read-only objects, resumed at once.
+#[must_use]
+pub fn snapshot_load_body() -> serde_json::Value {
+    serde_json::json!({
+        "snapshot_path": RESTORE_VMSTATE,
+        "mem_backend": {"backend_type": "File", "backend_path": RESTORE_MEM},
+        "resume_vm": true,
+    })
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// Why the Firecracker driver cannot run on this host, if it cannot: not root, not x86-64,
 /// no cgroup v2, no `/dev/kvm`, `firecracker`/`jailer` not at [`FIRECRACKER_VERSION`], or
 /// World sizes out of range. The kernel and initramfs digests are checked by
@@ -230,7 +309,6 @@ mod linux_impl {
     use aos_guest::AgentState;
     use aos_store::openat2::linux_impl::open_child_path_nofollow;
     use aos_types::WorldId;
-    use sha2::{Digest, Sha256};
 
     use super::*;
     use crate::cgroup_wait::{cgroup_populated, kill_cgroup_and_wait, remove_cgroup_tree};
@@ -314,10 +392,6 @@ mod linux_impl {
         cfg.mem_mib
             .checked_add(cfg.vmm_overhead_mib)?
             .checked_mul(1 << 20)
-    }
-
-    fn hex(bytes: &[u8]) -> String {
-        bytes.iter().map(|b| format!("{b:02x}")).collect()
     }
 
     /// Read `path` and check its SHA-256 against `want`.
@@ -506,6 +580,9 @@ mod linux_impl {
                     format!("{} is not a singly linked regular file", disk.display()),
                 ));
             }
+            // Read while root still owns it: once H does, a compromised Firecracker can resize
+            // it, and this size bounds `fsize` and every later snapshot of the World.
+            let disk_size = md.len();
             world.disk = Some(disk.to_path_buf());
             std::os::unix::fs::fchown(&disk_file, Some(h), Some(h))?;
             disk_file.set_permissions(fs::Permissions::from_mode(0o600))?;
@@ -565,7 +642,17 @@ mod linux_impl {
                 .into_owned();
             // Without swap accounting the file is absent and the jailer must not write it.
             let swap = world.cgroup.join("memory.swap.max").exists();
-            let args = jailer_args(cfg, name, h, &parent_cgroup, &limits, swap, &world.netns);
+            let fsize = disk_size.max(cfg.mem_mib.saturating_mul(1 << 20));
+            let args = jailer_args(
+                cfg,
+                name,
+                h,
+                &parent_cgroup,
+                &limits,
+                swap,
+                &world.netns,
+                fsize,
+            );
             let plan = ExecPlan::new(&cfg.jailer_bin, &args)?;
             let cg_fd = linux_sys::open_dir_nofollow_cloexec(&world.cgroup)
                 .map_err(|e| SandboxError::cgroup(&world.cgroup, e))?;
@@ -612,9 +699,9 @@ mod linux_impl {
 
             let api =
                 |method: &str, path: &str, body: serde_json::Value| -> Result<(), SandboxError> {
-                    api_call(&root_fd, h, method, path, &body.to_string()).map_err(|e| {
-                        SandboxError::spawn("firecracker_api", format!("{method} {path}: {e}"))
-                    })
+                    api_call(&root_fd, h, method, path, &body.to_string(), API_TIMEOUT).map_err(
+                        |e| SandboxError::spawn("firecracker_api", format!("{method} {path}: {e}")),
+                    )
                 };
             api(
                 "PUT",
@@ -704,7 +791,9 @@ mod linux_impl {
         }
     }
 
-    /// `jailer` argv after `argv[0]` (design §4.4).
+    /// `jailer` argv after `argv[0]` (design §4.4). `fsize` caps every file Firecracker writes:
+    /// the disk and the two staging files (R-014 design D9).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn jailer_args(
         cfg: &FirecrackerConfig,
         name: &str,
@@ -713,6 +802,7 @@ mod linux_impl {
         limits: &ResourceLimits,
         swap_max: bool,
         netns: &Path,
+        fsize: u64,
     ) -> Vec<String> {
         let mut a: Vec<String> = vec![
             "--id".into(),
@@ -751,6 +841,8 @@ mod linux_impl {
             "--new-pid-ns".into(),
             "--resource-limit".into(),
             format!("no-file={FIRECRACKER_NOFILE}"),
+            "--resource-limit".into(),
+            format!("fsize={fsize}"),
             "--".into(),
             "--api-sock".into(),
             "/api.sock".into(),
@@ -774,9 +866,16 @@ mod linux_impl {
         UnixStream::connect(format!("/proc/self/fd/{}", file.as_raw_fd()))
     }
 
-    fn api_call(root_fd: &OwnedFd, h: u32, method: &str, path: &str, body: &str) -> io::Result<()> {
+    fn api_call(
+        root_fd: &OwnedFd,
+        h: u32,
+        method: &str,
+        path: &str,
+        body: &str,
+        timeout: Duration,
+    ) -> io::Result<()> {
         let s = open_socket(root_fd, "api.sock", h)?;
-        let (status, resp) = api_exchange(s, &api_request(method, path, body), API_TIMEOUT)?;
+        let (status, resp) = api_exchange(s, &api_request(method, path, body), timeout)?;
         if (200..300).contains(&status) {
             Ok(())
         } else {
@@ -1142,6 +1241,7 @@ mod linux_impl {
                 &limits,
                 true,
                 Path::new("/run/forkloom/jail/netns/w-x"),
+                1 << 30,
             )
             .join(" ");
             assert_eq!(
@@ -1151,7 +1251,7 @@ mod linux_impl {
                  --cgroup memory.max=671088640 --cgroup memory.swap.max=0 --cgroup pids.max=64 \
                  --cgroup cpu.max=200000 100000 --chroot-base-dir /run/forkloom/jail \
                  --netns /run/forkloom/jail/netns/w-x --new-pid-ns --resource-limit no-file=256 \
-                 -- --api-sock /api.sock"
+                 --resource-limit fsize=1073741824 -- --api-sock /api.sock"
             );
         }
 
@@ -1466,5 +1566,65 @@ mod tests {
         assert!(args.contains("rdinit=/init"));
         assert!(args.contains("8250.nr_uarts=0"));
         assert!(args.ends_with(" -- --root-device /dev/vda --vsock-port 5000"));
+    }
+    const CPUINFO: &str = "processor\t: 0\nvendor_id\t: GenuineIntel\ncpu family\t: 6\n\
+        model\t\t: 85\nmodel name\t: Intel(R) Xeon(R)\nstepping\t: 7\n\
+        flags\t\t: fpu vme sse2 avx512f\n\nprocessor\t: 1\nvendor_id\t: Other\n";
+
+    #[test]
+    fn the_cpu_identity_hashes_the_first_processors_fields() {
+        let id = cpu_identity_sha256(CPUINFO).unwrap();
+        let want = hex(&Sha256::digest(
+            "vendor_id: GenuineIntel\ncpu family: 6\nmodel: 85\nstepping: 7\n\
+             flags: fpu vme sse2 avx512f\n"
+                .as_bytes(),
+        ));
+        assert_eq!(id, want);
+        assert_eq!(id.len(), 64);
+        // `model name` is not `model`, and the second processor is never read.
+        let renamed = CPUINFO.replace("model name\t: Intel(R) Xeon(R)", "model name\t: Other");
+        assert_eq!(cpu_identity_sha256(&renamed).unwrap(), id);
+        let other_flags = CPUINFO.replace("avx512f", "avx2");
+        assert_ne!(cpu_identity_sha256(&other_flags).unwrap(), id);
+    }
+
+    #[test]
+    fn a_cpu_identity_with_a_missing_or_empty_field_fails_closed() {
+        for field in ["vendor_id", "cpu family", "model\t\t", "stepping", "flags"] {
+            let without = CPUINFO
+                .lines()
+                .filter(|l| !l.starts_with(field))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let err = cpu_identity_sha256(&without).unwrap_err();
+            assert!(err.contains("first processor"), "{field}: {err}");
+        }
+        let empty_flags = CPUINFO.replace("fpu vme sse2 avx512f", "");
+        assert!(cpu_identity_sha256(&empty_flags).is_err());
+        assert!(cpu_identity_sha256("").is_err());
+        // Fields of a later processor do not stand in for the first one's.
+        let split = "processor\t: 0\n\nvendor_id\t: X\ncpu family\t: 6\nmodel\t: 1\n\
+                     stepping\t: 1\nflags\t: fpu\n";
+        assert!(cpu_identity_sha256(split).is_err());
+    }
+
+    #[test]
+    fn snapshot_bodies_name_the_bound_files() {
+        assert_eq!(
+            snapshot_create_body(),
+            serde_json::json!({
+                "snapshot_type": "Full",
+                "snapshot_path": "/snap.vmstate",
+                "mem_file_path": "/snap.mem",
+            })
+        );
+        assert_eq!(
+            snapshot_load_body(),
+            serde_json::json!({
+                "snapshot_path": "/vmstate",
+                "mem_backend": {"backend_type": "File", "backend_path": "/mem"},
+                "resume_vm": true,
+            })
+        );
     }
 }

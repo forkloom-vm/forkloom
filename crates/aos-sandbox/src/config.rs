@@ -399,6 +399,17 @@ pub struct PingReply {
     pub epoch_generation: u64,
 }
 
+/// What `aos-guest` reported for `PostForkReseed`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReseedReply {
+    pub crng_reseeded: bool,
+    pub clock_synced: bool,
+    pub killed_tcp_sockets: u64,
+    /// The workload cgroup was thawed; anything else leaves the World frozen.
+    pub unfrozen: bool,
+    pub epoch_generation: u64,
+}
+
 /// Options for `FreezeAndSync`.
 #[derive(Debug, Clone, Default)]
 pub struct FreezeOptions {
