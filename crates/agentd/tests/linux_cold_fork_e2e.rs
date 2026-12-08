@@ -82,9 +82,10 @@ impl E2eHarness {
         fs::create_dir_all(&tmpfs_dir).unwrap();
         fs::create_dir_all(&cgroup_root).unwrap();
 
-        // Format and mount a 512 MiB loop Btrfs pool (separate from ext4 meta_dir!).
+        // Format and mount a 2 GiB loop Btrfs pool (separate from ext4 meta_dir!); each
+        // Firecracker snapshot frame holds the guest's whole memory (256 MiB here).
         let f = fs::File::create(&img_path).unwrap();
-        f.set_len(512 * 1024 * 1024).unwrap();
+        f.set_len(2048 * 1024 * 1024).unwrap();
         drop(f);
 
         let mkfs = Command::new("mkfs.btrfs")
@@ -1502,7 +1503,7 @@ fn live_firecracker_checkpoint_restores_isolated_worlds() {
     }
     assert_ne!(random[0], random[1]);
     let (c1, f1) = &clones[0];
-    fc_exec(&aos, &h, c1, f1, &[], "echo clone > /root/m");
+    fc_exec(&aos, &h, c1, f1, &[], "echo clone > /root/m && sync");
     let (c2, f2) = &clones[1];
     assert_eq!(
         stdout(&fc_exec(&aos, &h, c2, f2, &[], "cat /root/m")),
@@ -1513,7 +1514,39 @@ fn live_firecracker_checkpoint_restores_isolated_worlds() {
         "two\n"
     );
 
-    for (wid, fence) in clones.iter().chain([&(src.clone(), src_fence.clone())]) {
+    // A restored world is checkpointed and restored again (its memory is the read-only frame
+    // object it was restored from).
+    let (ok, out, err) = run_aos(
+        &aos,
+        &h.sock_path,
+        &["--json", "world", "checkpoint", c1, "--fence", f1],
+    );
+    assert!(ok, "checkpoint of a restored world: {err}");
+    let frame2 = json_of(&out)["frame_id"].as_str().unwrap().to_owned();
+    let chained = create_fc_world(&aos, &h, &frame2, "600000");
+    let (c3, f3) = &chained;
+    let r = fc_exec(
+        &aos,
+        &h,
+        c3,
+        f3,
+        &[],
+        "cat /root/m; ps -o args | grep -c '^sleep 302'",
+    );
+    assert_eq!(stdout(&r), "clone\n1\n", "{r}");
+
+    // Every world ran under its own host ids; destroying them hands every range back.
+    let source = (src.clone(), src_fence.clone());
+    let all: Vec<&(String, String)> = clones.iter().chain([&chained, &source]).collect();
+    let uids: Vec<u32> = all
+        .iter()
+        .map(|(wid, _)| fs::metadata(&files(wid)[0]).unwrap().uid())
+        .collect();
+    let mut distinct = uids.clone();
+    distinct.sort();
+    distinct.dedup();
+    assert_eq!(distinct.len(), all.len(), "{uids:?}");
+    for (wid, fence) in &all {
         let (ok, _, err) = run_aos(
             &aos,
             &h.sock_path,
@@ -1525,6 +1558,15 @@ fn live_firecracker_checkpoint_restores_isolated_worlds() {
     assert_eq!(dir_entries(&worlds), Vec::<String>::new());
     assert_eq!(dir_entries(&jail.join("firecracker")), Vec::<String>::new());
     assert_eq!(jail_mount_count(&jail), 1);
+    let (again, again_fence) = create_fc_world(&aos, &h, &frame, "600000");
+    assert_eq!(fs::metadata(&files(&again)[0]).unwrap().uid(), distinct[0]);
+    let (ok, _, err) = run_aos(
+        &aos,
+        &h.sock_path,
+        &["world", "destroy", &again, "--fence", &again_fence],
+    );
+    assert!(ok, "destroy {again}: {err}");
+    assert_eq!(dir_entries(&worlds), Vec::<String>::new());
 
     // With another guest memory size the frame no longer matches this host (D3).
     h.stop_agentd();
@@ -1550,6 +1592,233 @@ fn live_firecracker_checkpoint_restores_isolated_worlds() {
     assert!(err.contains("mem_mib: frame 256, host 128"), "{err}");
     assert_eq!(dir_entries(&worlds), Vec::<String>::new());
     assert_eq!(dir_entries(&jail.join("firecracker")), Vec::<String>::new());
+}
+
+/// Starts `aos world checkpoint` of `wid` and returns once Firecracker is writing the world's
+/// memory staging file, i.e. in the middle of `snapshot/create`.
+fn checkpoint_in_flight(aos: &Path, h: &E2eHarness, wid: &str, fence: &str) -> Child {
+    let mem = h.pool_dir.join("worlds").join(format!("w-{wid}.mem.snap"));
+    let child = Command::new(aos)
+        .arg("--socket")
+        .arg(&h.sock_path)
+        .args([
+            "--owner",
+            "e2e",
+            "world",
+            "checkpoint",
+            wid,
+            "--fence",
+            fence,
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while fs::metadata(&mem).map(|m| m.len()).unwrap_or(0) == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the snapshot never started"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    child
+}
+
+/// Frame objects that appeared since `before`: none (the frame was rolled back) or exactly the
+/// three of one frame (the Checkpoint committed before the failure hit it).
+fn assert_all_or_no_objects(h: &E2eHarness, before: &[String], what: &str) {
+    let mut new: Vec<String> = dir_entries(&h.pool_dir.join("objects"))
+        .into_iter()
+        .filter(|n| !before.contains(n))
+        .collect();
+    new.sort();
+    if new.is_empty() {
+        eprintln!("{what}: the frame was rolled back");
+        return;
+    }
+    let prefix = new[0].rsplit_once('-').unwrap().0.to_owned();
+    assert_eq!(
+        new,
+        ["disk.img", "mem.img", "vmstate"].map(|k| format!("{prefix}-{k}")),
+        "{what}"
+    );
+    eprintln!("{what}: the Checkpoint committed first");
+}
+
+/// R-014 §四 failure handling: Firecracker killed during `snapshot/create`, the world destroyed
+/// during a Checkpoint, and agentd killed during one. Each leaves no Preparing frame, no partial
+/// frame and nothing of the world.
+#[test]
+fn live_a_firecracker_checkpoint_interrupted_leaves_nothing() {
+    let Some(flags) = firecracker_flags() else {
+        return;
+    };
+    let Some(mut h) = E2eHarness::new() else {
+        return;
+    };
+    let (aos, _, block) = start_with_block_frame(&mut h, &flags);
+    let args: Vec<&str> = flags.iter().map(String::as_str).collect();
+    let worlds = h.pool_dir.join("worlds");
+    let jail = h.base_dir.join("run/jail");
+    let objects_dir = h.pool_dir.join("objects");
+    let objects = || dir_entries(&objects_dir);
+
+    // 1. Firecracker is killed in the middle of the snapshot: the Checkpoint fails, the world
+    //    is unusable and its destruction leaves nothing.
+    let (wid, fence) = create_fc_world(&aos, &h, &block, "600000");
+    let before = objects();
+    let procs = h.cgroup_root.join(format!("epoch-1/w-{wid}/cgroup.procs"));
+    let cp = checkpoint_in_flight(&aos, &h, &wid, &fence);
+    let pids = fs::read_to_string(&procs).unwrap();
+    let mut kill = Command::new("kill");
+    kill.arg("-9").args(pids.split_whitespace());
+    assert!(kill.status().unwrap().success());
+    let out = cp.wait_with_output().unwrap();
+    assert!(
+        !out.status.success(),
+        "the Checkpoint of a killed VM succeeded"
+    );
+    assert_all_or_no_objects(&h, &before, "Firecracker killed");
+    let (ok, _, _) = run_aos(
+        &aos,
+        &h.sock_path,
+        &["world", "exec", &wid, "--fence", &fence, "--", "true"],
+    );
+    assert!(!ok, "the world still runs");
+    let (ok, _, err) = run_aos(
+        &aos,
+        &h.sock_path,
+        &["world", "destroy", &wid, "--fence", &fence],
+    );
+    assert!(ok, "destroy: {err}");
+    assert_eq!(dir_entries(&worlds), Vec::<String>::new());
+    assert_eq!(dir_entries(&jail.join("firecracker")), Vec::<String>::new());
+    assert_eq!(jail_mount_count(&jail), 1);
+
+    // 2. The world is destroyed during a Checkpoint.
+    let (wid, fence) = create_fc_world(&aos, &h, &block, "600000");
+    let before = objects();
+    let cp = checkpoint_in_flight(&aos, &h, &wid, &fence);
+    let (ok, _, err) = run_aos(
+        &aos,
+        &h.sock_path,
+        &["world", "destroy", &wid, "--fence", &fence],
+    );
+    assert!(ok, "destroy during a Checkpoint: {err}");
+    let _ = cp.wait_with_output().unwrap();
+    assert_all_or_no_objects(&h, &before, "destroyed during the Checkpoint");
+    assert_eq!(dir_entries(&worlds), Vec::<String>::new());
+    assert_eq!(dir_entries(&jail.join("firecracker")), Vec::<String>::new());
+    assert_eq!(jail_mount_count(&jail), 1);
+
+    // 3. agentd is killed during a Checkpoint (R2/R3): after the restart the Preparing frame
+    //    and its objects are gone, and so is the world with its staging files.
+    let (wid, fence) = create_fc_world(&aos, &h, &block, "600000");
+    let before = objects();
+    let cp = checkpoint_in_flight(&aos, &h, &wid, &fence);
+    h.start_agentd_with(&PathBuf::from(env!("CARGO_BIN_EXE_agentd")), &args);
+    let _ = cp.wait_with_output().unwrap();
+    assert_all_or_no_objects(&h, &before, "agentd killed");
+    assert_eq!(dir_entries(&worlds), Vec::<String>::new());
+    assert_eq!(dir_entries(&jail.join("firecracker")), Vec::<String>::new());
+    assert_eq!(jail_mount_count(&jail), 1);
+    let (ok, out, err) = run_aos(&aos, &h.sock_path, &["--json", "frame", "list"]);
+    assert!(ok, "{err}");
+    assert!(!out.to_uppercase().contains("PREPARING"), "{out}");
+}
+
+/// R-014 D8: rounds of "restore -> Exec -> destroy", every tenth also checkpointing the
+/// restored world and replacing the frame with the new one. Each round checks that nothing of
+/// the world is left and that the pool holds only the live frames' objects. Gated on
+/// `FORKLOOM_FC_SOAK=1` besides `FORKLOOM_FC_LIVE=1`; `FORKLOOM_FC_SOAK_ROUNDS` (default 200).
+#[test]
+fn live_firecracker_restore_soak() {
+    if std::env::var("FORKLOOM_FC_SOAK").as_deref() != Ok("1") {
+        eprintln!("skipping: FORKLOOM_FC_SOAK is not 1");
+        return;
+    }
+    let Some(flags) = firecracker_flags() else {
+        return;
+    };
+    let Some(mut h) = E2eHarness::new() else {
+        return;
+    };
+    let rounds: usize = std::env::var("FORKLOOM_FC_SOAK_ROUNDS")
+        .ok()
+        .map(|v| v.parse().expect("FORKLOOM_FC_SOAK_ROUNDS"))
+        .unwrap_or(200);
+    let (aos, _, block) = start_with_block_frame(&mut h, &flags);
+    let worlds = h.pool_dir.join("worlds");
+    let jail = h.base_dir.join("run/jail");
+    let epoch = h.cgroup_root.join("epoch-1");
+    let objects_dir = h.pool_dir.join("objects");
+    let ok = |args: &[&str]| {
+        let (ok, out, err) = run_aos(&aos, &h.sock_path, args);
+        assert!(ok, "{args:?}: {err}");
+        out
+    };
+    let checkpoint = |wid: &str, fence: &str| {
+        let out = ok(&["--json", "world", "checkpoint", wid, "--fence", fence]);
+        json_of(&out)["frame_id"].as_str().unwrap().to_owned()
+    };
+
+    let baseline = dir_entries(&objects_dir);
+    let (src, src_fence) = create_fc_world(&aos, &h, &block, "600000");
+    fc_exec(&aos, &h, &src, &src_fence, &[], "echo 0 > /root/m && sync");
+    let mut frame = checkpoint(&src, &src_fence);
+    ok(&["world", "destroy", &src, "--fence", &src_fence]);
+    let mut expect = 0;
+
+    for round in 1..=rounds {
+        let (wid, fence) = create_fc_world(&aos, &h, &frame, "600000");
+        let script = format!("cat /root/m; echo {round} > /root/m && sync");
+        let r = fc_exec(&aos, &h, &wid, &fence, &[], &script);
+        assert_eq!(r["exit_code"], 0, "round {round}: {r}");
+        assert_eq!(
+            r["stdout"]["head"],
+            format!("{expect}\n"),
+            "round {round}: {r}"
+        );
+        if round % 10 == 0 {
+            let next = checkpoint(&wid, &fence);
+            ok(&["world", "destroy", &wid, "--fence", &fence]);
+            ok(&["frame", "delete", &frame]);
+            frame = next;
+            expect = round;
+        } else {
+            ok(&["world", "destroy", &wid, "--fence", &fence]);
+        }
+
+        assert_eq!(dir_entries(&worlds), Vec::<String>::new(), "round {round}");
+        assert_eq!(
+            dir_entries(&jail.join("firecracker")),
+            Vec::<String>::new(),
+            "round {round}"
+        );
+        assert_eq!(
+            dir_entries(&jail.join("netns")),
+            Vec::<String>::new(),
+            "round {round}"
+        );
+        assert_eq!(jail_mount_count(&jail), 1, "round {round}");
+        let cgroups: Vec<String> = dir_entries(&epoch)
+            .into_iter()
+            .filter(|n| n.starts_with("w-"))
+            .collect();
+        assert_eq!(cgroups, Vec::<String>::new(), "round {round}");
+        let mut extra: Vec<String> = dir_entries(&objects_dir)
+            .into_iter()
+            .filter(|n| !baseline.contains(n))
+            .collect();
+        extra.sort();
+        assert_eq!(
+            extra,
+            ["disk.img", "mem.img", "vmstate"].map(|k| format!("f-{frame}-{k}")),
+            "round {round}"
+        );
+    }
+    eprintln!("soak: {rounds} rounds");
 }
 
 #[test]
