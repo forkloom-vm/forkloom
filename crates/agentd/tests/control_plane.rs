@@ -1465,6 +1465,114 @@ async fn concurrent_destroys_remove_the_rootfs_only_after_the_sandbox() {
     );
 }
 
+/// `spawn_world` and `destroy_world` block, as a Firecracker boot or teardown does, until the
+/// test releases them or 3 s pass; records whether they had to give up waiting.
+#[derive(Default)]
+struct GatedSandbox {
+    inner: InMemorySandboxBackend,
+    entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    gave_up: std::sync::atomic::AtomicBool,
+}
+
+impl GatedSandbox {
+    fn hold(&self) {
+        if let Some(tx) = self.entered.lock().unwrap().as_ref() {
+            let _ = tx.send(());
+        }
+        let gate = self.gate.lock().unwrap();
+        if let Some(rx) = gate.as_ref()
+            && rx.recv_timeout(std::time::Duration::from_secs(3)).is_err()
+        {
+            self.gave_up.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+impl SandboxBackend for GatedSandbox {
+    fn enabled_drivers(&self) -> Vec<String> {
+        self.inner.enabled_drivers()
+    }
+    fn spawn_world(&self, spec: SpawnWorldSpec) -> Result<(), BackendError> {
+        self.hold();
+        self.inner.spawn_world(spec)
+    }
+    fn exec(
+        &self,
+        world_id: WorldId,
+        req: SandboxExecRequest,
+        tx: tokio::sync::mpsc::Sender<SandboxOutputChunk>,
+    ) -> Result<SandboxExecResult, BackendError> {
+        self.inner.exec(world_id, req, tx)
+    }
+    fn freeze_and_sync(&self, world_id: WorldId, sync: bool) -> Result<bool, BackendError> {
+        self.inner.freeze_and_sync(world_id, sync)
+    }
+    fn unfreeze(&self, world_id: WorldId) -> Result<(), BackendError> {
+        self.inner.unfreeze(world_id)
+    }
+    fn destroy_world(&self, world_id: WorldId) -> Result<(), BackendError> {
+        self.hold();
+        self.inner.destroy_world(world_id)
+    }
+}
+
+/// R-013-N3: a boot or teardown that takes seconds must not hold an async worker. On a
+/// single-threaded runtime, another RPC has to be answered while `spawn_world` and then
+/// `destroy_world` are still blocked; that RPC is what releases them.
+#[tokio::test(flavor = "current_thread")]
+async fn a_slow_boot_or_teardown_leaves_the_control_plane_responsive() {
+    let env = TestEnv::new("slow-boot");
+    let (entered_tx, entered) = std::sync::mpsc::channel();
+    let (release, gate) = std::sync::mpsc::channel();
+    let sandbox = Arc::new(GatedSandbox::default());
+    let svc = env.boot_service_with(sandbox.clone());
+    let base = import_base(&svc, "bob").await;
+    *sandbox.entered.lock().unwrap() = Some(entered_tx);
+    *sandbox.gate.lock().unwrap() = Some(gate);
+    let entered = Arc::new(Mutex::new(entered));
+    let wait_entered = || {
+        let entered = entered.clone();
+        tokio::task::spawn_blocking(move || entered.lock().unwrap().recv().unwrap())
+    };
+
+    let create = {
+        let svc = svc.clone();
+        let req = keyed_create(&base, "cw");
+        tokio::spawn(async move { svc.create_world(Request::new(req)).await })
+    };
+    wait_entered().await.unwrap();
+    svc.get_frame(Request::new(GetFrameRequest {
+        frame_id: base.clone(),
+    }))
+    .await
+    .unwrap();
+    release.send(()).unwrap();
+    let w = create.await.unwrap().unwrap().into_inner().world.unwrap();
+    assert!(
+        !sandbox.gave_up.load(Ordering::SeqCst),
+        "GetFrame waited for the boot"
+    );
+
+    let destroy = {
+        let svc = svc.clone();
+        let req = destroy_req(&w, Some("dw"));
+        tokio::spawn(async move { svc.destroy_world(Request::new(req)).await })
+    };
+    wait_entered().await.unwrap();
+    svc.get_world(Request::new(GetWorldRequest {
+        world_id: w.world_id.clone(),
+    }))
+    .await
+    .unwrap();
+    release.send(()).unwrap();
+    destroy.await.unwrap().unwrap();
+    assert!(
+        !sandbox.gave_up.load(Ordering::SeqCst),
+        "GetWorld waited for the teardown"
+    );
+}
+
 /// Finishes an Exec in the sandbox, then holds its result until the test releases it.
 #[derive(Default)]
 struct LateExecResult {
