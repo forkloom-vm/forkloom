@@ -1760,6 +1760,200 @@ pub fn worker_lockdown(filter: &[SockFilter]) -> io::Result<()> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Firecracker driver (R-012 design §4.4)
+// ---------------------------------------------------------------------------
+
+fn path_cstr(path: &Path) -> io::Result<CString> {
+    CString::new(path.as_os_str().as_bytes()).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
+}
+
+/// Mount a fresh tmpfs at `path` (`mode=0700`, `size=<size_mib>m`, `nosuid`; not `nodev`: the
+/// jailer makes device nodes in it) and make it `MS_PRIVATE` right away, so nothing mounted
+/// below it propagates into other mount namespaces.
+pub fn mount_private_tmpfs(path: &Path, size_mib: u64) -> io::Result<()> {
+    let c_path = path_cstr(path)?;
+    let opts = CString::new(format!("mode=0700,size={size_mib}m")).expect("no NUL in tmpfs options");
+    // SAFETY: every pointer is a NUL-terminated string that outlives the call.
+    if unsafe {
+        libc::mount(
+            c"tmpfs".as_ptr(),
+            c_path.as_ptr(),
+            c"tmpfs".as_ptr(),
+            libc::MS_NOSUID,
+            opts.as_ptr().cast::<libc::c_void>(),
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: as above; a propagation change takes no source, type or data.
+    if unsafe { libc::mount(ptr::null(), c_path.as_ptr(), ptr::null(), libc::MS_PRIVATE, ptr::null()) } != 0 {
+        let err = io::Error::last_os_error();
+        let _ = umount_nofollow(path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Attach the detached mount `mnt_fd` at `target` (`move_mount`; a trailing symlink at
+/// `target` is not followed).
+pub fn attach_detached_mount(mnt_fd: RawFd, target: &Path) -> io::Result<()> {
+    let c_target = path_cstr(target)?;
+    // SAFETY: the empty source path with `MOVE_MOUNT_F_EMPTY_PATH` targets `mnt_fd`; `c_target`
+    // is NUL-terminated and outlives the call.
+    let rc = unsafe {
+        libc::syscall(
+            SYS_MOVE_MOUNT,
+            mnt_fd,
+            c"".as_ptr(),
+            libc::AT_FDCWD,
+            c_target.as_ptr(),
+            MOVE_MOUNT_F_EMPTY_PATH,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Create an empty network namespace and bind its nsfs file onto `target` (an existing empty
+/// file). The namespace is made by a single-threaded `clone3(CLONE_NEWNET)` child, never by
+/// `unshare` on a thread of this multi-threaded process; the child only binds and exits.
+pub fn bind_new_netns(target: &Path) -> io::Result<()> {
+    let c_target = path_cstr(target)?;
+    let args = CloneArgs {
+        flags: u64::from(CLONE_NEWNET),
+        pidfd: 0,
+        child_tid: 0,
+        parent_tid: 0,
+        exit_signal: libc::SIGCHLD as u64,
+        stack: 0,
+        stack_size: 0,
+        tls: 0,
+        set_tid: 0,
+        set_tid_size: 0,
+        cgroup: 0,
+    };
+    // SAFETY: `args` has the exact `struct clone_args` layout. The child makes one `mount` on
+    // strings allocated before the clone and `_exit`s; nothing else runs there.
+    let pid = unsafe { libc::syscall(SYS_CLONE3, &args as *const CloneArgs, mem::size_of::<CloneArgs>()) };
+    if pid < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if pid == 0 {
+        // SAFETY: see above; `_exit` never returns.
+        unsafe {
+            let rc = libc::mount(
+                c"/proc/self/ns/net".as_ptr(),
+                c_target.as_ptr(),
+                ptr::null(),
+                libc::MS_BIND,
+                ptr::null(),
+            );
+            libc::_exit(if rc == 0 { 0 } else { raw_errno() & 0xff });
+        }
+    }
+    match wait_child(pid as i32, false)? {
+        Some(ChildExit::Exited(0)) => Ok(()),
+        Some(ChildExit::Exited(errno)) => Err(io::Error::from_raw_os_error(errno)),
+        other => Err(io::Error::other(format!("netns child ended with {other:?}"))),
+    }
+}
+
+/// A program to `execve` as is, prepared before `clone3`.
+pub struct ExecPlan {
+    exec_path: CString,
+    _argv_storage: Vec<CString>,
+    argv_ptrs: Vec<*const libc::c_char>,
+    envp_ptrs: Vec<*const libc::c_char>,
+}
+
+// SAFETY: the raw pointers point into `_argv_storage`, owned by the plan and never mutated.
+unsafe impl Send for ExecPlan {}
+
+impl ExecPlan {
+    /// `argv[0]` is `exec`; the environment is empty.
+    pub fn new(exec: &Path, args: &[String]) -> io::Result<Self> {
+        let exec_path = path_cstr(exec)?;
+        let mut argv_storage = vec![exec_path.clone()];
+        for a in args {
+            argv_storage.push(CString::new(a.as_str()).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?);
+        }
+        let mut argv_ptrs: Vec<*const libc::c_char> = argv_storage.iter().map(|s| s.as_ptr()).collect();
+        argv_ptrs.push(ptr::null());
+        Ok(Self {
+            exec_path,
+            _argv_storage: argv_storage,
+            argv_ptrs,
+            envp_ptrs: vec![ptr::null()],
+        })
+    }
+}
+
+/// Start `plan` with `clone3(CLONE_INTO_CGROUP)` so it is born inside the cgroup `cgroup_dirfd`
+/// refers to. Its fds 0..=2 are `null_fd`; every other fd closes on `execve`; `SIGPIPE` is back
+/// to its default. A failure before `execve` is reported as `(stage, errno)` on `err_wr_fd`
+/// (close-on-exec, so EOF means the program runs). Returns the child's pid.
+pub fn spawn_exec_in_cgroup(
+    plan: &ExecPlan,
+    cgroup_dirfd: RawFd,
+    null_fd: RawFd,
+    err_wr_fd: RawFd,
+) -> io::Result<i32> {
+    let args = CloneArgs {
+        flags: CLONE_INTO_CGROUP,
+        pidfd: 0,
+        child_tid: 0,
+        parent_tid: 0,
+        exit_signal: libc::SIGCHLD as u64,
+        stack: 0,
+        stack_size: 0,
+        tls: 0,
+        set_tid: 0,
+        set_tid_size: 0,
+        cgroup: cgroup_dirfd as u64,
+    };
+    // SAFETY: `args` has the exact `struct clone_args` layout. The child only makes
+    // async-signal-safe syscalls on data prepared in `plan` and never returns.
+    let pid = unsafe { libc::syscall(SYS_CLONE3, &args as *const CloneArgs, mem::size_of::<CloneArgs>()) };
+    if pid < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if pid == 0 {
+        // SAFETY: we are the cloned child; every call is async-signal-safe and the block
+        // diverges through `execve` or `fail_child`.
+        unsafe {
+            let err_hi = libc::fcntl(err_wr_fd, libc::F_DUPFD_CLOEXEC, 16);
+            if err_hi < 0 {
+                fail_child(err_wr_fd, ChildStage::DupControlFd, raw_errno());
+            }
+            let null_hi = libc::fcntl(null_fd, libc::F_DUPFD_CLOEXEC, 16);
+            if null_hi < 0 {
+                fail_child(err_hi, ChildStage::DupControlFd, raw_errno());
+            }
+            for target in 0..=2 {
+                let rc = child_place_fd(null_hi, target);
+                if rc != 0 {
+                    fail_child(err_hi, ChildStage::DupControlFd, rc);
+                }
+            }
+            if libc::syscall(SYS_CLOSE_RANGE, 3 as libc::c_uint, u32::MAX as libc::c_uint, CLOSE_RANGE_CLOEXEC) != 0 {
+                fail_child(err_hi, ChildStage::CloseRange, raw_errno());
+            }
+            // Rust ignores `SIGPIPE`; an ignored disposition would survive `execve`.
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+            let mut empty: libc::sigset_t = mem::zeroed();
+            libc::sigemptyset(&mut empty);
+            libc::sigprocmask(libc::SIG_SETMASK, &empty, ptr::null_mut());
+            libc::execve(plan.exec_path.as_ptr(), plan.argv_ptrs.as_ptr(), plan.envp_ptrs.as_ptr());
+            fail_child(err_hi, ChildStage::ExecGuest, raw_errno());
+        }
+    }
+    Ok(pid as i32)
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Write;

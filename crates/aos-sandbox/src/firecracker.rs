@@ -51,7 +51,7 @@ pub struct FirecrackerConfig {
     /// Host cgroup v2 slice root holding `epoch-<e>`.
     pub cgroup_root: PathBuf,
     /// `agentd`'s current epoch.
-    pub epoch: u64,
+    pub epoch: aos_types::EpochId,
     /// Wait for the guest's first `Ping` after `InstanceStart`.
     pub handshake_timeout: Duration,
 }
@@ -199,6 +199,790 @@ pub fn read_vsock_reply<R: Read>(r: &mut R) -> io::Result<u32> {
         })
 }
 
+/// Why the Firecracker driver cannot run on this host, if it cannot: not root, not x86-64,
+/// no cgroup v2, no `/dev/kvm` or `/dev/vhost-vsock`, or `firecracker`/`jailer` not at
+/// [`FIRECRACKER_VERSION`]. The kernel and initramfs digests are checked by
+/// [`FirecrackerDriver::init`].
+#[cfg(target_os = "linux")]
+pub fn host_unavailable(cfg: &FirecrackerConfig) -> Option<String> {
+    linux_impl::host_unavailable(cfg)
+}
+
+#[cfg(target_os = "linux")]
+pub use linux_impl::FirecrackerDriver;
+
+#[cfg(target_os = "linux")]
+mod linux_impl {
+    use std::fs::{self, File, OpenOptions};
+    use std::io::{self, Write};
+    use std::os::fd::{AsRawFd, OwnedFd};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    use std::os::unix::net::UnixStream;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use aos_guest::AgentState;
+    use aos_store::openat2::linux_impl::open_child_path_nofollow;
+    use aos_types::WorldId;
+    use sha2::{Digest, Sha256};
+
+    use super::*;
+    use crate::cgroup_wait::{cgroup_populated, kill_cgroup_and_wait, remove_cgroup_tree};
+    use crate::client::GuestRpcClient;
+    use crate::config::{
+        ExecOutputChunk, ExecReply, ExecRequest, FreezeOptions, FreezeReply, PingReply,
+        ResourceLimits, WorldInfo,
+    };
+    use crate::driver::{WorldBackend, WorldHandle};
+    use crate::error::SandboxError;
+    use crate::jail_mounts::unmount_all_at_or_below;
+    use crate::linux_sys::{self, ChildExit, ChildStage, ExecPlan};
+    use crate::namespace::linux_impl::{
+        HostIdRange, enable_cgroup_controllers, write_cgroup_limits,
+    };
+
+    const CGROUP2_MOUNT: &str = "/sys/fs/cgroup";
+    const HANDSHAKE_NONCE: u64 = 0x464C_4F4F_4D02;
+    /// Threads of the jailer and of Firecracker (API, VMM, one per vCPU) in the World cgroup.
+    const WORLD_PIDS_MAX: u64 = 64;
+    /// `--resource-limit no-file` for Firecracker.
+    const FIRECRACKER_NOFILE: u64 = 256;
+    /// Jailer `execve` up to `api.sock`.
+    const JAILER_START_TIMEOUT: Duration = Duration::from_secs(10);
+    const API_TIMEOUT: Duration = Duration::from_secs(10);
+    const KILL_TIMEOUT: Duration = Duration::from_secs(10);
+    const EXEC_SOCKET_TIMEOUT_GRACE: Duration = Duration::from_secs(2);
+    const POLL: Duration = Duration::from_millis(5);
+
+    fn unavailable(why: impl Into<String>) -> SandboxError {
+        SandboxError::InvalidConfig(why.into())
+    }
+
+    pub(super) fn host_unavailable(cfg: &FirecrackerConfig) -> Option<String> {
+        if linux_sys::current_euid_egid().0 != 0 {
+            return Some("the Firecracker driver needs a root agentd".into());
+        }
+        if !cfg!(target_arch = "x86_64") {
+            return Some("the Firecracker driver supports x86-64 only".into());
+        }
+        if !Path::new(CGROUP2_MOUNT).join("cgroup.controllers").exists() {
+            return Some(format!("no cgroup v2 at {CGROUP2_MOUNT}"));
+        }
+        if cfg.cgroup_root.strip_prefix(CGROUP2_MOUNT).is_err() {
+            return Some(format!(
+                "cgroup root {} is not under {CGROUP2_MOUNT}",
+                cfg.cgroup_root.display()
+            ));
+        }
+        for dev in ["/dev/kvm", "/dev/vhost-vsock"] {
+            if let Err(e) = OpenOptions::new().read(true).write(true).open(dev) {
+                return Some(format!("{dev}: {e}"));
+            }
+        }
+        for (product, bin) in [
+            ("Firecracker", &cfg.firecracker_bin),
+            ("Jailer", &cfg.jailer_bin),
+        ] {
+            let out = match Command::new(bin).arg("--version").env_clear().output() {
+                Ok(o) => o,
+                Err(e) => return Some(format!("{}: {e}", bin.display())),
+            };
+            if let Err(why) = check_version_output(product, &String::from_utf8_lossy(&out.stdout)) {
+                return Some(format!("{}: {why}", bin.display()));
+            }
+        }
+        if cfg.vcpus == 0 || cfg.mem_mib == 0 {
+            return Some("--fc-vcpus and --fc-mem-mib must be at least 1".into());
+        }
+        None
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// Read `path` and check its SHA-256 against `want`.
+    fn read_pinned(path: &Path, want: Option<&str>, flag: &str) -> Result<Vec<u8>, SandboxError> {
+        let Some(want) = want else {
+            return Err(unavailable(format!("{flag} must pin {}", path.display())));
+        };
+        let bytes = fs::read(path).map_err(|e| unavailable(format!("{}: {e}", path.display())))?;
+        let got = hex(&Sha256::digest(&bytes));
+        if !got.eq_ignore_ascii_case(want.trim()) {
+            return Err(unavailable(format!(
+                "{} has SHA-256 {got}, {flag} expects {want}",
+                path.display()
+            )));
+        }
+        Ok(bytes)
+    }
+
+    /// Runs Firecracker worlds. One per `agentd`; built after crash recovery (R2 removed any
+    /// old jail root).
+    #[derive(Debug)]
+    pub struct FirecrackerDriver {
+        cfg: FirecrackerConfig,
+    }
+
+    impl FirecrackerDriver {
+        /// Check the host and the pinned binaries, read and verify the kernel and initramfs,
+        /// mount the jail tmpfs (`MS_PRIVATE`) and copy the verified kernel and initramfs into
+        /// it. Every World binds those copies read-only, so a later change to the files under
+        /// `--guest-kernel`/`--guest-initrd` cannot reach a World unverified.
+        pub fn init(cfg: FirecrackerConfig) -> Result<Self, SandboxError> {
+            if let Some(why) = host_unavailable(&cfg) {
+                return Err(unavailable(why));
+            }
+            let kernel = read_pinned(
+                &cfg.kernel,
+                cfg.kernel_sha256.as_deref(),
+                "--guest-kernel-sha256",
+            )?;
+            let initrd = read_pinned(
+                &cfg.initrd,
+                cfg.initrd_sha256.as_deref(),
+                "--guest-initrd-sha256",
+            )?;
+
+            let jail = &cfg.jail_root;
+            let mountinfo = fs::read_to_string("/proc/self/mountinfo")?;
+            if !aos_store::btrfs::unmount_order_at_or_below(&mountinfo, jail).is_empty() {
+                return Err(unavailable(format!(
+                    "jail root {} is already mounted (crash recovery removes it)",
+                    jail.display()
+                )));
+            }
+            fs::create_dir_all(jail)?;
+            let md = fs::symlink_metadata(jail)?;
+            if !md.is_dir() {
+                return Err(unavailable(format!(
+                    "jail root {} is not a directory",
+                    jail.display()
+                )));
+            }
+            linux_sys::mount_private_tmpfs(jail, cfg.jail_size_mib).map_err(|e| {
+                SandboxError::spawn("mount_jail_tmpfs", format!("{}: {e}", jail.display()))
+            })?;
+            let fill = || -> io::Result<()> {
+                for dir in ["boot", "firecracker", "netns"] {
+                    fs::create_dir(jail.join(dir))?;
+                }
+                for (name, bytes) in [("vmlinux", &kernel), ("initrd", &initrd)] {
+                    let path = jail.join("boot").join(name);
+                    let mut f = OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o444)
+                        .open(&path)?;
+                    f.write_all(bytes)?;
+                    f.set_permissions(fs::Permissions::from_mode(0o444))?;
+                }
+                Ok(())
+            };
+            if let Err(e) = fill() {
+                let _ = crate::jail_mounts::remove_jail_root(jail);
+                return Err(SandboxError::Io(e));
+            }
+            Ok(Self { cfg })
+        }
+
+        /// Cold-boot World `world_id` from its disk image `disk` (a regular file in the pool,
+        /// handed to the World's host uid here) and wait for the guest's `Ping`.
+        pub fn spawn(&self, world_id: WorldId, disk: &Path) -> Result<WorldHandle, SandboxError> {
+            let ids = HostIdRange::claim()?;
+            let h = ids.first_id();
+            let name = format!("w-{world_id}");
+            let cfg = &self.cfg;
+            let mut world = WorldPaths {
+                cgroup: cfg
+                    .cgroup_root
+                    .join(cfg.epoch.cgroup_dir_name())
+                    .join(&name),
+                dir: cfg.jail_root.join("firecracker").join(&name),
+                netns: cfg.jail_root.join("netns").join(&name),
+                jailer: None,
+                created: false,
+            };
+            match self.boot(&mut world, &name, h, disk) {
+                Ok((client, sock)) => {
+                    let info = WorldInfo {
+                        world_id,
+                        epoch: cfg.epoch,
+                        driver_name: "firecracker",
+                        host_pid: None,
+                        cgroup_path: Some(world.cgroup.clone()),
+                        seccomp_enabled: true,
+                        userns_enabled: false,
+                        netns_isolated: true,
+                    };
+                    Ok(WorldHandle::from_backend(Box::new(
+                        FirecrackerWorldBackend {
+                            info,
+                            client,
+                            sock,
+                            world,
+                            host_ids: Some(ids),
+                            poisoned: false,
+                            destroyed: false,
+                        },
+                    )))
+                }
+                Err(e) => {
+                    if world.created && world.teardown().is_err() {
+                        ids.keep_reserved();
+                    }
+                    Err(e)
+                }
+            }
+        }
+
+        fn boot(
+            &self,
+            world: &mut WorldPaths,
+            name: &str,
+            h: u32,
+            disk: &Path,
+        ) -> Result<(GuestRpcClient<UnixStream, UnixStream>, UnixStream), SandboxError> {
+            let cfg = &self.cfg;
+            // The disk: a regular, singly linked file, now owned by H.
+            let disk_file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(disk)
+                .map_err(|e| {
+                    SandboxError::spawn("open_world_disk", format!("{}: {e}", disk.display()))
+                })?;
+            let md = disk_file.metadata()?;
+            if !md.is_file() || md.nlink() != 1 {
+                return Err(SandboxError::spawn(
+                    "open_world_disk",
+                    format!("{} is not a singly linked regular file", disk.display()),
+                ));
+            }
+            std::os::unix::fs::fchown(&disk_file, Some(h), Some(h))?;
+            disk_file.set_permissions(fs::Permissions::from_mode(0o600))?;
+
+            // The World cgroup, limits in place before the jailer is born in it.
+            let epoch_dir = world.cgroup.parent().expect("world cgroup has a parent");
+            let limits = ResourceLimits {
+                memory_max_bytes: Some((cfg.mem_mib + cfg.vmm_overhead_mib) << 20),
+                pids_max: Some(WORLD_PIDS_MAX),
+                cpu_max_percent: Some(cfg.vcpus.saturating_mul(100)),
+            };
+            fs::create_dir_all(epoch_dir).map_err(|e| SandboxError::cgroup(epoch_dir, e))?;
+            enable_cgroup_controllers(epoch_dir, &limits)?;
+            fs::create_dir(&world.cgroup).map_err(|e| SandboxError::cgroup(&world.cgroup, e))?;
+            world.created = true;
+            write_cgroup_limits(&world.cgroup, &limits)?;
+
+            // The chroot with its three bind mounts, and the netns file.
+            let root = world.dir.join("root");
+            fs::create_dir(&world.dir)?;
+            fs::create_dir(&root)?;
+            let boot_dir = cfg.jail_root.join("boot");
+            for (src, target) in [
+                (None, "disk.img"),
+                (Some(boot_dir.join("vmlinux")), "vmlinux"),
+                (Some(boot_dir.join("initrd")), "initrd"),
+            ] {
+                let target = root.join(target);
+                File::create_new(&target)?;
+                match src {
+                    None => linux_sys::clone_detached_mount_fd(disk_file.as_raw_fd(), false),
+                    Some(src) => linux_sys::clone_detached_mount(&src, true),
+                }
+                .and_then(|m| linux_sys::lock_down_mount(m.as_raw_fd()).map(|()| m))
+                .and_then(|m| linux_sys::attach_detached_mount(m.as_raw_fd(), &target))
+                .map_err(|e| {
+                    SandboxError::spawn("bind_into_chroot", format!("{}: {e}", target.display()))
+                })?;
+            }
+            drop(disk_file);
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&world.netns)?;
+            linux_sys::bind_new_netns(&world.netns)
+                .map_err(|e| SandboxError::spawn("create_netns", e))?;
+            let root_fd = linux_sys::open_dir_nofollow_cloexec(&root)?;
+
+            // The jailer, born in the World cgroup.
+            let parent_cgroup = epoch_dir
+                .strip_prefix(CGROUP2_MOUNT)
+                .expect("checked by host_unavailable")
+                .to_string_lossy()
+                .into_owned();
+            let args = jailer_args(cfg, name, h, &parent_cgroup, &limits, &world.netns);
+            let plan = ExecPlan::new(&cfg.jailer_bin, &args)?;
+            let cg_fd = linux_sys::open_dir_nofollow_cloexec(&world.cgroup)
+                .map_err(|e| SandboxError::cgroup(&world.cgroup, e))?;
+            let null = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/null")?;
+            let (err_rd, err_wr) = linux_sys::create_cloexec_pipe()?;
+            let pid = linux_sys::spawn_exec_in_cgroup(
+                &plan,
+                cg_fd.as_raw_fd(),
+                null.as_raw_fd(),
+                err_wr.as_raw_fd(),
+            )
+            .map_err(|e| SandboxError::spawn("clone3_jailer", e))?;
+            world.jailer = Some(pid);
+            drop((err_wr, cg_fd, null));
+            let err_buf = linux_sys::read_to_end_within(err_rd, JAILER_START_TIMEOUT)
+                .map_err(|e| SandboxError::spawn("jailer_err_pipe", e))?;
+            if err_buf.len() >= 8 {
+                let stage = u32::from_ne_bytes(err_buf[0..4].try_into().expect("4 bytes"));
+                let errno = i32::from_ne_bytes(err_buf[4..8].try_into().expect("4 bytes"));
+                return Err(SandboxError::SpawnFailed {
+                    stage: ChildStage::from_u32(stage),
+                    message: format!("{} (jailer)", io::Error::from_raw_os_error(errno)),
+                });
+            }
+
+            // `api.sock`, reaping the jailer once it has started Firecracker.
+            let deadline = Instant::now() + JAILER_START_TIMEOUT;
+            loop {
+                world.reap_jailer()?;
+                if open_socket(&root_fd, "api.sock", h).is_ok() {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    return Err(SandboxError::spawn(
+                        "jailer",
+                        format!("no api.sock within {JAILER_START_TIMEOUT:?}"),
+                    ));
+                }
+                thread::sleep(POLL);
+            }
+
+            let api =
+                |method: &str, path: &str, body: serde_json::Value| -> Result<(), SandboxError> {
+                    api_call(&root_fd, h, method, path, &body.to_string()).map_err(|e| {
+                        SandboxError::spawn("firecracker_api", format!("{method} {path}: {e}"))
+                    })
+                };
+            api(
+                "PUT",
+                "/machine-config",
+                serde_json::json!({"vcpu_count": cfg.vcpus, "mem_size_mib": cfg.mem_mib}),
+            )?;
+            api(
+                "PUT",
+                "/boot-source",
+                serde_json::json!({
+                    "kernel_image_path": "/vmlinux",
+                    "initrd_path": "/initrd",
+                    "boot_args": boot_args(),
+                }),
+            )?;
+            api(
+                "PUT",
+                "/drives/disk",
+                serde_json::json!({
+                    "drive_id": "disk",
+                    "path_on_host": "/disk.img",
+                    "is_root_device": false,
+                    "is_read_only": false,
+                }),
+            )?;
+            api(
+                "PUT",
+                "/vsock",
+                serde_json::json!({"guest_cid": GUEST_CID, "uds_path": "/v.sock"}),
+            )?;
+            api("PUT", "/entropy", serde_json::json!({}))?;
+            api(
+                "PUT",
+                "/actions",
+                serde_json::json!({"action_type": "InstanceStart"}),
+            )?;
+
+            self.handshake(world, &root_fd, h)
+        }
+
+        /// Connect to the guest through `v.sock` until it answers `Ping` as `Ready`, failing
+        /// early once the VM has ended (cgroup `populated 0`).
+        fn handshake(
+            &self,
+            world: &mut WorldPaths,
+            root_fd: &OwnedFd,
+            h: u32,
+        ) -> Result<(GuestRpcClient<UnixStream, UnixStream>, UnixStream), SandboxError> {
+            let deadline = Instant::now() + self.cfg.handshake_timeout;
+            let mut last = String::from("no attempt");
+            loop {
+                world.reap_jailer()?;
+                if !cgroup_populated(&world.cgroup)
+                    .map_err(|e| SandboxError::cgroup(&world.cgroup, e))?
+                {
+                    return Err(SandboxError::HandshakeFailed(format!(
+                        "the VM ended before the guest answered ({last})"
+                    )));
+                }
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(SandboxError::HandshakeFailed(format!(
+                        "no guest answer within {:?} ({last})",
+                        self.cfg.handshake_timeout
+                    )));
+                }
+                match vsock_connect(root_fd, h, left) {
+                    Ok(sock) => {
+                        let reader = sock.try_clone()?;
+                        let writer = sock.try_clone()?;
+                        let mut client = GuestRpcClient::new(reader, writer);
+                        let pong = client
+                            .ping(HANDSHAKE_NONCE)
+                            .map_err(|e| SandboxError::HandshakeFailed(e.to_string()))?;
+                        if pong.state != AgentState::Ready {
+                            return Err(SandboxError::HandshakeFailed(format!(
+                                "expected the guest Ready, got {:?}",
+                                pong.state
+                            )));
+                        }
+                        sock.set_read_timeout(None)?;
+                        sock.set_write_timeout(None)?;
+                        return Ok((client, sock));
+                    }
+                    Err(e) => last = e.to_string(),
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+
+    /// `jailer` argv after `argv[0]` (design §4.4).
+    pub(super) fn jailer_args(
+        cfg: &FirecrackerConfig,
+        name: &str,
+        h: u32,
+        parent_cgroup: &str,
+        limits: &ResourceLimits,
+        netns: &Path,
+    ) -> Vec<String> {
+        let mut a: Vec<String> = vec![
+            "--id".into(),
+            name.into(),
+            "--exec-file".into(),
+            cfg.firecracker_bin.display().to_string(),
+            "--uid".into(),
+            h.to_string(),
+            "--gid".into(),
+            h.to_string(),
+            "--cgroup-version".into(),
+            "2".into(),
+            "--parent-cgroup".into(),
+            parent_cgroup.into(),
+        ];
+        if let Some(bytes) = limits.memory_max_bytes {
+            a.extend(["--cgroup".into(), format!("memory.max={bytes}")]);
+            a.extend(["--cgroup".into(), "memory.swap.max=0".into()]);
+        }
+        if let Some(n) = limits.pids_max {
+            a.extend(["--cgroup".into(), format!("pids.max={n}")]);
+        }
+        if let Some(p) = limits.cpu_max_percent {
+            a.extend([
+                "--cgroup".into(),
+                format!("cpu.max={} 100000", u64::from(p) * 1000),
+            ]);
+        }
+        a.extend([
+            "--chroot-base-dir".into(),
+            cfg.jail_root.display().to_string(),
+            "--netns".into(),
+            netns.display().to_string(),
+            "--new-pid-ns".into(),
+            "--resource-limit".into(),
+            format!("no-file={FIRECRACKER_NOFILE}"),
+            "--".into(),
+            "--api-sock".into(),
+            "/api.sock".into(),
+        ]);
+        a
+    }
+
+    /// Open `name` in the chroot without following symlinks, check it is a socket owned by
+    /// `h`, and connect to exactly that inode through `/proc/self/fd` (design §4.4, N2).
+    pub(super) fn open_socket(root_fd: &OwnedFd, name: &str, h: u32) -> io::Result<UnixStream> {
+        let fd = open_child_path_nofollow(root_fd, name)?;
+        let file = File::from(fd);
+        let md = file.metadata()?;
+        use std::os::unix::fs::FileTypeExt;
+        if !md.file_type().is_socket() || md.uid() != h {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{name} is not a socket owned by uid {h}"),
+            ));
+        }
+        UnixStream::connect(format!("/proc/self/fd/{}", file.as_raw_fd()))
+    }
+
+    fn api_call(root_fd: &OwnedFd, h: u32, method: &str, path: &str, body: &str) -> io::Result<()> {
+        let mut s = open_socket(root_fd, "api.sock", h)?;
+        s.set_read_timeout(Some(API_TIMEOUT))?;
+        s.set_write_timeout(Some(API_TIMEOUT))?;
+        s.write_all(&api_request(method, path, body))?;
+        let (status, resp) = read_api_response(&mut s)?;
+        if (200..300).contains(&status) {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!(
+                "HTTP {status}: {}",
+                String::from_utf8_lossy(&resp)
+            )))
+        }
+    }
+
+    fn vsock_connect(root_fd: &OwnedFd, h: u32, left: Duration) -> io::Result<UnixStream> {
+        let mut s = open_socket(root_fd, "v.sock", h)?;
+        s.set_read_timeout(Some(left))?;
+        s.set_write_timeout(Some(left))?;
+        s.write_all(format!("CONNECT {GUEST_VSOCK_PORT}\n").as_bytes())?;
+        read_vsock_reply(&mut s)?;
+        Ok(s)
+    }
+
+    /// Host resources of one World.
+    struct WorldPaths {
+        cgroup: PathBuf,
+        /// `<jail>/firecracker/w-<id>`, the chroot's parent.
+        dir: PathBuf,
+        netns: PathBuf,
+        /// The jailer while not yet reaped.
+        jailer: Option<i32>,
+        /// Something was created that teardown must remove.
+        created: bool,
+    }
+
+    impl WorldPaths {
+        /// Reap the jailer if it has exited; a failed exit is an error.
+        fn reap_jailer(&mut self) -> Result<(), SandboxError> {
+            let Some(pid) = self.jailer else {
+                return Ok(());
+            };
+            match linux_sys::wait_child(pid, true)? {
+                None => Ok(()),
+                Some(ChildExit::Exited(0)) => {
+                    self.jailer = None;
+                    Ok(())
+                }
+                Some(other) => {
+                    self.jailer = None;
+                    Err(SandboxError::spawn(
+                        "jailer",
+                        format!("jailer ended with {other:?}"),
+                    ))
+                }
+            }
+        }
+
+        /// Design §4.4 "destroy" steps 1–2: `cgroup.kill` and `populated 0`, reap the jailer,
+        /// remove the cgroup, unmount (non-lazy, deepest first) and delete the chroot tree and
+        /// the netns file.
+        fn teardown(&mut self) -> Result<(), SandboxError> {
+            kill_cgroup_and_wait(&self.cgroup, KILL_TIMEOUT)
+                .map_err(|e| SandboxError::cgroup(&self.cgroup, e))?;
+            if let Some(pid) = self.jailer.take() {
+                // It was in the cgroup, so it is gone; this only collects it.
+                linux_sys::wait_child(pid, false)?;
+            }
+            remove_cgroup_tree(&self.cgroup).map_err(|e| SandboxError::cgroup(&self.cgroup, e))?;
+            for path in [&self.dir, &self.netns] {
+                unmount_all_at_or_below(path)?;
+            }
+            match fs::remove_dir_all(&self.dir) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+            match fs::remove_file(&self.netns) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+            self.created = false;
+            Ok(())
+        }
+    }
+
+    struct FirecrackerWorldBackend {
+        info: WorldInfo,
+        client: GuestRpcClient<UnixStream, UnixStream>,
+        sock: UnixStream,
+        world: WorldPaths,
+        host_ids: Option<HostIdRange>,
+        poisoned: bool,
+        destroyed: bool,
+    }
+
+    impl FirecrackerWorldBackend {
+        fn check_usable(&self) -> Result<(), SandboxError> {
+            if self.destroyed {
+                return Err(SandboxError::WorldDestroyed);
+            }
+            if self.poisoned {
+                return Err(SandboxError::ProtocolViolation(
+                    "the v.sock connection was poisoned after an I/O or timeout error".into(),
+                ));
+            }
+            Ok(())
+        }
+
+        fn poison_on_transport_error<T>(
+            &mut self,
+            r: Result<T, SandboxError>,
+        ) -> Result<T, SandboxError> {
+            if matches!(r, Err(SandboxError::Codec(_) | SandboxError::Io(_))) {
+                self.poisoned = true;
+            }
+            r
+        }
+    }
+
+    impl WorldBackend for FirecrackerWorldBackend {
+        fn info(&self) -> &WorldInfo {
+            &self.info
+        }
+
+        fn ping(&mut self, nonce: u64) -> Result<PingReply, SandboxError> {
+            self.check_usable()?;
+            let r = self.client.ping(nonce);
+            self.poison_on_transport_error(r)
+        }
+
+        fn exec_streaming(
+            &mut self,
+            req: ExecRequest,
+            on_chunk: &mut dyn FnMut(ExecOutputChunk),
+        ) -> Result<ExecReply, SandboxError> {
+            self.check_usable()?;
+            if let Some(t) = req.timeout {
+                let t = Some(t.saturating_add(EXEC_SOCKET_TIMEOUT_GRACE));
+                self.sock.set_read_timeout(t)?;
+                self.sock.set_write_timeout(t)?;
+            }
+            let r = self.client.exec_streaming(req, on_chunk);
+            let _ = self.sock.set_read_timeout(None);
+            let _ = self.sock.set_write_timeout(None);
+            self.poison_on_transport_error(r)
+        }
+
+        fn freeze_and_sync(&mut self, _opts: FreezeOptions) -> Result<FreezeReply, SandboxError> {
+            Err(SandboxError::UnsupportedPlatform(
+                "Checkpoint of Firecracker worlds is not in S1",
+            ))
+        }
+
+        fn unfreeze(&mut self, _timeout: Duration) -> Result<(), SandboxError> {
+            Err(SandboxError::UnsupportedPlatform(
+                "Checkpoint of Firecracker worlds is not in S1",
+            ))
+        }
+
+        fn destroy(&mut self) -> Result<(), SandboxError> {
+            if self.destroyed {
+                return Ok(());
+            }
+            self.destroyed = true;
+            let _ = self.sock.shutdown(std::net::Shutdown::Both);
+            let res = self.world.teardown();
+            if let (Err(_), Some(ids)) = (&res, &self.host_ids) {
+                ids.keep_reserved();
+            }
+            self.host_ids = None;
+            res
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::os::unix::fs::symlink;
+        use std::os::unix::net::UnixListener;
+
+        use super::*;
+
+        fn cfg() -> FirecrackerConfig {
+            FirecrackerConfig {
+                firecracker_bin: "/opt/fc/firecracker".into(),
+                jailer_bin: "/opt/fc/jailer".into(),
+                kernel: "/k".into(),
+                kernel_sha256: None,
+                initrd: "/i".into(),
+                initrd_sha256: None,
+                jail_root: "/run/forkloom/jail".into(),
+                jail_size_mib: 1024,
+                vcpus: 2,
+                mem_mib: 512,
+                vmm_overhead_mib: 128,
+                cgroup_root: "/sys/fs/cgroup/forkloom.slice".into(),
+                epoch: aos_types::EpochId::new(3).unwrap(),
+                handshake_timeout: Duration::from_secs(10),
+            }
+        }
+
+        #[test]
+        fn jailer_args_follow_the_design() {
+            let limits = ResourceLimits {
+                memory_max_bytes: Some(640 << 20),
+                pids_max: Some(WORLD_PIDS_MAX),
+                cpu_max_percent: Some(200),
+            };
+            let a = jailer_args(
+                &cfg(),
+                "w-x",
+                300_000,
+                "forkloom.slice/epoch-3",
+                &limits,
+                Path::new("/run/forkloom/jail/netns/w-x"),
+            )
+            .join(" ");
+            assert_eq!(
+                a,
+                "--id w-x --exec-file /opt/fc/firecracker --uid 300000 --gid 300000 \
+                 --cgroup-version 2 --parent-cgroup forkloom.slice/epoch-3 \
+                 --cgroup memory.max=671088640 --cgroup memory.swap.max=0 --cgroup pids.max=64 \
+                 --cgroup cpu.max=200000 100000 --chroot-base-dir /run/forkloom/jail \
+                 --netns /run/forkloom/jail/netns/w-x --new-pid-ns --resource-limit no-file=256 \
+                 -- --api-sock /api.sock"
+            );
+        }
+
+        #[test]
+        fn sockets_are_connected_only_as_non_symlink_sockets_of_the_world_uid() {
+            let dir = std::env::temp_dir().join(format!("fc-sock-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir(&dir).unwrap();
+            let _listener = UnixListener::bind(dir.join("api.sock")).unwrap();
+            let me = linux_sys::current_euid_egid().0;
+            symlink("api.sock", dir.join("v.sock")).unwrap();
+            fs::write(dir.join("file"), b"x").unwrap();
+            let root = linux_sys::open_dir_nofollow_cloexec(&dir).unwrap();
+
+            open_socket(&root, "api.sock", me).expect("the real socket");
+            let err = open_socket(&root, "api.sock", me + 1).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "wrong owner");
+            let err = open_socket(&root, "v.sock", me).unwrap_err();
+            // The link points at a good socket: had it been followed, this would connect.
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::PermissionDenied,
+                "a symlink is opened itself and refused: {err}"
+            );
+            let err = open_socket(&root, "file", me).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "not a socket");
+            assert!(
+                open_socket(&root, "../x", me).is_err(),
+                "nothing outside the chroot"
+            );
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
