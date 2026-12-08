@@ -223,6 +223,7 @@ mod linux_impl {
     use std::os::unix::net::UnixStream;
     use std::path::{Path, PathBuf};
     use std::process::Command;
+    use std::sync::{Arc, Mutex, PoisonError};
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -663,12 +664,13 @@ mod linux_impl {
                         self.cfg.handshake_timeout
                     )));
                 }
-                match vsock_connect(root_fd, h, left.min(VSOCK_ATTEMPT_TIMEOUT)) {
+                let attempt = Instant::now() + left.min(VSOCK_ATTEMPT_TIMEOUT);
+                match vsock_connect(root_fd, h, attempt) {
                     Ok(sock) => {
                         let mut conn = VsockConn::new(sock)?;
+                        // The first Ping gets what is left of the handshake (R-013-C6).
                         let pong = conn
-                            .client
-                            .ping(HANDSHAKE_NONCE)
+                            .until(Some(deadline), |c| c.ping(HANDSHAKE_NONCE))
                             .map_err(|e| SandboxError::HandshakeFailed(e.to_string()))?;
                         if pong.state != AgentState::Ready {
                             return Err(SandboxError::HandshakeFailed(format!(
@@ -676,8 +678,6 @@ mod linux_impl {
                                 pong.state
                             )));
                         }
-                        conn.sock.set_read_timeout(None)?;
-                        conn.sock.set_write_timeout(None)?;
                         return Ok(conn);
                     }
                     Err(e) => last = e.to_string(),
@@ -770,25 +770,28 @@ mod linux_impl {
         }
     }
 
-    /// Send one API request on `s` and read its response within `timeout`.
-    fn api_exchange(
-        mut s: UnixStream,
-        req: &[u8],
-        timeout: Duration,
-    ) -> io::Result<(u16, Vec<u8>)> {
-        s.set_read_timeout(Some(timeout))?;
-        s.set_write_timeout(Some(timeout))?;
+    /// Send one API request on `s` and read its response, all within `timeout`.
+    fn api_exchange(s: UnixStream, req: &[u8], timeout: Duration) -> io::Result<(u16, Vec<u8>)> {
+        let deadline = Deadline::default();
+        deadline.set(Some(Instant::now() + timeout));
+        let mut s = DeadlineStream { sock: s, deadline };
         s.write_all(req)?;
         read_api_response(&mut s)
     }
 
-    fn vsock_connect(root_fd: &OwnedFd, h: u32, left: Duration) -> io::Result<UnixStream> {
-        let mut s = open_socket(root_fd, "v.sock", h)?;
-        s.set_read_timeout(Some(left))?;
-        s.set_write_timeout(Some(left))?;
+    /// `CONNECT` through `v.sock`, the reply read by `at`.
+    fn vsock_connect(root_fd: &OwnedFd, h: u32, at: Instant) -> io::Result<UnixStream> {
+        let deadline = Deadline::default();
+        deadline.set(Some(at));
+        let mut s = DeadlineStream {
+            sock: open_socket(root_fd, "v.sock", h)?,
+            deadline,
+        };
         s.write_all(format!("CONNECT {GUEST_VSOCK_PORT}\n").as_bytes())?;
         read_vsock_reply(&mut s)?;
-        Ok(s)
+        s.sock.set_read_timeout(None)?;
+        s.sock.set_write_timeout(None)?;
+        Ok(s.sock)
     }
 
     /// Host resources of one World.
@@ -864,16 +867,108 @@ mod linux_impl {
         }
     }
 
-    /// The `v.sock` connection to `aos-guest`.
-    struct VsockConn {
-        client: GuestRpcClient<UnixStream, UnixStream>,
+    /// A wall-clock deadline shared by the reader and the writer of one connection.
+    #[derive(Clone, Default)]
+    struct Deadline(Arc<Mutex<Option<Instant>>>);
+
+    impl Deadline {
+        fn set(&self, at: Option<Instant>) {
+            *self.0.lock().unwrap_or_else(PoisonError::into_inner) = at;
+        }
+
+        fn get(&self) -> Option<Instant> {
+            *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+    }
+
+    /// A `UnixStream` whose reads and writes all end at its [`Deadline`] (R-013-N2): before
+    /// each one the socket timeout is set to the time left, so a peer that dribbles bytes
+    /// cannot stretch the wait. An expired deadline is `TimedOut`; `EINTR` is retried.
+    struct DeadlineStream {
         sock: UnixStream,
+        deadline: Deadline,
+    }
+
+    impl DeadlineStream {
+        fn io<T>(
+            &mut self,
+            read: bool,
+            mut op: impl FnMut(&mut UnixStream) -> io::Result<T>,
+        ) -> io::Result<T> {
+            let timed_out = || io::Error::new(io::ErrorKind::TimedOut, "the deadline passed");
+            loop {
+                let left = match self.deadline.get() {
+                    None => None,
+                    Some(at) => {
+                        let left = at.saturating_duration_since(Instant::now());
+                        if left.is_zero() {
+                            return Err(timed_out());
+                        }
+                        Some(left)
+                    }
+                };
+                if read {
+                    self.sock.set_read_timeout(left)?;
+                } else {
+                    self.sock.set_write_timeout(left)?;
+                }
+                match op(&mut self.sock) {
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Err(timed_out()),
+                    r => return r,
+                }
+            }
+        }
+    }
+
+    impl io::Read for DeadlineStream {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.io(true, |s| s.read(buf))
+        }
+    }
+
+    impl Write for DeadlineStream {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.io(false, |s| s.write(buf))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.sock.flush()
+        }
+    }
+
+    /// The `v.sock` connection to `aos-guest`; every call on `client` ends at `deadline`.
+    struct VsockConn {
+        client: GuestRpcClient<DeadlineStream, DeadlineStream>,
+        sock: UnixStream,
+        deadline: Deadline,
     }
 
     impl VsockConn {
         fn new(sock: UnixStream) -> io::Result<Self> {
-            let client = GuestRpcClient::new(sock.try_clone()?, sock.try_clone()?);
-            Ok(Self { client, sock })
+            let deadline = Deadline::default();
+            let stream = |s: UnixStream| DeadlineStream {
+                sock: s,
+                deadline: deadline.clone(),
+            };
+            let client = GuestRpcClient::new(stream(sock.try_clone()?), stream(sock.try_clone()?));
+            Ok(Self {
+                client,
+                sock,
+                deadline,
+            })
+        }
+
+        /// Run `f` with every read and write ending by `at` (none: no limit).
+        fn until<T>(
+            &mut self,
+            at: Option<Instant>,
+            f: impl FnOnce(&mut GuestRpcClient<DeadlineStream, DeadlineStream>) -> T,
+        ) -> T {
+            self.deadline.set(at);
+            let r = f(&mut self.client);
+            self.deadline.set(None);
+            r
         }
     }
 
@@ -923,7 +1018,13 @@ mod linux_impl {
             &mut self,
             r: Result<T, SandboxError>,
         ) -> Result<T, SandboxError> {
-            if matches!(r, Err(SandboxError::Codec(_) | SandboxError::Io(_))) {
+            // A protocol violation leaves the stream out of step too (R-013-N7).
+            if matches!(
+                r,
+                Err(SandboxError::Codec(_)
+                    | SandboxError::Io(_)
+                    | SandboxError::ProtocolViolation(_))
+            ) {
                 self.poisoned = true;
             }
             r
@@ -937,7 +1038,8 @@ mod linux_impl {
 
         fn ping(&mut self, nonce: u64) -> Result<PingReply, SandboxError> {
             self.check_usable()?;
-            let r = self.conn.client.ping(nonce);
+            let at = Instant::now() + self.ping_timeout;
+            let r = self.conn.until(Some(at), |c| c.ping(nonce));
             self.poison_on_transport_error(r)
         }
 
@@ -947,14 +1049,11 @@ mod linux_impl {
             on_chunk: &mut dyn FnMut(ExecOutputChunk),
         ) -> Result<ExecReply, SandboxError> {
             self.check_usable()?;
-            if let Some(t) = req.timeout {
-                let t = Some(t.saturating_add(EXEC_SOCKET_TIMEOUT_GRACE));
-                self.conn.sock.set_read_timeout(t)?;
-                self.conn.sock.set_write_timeout(t)?;
-            }
-            let r = self.conn.client.exec_streaming(req, on_chunk);
-            let _ = self.conn.sock.set_read_timeout(None);
-            let _ = self.conn.sock.set_write_timeout(None);
+            // The whole Exec, not each read, ends by timeout + grace.
+            let at = req
+                .timeout
+                .map(|t| Instant::now() + t.saturating_add(EXEC_SOCKET_TIMEOUT_GRACE));
+            let r = self.conn.until(at, |c| c.exec_streaming(req, on_chunk));
             self.poison_on_transport_error(r)
         }
 
