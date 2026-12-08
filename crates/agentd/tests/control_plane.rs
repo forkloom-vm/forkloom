@@ -2404,8 +2404,9 @@ async fn a_firecracker_checkpoint_that_cannot_run_leaves_nothing() {
     );
     assert_eq!(frame_count(&svc).await, 2);
 
-    // Durable with a fingerprint: T1 runs, the dev tree backend keeps no block images, and the
-    // Preparing frame is deleted again. The same key gets the same answer, not a replay.
+    // Durable with a fingerprint: T1 runs, the capture fails (the dev tree backend keeps no
+    // block images; off Linux there are no VM snapshots at all) and the Preparing frame is
+    // deleted again. The same key gets the same answer, not a replay.
     *sandbox.fingerprint.lock().unwrap() = Some(aos_meta::VmSnapshotMeta {
         firecracker_version: "v1.18.0".into(),
         kernel_sha256: "aa".into(),
@@ -2414,13 +2415,18 @@ async fn a_firecracker_checkpoint_that_cannot_run_leaves_nothing() {
         mem_mib: 512,
         cpu_id_sha256: "cc".into(),
     });
+    let not_kept = if cfg!(target_os = "linux") {
+        "block images"
+    } else {
+        "need Linux"
+    };
     for _ in 0..2 {
         let err = svc
             .checkpoint(Request::new(checkpoint("cp", FrameDurability::Durable)))
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::Unimplemented);
-        assert!(err.message().contains("block images"), "{}", err.message());
+        assert!(err.message().contains(not_kept), "{}", err.message());
         assert_eq!(frame_count(&svc).await, 2);
     }
 
