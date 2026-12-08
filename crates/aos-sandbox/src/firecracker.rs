@@ -428,7 +428,7 @@ mod linux_impl {
                 jailer: None,
             };
             match self.boot(&mut world, &name, h, disk) {
-                Ok((client, sock)) => {
+                Ok(conn) => {
                     let info = WorldInfo {
                         world_id,
                         epoch: cfg.epoch,
@@ -440,15 +440,13 @@ mod linux_impl {
                         netns_isolated: true,
                     };
                     Ok(WorldHandle::from_backend(Box::new(
-                        FirecrackerWorldBackend {
+                        FirecrackerWorldBackend::new(
                             info,
-                            client,
-                            sock,
+                            conn,
                             world,
-                            host_ids: Some(ids),
-                            poisoned: false,
-                            destroyed: false,
-                        },
+                            Some(ids),
+                            cfg.handshake_timeout,
+                        ),
                     )))
                 }
                 Err(e) => {
@@ -466,7 +464,7 @@ mod linux_impl {
             name: &str,
             h: u32,
             disk: &Path,
-        ) -> Result<(GuestRpcClient<UnixStream, UnixStream>, UnixStream), SandboxError> {
+        ) -> Result<VsockConn, SandboxError> {
             let cfg = &self.cfg;
             let avail = linux_sys::statvfs_available(&cfg.jail_root)?;
             if avail < self.world_jail_bytes {
@@ -646,7 +644,7 @@ mod linux_impl {
             world: &mut WorldPaths,
             root_fd: &OwnedFd,
             h: u32,
-        ) -> Result<(GuestRpcClient<UnixStream, UnixStream>, UnixStream), SandboxError> {
+        ) -> Result<VsockConn, SandboxError> {
             let deadline = Instant::now() + self.cfg.handshake_timeout;
             let mut last = String::from("no attempt");
             loop {
@@ -667,10 +665,9 @@ mod linux_impl {
                 }
                 match vsock_connect(root_fd, h, left.min(VSOCK_ATTEMPT_TIMEOUT)) {
                     Ok(sock) => {
-                        let reader = sock.try_clone()?;
-                        let writer = sock.try_clone()?;
-                        let mut client = GuestRpcClient::new(reader, writer);
-                        let pong = client
+                        let mut conn = VsockConn::new(sock)?;
+                        let pong = conn
+                            .client
                             .ping(HANDSHAKE_NONCE)
                             .map_err(|e| SandboxError::HandshakeFailed(e.to_string()))?;
                         if pong.state != AgentState::Ready {
@@ -679,9 +676,9 @@ mod linux_impl {
                                 pong.state
                             )));
                         }
-                        sock.set_read_timeout(None)?;
-                        sock.set_write_timeout(None)?;
-                        return Ok((client, sock));
+                        conn.sock.set_read_timeout(None)?;
+                        conn.sock.set_write_timeout(None)?;
+                        return Ok(conn);
                     }
                     Err(e) => last = e.to_string(),
                 }
@@ -761,11 +758,8 @@ mod linux_impl {
     }
 
     fn api_call(root_fd: &OwnedFd, h: u32, method: &str, path: &str, body: &str) -> io::Result<()> {
-        let mut s = open_socket(root_fd, "api.sock", h)?;
-        s.set_read_timeout(Some(API_TIMEOUT))?;
-        s.set_write_timeout(Some(API_TIMEOUT))?;
-        s.write_all(&api_request(method, path, body))?;
-        let (status, resp) = read_api_response(&mut s)?;
+        let s = open_socket(root_fd, "api.sock", h)?;
+        let (status, resp) = api_exchange(s, &api_request(method, path, body), API_TIMEOUT)?;
         if (200..300).contains(&status) {
             Ok(())
         } else {
@@ -774,6 +768,18 @@ mod linux_impl {
                 String::from_utf8_lossy(&resp)
             )))
         }
+    }
+
+    /// Send one API request on `s` and read its response within `timeout`.
+    fn api_exchange(
+        mut s: UnixStream,
+        req: &[u8],
+        timeout: Duration,
+    ) -> io::Result<(u16, Vec<u8>)> {
+        s.set_read_timeout(Some(timeout))?;
+        s.set_write_timeout(Some(timeout))?;
+        s.write_all(req)?;
+        read_api_response(&mut s)
     }
 
     fn vsock_connect(root_fd: &OwnedFd, h: u32, left: Duration) -> io::Result<UnixStream> {
@@ -858,17 +864,49 @@ mod linux_impl {
         }
     }
 
-    struct FirecrackerWorldBackend {
-        info: WorldInfo,
+    /// The `v.sock` connection to `aos-guest`.
+    struct VsockConn {
         client: GuestRpcClient<UnixStream, UnixStream>,
         sock: UnixStream,
+    }
+
+    impl VsockConn {
+        fn new(sock: UnixStream) -> io::Result<Self> {
+            let client = GuestRpcClient::new(sock.try_clone()?, sock.try_clone()?);
+            Ok(Self { client, sock })
+        }
+    }
+
+    struct FirecrackerWorldBackend {
+        info: WorldInfo,
+        conn: VsockConn,
         world: WorldPaths,
         host_ids: Option<HostIdRange>,
+        /// Longest wait for a `Pong`.
+        ping_timeout: Duration,
         poisoned: bool,
         destroyed: bool,
     }
 
     impl FirecrackerWorldBackend {
+        fn new(
+            info: WorldInfo,
+            conn: VsockConn,
+            world: WorldPaths,
+            host_ids: Option<HostIdRange>,
+            ping_timeout: Duration,
+        ) -> Self {
+            Self {
+                info,
+                conn,
+                world,
+                host_ids,
+                ping_timeout,
+                poisoned: false,
+                destroyed: false,
+            }
+        }
+
         fn check_usable(&self) -> Result<(), SandboxError> {
             if self.destroyed {
                 return Err(SandboxError::WorldDestroyed);
@@ -899,7 +937,7 @@ mod linux_impl {
 
         fn ping(&mut self, nonce: u64) -> Result<PingReply, SandboxError> {
             self.check_usable()?;
-            let r = self.client.ping(nonce);
+            let r = self.conn.client.ping(nonce);
             self.poison_on_transport_error(r)
         }
 
@@ -911,12 +949,12 @@ mod linux_impl {
             self.check_usable()?;
             if let Some(t) = req.timeout {
                 let t = Some(t.saturating_add(EXEC_SOCKET_TIMEOUT_GRACE));
-                self.sock.set_read_timeout(t)?;
-                self.sock.set_write_timeout(t)?;
+                self.conn.sock.set_read_timeout(t)?;
+                self.conn.sock.set_write_timeout(t)?;
             }
-            let r = self.client.exec_streaming(req, on_chunk);
-            let _ = self.sock.set_read_timeout(None);
-            let _ = self.sock.set_write_timeout(None);
+            let r = self.conn.client.exec_streaming(req, on_chunk);
+            let _ = self.conn.sock.set_read_timeout(None);
+            let _ = self.conn.sock.set_write_timeout(None);
             self.poison_on_transport_error(r)
         }
 
@@ -937,7 +975,7 @@ mod linux_impl {
                 return Ok(());
             }
             self.destroyed = true;
-            let _ = self.sock.shutdown(std::net::Shutdown::Both);
+            let _ = self.conn.sock.shutdown(std::net::Shutdown::Both);
             let res = self.world.teardown();
             if let (Err(_), Some(ids)) = (&res, &self.host_ids) {
                 ids.keep_reserved();
@@ -1029,6 +1067,113 @@ mod linux_impl {
                 "nothing outside the chroot"
             );
             fs::remove_dir_all(&dir).unwrap();
+        }
+
+        /// A backend over one end of a socketpair; nothing on the host is ever torn down.
+        fn backend_over(sock: UnixStream, ping_timeout: Duration) -> FirecrackerWorldBackend {
+            let world_id = WorldId::try_random().unwrap();
+            let info = WorldInfo {
+                world_id,
+                epoch: aos_types::EpochId::new(3).unwrap(),
+                driver_name: "firecracker",
+                host_pid: None,
+                cgroup_path: None,
+                seccomp_enabled: true,
+                userns_enabled: false,
+                netns_isolated: true,
+            };
+            let world = WorldPaths {
+                cgroup: "/nonexistent/cgroup".into(),
+                dir: "/nonexistent/dir".into(),
+                netns: "/nonexistent/netns".into(),
+                disk: None,
+                jailer: None,
+            };
+            FirecrackerWorldBackend::new(
+                info,
+                VsockConn::new(sock).unwrap(),
+                world,
+                None,
+                ping_timeout,
+            )
+        }
+
+        /// R-013-N2: a reply dribbled one byte at a time, each within the per-read timeout,
+        /// must still end at the request's deadline.
+        #[test]
+        fn a_dribbled_api_response_ends_at_the_deadline() {
+            let (a, mut b) = UnixStream::pair().unwrap();
+            thread::spawn(move || {
+                for byte in b"HTTP/1.1 204 \r\n\r\n" {
+                    thread::sleep(Duration::from_millis(150));
+                    if b.write_all(&[*byte]).is_err() {
+                        return;
+                    }
+                }
+            });
+            let start = Instant::now();
+            let r = api_exchange(a, b"PUT /x HTTP/1.1\r\n\r\n", Duration::from_secs(1));
+            let took = start.elapsed();
+            assert!(r.is_err(), "the dribble outlasts the deadline: {r:?}");
+            assert!(took < Duration::from_secs(2), "ended after {took:?}");
+        }
+
+        /// R-013-N2/C6: a guest that never answers `Ping` must not hang the caller.
+        #[test]
+        fn a_silent_guest_ping_ends_at_its_timeout_and_poisons() {
+            let (a, b) = UnixStream::pair().unwrap();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_secs(3));
+                drop(b);
+            });
+            let mut be = backend_over(a, Duration::from_millis(500));
+            let start = Instant::now();
+            assert!(be.ping(7).is_err());
+            let took = start.elapsed();
+            assert!(took < Duration::from_secs(2), "ended after {took:?}");
+            assert!(be.poisoned);
+        }
+
+        /// R-013-N2: an `Exec` whose guest keeps sending output past the timeout ends at
+        /// timeout + grace, not when the guest stops.
+        #[test]
+        fn exec_output_past_the_timeout_ends_at_timeout_plus_grace() {
+            use aos_guest::{
+                BytesPayload, FrameCodec, GuestResponse, OutputStream, RequestEnvelope,
+                ResponseEnvelope,
+            };
+            let (a, mut b) = UnixStream::pair().unwrap();
+            thread::spawn(move || {
+                let codec = FrameCodec::default();
+                let mut r = b.try_clone().unwrap();
+                let Ok(Some(req)) = codec.read_frame::<_, RequestEnvelope>(&mut r) else {
+                    return;
+                };
+                for seq in 0..20 {
+                    thread::sleep(Duration::from_millis(250));
+                    let chunk = GuestResponse::OutputChunk {
+                        exec_id: "e".into(),
+                        stream: OutputStream::Stdout,
+                        seq,
+                        data: BytesPayload::new(b"x".to_vec()),
+                    };
+                    let env = ResponseEnvelope::new(req.req_id, chunk);
+                    if codec.write_frame(&mut b, &env).is_err() {
+                        return;
+                    }
+                }
+            });
+            let mut be = backend_over(a, Duration::from_secs(10));
+            let mut req = ExecRequest::new("e", vec!["true".into()]);
+            req.timeout = Some(Duration::from_millis(100));
+            let start = Instant::now();
+            assert!(be.exec_streaming(req, &mut |_| {}).is_err());
+            let took = start.elapsed();
+            assert!(
+                took < EXEC_SOCKET_TIMEOUT_GRACE + Duration::from_millis(1500),
+                "ended after {took:?}"
+            );
+            assert!(be.poisoned);
         }
     }
 }
