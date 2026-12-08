@@ -260,7 +260,12 @@ python3 -m venv ~/work/forkloom-vm/venv
    - Firecracker S1（R-013 的已知缺口）：
      - 客体在握手前退出时，`CreateWorld` 返回 `INTERNAL`，消息为 "the guest exited before the handshake"；是否换成更贴切的错误码待定；
      - Firecracker 的 socket 被换成符号链接时拒绝连接，这一点只在真实 Unix socket 上做了单元测试，没有在 VM 启动途中实测替换；
-     - 测试 `agentd` `tests/unpack_worker.rs` 的 `a_client_that_leaves_during_pass_2_gets_its_worker_killed` 偶发失败（原有问题）：它只等磁盘上的文件消失，没等 Preparing 记录删除。
+     - Firecracker World 里没有 `/dev/shm` 与 `/dev/pts`，依赖 POSIX 共享内存（如 Python `multiprocessing`）或伪终端的负载会失败；补上要改 `aos-guest --root-device` 并重建 initramfs、重跑 G8（R-013-C9）；
+     - `FirecrackerDriver::spawn` 若以一个正在运行的 `WorldId` 调用，失败回滚会清理那个同名 World；`agentd` 用 128 位随机 id 不会触发，库调用方须自行保证（R-013-C2）；
+     - `--mkfs-ext4-bin` 在预检与每次物化时按路径各打开一次，宿主 root 配置的路径若被替换，存在校验与使用之间的窗口；应打开一次、校验同一个 fd 后挂载它（R-013-C3）；
+     - `--host-lock` 打开锁文件时未加 `O_NOFOLLOW`，也不校验目录属主；默认路径 `/run/forkloom/host.lock` 不受影响，不要把它指到共享目录（R-013-C4）；
+     - `agentd` 重启后用同一幂等键重放 `MaterializeBlock`，不会发现 `pin` / `timeline` 被改了，时间线回填也不核对归属；与 `ImportTar` / `ImportOci` / `Checkpoint` 是同一类问题，应一起改为持久化完整请求摘要（R-013-C5）；
+     - 命名空间 World 的 Exec 仍只限制每次读的等待时间，客体滴字节可以拖过 Exec 超时（直到 `DestroyWorld` 或租约到期）；Firecracker 已改为整次调用一个截止时间（R-013-N2），命名空间驱动应照做。
 5. **Track B 裸金属基准补采（待租用 Stage 1 裸金属主机）**：在非嵌套裸金属 NVMe 主机补采 `F0-1/F0-2/F0-5/F0-6` 与 Phase 1/2 可外发权威延迟及 16 路克隆 `PSS` 基线。
 
 > **备忘**：按 `AGENTS.md` 现行编制，主会话（`Arch-Zero`）负责研发，`fsck` 由创始人在外部调用 Gemini 系模型评审（主审 `gemini-4-carbon-high`，第二意见 `gemini-4-neon-high`），写代码与评审的模型来自不同厂商。`ARCHITECTURE_V2.md` 第七节（v2.2 补强）与 `meta/forkloom.redb` 独立 `ext4/XFS` 分盘定论已在 Phase 1 `v0.1.0` 生产代码中 100% 落地验证。
