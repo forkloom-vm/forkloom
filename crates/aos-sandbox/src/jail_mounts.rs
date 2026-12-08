@@ -35,10 +35,15 @@ pub fn resolve_parent(path: &Path) -> io::Result<Option<PathBuf>> {
 }
 
 /// Unmount every mount at or below `root`, including `root` itself. Returns how many mounts
-/// were unmounted.
+/// were unmounted; 0 when `root`'s parent does not exist. `root`'s parent may be named
+/// through symlinks ([`resolve_parent`], R-013-C10), so it must not be writable by anyone
+/// less trusted than the caller.
 pub fn unmount_all_at_or_below(root: &Path) -> io::Result<usize> {
+    let Some(root) = resolve_parent(root)? else {
+        return Ok(0);
+    };
     let mountinfo = fs::read_to_string("/proc/self/mountinfo")?;
-    let order = aos_store::btrfs::unmount_order_at_or_below(&mountinfo, root);
+    let order = aos_store::btrfs::unmount_order_at_or_below(&mountinfo, &root);
     for mp in &order {
         umount_nofollow(mp)
             .map_err(|e| io::Error::new(e.kind(), format!("umount {}: {e}", mp.display())))?;
