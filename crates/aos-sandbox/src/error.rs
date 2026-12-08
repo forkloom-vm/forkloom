@@ -26,6 +26,9 @@ pub enum SandboxError {
     #[error("sandbox spawn failed at stage '{stage}': {message}")]
     SpawnFailed { stage: &'static str, message: String },
 
+    #[error("resource exhausted: {0}")]
+    ResourceExhausted(String),
+
     #[error("guest handshake timed out or failed: {0}")]
     HandshakeFailed(String),
 

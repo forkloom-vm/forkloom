@@ -1862,6 +1862,17 @@ pub fn bind_new_netns(target: &Path) -> io::Result<()> {
     }
 }
 
+/// Bytes available to an unprivileged writer on the filesystem holding `path` (`statvfs`).
+pub fn statvfs_available(path: &Path) -> io::Result<u64> {
+    let c_path = path_cstr(path)?;
+    // SAFETY: `st` is a plain C struct the call fills in; `c_path` outlives the call.
+    let mut st: libc::statvfs = unsafe { mem::zeroed() };
+    if unsafe { libc::statvfs(c_path.as_ptr(), &mut st) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(st.f_bavail.saturating_mul(st.f_frsize))
+}
+
 /// A program to `execve` as is, prepared before `clone3`.
 pub struct ExecPlan {
     exec_path: CString,

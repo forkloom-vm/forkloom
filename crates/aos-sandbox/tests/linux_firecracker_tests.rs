@@ -49,6 +49,10 @@ struct Live {
 
 impl Live {
     fn new(tag: &str) -> Option<Self> {
+        Self::with_jail_size(tag, 256)
+    }
+
+    fn with_jail_size(tag: &str, jail_size_mib: u64) -> Option<Self> {
         if std::env::var("FORKLOOM_FC_LIVE").as_deref() != Ok("1") {
             eprintln!("skipping Firecracker live test: FORKLOOM_FC_LIVE is not 1");
             return None;
@@ -68,7 +72,7 @@ impl Live {
             initrd_sha256: Some(sha256(&initrd)),
             initrd,
             jail_root: PathBuf::from(format!("/run/forkloom-test/jail-{tag}-{pid}")),
-            jail_size_mib: 256,
+            jail_size_mib,
             vcpus: 1,
             mem_mib: 256,
             vmm_overhead_mib: 128,
@@ -192,6 +196,11 @@ fn live_firecracker_world_boots_runs_and_leaves_nothing() {
     );
     assert!(!cg.exists(), "World cgroup removed");
     assert!(disk.exists(), "the disk is the caller's to delete");
+    assert_eq!(
+        fs::metadata(&disk).unwrap().uid(),
+        0,
+        "the disk is root's again before the id range is released"
+    );
 }
 
 #[test]
@@ -254,6 +263,15 @@ fn live_init_refuses_a_wrong_kernel_digest_and_mounts_nothing() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("--guest-kernel-sha256"), "{err}");
+    let kernel_sha256 = Some(sha256(&cfg.kernel));
+    let err = FirecrackerDriver::init(FirecrackerConfig {
+        kernel_sha256,
+        jail_size_mib: 8,
+        ..cfg.clone()
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("--fc-jail-size-mib 8"), "{err}");
     assert!(mounts_at_or_below(&jail).is_empty());
     let err = FirecrackerDriver::init(FirecrackerConfig {
         kernel_sha256: None,
@@ -262,4 +280,45 @@ fn live_init_refuses_a_wrong_kernel_digest_and_mounts_nothing() {
     .unwrap_err()
     .to_string();
     assert!(err.contains("must pin"), "{err}");
+}
+
+#[test]
+fn live_a_full_jail_tmpfs_refuses_the_world_with_resource_exhausted() {
+    if std::env::var("FORKLOOM_FC_LIVE").as_deref() != Ok("1") {
+        return;
+    }
+    let size = |p: PathBuf| fs::metadata(p).unwrap().len();
+    let bytes = size(env_path("FORKLOOM_GUEST_KERNEL"))
+        + size(env_path("FORKLOOM_GUEST_INITRD"))
+        + size(env_path("FORKLOOM_FC_BIN_DIR").join("firecracker"));
+    // Room for the boot files and one World, not two.
+    let mib = (bytes + (2 << 20)).div_ceil(1 << 20);
+    let Some(live) = Live::with_jail_size("full", mib) else {
+        return;
+    };
+    let disk_a = live.world_disk("a.disk.img");
+    let mut a = live
+        .driver
+        .spawn(WorldId::random(), &disk_a)
+        .expect("the first World fits");
+    let disk_b = live.world_disk("b.disk.img");
+    let b = WorldId::random();
+    let err = live
+        .driver
+        .spawn(b, &disk_b)
+        .err()
+        .expect("no room for a second World");
+    assert!(matches!(err, SandboxError::ResourceExhausted(_)), "{err}");
+    assert_eq!(
+        fs::metadata(&disk_b).unwrap().uid(),
+        0,
+        "refused before the disk changed hands"
+    );
+    assert!(!live.epoch_cgroup().join(format!("w-{b}")).exists());
+    a.destroy().unwrap();
+    let mut c = live
+        .driver
+        .spawn(WorldId::random(), &disk_b)
+        .expect("room again after destroy");
+    c.destroy().unwrap();
 }

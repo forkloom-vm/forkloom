@@ -255,6 +255,10 @@ mod linux_impl {
     const KILL_TIMEOUT: Duration = Duration::from_secs(10);
     const EXEC_SOCKET_TIMEOUT_GRACE: Duration = Duration::from_secs(2);
     const POLL: Duration = Duration::from_millis(5);
+    /// Longest wait for one `CONNECT` reply on `v.sock` during the handshake.
+    const VSOCK_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(3);
+    /// Jail tmpfs space a World needs beyond the `firecracker` copy (sockets, directories).
+    const JAIL_WORLD_MARGIN: u64 = 1 << 20;
 
     fn unavailable(why: impl Into<String>) -> SandboxError {
         SandboxError::InvalidConfig(why.into())
@@ -276,10 +280,9 @@ mod linux_impl {
                 cfg.cgroup_root.display()
             ));
         }
-        for dev in ["/dev/kvm", "/dev/vhost-vsock"] {
-            if let Err(e) = OpenOptions::new().read(true).write(true).open(dev) {
-                return Some(format!("{dev}: {e}"));
-            }
+        // Firecracker's vsock is a userspace device behind `v.sock`; only KVM is needed.
+        if let Err(e) = OpenOptions::new().read(true).write(true).open("/dev/kvm") {
+            return Some(format!("/dev/kvm: {e}"));
         }
         for (product, bin) in [
             ("Firecracker", &cfg.firecracker_bin),
@@ -324,6 +327,8 @@ mod linux_impl {
     #[derive(Debug)]
     pub struct FirecrackerDriver {
         cfg: FirecrackerConfig,
+        /// Jail tmpfs bytes one World needs: the jailer's copy of `firecracker` plus a margin.
+        world_jail_bytes: u64,
     }
 
     impl FirecrackerDriver {
@@ -345,6 +350,17 @@ mod linux_impl {
                 cfg.initrd_sha256.as_deref(),
                 "--guest-initrd-sha256",
             )?;
+
+            let world_jail_bytes = fs::metadata(&cfg.firecracker_bin)?.len() + JAIL_WORLD_MARGIN;
+            let need = kernel.len() as u64 + initrd.len() as u64 + world_jail_bytes;
+            if cfg.jail_size_mib.saturating_mul(1 << 20) < need {
+                return Err(unavailable(format!(
+                    "--fc-jail-size-mib {} cannot hold the kernel, the initramfs and one World \
+                     ({} MiB needed)",
+                    cfg.jail_size_mib,
+                    need.div_ceil(1 << 20)
+                )));
+            }
 
             let jail = &cfg.jail_root;
             let mountinfo = fs::read_to_string("/proc/self/mountinfo")?;
@@ -385,7 +401,10 @@ mod linux_impl {
                 let _ = crate::jail_mounts::remove_jail_root(jail);
                 return Err(SandboxError::Io(e));
             }
-            Ok(Self { cfg })
+            Ok(Self {
+                cfg,
+                world_jail_bytes,
+            })
         }
 
         /// Cold-boot World `world_id` from its disk image `disk` (a regular file in the pool,
@@ -402,8 +421,8 @@ mod linux_impl {
                     .join(&name),
                 dir: cfg.jail_root.join("firecracker").join(&name),
                 netns: cfg.jail_root.join("netns").join(&name),
+                disk: None,
                 jailer: None,
-                created: false,
             };
             match self.boot(&mut world, &name, h, disk) {
                 Ok((client, sock)) => {
@@ -430,7 +449,7 @@ mod linux_impl {
                     )))
                 }
                 Err(e) => {
-                    if world.created && world.teardown().is_err() {
+                    if world.teardown().is_err() {
                         ids.keep_reserved();
                     }
                     Err(e)
@@ -446,6 +465,15 @@ mod linux_impl {
             disk: &Path,
         ) -> Result<(GuestRpcClient<UnixStream, UnixStream>, UnixStream), SandboxError> {
             let cfg = &self.cfg;
+            let avail = linux_sys::statvfs_available(&cfg.jail_root)?;
+            if avail < self.world_jail_bytes {
+                return Err(SandboxError::ResourceExhausted(format!(
+                    "the Firecracker jail tmpfs {} has {avail} bytes free, a World needs {} \
+                     (--fc-jail-size-mib)",
+                    cfg.jail_root.display(),
+                    self.world_jail_bytes
+                )));
+            }
             // The disk: a regular, singly linked file, now owned by H.
             let disk_file = OpenOptions::new()
                 .read(true)
@@ -462,6 +490,7 @@ mod linux_impl {
                     format!("{} is not a singly linked regular file", disk.display()),
                 ));
             }
+            world.disk = Some(disk.to_path_buf());
             std::os::unix::fs::fchown(&disk_file, Some(h), Some(h))?;
             disk_file.set_permissions(fs::Permissions::from_mode(0o600))?;
 
@@ -475,7 +504,6 @@ mod linux_impl {
             fs::create_dir_all(epoch_dir).map_err(|e| SandboxError::cgroup(epoch_dir, e))?;
             enable_cgroup_controllers(epoch_dir, &limits)?;
             fs::create_dir(&world.cgroup).map_err(|e| SandboxError::cgroup(&world.cgroup, e))?;
-            world.created = true;
             write_cgroup_limits(&world.cgroup, &limits)?;
 
             // The chroot with its three bind mounts, and the netns file.
@@ -516,7 +544,9 @@ mod linux_impl {
                 .expect("checked by host_unavailable")
                 .to_string_lossy()
                 .into_owned();
-            let args = jailer_args(cfg, name, h, &parent_cgroup, &limits, &world.netns);
+            // Without swap accounting the file is absent and the jailer must not write it.
+            let swap = world.cgroup.join("memory.swap.max").exists();
+            let args = jailer_args(cfg, name, h, &parent_cgroup, &limits, swap, &world.netns);
             let plan = ExecPlan::new(&cfg.jailer_bin, &args)?;
             let cg_fd = linux_sys::open_dir_nofollow_cloexec(&world.cgroup)
                 .map_err(|e| SandboxError::cgroup(&world.cgroup, e))?;
@@ -622,7 +652,7 @@ mod linux_impl {
                     .map_err(|e| SandboxError::cgroup(&world.cgroup, e))?
                 {
                     return Err(SandboxError::HandshakeFailed(format!(
-                        "the VM ended before the guest answered ({last})"
+                        "the guest exited before the handshake: the VM ended ({last})"
                     )));
                 }
                 let left = deadline.saturating_duration_since(Instant::now());
@@ -632,7 +662,7 @@ mod linux_impl {
                         self.cfg.handshake_timeout
                     )));
                 }
-                match vsock_connect(root_fd, h, left) {
+                match vsock_connect(root_fd, h, left.min(VSOCK_ATTEMPT_TIMEOUT)) {
                     Ok(sock) => {
                         let reader = sock.try_clone()?;
                         let writer = sock.try_clone()?;
@@ -664,6 +694,7 @@ mod linux_impl {
         h: u32,
         parent_cgroup: &str,
         limits: &ResourceLimits,
+        swap_max: bool,
         netns: &Path,
     ) -> Vec<String> {
         let mut a: Vec<String> = vec![
@@ -682,7 +713,9 @@ mod linux_impl {
         ];
         if let Some(bytes) = limits.memory_max_bytes {
             a.extend(["--cgroup".into(), format!("memory.max={bytes}")]);
-            a.extend(["--cgroup".into(), "memory.swap.max=0".into()]);
+            if swap_max {
+                a.extend(["--cgroup".into(), "memory.swap.max=0".into()]);
+            }
         }
         if let Some(n) = limits.pids_max {
             a.extend(["--cgroup".into(), format!("pids.max={n}")]);
@@ -755,10 +788,10 @@ mod linux_impl {
         /// `<jail>/firecracker/w-<id>`, the chroot's parent.
         dir: PathBuf,
         netns: PathBuf,
+        /// The World disk once it was handed to H.
+        disk: Option<PathBuf>,
         /// The jailer while not yet reaped.
         jailer: Option<i32>,
-        /// Something was created that teardown must remove.
-        created: bool,
     }
 
     impl WorldPaths {
@@ -785,7 +818,7 @@ mod linux_impl {
 
         /// Design §4.4 "destroy" steps 1–2: `cgroup.kill` and `populated 0`, reap the jailer,
         /// remove the cgroup, unmount (non-lazy, deepest first) and delete the chroot tree and
-        /// the netns file.
+        /// the netns file; hand the disk back to root.
         fn teardown(&mut self) -> Result<(), SandboxError> {
             kill_cgroup_and_wait(&self.cgroup, KILL_TIMEOUT)
                 .map_err(|e| SandboxError::cgroup(&self.cgroup, e))?;
@@ -805,7 +838,19 @@ mod linux_impl {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
                 _ => {}
             }
-            self.created = false;
+            // Back to root before H's id range is released: the caller deletes the disk later,
+            // and a failure there must not leave a file owned by an id that gets reused.
+            if let Some(disk) = &self.disk {
+                match OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                    .open(disk)
+                {
+                    Ok(f) => std::os::unix::fs::fchown(&f, Some(0), Some(0))?,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
             Ok(())
         }
     }
@@ -938,6 +983,7 @@ mod linux_impl {
                 300_000,
                 "forkloom.slice/epoch-3",
                 &limits,
+                true,
                 Path::new("/run/forkloom/jail/netns/w-x"),
             )
             .join(" ");

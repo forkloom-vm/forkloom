@@ -1047,6 +1047,7 @@ pub fn map_sandbox_error(world_id: WorldId, err: SandboxError) -> BackendError {
         SandboxError::UnsupportedPlatform(msg) => BackendError::DriverUnavailable(msg.to_owned()),
         SandboxError::InvalidConfig(msg) => BackendError::InvalidArgument(msg),
         SandboxError::WorldDestroyed => BackendError::WorldNotRunning(world_id),
+        SandboxError::ResourceExhausted(msg) => BackendError::ResourceExhausted(msg),
         SandboxError::SpawnFailed { .. }
         | SandboxError::Cgroup { .. }
         | SandboxError::HandshakeFailed(_)
