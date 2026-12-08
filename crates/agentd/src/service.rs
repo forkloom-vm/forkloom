@@ -1272,7 +1272,7 @@ impl WorldService for AgentdService {
         let idem = parse_idem(req.idempotency_key);
         let labels = parse_labels(req.labels);
 
-        let _idem_guard = self.lock_idem(idem.as_ref()).await;
+        let idem_guard = self.lock_idem(idem.as_ref()).await;
         let full_digest =
             create_world_request_digest(&req.owner, base_frame, driver, &labels, lease_ttl_ms);
         self.check_idem_digest(idem.as_ref(), &req.owner, "create_world", full_digest)?;
@@ -1316,7 +1316,7 @@ impl WorldService for AgentdService {
             .into());
         }
 
-        let (world_rec, base_subvol_path, _op) = {
+        let (world_rec, base_subvol_path, op) = {
             let mut meta = self.inner.meta.lock().unwrap();
             let base_rec = meta
                 .frame(base_frame)
@@ -1352,64 +1352,77 @@ impl WorldService for AgentdService {
             let op = WorldOp::begin(&self.inner, rec.world_id);
             (rec, subvol_path, op)
         };
-        // A world whose sandbox did not come up must not be what the key replays to.
-        let abort = || {
-            let mut meta = self.inner.meta.lock().unwrap();
-            if let Err(e) = meta.abort_create_world(world_rec.world_id, &req.owner, idem.as_ref()) {
-                eprintln!("agentd: aborting world {} failed: {e}", world_rec.world_id);
-            }
-        };
 
-        let created = match driver {
-            DriverKind::Firecracker => {
-                self.inner
+        // The clone, the boot (seconds for a Firecracker handshake) and their rollback run on a
+        // blocking thread, not an async worker (R-013-N3). The task owns the idempotency lock
+        // and the WorldOp, so a client that goes away does not stop it half way.
+        let svc = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _idem = idem_guard;
+            let _op = op;
+            // A world whose sandbox did not come up must not be what the key replays to.
+            let abort = || {
+                let mut meta = svc.inner.meta.lock().unwrap();
+                if let Err(e) =
+                    meta.abort_create_world(world_rec.world_id, &req.owner, idem.as_ref())
+                {
+                    eprintln!("agentd: aborting world {} failed: {e}", world_rec.world_id);
+                }
+            };
+
+            let created = match driver {
+                DriverKind::Firecracker => svc.inner.tree.create_world_disk(
+                    &base_subvol_path,
+                    base_frame,
+                    world_rec.world_id,
+                ),
+                DriverKind::Namespace | DriverKind::Unspecified => svc
+                    .inner
                     .tree
-                    .create_world_disk(&base_subvol_path, base_frame, world_rec.world_id)
-            }
-            DriverKind::Namespace | DriverKind::Unspecified => self
-                .inner
-                .tree
-                .create_writable_clone(&base_subvol_path, world_rec.world_id),
-        };
-        let rootfs_path = match created {
-            Ok(p) => p,
-            Err(e) => {
+                    .create_writable_clone(&base_subvol_path, world_rec.world_id),
+            };
+            let rootfs_path = match created {
+                Ok(p) => p,
+                Err(e) => {
+                    abort();
+                    return Err(e.into());
+                }
+            };
+            if let Err(e) = svc.inner.sandbox.spawn_world(SpawnWorldSpec {
+                world_id: world_rec.world_id,
+                driver,
+                rootfs_path: rootfs_path.clone(),
+            }) {
+                let _ = svc.destroy_world_root(driver, &rootfs_path);
                 abort();
                 return Err(e.into());
             }
-        };
-        if let Err(e) = self.inner.sandbox.spawn_world(SpawnWorldSpec {
-            world_id: world_rec.world_id,
-            driver,
-            rootfs_path: rootfs_path.clone(),
-        }) {
-            let _ = self.destroy_world_root(driver, &rootfs_path);
-            abort();
-            return Err(e.into());
-        }
-        if let Err(e) =
-            self.bind_world_gateway_policy(world_rec.world_id, CapabilityPolicy::deny_all())
-        {
-            let _ = self.inner.sandbox.destroy_world(world_rec.world_id);
-            let _ = self.destroy_world_root(driver, &rootfs_path);
-            abort();
-            return Err(e);
-        }
-        if let Some(ref audit) = self.inner.audit_store {
-            let _ = audit.ensure_world(world_rec.world_id);
-        }
-        self.inner.live_worlds.lock().unwrap().insert(
-            world_rec.world_id,
-            LiveWorldMeta {
-                driver,
-                rootfs_path,
-                lease_ttl_ms,
-            },
-        );
-        self.store_idem_digest(idem.as_ref(), "create_world", full_digest);
+            if let Err(e) =
+                svc.bind_world_gateway_policy(world_rec.world_id, CapabilityPolicy::deny_all())
+            {
+                let _ = svc.inner.sandbox.destroy_world(world_rec.world_id);
+                let _ = svc.destroy_world_root(driver, &rootfs_path);
+                abort();
+                return Err(e);
+            }
+            if let Some(ref audit) = svc.inner.audit_store {
+                let _ = audit.ensure_world(world_rec.world_id);
+            }
+            svc.inner.live_worlds.lock().unwrap().insert(
+                world_rec.world_id,
+                LiveWorldMeta {
+                    driver,
+                    rootfs_path,
+                    lease_ttl_ms,
+                },
+            );
+            svc.store_idem_digest(idem.as_ref(), "create_world", full_digest);
 
-        let info = self.world_to_proto(&world_rec);
-        Ok(Response::new(CreateWorldResponse { world: Some(info) }))
+            let info = svc.world_to_proto(&world_rec);
+            Ok(Response::new(CreateWorldResponse { world: Some(info) }))
+        })
+        .await
+        .map_err(|e| Status::internal(format!("CreateWorld task failed: {e}")))?
     }
 
     async fn get_world(
@@ -1445,7 +1458,11 @@ impl WorldService for AgentdService {
                 .map_err(map_meta_error)?
         };
 
-        self.teardown_world(wid);
+        // Off the async workers: a teardown waits for the VM or the sandbox to die (R-013-N3).
+        let svc = self.clone();
+        tokio::task::spawn_blocking(move || svc.teardown_world(wid))
+            .await
+            .map_err(|e| Status::internal(format!("DestroyWorld task failed: {e}")))?;
 
         let info = self.world_to_proto(&rec);
         Ok(Response::new(DestroyWorldResponse { world: Some(info) }))
