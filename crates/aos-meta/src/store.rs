@@ -18,7 +18,7 @@ use crate::lease::{PinLease, WorldLease};
 use crate::model::{
     DeleteReason, FencingToken, FrameDurability, FrameRecord, FrameState, Hold, IdempotencyKey,
     Labels, ManagedObject, ObjectKind, ObjectLocation, PinSpec, PoolId, QuarantineRecord,
-    TimelineRecord, WorldRecord, validate_labels, validate_name,
+    TimelineRecord, VmSnapshotMeta, WorldRecord, validate_labels, validate_name,
 };
 use crate::pool::PoolLock;
 use crate::tables::{
@@ -120,6 +120,9 @@ pub struct CommitFrameRequest {
     pub pin: Option<PinSpec>,
     /// Timeline advanced atomically with the commit (durable frames only).
     pub timeline: Option<TimelineTarget>,
+    /// Required iff the frame's objects include `MemImage` and `VmState`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vm_snapshot: Option<VmSnapshotMeta>,
 }
 
 /// T2 response.
@@ -792,6 +795,15 @@ impl MetaEngine {
             if req.timeline.is_some() && durability == FrameDurability::Volatile {
                 return Err(MetaError::VolatileInTimelineForbidden(req.frame_id));
             }
+            let is_vm_snapshot = [ObjectKind::MemImage, ObjectKind::VmState]
+                .iter()
+                .all(|k| expected_objects.iter().any(|o| o.kind == *k));
+            if is_vm_snapshot != req.vm_snapshot.is_some() {
+                return Err(MetaError::InvalidArgument(format!(
+                    "frame {}: vm_snapshot must be set iff the frame has MemImage and VmState",
+                    req.frame_id
+                )));
+            }
             self.verify_proofs(req.frame_id, durability, &expected_objects, proofs)?;
 
             let committed = FrameRecord {
@@ -806,6 +818,7 @@ impl MetaEngine {
                     committed_at_ms: now,
                     labels,
                     owner,
+                    vm_snapshot: req.vm_snapshot.clone(),
                 },
             };
             tables::put_json(&mut frames, &frame_key(&req.frame_id), &committed)?;

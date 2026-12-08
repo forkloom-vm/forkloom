@@ -293,6 +293,7 @@ fn meta_engine_integration_with_persisted_subvol_proof_and_recovery_hooks() {
                 fence: None,
                 pin: None,
                 timeline: None,
+                vm_snapshot: None,
             },
             CommitProofBundle::new().with_persisted(managed_proof),
             None,

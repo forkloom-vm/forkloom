@@ -254,21 +254,22 @@ fn durable_child_of_volatile_parent_requires_full_mem_promotion() {
     for o in [disk, mem, vm] {
         h.create_object(&o, FrameDurability::Durable);
     }
+    let mut req = Harness::commit_req(p.frame_id, "alice");
+    req.vm_snapshot = Some(vm_meta());
     // Memory still only "ephemeral" (e.g. left in tmpfs): rejected.
     let bundle = CommitProofBundle::new()
         .with_persisted(h.persisted(&disk))
         .with_ephemeral(Ephemeral::new_for_boot(mem, boot_a()))
         .with_persisted(h.persisted(&vm));
     assert!(matches!(
-        e.commit_frame(&Harness::commit_req(p.frame_id, "alice"), bundle, None),
+        e.commit_frame(&req, bundle, None),
         Err(MetaError::ProofRejected { .. })
     ));
     let bundle = CommitProofBundle::new()
         .with_persisted(h.persisted(&disk))
         .with_persisted(h.persisted(&mem))
         .with_persisted(h.persisted(&vm));
-    e.commit_frame(&Harness::commit_req(p.frame_id, "alice"), bundle, None)
-        .unwrap();
+    e.commit_frame(&req, bundle, None).unwrap();
     e.advance_timeline_cas("main", "alice", None, p.frame_id, None)
         .unwrap();
 }
@@ -524,4 +525,57 @@ fn prepare_validates_parent_kinds_and_labels() {
         e.prepare_frame(&req, None),
         Err(MetaError::InvalidLabels(_))
     ));
+}
+
+/// R-014 §七: a frame with `MemImage` and `VmState` commits only with a fingerprint, and any
+/// other frame only without one; the fingerprint is stored and read back.
+#[test]
+fn vm_snapshot_is_required_exactly_for_snapshot_frames() {
+    let h = Harness::new("vm-snapshot-meta");
+    let (mut e, _) = h.open(boot_a());
+    let commit = |e: &mut aos_meta::MetaEngine, kinds: &[ObjectKind], meta: bool| {
+        let p = e
+            .prepare_frame(
+                &Harness::prepare_req("alice", FrameDurability::Durable, None, kinds),
+                None,
+            )
+            .unwrap();
+        let bundle = h.produce(&p, e.current_boot());
+        let mut req = Harness::commit_req(p.frame_id, "alice");
+        req.vm_snapshot = meta.then(vm_meta);
+        (p.frame_id, e.commit_frame(&req, bundle, None))
+    };
+    let snap = [
+        ObjectKind::DiskImage,
+        ObjectKind::MemImage,
+        ObjectKind::VmState,
+    ];
+
+    let (_, r) = commit(&mut e, &snap, false);
+    assert!(matches!(r, Err(MetaError::InvalidArgument(_))), "{r:?}");
+    let (_, r) = commit(&mut e, &[ObjectKind::DiskImage], true);
+    assert!(matches!(r, Err(MetaError::InvalidArgument(_))), "{r:?}");
+    let (_, r) = commit(&mut e, &[ObjectKind::DiskImage, ObjectKind::VmState], true);
+    assert!(matches!(r, Err(MetaError::InvalidArgument(_))), "{r:?}");
+
+    let (id, r) = commit(&mut e, &snap, true);
+    r.unwrap();
+    let FrameState::Committed { vm_snapshot, .. } = e.frame(id).unwrap().unwrap().state else {
+        panic!("not committed");
+    };
+    assert_eq!(vm_snapshot, Some(vm_meta()));
+    let (id, r) = commit(&mut e, &[ObjectKind::DiskImage], false);
+    r.unwrap();
+    let rec = e.frame(id).unwrap().unwrap();
+    let FrameState::Committed { vm_snapshot, .. } = &rec.state else {
+        panic!("not committed");
+    };
+    assert_eq!(*vm_snapshot, None);
+
+    // Records written before the field existed carry no key and still decode; a frame
+    // without a fingerprint is written without the key, as before.
+    let json = serde_json::to_string(&rec).unwrap();
+    assert!(!json.contains("vm_snapshot"), "{json}");
+    let back: aos_meta::FrameRecord = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, rec);
 }

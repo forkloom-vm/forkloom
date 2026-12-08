@@ -333,6 +333,24 @@ pub enum DeleteReason {
     StaleBoot,
 }
 
+/// What a Firecracker snapshot frame was taken with (R-014 design §七, D3). A restore needs
+/// every field equal to the restoring host's; nothing in it is read from the snapshot itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VmSnapshotMeta {
+    /// `firecracker --version` release, e.g. `v1.18.0`.
+    pub firecracker_version: String,
+    /// SHA-256 (hex) of the guest kernel.
+    pub kernel_sha256: String,
+    /// SHA-256 (hex) of the guest initramfs.
+    pub initrd_sha256: String,
+    /// vCPUs of the VM.
+    pub vcpus: u32,
+    /// Guest memory in MiB.
+    pub mem_mib: u64,
+    /// SHA-256 (hex) of the host CPU identity (vendor, family, model, stepping, flags).
+    pub cpu_id_sha256: String,
+}
+
 /// Frame state machine: `Preparing -> Committed -> Deleting -> (removed)`; recovery rolls every
 /// `Preparing` frame back and never rolls anything forward.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -380,6 +398,9 @@ pub enum FrameState {
         labels: Labels,
         /// Owner.
         owner: String,
+        /// Set iff the frame is a Firecracker snapshot (`MemImage` and `VmState` objects).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vm_snapshot: Option<VmSnapshotMeta>,
     },
     /// Physical deletion in progress; resumed by recovery (R5) and GC.
     Deleting {

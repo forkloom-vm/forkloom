@@ -207,8 +207,9 @@ fn p0_4_volatile_frame_rejects_ephemeral_proof_for_pool_located_objects() {
         .with_ephemeral(Ephemeral::new_for_boot(disk, boot_a()))
         .with_ephemeral(Ephemeral::new_for_boot(mem, boot_a()))
         .with_persisted(h.persisted(&vm));
+    let req = Harness::snap_commit_req(p.frame_id, "alice");
     assert!(matches!(
-        e.commit_frame(&Harness::commit_req(p.frame_id, "alice"), forged_disk, None),
+        e.commit_frame(&req, forged_disk, None),
         Err(MetaError::ProofRejected { .. })
     ));
 
@@ -218,7 +219,7 @@ fn p0_4_volatile_frame_rejects_ephemeral_proof_for_pool_located_objects() {
         .with_ephemeral(Ephemeral::new_for_boot(mem, boot_a()))
         .with_ephemeral(Ephemeral::new_for_boot(vm, boot_a()));
     assert!(matches!(
-        e.commit_frame(&Harness::commit_req(p.frame_id, "alice"), forged_vm, None),
+        e.commit_frame(&req, forged_vm, None),
         Err(MetaError::ProofRejected { .. })
     ));
 
@@ -227,8 +228,7 @@ fn p0_4_volatile_frame_rejects_ephemeral_proof_for_pool_located_objects() {
         .with_persisted(h.persisted(&disk))
         .with_ephemeral(Ephemeral::new_for_boot(mem, boot_a()))
         .with_persisted(h.persisted(&vm));
-    e.commit_frame(&Harness::commit_req(p.frame_id, "alice"), valid, None)
-        .unwrap();
+    e.commit_frame(&req, valid, None).unwrap();
 }
 
 // ============================================================================ P0-5
@@ -914,8 +914,8 @@ fn p1_9_prepare_frame_rejects_pending_reclaim_parent_and_holds_parent_while_prep
 
     // Committing child1 releases PreparingParent, allowing GC to reclaim parent2.
     let bundle1 = h.produce(&child1, boot_a());
-    e.commit_frame(&Harness::commit_req(child1.frame_id, "alice"), bundle1, None)
-        .unwrap();
+    let req = Harness::snap_commit_req(child1.frame_id, "alice");
+    e.commit_frame(&req, bundle1, None).unwrap();
     assert!(e.holds(parent2).unwrap().is_empty());
     assert_eq!(e.collect_garbage(h.clock.now_ms()).unwrap().frames_deleted, 1);
     assert!(e.frame(parent2).unwrap().is_none());

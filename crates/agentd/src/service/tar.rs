@@ -286,6 +286,7 @@ impl AgentdService {
                 fence: None,
                 pin: req.pin.clone(),
                 timeline: req.timeline.clone(),
+                vm_snapshot: None,
             },
             bundle,
             None,

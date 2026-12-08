@@ -206,6 +206,13 @@ impl Harness {
         bundle
     }
 
+    /// `commit_req` for a frame holding `MemImage` and `VmState`.
+    pub fn snap_commit_req(frame_id: FrameId, owner: &str) -> CommitFrameRequest {
+        let mut req = Self::commit_req(frame_id, owner);
+        req.vm_snapshot = Some(vm_meta());
+        req
+    }
+
     pub fn commit_req(frame_id: FrameId, owner: &str) -> CommitFrameRequest {
         CommitFrameRequest {
             frame_id,
@@ -214,6 +221,7 @@ impl Harness {
             fence: None,
             pin: None,
             timeline: None,
+            vm_snapshot: None,
         }
     }
 
@@ -245,8 +253,14 @@ impl Harness {
             .prepare_frame(&Self::prepare_req("alice", durability, parent, kinds), None)
             .unwrap();
         let bundle = self.produce(&prepared, e.current_boot());
-        e.commit_frame(&Self::commit_req(prepared.frame_id, "alice"), bundle, None)
-            .unwrap();
+        let mut req = Self::commit_req(prepared.frame_id, "alice");
+        if [ObjectKind::MemImage, ObjectKind::VmState]
+            .iter()
+            .all(|k| kinds.contains(k))
+        {
+            req.vm_snapshot = Some(vm_meta());
+        }
+        e.commit_frame(&req, bundle, None).unwrap();
         prepared.frame_id
     }
 
@@ -310,6 +324,18 @@ pub fn names(e: &MetaEngine, f: FrameId) -> Vec<String> {
         .iter()
         .map(ManagedObject::name)
         .collect()
+}
+
+/// A fingerprint for test snapshot frames.
+pub fn vm_meta() -> aos_meta::VmSnapshotMeta {
+    aos_meta::VmSnapshotMeta {
+        firecracker_version: "v1.18.0".into(),
+        kernel_sha256: "aa".repeat(32),
+        initrd_sha256: "bb".repeat(32),
+        vcpus: 1,
+        mem_mib: 512,
+        cpu_id_sha256: "cc".repeat(32),
+    }
 }
 
 pub fn labels(pairs: &[(&str, &str)]) -> Labels {

@@ -1852,6 +1852,7 @@ impl WorldService for AgentdService {
                 fence: Some(token),
                 pin,
                 timeline,
+                vm_snapshot: None,
             },
             bundle,
             None,

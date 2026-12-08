@@ -618,6 +618,7 @@ pub fn run_worker(args: &WorkerArgs) -> Result<()> {
                             fence: None,
                             pin: None,
                             timeline: None,
+                            vm_snapshot: None,
                         },
                         bundle,
                         None,
