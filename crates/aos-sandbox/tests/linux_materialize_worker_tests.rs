@@ -17,12 +17,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use aos_sandbox::DEFAULT_CGROUP_SLICE_ROOT;
 use aos_sandbox::linux_sys;
 use aos_sandbox::materialize_worker::{
     MKE2FS_FEATURES, MKE2FS_NO_MTAB_WARNING, MaterializeConfig, MaterializeExit, MaterializeJob,
     materialize_worker_unavailable, run_materialize,
 };
-use aos_sandbox::{DEFAULT_CGROUP_SLICE_ROOT, DEFAULT_USERNS_HOST_BASE};
 
 const MIB: u64 = 1024 * 1024;
 const UUID: &str = "6f1c2a3e-0000-4000-8000-000000000001";
@@ -244,16 +244,18 @@ fn g7_a_mixed_tree_materializes_under_the_strict_allowlist() {
         "worker cgroup left behind"
     );
 
-    // The image belongs to the worker's host id until sealing; its size is unchanged.
+    // The image is root's again before the worker's host ids are released (R-013-C7/N4);
+    // its size is unchanged.
     let meta = out.metadata().unwrap();
-    assert!(
-        meta.uid() >= DEFAULT_USERNS_HOST_BASE && meta.uid().is_multiple_of(65536),
-        "owner {}",
-        meta.uid()
-    );
     assert_eq!(
-        (meta.len(), meta.nlink(), meta.mode() & 0o7777),
-        (256 * MIB, 1, 0o600)
+        (
+            meta.uid(),
+            meta.gid(),
+            meta.len(),
+            meta.nlink(),
+            meta.mode() & 0o7777
+        ),
+        (0, 0, 256 * MIB, 1, 0o600)
     );
 
     let img_s = img.to_str().unwrap();
@@ -362,6 +364,8 @@ fn g7_an_image_too_small_for_the_tree_reports_out_of_space() {
     assert_eq!(outcome.exit, MaterializeExit::Exited(1), "{outcome:?}");
     assert!(outcome.out_of_space(), "{outcome:?}");
     assert!(!s.worker_cgroup("m-2").exists());
+    let meta = out.metadata().unwrap();
+    assert_eq!((meta.uid(), meta.gid()), (0, 0), "a failed image is root's");
 }
 
 #[test]
@@ -402,4 +406,10 @@ fn g7_a_cancelled_run_is_killed_and_cleaned_up() {
         "{outcome:?}"
     );
     assert!(!s.worker_cgroup("m-4").exists());
+    let meta = out.metadata().unwrap();
+    assert_eq!(
+        (meta.uid(), meta.gid()),
+        (0, 0),
+        "a cancelled image is root's"
+    );
 }
