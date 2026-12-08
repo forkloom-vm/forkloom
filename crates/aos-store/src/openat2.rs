@@ -182,6 +182,21 @@ pub mod linux_impl {
         Ok(File::from(fd))
     }
 
+    /// Open an existing file relative to `root_fd` write-only, never creating it, using
+    /// `openat2(O_WRONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, RESOLVE_IN_ROOT |
+    /// RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS)`. `O_NONBLOCK` keeps a FIFO from blocking
+    /// the open; callers check the file type.
+    pub fn open_file_in_root_writeonly(root_fd: &OwnedFd, rel_path: &str) -> io::Result<File> {
+        let c = to_cstring(rel_path)?;
+        let how = OpenHow {
+            flags: (libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC) as u64,
+            mode: 0,
+            resolve: RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS,
+        };
+        let fd = openat2_raw(root_fd.as_raw_fd(), &c, &how)?;
+        Ok(File::from(fd))
+    }
+
     /// Open an existing regular file inside `parent_fd` read-only using
     /// `openat2(RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS)`.
     pub fn open_child_file_readonly(parent_fd: &OwnedFd, leaf: &str) -> io::Result<File> {

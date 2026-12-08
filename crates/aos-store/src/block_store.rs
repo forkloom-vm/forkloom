@@ -1,18 +1,24 @@
 //! `BlockStore`: raw ext4 disk images in the pool for Firecracker worlds (R-012 design §4.2,
-//! §4.3). The host never mounts them; [`BlockImageHandle`] has no mount API.
+//! §4.3), and the objects of Firecracker snapshot frames (R-014 design §四, §六). The host
+//! never mounts or parses them; [`BlockImageHandle`] has no mount API.
 //!
 //! * Frame object: `objects/f-<frame>-disk.img`, created after T1 by
 //!   [`BlockStore::create_image_target`], written by the isolated materialize worker, sealed
 //!   by [`BlockStore::seal_image`] (`0444`, root-owned, `fsync`ed).
 //! * World disk: `worlds/<world>.disk.img`, a `FICLONE` of the frame image owned by the
 //!   world's host id ([`BlockStore::clone_image_for_world`]).
+//! * Staging files: `worlds/<world>.mem.snap` and `worlds/<world>.vmstate.snap`, where the
+//!   world's Firecracker writes a snapshot ([`BlockStore::create_world_staging`]).
+//! * Snapshot frame objects: `objects/f-<frame>-{disk.img,mem.img,vmstate}`, created empty by
+//!   [`BlockStore::create_snapshot_targets`], filled from the world's disk and staging files by
+//!   [`BlockStore::capture_world`], sealed by [`BlockStore::seal_snapshot`].
 //!
 //! Every open goes through the pool root fd with `openat2(RESOLVE_IN_ROOT |
 //! RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)`. Deletes go through
 //! [`TreeStore::destroy_file_object`] (ballast retry, parent `fsync`).
 
 use std::fs::File;
-use std::io;
+use std::io::{self, Read};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -21,15 +27,106 @@ use aos_meta::{ManagedObject, ObjectKind};
 use aos_types::{FrameId, PersistProof, Persisted};
 
 use crate::error::{Result, StoreError};
-use crate::WORLD_DISK_SUFFIX;
 use crate::kind::BlockImageHandle;
 use crate::openat2::linux_impl as at;
 use crate::tree_store::{OBJECTS_DIR, TreeStore, WORLDS_DIR, validate_single_name};
+use crate::{WORLD_DISK_SUFFIX, WORLD_MEM_STAGING_SUFFIX, WORLD_VMSTATE_STAGING_SUFFIX};
+
+/// Largest `vmstate` a snapshot frame may hold (R-014 design §四 step 3.5).
+pub const MAX_VMSTATE_BYTES: u64 = 16 << 20;
+
+/// The object kinds of a snapshot frame, in the order the store handles them.
+const SNAPSHOT_KINDS: [ObjectKind; 3] = [
+    ObjectKind::DiskImage,
+    ObjectKind::MemImage,
+    ObjectKind::VmState,
+];
 
 /// Disk images in a [`TreeStore`] pool.
 #[derive(Debug, Clone)]
 pub struct BlockStore {
     store: TreeStore,
+}
+
+/// The three objects of snapshot frame [`Self::frame`], open for writing. Made by
+/// [`BlockStore::create_snapshot_targets`].
+#[derive(Debug)]
+pub struct SnapshotTargets {
+    frame: FrameId,
+    disk: File,
+    mem: File,
+    vmstate: File,
+}
+
+impl SnapshotTargets {
+    /// The frame the objects belong to.
+    #[must_use]
+    pub fn frame(&self) -> FrameId {
+        self.frame
+    }
+
+    fn file(&self, kind: ObjectKind) -> &File {
+        match kind {
+            ObjectKind::MemImage => &self.mem,
+            ObjectKind::VmState => &self.vmstate,
+            _ => &self.disk,
+        }
+    }
+}
+
+/// The sizes a snapshot's objects must have: the disk the size the world was created with,
+/// memory exactly the VM's memory. A `vmstate` holds `1..=`[`MAX_VMSTATE_BYTES`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotSizes {
+    /// Bytes of the world disk.
+    pub disk: u64,
+    /// Bytes of guest memory.
+    pub mem: u64,
+}
+
+/// The sealed objects of a snapshot frame, with their proofs.
+#[derive(Debug)]
+pub struct SealedSnapshot {
+    /// `f-<frame>-disk.img`.
+    pub disk: Persisted<BlockImageHandle>,
+    /// `f-<frame>-mem.img`.
+    pub mem: Persisted<BlockImageHandle>,
+    /// `f-<frame>-vmstate`.
+    pub vmstate: Persisted<BlockImageHandle>,
+}
+
+/// What size an object must have.
+#[derive(Debug, Clone, Copy)]
+enum SizeRule {
+    Exact(u64),
+    /// `1..=max`.
+    UpTo(u64),
+}
+
+impl SizeRule {
+    fn for_snapshot(kind: ObjectKind, sizes: SnapshotSizes) -> Self {
+        match kind {
+            ObjectKind::MemImage => Self::Exact(sizes.mem),
+            ObjectKind::VmState => Self::UpTo(MAX_VMSTATE_BYTES),
+            _ => Self::Exact(sizes.disk),
+        }
+    }
+
+    fn max(self) -> u64 {
+        match self {
+            Self::Exact(n) | Self::UpTo(n) => n,
+        }
+    }
+
+    fn problem(self, size: u64) -> Option<String> {
+        match self {
+            Self::Exact(n) if size != n => Some(format!("{size} bytes, expected {n}")),
+            Self::UpTo(n) if size == 0 || size > n => {
+                Some(format!("{size} bytes, expected 1..={n}"))
+            }
+            _ => None,
+        }
+    }
 }
 
 impl BlockStore {
@@ -48,28 +145,40 @@ impl BlockStore {
     /// `objects/f-<frame>-disk.img`.
     #[must_use]
     pub fn frame_image_path(&self, frame: FrameId) -> PathBuf {
-        self.store.objects_dir().join(frame_image_name(frame))
+        self.frame_object_path(frame, ObjectKind::DiskImage)
+    }
+
+    /// `objects/<name>` of `frame`'s object of `kind`.
+    #[must_use]
+    pub fn frame_object_path(&self, frame: FrameId, kind: ObjectKind) -> PathBuf {
+        self.store
+            .objects_dir()
+            .join(ManagedObject::new(frame, kind).name())
     }
 
     /// `worlds/<world>.disk.img`.
     pub fn world_image_path(&self, world: &str) -> Result<PathBuf> {
-        Ok(self.store.worlds_dir().join(world_image_name(world)?))
+        Ok(self
+            .store
+            .worlds_dir()
+            .join(world_file_name(world, WORLD_DISK_SUFFIX)?))
+    }
+
+    /// `worlds/<world>.mem.snap` and `worlds/<world>.vmstate.snap`.
+    pub fn world_staging_paths(&self, world: &str) -> Result<[PathBuf; 2]> {
+        let dir = self.store.worlds_dir();
+        Ok([
+            dir.join(world_file_name(world, WORLD_MEM_STAGING_SUFFIX)?),
+            dir.join(world_file_name(world, WORLD_VMSTATE_STAGING_SUFFIX)?),
+        ])
     }
 
     /// Create `objects/f-<frame>-disk.img` (`O_CREAT | O_EXCL`, `0600`, root-owned) and
     /// `ftruncate` it to `disk_size`. Call it only after T1 recorded the frame, so R3 deletes a
     /// half-written image after a crash. The returned file is open for writing.
     pub fn create_image_target(&self, frame: FrameId, disk_size: u64) -> Result<File> {
-        let name = frame_image_name(frame);
-        let rel = format!("{OBJECTS_DIR}/{name}");
         let path = self.frame_image_path(frame);
-        let file = at::create_file_in_root(&self.root()?, &rel).map_err(|e| {
-            if e.kind() == io::ErrorKind::AlreadyExists {
-                StoreError::AlreadyExists { path: path.clone() }
-            } else {
-                StoreError::io_or_enospc(format!("creating {}", path.display()), e)
-            }
-        })?;
+        let file = self.create_object(&self.root()?, frame, ObjectKind::DiskImage)?;
         if let Err(e) = file.set_len(disk_size) {
             drop(file);
             let _ = self.destroy_image(&path);
@@ -81,49 +190,122 @@ impl BlockStore {
         Ok(file)
     }
 
+    /// Create the three empty objects of snapshot frame `frame` (`O_CREAT | O_EXCL`, `0600`,
+    /// root-owned). Call it only after T1 recorded the frame. On failure the objects this call
+    /// created are deleted again; one that already existed is left alone.
+    pub fn create_snapshot_targets(&self, frame: FrameId) -> Result<SnapshotTargets> {
+        let root = self.root()?;
+        let mut files = Vec::with_capacity(SNAPSHOT_KINDS.len());
+        for kind in SNAPSHOT_KINDS {
+            match self.create_object(&root, frame, kind) {
+                Ok(f) => files.push(f),
+                Err(e) => {
+                    for made in SNAPSHOT_KINDS.iter().take(files.len()) {
+                        let _ = self.destroy_image(&self.frame_object_path(frame, *made));
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        let [disk, mem, vmstate]: [File; 3] = files.try_into().expect("three kinds");
+        Ok(SnapshotTargets {
+            frame,
+            disk,
+            mem,
+            vmstate,
+        })
+    }
+
+    /// Fill `targets` from world `world`'s disk and staging files while its Firecracker is
+    /// paused (R-014 design §四 step 3.5). First opens all three sources (`O_NOFOLLOW`) and
+    /// requires each to be a regular file with one link owned by `owner_uid`, the world's host
+    /// id. Then `FICLONE`s each into its target (on a non-Btrfs test pool, copies at most one
+    /// byte more than the target may hold). Sizes are checked only on the root-owned targets,
+    /// after cloning: a compromised Firecracker can still change the sources.
+    pub fn capture_world(
+        &self,
+        world: &str,
+        owner_uid: u32,
+        targets: &SnapshotTargets,
+        sizes: SnapshotSizes,
+    ) -> Result<()> {
+        let root = self.root()?;
+        let names = [
+            world_file_name(world, WORLD_DISK_SUFFIX)?,
+            world_file_name(world, WORLD_MEM_STAGING_SUFFIX)?,
+            world_file_name(world, WORLD_VMSTATE_STAGING_SUFFIX)?,
+        ];
+        let mut sources = Vec::with_capacity(names.len());
+        for name in &names {
+            let path = self.store.worlds_dir().join(name);
+            let ctx = |what: &str| format!("capturing {}: {what}", path.display());
+            let src = at::open_file_in_root_readonly(&root, &format!("{WORLDS_DIR}/{name}"))
+                .map_err(|e| StoreError::io(ctx("open"), e))?;
+            let st = at::fstat_fd(&src).map_err(|e| StoreError::io(ctx("fstat"), e))?;
+            let problem = if st.st_mode & libc::S_IFMT != libc::S_IFREG {
+                Some("not a regular file".to_owned())
+            } else if st.st_nlink != 1 {
+                Some(format!("{} links, expected 1", st.st_nlink))
+            } else if st.st_uid != owner_uid {
+                Some(format!("owned by uid {}, expected {owner_uid}", st.st_uid))
+            } else {
+                None
+            };
+            if let Some(p) = problem {
+                return Err(refused(ctx("refused"), p));
+            }
+            sources.push(src);
+        }
+        for ((kind, src), name) in SNAPSHOT_KINDS.into_iter().zip(&sources).zip(&names) {
+            let dst = targets.file(kind);
+            let target = self.frame_object_path(targets.frame, kind);
+            let ctx = |what: &str| format!("capturing {name} into {}: {what}", target.display());
+            let rule = SizeRule::for_snapshot(kind, sizes);
+            if self.store.is_btrfs_backed() {
+                crate::btrfs::linux_impl::ficlone(dst, src)
+                    .map_err(|e| StoreError::io_or_enospc(ctx("FICLONE"), e))?;
+            } else {
+                io::copy(&mut src.take(rule.max().saturating_add(1)), &mut &*dst)
+                    .map_err(|e| StoreError::io_or_enospc(ctx("copy"), e))?;
+            }
+            let st = at::fstat_fd(dst).map_err(|e| StoreError::io(ctx("fstat"), e))?;
+            if let Some(p) = rule.problem(u64::try_from(st.st_size).unwrap_or(u64::MAX)) {
+                return Err(refused(ctx("refused"), p));
+            }
+        }
+        Ok(())
+    }
+
     /// Seal a written frame image: open it read-only without following symlinks, require a
     /// regular file with one link and exactly `disk_size` bytes, then `fchown(0, 0)`,
     /// `fchmod(0444)` and `fsync` it and `objects/`. Call it only once the worker's cgroup is
     /// empty. On failure the image is left for the caller to delete with the frame.
     pub fn seal_image(&self, frame: FrameId, disk_size: u64) -> Result<Persisted<BlockImageHandle>> {
-        let name = frame_image_name(frame);
-        let path = self.frame_image_path(frame);
-        let ctx = |what: &str| format!("sealing {}: {what}", path.display());
-        let file = at::open_file_in_root_readonly(&self.root()?, &format!("{OBJECTS_DIR}/{name}"))
-            .map_err(|e| StoreError::io(ctx("open"), e))?;
-        let st = at::fstat_fd(&file).map_err(|e| StoreError::io(ctx("fstat"), e))?;
-        let problem = if st.st_mode & libc::S_IFMT != libc::S_IFREG {
-            Some("not a regular file".to_owned())
-        } else if st.st_nlink != 1 {
-            Some(format!("{} links, expected 1", st.st_nlink))
-        } else if u64::try_from(st.st_size).ok() != Some(disk_size) {
-            Some(format!("{} bytes, expected {disk_size}", st.st_size))
-        } else {
-            None
-        };
-        if let Some(p) = problem {
-            return Err(StoreError::io(
-                ctx("refused"),
-                io::Error::new(io::ErrorKind::InvalidData, p),
-            ));
-        }
-        at::fchown_fd(&file, 0, 0).map_err(|e| StoreError::io(ctx("fchown 0:0"), e))?;
-        at::fchmod_exact(&file, 0o444).map_err(|e| StoreError::io(ctx("fchmod 0444"), e))?;
-        let proof = PersistProof::fsync_file_and_parent(&path)
-            .map_err(|e| StoreError::io_or_enospc(ctx("fsync"), e))?;
-        // The proof re-opened the path; make sure it proved the inode checked above.
-        let now = std::fs::symlink_metadata(&path).map_err(|e| StoreError::io(ctx("lstat"), e))?;
-        if now.dev() != st.st_dev || now.ino() != st.st_ino {
-            return Err(StoreError::io(
-                ctx("refused"),
-                io::Error::new(io::ErrorKind::InvalidData, "replaced while sealing"),
-            ));
-        }
-        let object = ManagedObject::new(frame, ObjectKind::DiskImage);
-        Ok(Persisted::new(
-            BlockImageHandle::new(path, name, Some(object), true),
-            proof,
-        ))
+        self.seal_object(
+            &self.root()?,
+            frame,
+            ObjectKind::DiskImage,
+            SizeRule::Exact(disk_size),
+        )
+    }
+
+    /// Seal the three objects of a captured snapshot as [`Self::seal_image`] does, with the
+    /// sizes [`Self::capture_world`] checked. Closes the targets' write fds first. On failure
+    /// the objects are left for the caller to delete with the frame.
+    pub fn seal_snapshot(
+        &self,
+        targets: SnapshotTargets,
+        sizes: SnapshotSizes,
+    ) -> Result<SealedSnapshot> {
+        let frame = targets.frame;
+        drop(targets);
+        let root = self.root()?;
+        let seal = |kind| self.seal_object(&root, frame, kind, SizeRule::for_snapshot(kind, sizes));
+        Ok(SealedSnapshot {
+            disk: seal(ObjectKind::DiskImage)?,
+            mem: seal(ObjectKind::MemImage)?,
+            vmstate: seal(ObjectKind::VmState)?,
+        })
     }
 
     /// Make `worlds/<world>.disk.img` a `FICLONE` of the sealed frame image (a plain copy on a
@@ -134,7 +316,7 @@ impl BlockStore {
         world: &str,
         uid: u32,
     ) -> Result<BlockImageHandle> {
-        let name = world_image_name(world)?;
+        let name = world_file_name(world, WORLD_DISK_SUFFIX)?;
         let path = self.store.worlds_dir().join(&name);
         let ctx = |what: &str| format!("cloning {} to {}: {what}", frame_image_name(frame), path.display());
         let root = self.root()?;
@@ -168,10 +350,134 @@ impl BlockStore {
         Ok(BlockImageHandle::new(path, name, None, false))
     }
 
+    /// Create world `world`'s two empty staging files (`O_CREAT | O_EXCL`, `0600`, root-owned;
+    /// the driver hands them to the world's host id with its disk). On failure the files this
+    /// call created are deleted again. Returns their paths (memory, then `vmstate`).
+    pub fn create_world_staging(&self, world: &str) -> Result<[PathBuf; 2]> {
+        let root = self.root()?;
+        let paths = self.world_staging_paths(world)?;
+        for (i, path) in paths.iter().enumerate() {
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
+            if let Err(e) = at::create_file_in_root(&root, &format!("{WORLDS_DIR}/{name}")) {
+                for made in &paths[..i] {
+                    let _ = self.destroy_image(made);
+                }
+                return Err(if e.kind() == io::ErrorKind::AlreadyExists {
+                    StoreError::AlreadyExists { path: path.clone() }
+                } else {
+                    StoreError::io_or_enospc(format!("creating {}", path.display()), e)
+                });
+            }
+        }
+        Ok(paths)
+    }
+
+    /// Truncate world `world`'s staging files to 0 bytes (R-014 design D10). Tries both and
+    /// returns the first error; a missing file is success.
+    pub fn truncate_world_staging(&self, world: &str) -> Result<()> {
+        let root = self.root()?;
+        let mut first = None;
+        for path in self.world_staging_paths(world)? {
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
+            let ctx = |what: &str| format!("truncating {}: {what}", path.display());
+            let res = match at::open_file_in_root_writeonly(&root, &format!("{WORLDS_DIR}/{name}"))
+            {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(StoreError::io(ctx("open"), e)),
+                Ok(f) => match at::fstat_fd(&f) {
+                    Err(e) => Err(StoreError::io(ctx("fstat"), e)),
+                    Ok(st) if st.st_mode & libc::S_IFMT != libc::S_IFREG => {
+                        Err(refused(ctx("refused"), "not a regular file".to_owned()))
+                    }
+                    Ok(_) => f
+                        .set_len(0)
+                        .map_err(|e| StoreError::io(ctx("ftruncate"), e)),
+                },
+            };
+            if let Err(e) = res {
+                first.get_or_insert(e);
+            }
+        }
+        first.map_or(Ok(()), Err)
+    }
+
+    /// Delete world `world`'s disk and staging files. Tries all three and returns the first
+    /// error; a missing file is success.
+    pub fn destroy_world_files(&self, world: &str) -> Result<()> {
+        let mut first = None;
+        let [mem, vmstate] = self.world_staging_paths(world)?;
+        for path in [self.world_image_path(world)?, mem, vmstate] {
+            if let Err(e) = self.destroy_image(&path) {
+                first.get_or_insert(e);
+            }
+        }
+        first.map_or(Ok(()), Err)
+    }
+
     /// Delete a frame or world disk image: [`TreeStore::destroy_file_object`] (ballast retry on
     /// `ENOSPC`, parent `fsync`; `NotFound` is success).
     pub fn destroy_image(&self, path: &Path) -> Result<()> {
         self.store.destroy_file_object(path)
+    }
+
+    fn create_object(&self, root: &OwnedFd, frame: FrameId, kind: ObjectKind) -> Result<File> {
+        let name = ManagedObject::new(frame, kind).name();
+        at::create_file_in_root(root, &format!("{OBJECTS_DIR}/{name}")).map_err(|e| {
+            let path = self.store.objects_dir().join(&name);
+            if e.kind() == io::ErrorKind::AlreadyExists {
+                StoreError::AlreadyExists { path }
+            } else {
+                StoreError::io_or_enospc(format!("creating {}", path.display()), e)
+            }
+        })
+    }
+
+    /// Open `frame`'s object of `kind` read-only without following symlinks, require a regular
+    /// file with one link whose size passes `rule`, then `fchown(0, 0)`, `fchmod(0444)` and
+    /// `fsync` it and `objects/`.
+    fn seal_object(
+        &self,
+        root: &OwnedFd,
+        frame: FrameId,
+        kind: ObjectKind,
+        rule: SizeRule,
+    ) -> Result<Persisted<BlockImageHandle>> {
+        let object = ManagedObject::new(frame, kind);
+        let name = object.name();
+        let path = self.frame_object_path(frame, kind);
+        let ctx = |what: &str| format!("sealing {}: {what}", path.display());
+        let file = at::open_file_in_root_readonly(root, &format!("{OBJECTS_DIR}/{name}"))
+            .map_err(|e| StoreError::io(ctx("open"), e))?;
+        let st = at::fstat_fd(&file).map_err(|e| StoreError::io(ctx("fstat"), e))?;
+        let problem = if st.st_mode & libc::S_IFMT != libc::S_IFREG {
+            Some("not a regular file".to_owned())
+        } else if st.st_nlink != 1 {
+            Some(format!("{} links, expected 1", st.st_nlink))
+        } else {
+            rule.problem(u64::try_from(st.st_size).unwrap_or(u64::MAX))
+        };
+        if let Some(p) = problem {
+            return Err(refused(ctx("refused"), p));
+        }
+        at::fchown_fd(&file, 0, 0).map_err(|e| StoreError::io(ctx("fchown 0:0"), e))?;
+        at::fchmod_exact(&file, 0o444).map_err(|e| StoreError::io(ctx("fchmod 0444"), e))?;
+        let proof = PersistProof::fsync_file_and_parent(&path)
+            .map_err(|e| StoreError::io_or_enospc(ctx("fsync"), e))?;
+        // The proof re-opened the path; make sure it proved the inode checked above.
+        let now = std::fs::symlink_metadata(&path).map_err(|e| StoreError::io(ctx("lstat"), e))?;
+        if now.dev() != st.st_dev || now.ino() != st.st_ino {
+            return Err(refused(ctx("refused"), "replaced while sealing".to_owned()));
+        }
+        Ok(Persisted::new(
+            BlockImageHandle::new(path, name, Some(object), true),
+            proof,
+        ))
     }
 
     fn root(&self) -> Result<OwnedFd> {
@@ -181,12 +487,16 @@ impl BlockStore {
     }
 }
 
+fn refused(context: String, problem: String) -> StoreError {
+    StoreError::io(context, io::Error::new(io::ErrorKind::InvalidData, problem))
+}
+
 fn frame_image_name(frame: FrameId) -> String {
     ManagedObject::new(frame, ObjectKind::DiskImage).name()
 }
 
-fn world_image_name(world: &str) -> Result<String> {
-    let name = format!("{world}{WORLD_DISK_SUFFIX}");
+fn world_file_name(world: &str, suffix: &str) -> Result<String> {
+    let name = format!("{world}{suffix}");
     validate_single_name(&name)?;
     Ok(name)
 }

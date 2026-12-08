@@ -7,7 +7,10 @@ use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 use aos_meta::ObjectKind;
-use aos_store::{BlockImageHandle, BlockStore, StoreError, TreeStore, TreeStoreConfig};
+use aos_store::{
+    BlockImageHandle, BlockStore, MAX_VMSTATE_BYTES, SnapshotSizes, StoreError, TreeStore,
+    TreeStoreConfig,
+};
 use aos_types::{FrameId, ProofKind};
 
 const SIZE: u64 = 1 << 20;
@@ -145,4 +148,314 @@ fn a_world_disk_is_a_copy_owned_by_the_world_and_destroy_removes_both() {
     assert!(!world.path().exists());
     assert!(!bs.frame_image_path(frame).exists());
     bs.destroy_image(world.path()).unwrap();
+}
+
+// ---- Snapshot frames and staging files (R-014 design §四, §六) ----
+
+const MEM: u64 = 2 << 20;
+const SIZES: SnapshotSizes = SnapshotSizes {
+    disk: SIZE,
+    mem: MEM,
+};
+const H: u32 = 4242;
+
+/// A world `w-<n>` owned by `H` whose disk, memory and `vmstate` hold recognizable bytes.
+fn snapshotted_world(bs: &BlockStore, world: &str) {
+    let frame = written_image(bs);
+    drop(bs.seal_image(frame, SIZE).unwrap());
+    drop(bs.clone_image_for_world(frame, world, H).unwrap());
+    let [mem, vmstate] = bs.create_world_staging(world).unwrap();
+    for p in [&mem, &vmstate] {
+        std::os::unix::fs::chown(p, Some(H), Some(H)).unwrap();
+    }
+    let f = fs::OpenOptions::new().write(true).open(&mem).unwrap();
+    f.set_len(MEM).unwrap();
+    std::os::unix::fs::FileExt::write_all_at(&f, b"guest memory", 8192).unwrap();
+    fs::write(&vmstate, b"vmstate bytes").unwrap();
+}
+
+fn object(bs: &BlockStore, frame: FrameId, kind: ObjectKind) -> std::path::PathBuf {
+    bs.frame_object_path(frame, kind)
+}
+
+const KINDS: [ObjectKind; 3] = [
+    ObjectKind::DiskImage,
+    ObjectKind::MemImage,
+    ObjectKind::VmState,
+];
+
+#[test]
+fn snapshot_targets_are_three_new_empty_0600_objects() {
+    let (_d, bs) = store();
+    let frame = FrameId::random();
+    let t = bs.create_snapshot_targets(frame).unwrap();
+    assert_eq!(t.frame(), frame);
+    for kind in KINDS {
+        let md = fs::symlink_metadata(object(&bs, frame, kind)).unwrap();
+        assert!(md.is_file());
+        assert_eq!(md.len(), 0);
+        assert_eq!(md.permissions().mode() & 0o7777, 0o600);
+    }
+    drop(t);
+    assert!(matches!(
+        bs.create_snapshot_targets(frame),
+        Err(StoreError::AlreadyExists { .. })
+    ));
+    for kind in KINDS {
+        assert!(
+            object(&bs, frame, kind).exists(),
+            "an existing object is left alone"
+        );
+    }
+
+    // A planted `vmstate` fails the call; the disk and memory it made are removed again.
+    let other = FrameId::random();
+    fs::write(object(&bs, other, ObjectKind::VmState), b"planted").unwrap();
+    assert!(matches!(
+        bs.create_snapshot_targets(other),
+        Err(StoreError::AlreadyExists { .. })
+    ));
+    assert!(!object(&bs, other, ObjectKind::DiskImage).exists());
+    assert!(!object(&bs, other, ObjectKind::MemImage).exists());
+    assert_eq!(
+        fs::read(object(&bs, other, ObjectKind::VmState)).unwrap(),
+        b"planted"
+    );
+}
+
+#[test]
+fn a_captured_snapshot_is_a_sealed_copy_of_disk_memory_and_vmstate() {
+    if !is_root() {
+        eprintln!("skipped: needs root (fchown)");
+        return;
+    }
+    let (_d, bs) = store();
+    snapshotted_world(&bs, "w-snap");
+    let frame = FrameId::random();
+    let t = bs.create_snapshot_targets(frame).unwrap();
+    bs.capture_world("w-snap", H, &t, SIZES).unwrap();
+    let sealed = bs.seal_snapshot(t, SIZES).unwrap();
+
+    let [mem, vmstate] = bs.world_staging_paths("w-snap").unwrap();
+    let sources = [
+        bs.world_image_path("w-snap").unwrap(),
+        mem.clone(),
+        vmstate.clone(),
+    ];
+    let handles = [sealed.disk, sealed.mem, sealed.vmstate];
+    for ((kind, src), h) in KINDS.into_iter().zip(&sources).zip(handles) {
+        let path = object(&bs, frame, kind);
+        assert_eq!(fs::read(&path).unwrap(), fs::read(src).unwrap(), "{kind:?}");
+        let md = fs::symlink_metadata(&path).unwrap();
+        assert_eq!((md.uid(), md.gid()), (0, 0));
+        assert_eq!(md.permissions().mode() & 0o7777, 0o444);
+        assert_eq!(h.proof().kind(), ProofKind::FileAndParent);
+        let obj = BlockImageHandle::into_managed_proof(h)
+            .unwrap()
+            .into_parts()
+            .0;
+        assert_eq!((obj.frame, obj.kind), (frame, kind));
+    }
+
+    // Writes to the world after the capture do not reach the frame.
+    let before = fs::read(object(&bs, frame, ObjectKind::MemImage)).unwrap();
+    bs.truncate_world_staging("w-snap").unwrap();
+    assert_eq!(fs::metadata(&mem).unwrap().len(), 0);
+    assert_eq!(fs::metadata(&vmstate).unwrap().len(), 0);
+    assert_eq!(
+        fs::read(object(&bs, frame, ObjectKind::MemImage)).unwrap(),
+        before
+    );
+}
+
+#[test]
+fn capture_refuses_sources_the_world_could_have_swapped_and_sizes_it_could_have_changed() {
+    if !is_root() {
+        eprintln!("skipped: needs root (fchown)");
+        return;
+    }
+    let (d, bs) = store();
+    let capture = |world: &str| {
+        let t = bs.create_snapshot_targets(FrameId::random()).unwrap();
+        bs.capture_world(world, H, &t, SIZES).map(|()| t)
+    };
+    let refused = |world: &str, want: &str| {
+        let err = capture(world).unwrap_err().to_string();
+        assert!(err.contains(want), "{world}: {err}");
+    };
+
+    snapshotted_world(&bs, "w-owner");
+    let [mem, _] = bs.world_staging_paths("w-owner").unwrap();
+    std::os::unix::fs::chown(&mem, Some(H + 1), None).unwrap();
+    refused("w-owner", "owned by uid 4243");
+
+    snapshotted_world(&bs, "w-link");
+    let [_, vmstate] = bs.world_staging_paths("w-link").unwrap();
+    fs::hard_link(&vmstate, d.path().join("extra")).unwrap();
+    refused("w-link", "2 links");
+
+    snapshotted_world(&bs, "w-symlink");
+    let [mem, _] = bs.world_staging_paths("w-symlink").unwrap();
+    fs::remove_file(&mem).unwrap();
+    std::os::unix::fs::symlink(d.path().join("extra"), &mem).unwrap();
+    refused("w-symlink", "open");
+
+    snapshotted_world(&bs, "w-dir");
+    let [_, vmstate] = bs.world_staging_paths("w-dir").unwrap();
+    fs::remove_file(&vmstate).unwrap();
+    fs::create_dir(&vmstate).unwrap();
+    std::os::unix::fs::chown(&vmstate, Some(H), None).unwrap();
+    refused("w-dir", "not a regular file");
+
+    snapshotted_world(&bs, "w-shortmem");
+    let [mem, _] = bs.world_staging_paths("w-shortmem").unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&mem)
+        .unwrap()
+        .set_len(MEM - 1)
+        .unwrap();
+    refused("w-shortmem", &format!("{} bytes, expected {MEM}", MEM - 1));
+
+    snapshotted_world(&bs, "w-novmstate");
+    let [_, vmstate] = bs.world_staging_paths("w-novmstate").unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&vmstate)
+        .unwrap()
+        .set_len(0)
+        .unwrap();
+    refused("w-novmstate", "0 bytes, expected 1..=");
+
+    snapshotted_world(&bs, "w-bigvmstate");
+    let [_, vmstate] = bs.world_staging_paths("w-bigvmstate").unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&vmstate)
+        .unwrap()
+        .set_len(MAX_VMSTATE_BYTES + 1)
+        .unwrap();
+    refused("w-bigvmstate", &format!("{} bytes", MAX_VMSTATE_BYTES + 1));
+
+    snapshotted_world(&bs, "w-bigdisk");
+    let disk = bs.world_image_path("w-bigdisk").unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&disk)
+        .unwrap()
+        .set_len(SIZE + 1)
+        .unwrap();
+    refused("w-bigdisk", &format!("expected {SIZE}"));
+
+    refused("w-missing", "open");
+    assert!(capture("../escape").is_err());
+}
+
+#[test]
+fn the_fallback_copy_stops_one_byte_past_the_largest_allowed_size() {
+    if !is_root() {
+        eprintln!("skipped: needs root (fchown)");
+        return;
+    }
+    let (_d, bs) = store();
+    snapshotted_world(&bs, "w-huge");
+    let [mem, _] = bs.world_staging_paths("w-huge").unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&mem)
+        .unwrap()
+        .set_len(1 << 40)
+        .unwrap();
+    let frame = FrameId::random();
+    let t = bs.create_snapshot_targets(frame).unwrap();
+    assert!(bs.capture_world("w-huge", H, &t, SIZES).is_err());
+    assert_eq!(
+        fs::metadata(object(&bs, frame, ObjectKind::MemImage))
+            .unwrap()
+            .len(),
+        MEM + 1
+    );
+}
+
+#[test]
+fn sealing_a_snapshot_rechecks_every_size() {
+    if !is_root() {
+        eprintln!("skipped: needs root (fchown)");
+        return;
+    }
+    let (_d, bs) = store();
+    snapshotted_world(&bs, "w-reseal");
+    let frame = FrameId::random();
+    let t = bs.create_snapshot_targets(frame).unwrap();
+    bs.capture_world("w-reseal", H, &t, SIZES).unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(object(&bs, frame, ObjectKind::VmState))
+        .unwrap()
+        .set_len(0)
+        .unwrap();
+    let err = bs.seal_snapshot(t, SIZES).unwrap_err().to_string();
+    assert!(err.contains("refused") && err.contains("vmstate"), "{err}");
+}
+
+#[test]
+fn staging_files_are_new_root_0600_files_and_go_with_the_world() {
+    let (_d, bs) = store();
+    let paths = bs.create_world_staging("w-stage").unwrap();
+    assert_eq!(paths, bs.world_staging_paths("w-stage").unwrap());
+    assert!(paths[0].ends_with("w-stage.mem.snap"));
+    assert!(paths[1].ends_with("w-stage.vmstate.snap"));
+    for p in &paths {
+        let md = fs::symlink_metadata(p).unwrap();
+        assert!(md.is_file());
+        assert_eq!(md.len(), 0);
+        assert_eq!(md.permissions().mode() & 0o7777, 0o600);
+    }
+    assert!(matches!(
+        bs.create_world_staging("w-stage"),
+        Err(StoreError::AlreadyExists { .. })
+    ));
+    assert!(bs.create_world_staging("../escape").is_err());
+
+    // A planted `vmstate` staging file fails the call and the memory one is removed again.
+    let [mem, vmstate] = bs.world_staging_paths("w-planted").unwrap();
+    fs::write(&vmstate, b"planted").unwrap();
+    assert!(bs.create_world_staging("w-planted").is_err());
+    assert!(!mem.exists());
+    assert_eq!(fs::read(&vmstate).unwrap(), b"planted");
+
+    // Truncation never follows a symlink and never touches a non-regular file.
+    let victim = _d.path().join("victim");
+    fs::write(&victim, b"keep").unwrap();
+    fs::remove_file(&vmstate).unwrap();
+    std::os::unix::fs::symlink(&victim, &vmstate).unwrap();
+    assert!(bs.truncate_world_staging("w-planted").is_err());
+    assert_eq!(fs::read(&victim).unwrap(), b"keep");
+    fs::remove_file(&vmstate).unwrap();
+    nix_mkfifo(&vmstate);
+    // `O_NONBLOCK`: with no reader the open fails at once (`ENXIO`) instead of blocking.
+    assert!(bs.truncate_world_staging("w-planted").is_err());
+    fs::remove_file(&vmstate).unwrap();
+    bs.truncate_world_staging("w-planted").unwrap();
+
+    // Destroy takes the disk and both staging files and is idempotent.
+    fs::write(bs.world_image_path("w-stage").unwrap(), b"disk").unwrap();
+    bs.destroy_world_files("w-stage").unwrap();
+    assert!(!bs.world_image_path("w-stage").unwrap().exists());
+    assert!(paths.iter().all(|p| !p.exists()));
+    bs.destroy_world_files("w-stage").unwrap();
+
+    // R2 step 3 reclaims every entry under `worlds/` with `destroy_subvolume`.
+    let left = bs.create_world_staging("w-crashed").unwrap();
+    for p in &left {
+        bs.tree_store().destroy_subvolume(p).unwrap();
+        assert!(!p.exists());
+    }
+}
+
+fn nix_mkfifo(path: &std::path::Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `c` is a valid NUL-terminated path.
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
 }

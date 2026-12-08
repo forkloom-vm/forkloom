@@ -31,11 +31,17 @@ pub mod tree_store;
 pub mod unpack_ipc;
 
 #[cfg(target_os = "linux")]
-pub use block_store::BlockStore;
+pub use block_store::{
+    BlockStore, MAX_VMSTATE_BYTES, SealedSnapshot, SnapshotSizes, SnapshotTargets,
+};
 pub use error::{Result, StoreError, is_enospc};
 
 /// Suffix of a Firecracker world's disk image under `worlds/` (`w-<id>.disk.img`).
 pub const WORLD_DISK_SUFFIX: &str = ".disk.img";
+/// Suffix of a Firecracker world's memory snapshot staging file (`w-<id>.mem.snap`).
+pub const WORLD_MEM_STAGING_SUFFIX: &str = ".mem.snap";
+/// Suffix of a Firecracker world's `vmstate` staging file (`w-<id>.vmstate.snap`).
+pub const WORLD_VMSTATE_STAGING_SUFFIX: &str = ".vmstate.snap";
 pub use kind::{BlockImageHandle, StorageKind, StoreObject, SubvolHandle};
 pub use oci::{
     DEFAULT_MAX_OCI_UNPACKED_BYTES, MAX_IMAGE_CONFIG_BYTES, MAX_IMAGE_CONFIG_ITEMS,

@@ -735,3 +735,76 @@ fn block_store_clones_a_world_disk_with_ficlone() {
     bs.destroy_image(world.path()).unwrap();
     bs.destroy_image(&bs.frame_image_path(frame)).unwrap();
 }
+
+/// R-014 design §四 step 3.5 on a real Btrfs pool: a snapshot's objects are `FICLONE`s of the
+/// world's disk and staging files, sized on the root-owned clones, and survive the staging
+/// files being truncated afterwards (D10).
+#[test]
+#[ignore = "requires root + real Btrfs loop device (run inside WSL Forkloom-Dev)"]
+fn block_store_captures_a_snapshot_with_ficlone() {
+    let pool = TempBtrfsPool::create("snapclone", 512, "noatime");
+    let bs = aos_store::BlockStore::new(
+        TreeStore::open(TreeStoreConfig::new(pool.mnt()).with_ballast_bytes(0)).unwrap(),
+    );
+    let (disk_size, mem_size, uid) = (16 * MIB, 32 * MIB, 4242);
+    let base = FrameId::random();
+    drop(bs.create_image_target(base, disk_size).unwrap());
+    drop(bs.seal_image(base, disk_size).unwrap());
+    drop(bs.clone_image_for_world(base, "w-src", uid).unwrap());
+    let [mem, vmstate] = bs.create_world_staging("w-src").unwrap();
+    let mem_bytes = vec![0xa5u8; mem_size as usize];
+    fs::write(&mem, &mem_bytes).unwrap();
+    fs::write(&vmstate, b"vmstate").unwrap();
+    for p in [&mem, &vmstate] {
+        std::os::unix::fs::chown(p, Some(uid), Some(uid)).unwrap();
+        OpenOptions::new()
+            .write(true)
+            .open(p)
+            .unwrap()
+            .sync_all()
+            .unwrap();
+    }
+    let sizes = aos_store::SnapshotSizes {
+        disk: disk_size,
+        mem: mem_size,
+    };
+
+    let frame = FrameId::random();
+    let t = bs.create_snapshot_targets(frame).unwrap();
+    bs.capture_world("w-src", uid, &t, sizes).unwrap();
+    let sealed = bs.seal_snapshot(t, sizes).unwrap();
+    let mem_obj = sealed.mem.value().path().to_path_buf();
+    let out = run(
+        "btrfs",
+        &["filesystem", "du", "--raw", "-s", mem_obj.to_str().unwrap()],
+    );
+    let du = String::from_utf8_lossy(&out.stdout).into_owned();
+    let exclusive: u64 = du
+        .lines()
+        .last()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        exclusive, 0,
+        "the memory object shares the staging file's extents:\n{du}"
+    );
+
+    bs.truncate_world_staging("w-src").unwrap();
+    assert_eq!(fs::read(&mem_obj).unwrap(), mem_bytes);
+    assert_eq!(fs::read(sealed.vmstate.value().path()).unwrap(), b"vmstate");
+
+    // Truncated staging files are refused on the next capture (empty `vmstate`).
+    fs::write(&mem, &mem_bytes).unwrap();
+    let t = bs.create_snapshot_targets(FrameId::random()).unwrap();
+    let err = bs
+        .capture_world("w-src", uid, &t, sizes)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("0 bytes, expected 1..="), "{err}");
+
+    bs.destroy_world_files("w-src").unwrap();
+}
