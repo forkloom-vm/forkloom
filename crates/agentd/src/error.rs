@@ -223,6 +223,9 @@ pub enum BackendError {
     /// The operation ran past its time limit.
     #[error("deadline exceeded: {0}")]
     DeadlineExceeded(String),
+    /// A snapshot frame this host cannot restore (R-014 design §三.2).
+    #[error("snapshot incompatible: {0}")]
+    SnapshotIncompatible(String),
     /// Underlying I/O or internal backend failure.
     #[error("backend error: {0}")]
     Internal(String),
@@ -253,6 +256,12 @@ impl From<BackendError> for Status {
             BackendError::DeadlineExceeded(_) => {
                 simple_status(Code::DeadlineExceeded, ErrorCode::Internal, msg, "")
             }
+            BackendError::SnapshotIncompatible(_) => simple_status(
+                Code::FailedPrecondition,
+                ErrorCode::SnapshotIncompatible,
+                msg,
+                "",
+            ),
             BackendError::Internal(_) => {
                 simple_status(Code::Internal, ErrorCode::Internal, msg, "")
             }

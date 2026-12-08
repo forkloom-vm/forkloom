@@ -12,6 +12,7 @@ pub mod error;
 pub mod host_lock;
 pub mod materialize;
 pub mod service;
+pub mod snapshot;
 pub mod transport;
 pub mod unpack;
 
@@ -24,4 +25,4 @@ pub mod proto {
 /// Current daemon API major version (`forkloom.v1`).
 pub const API_MAJOR: u32 = 1;
 /// Current daemon API minor version.
-pub const API_MINOR: u32 = 2;
+pub const API_MINOR: u32 = 3;

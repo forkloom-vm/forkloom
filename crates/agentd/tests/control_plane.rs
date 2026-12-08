@@ -1506,6 +1506,7 @@ impl SandboxBackend for GatedSandbox {
         self.inner.exec(world_id, req, tx)
     }
     fn freeze_and_sync(&self, world_id: WorldId, sync: bool) -> Result<bool, BackendError> {
+        self.hold();
         self.inner.freeze_and_sync(world_id, sync)
     }
     fn unfreeze(&self, world_id: WorldId) -> Result<(), BackendError> {
@@ -1517,9 +1518,10 @@ impl SandboxBackend for GatedSandbox {
     }
 }
 
-/// R-013-N3: a boot or teardown that takes seconds must not hold an async worker. On a
-/// single-threaded runtime, another RPC has to be answered while `spawn_world` and then
-/// `destroy_world` are still blocked; that RPC is what releases them.
+/// R-013-N3: a boot, capture or teardown that takes seconds must not hold an async worker
+/// (R-014 D6 for the capture). On a single-threaded runtime, another RPC has to be answered
+/// while `spawn_world`, then `freeze_and_sync`, then `destroy_world` are still blocked; that
+/// RPC is what releases them.
 #[tokio::test(flavor = "current_thread")]
 async fn a_slow_boot_or_teardown_leaves_the_control_plane_responsive() {
     let env = TestEnv::new("slow-boot");
@@ -1552,6 +1554,30 @@ async fn a_slow_boot_or_teardown_leaves_the_control_plane_responsive() {
     assert!(
         !sandbox.gave_up.load(Ordering::SeqCst),
         "GetFrame waited for the boot"
+    );
+
+    let checkpoint = {
+        let svc = svc.clone();
+        let req = CheckpointRequest {
+            world_id: w.world_id.clone(),
+            owner: "bob".into(),
+            fencing_token: w.fencing_token,
+            durability: FrameDurability::Durable as i32,
+            ..Default::default()
+        };
+        tokio::spawn(async move { svc.checkpoint(Request::new(req)).await })
+    };
+    wait_entered().await.unwrap();
+    svc.get_world(Request::new(GetWorldRequest {
+        world_id: w.world_id.clone(),
+    }))
+    .await
+    .unwrap();
+    release.send(()).unwrap();
+    checkpoint.await.unwrap().unwrap();
+    assert!(
+        !sandbox.gave_up.load(Ordering::SeqCst),
+        "GetWorld waited for the capture"
     );
 
     let destroy = {
@@ -2170,7 +2196,7 @@ async fn materialize_block_rejects_a_size_whose_byte_count_overflows() {
 /// R-011-C1: every added `forkloom.v1` RPC or field bumps the minor version. 2 added
 /// `MaterializeBlock` (and covers `ImportOci`, which was added under 1).
 #[tokio::test]
-async fn negotiate_version_reports_api_1_2() {
+async fn negotiate_version_reports_api_1_3() {
     let env = TestEnv::new("api-minor");
     let svc = env.boot_service();
     let resp = svc
@@ -2178,7 +2204,7 @@ async fn negotiate_version_reports_api_1_2() {
         .await
         .unwrap()
         .into_inner();
-    assert_eq!((resp.api_major, resp.api_minor), (1, 2));
+    assert_eq!((resp.api_major, resp.api_minor), (1, 3));
 }
 
 // ---- Firecracker worlds on the dev backend (R-012 §4.1, §4.5, C9) ----
@@ -2190,6 +2216,7 @@ struct FirecrackerStub {
     inner: InMemorySandboxBackend,
     spawned: Mutex<Vec<(DriverKind, PathBuf)>>,
     fail: std::sync::atomic::AtomicBool,
+    fingerprint: Mutex<Option<aos_meta::VmSnapshotMeta>>,
 }
 
 impl SandboxBackend for FirecrackerStub {
@@ -2223,6 +2250,13 @@ impl SandboxBackend for FirecrackerStub {
     }
     fn destroy_world(&self, world_id: WorldId) -> Result<(), BackendError> {
         self.inner.destroy_world(world_id)
+    }
+    fn vm_fingerprint(&self) -> Result<aos_meta::VmSnapshotMeta, BackendError> {
+        self.fingerprint
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| BackendError::FailedPrecondition("no fingerprint".into()))
     }
 }
 
@@ -2319,10 +2353,13 @@ async fn a_failed_firecracker_spawn_leaves_no_disk() {
     assert_eq!(world_entries(&env), Vec::<String>::new());
 }
 
+/// R-014 D7 and the failure paths before a VM snapshot exists: no Preparing frame stays behind
+/// and the idempotency key is free again.
 #[tokio::test]
-async fn checkpoint_of_a_firecracker_world_is_unimplemented_and_leaves_nothing() {
+async fn a_firecracker_checkpoint_that_cannot_run_leaves_nothing() {
     let env = TestEnv::new("fc-checkpoint");
-    let svc = env.boot_service_with(Arc::new(FirecrackerStub::default()));
+    let sandbox = Arc::new(FirecrackerStub::default());
+    let svc = env.boot_service_with(sandbox.clone());
     let tree = import_base(&svc, "bob").await;
     let disk = materialized(&svc, &tree).await;
     let w = svc
@@ -2332,27 +2369,63 @@ async fn checkpoint_of_a_firecracker_world_is_unimplemented_and_leaves_nothing()
         .into_inner()
         .world
         .unwrap();
-    let checkpoint = |request_id: &str| CheckpointRequest {
+    let checkpoint = |request_id: &str, durability: FrameDurability| CheckpointRequest {
         world_id: w.world_id.clone(),
         owner: "bob".into(),
         fencing_token: w.fencing_token,
-        durability: FrameDurability::Durable as i32,
+        durability: durability as i32,
         idempotency_key: Some(IdempotencyKey {
             owner: "bob".into(),
             request_id: request_id.into(),
         }),
         ..Default::default()
     };
+
+    // Volatile: refused before T1 (D7).
     let err = svc
-        .checkpoint(Request::new(checkpoint("cp")))
+        .checkpoint(Request::new(checkpoint("cp", FrameDurability::Volatile)))
         .await
         .unwrap_err();
     assert_eq!(err.code(), tonic::Code::Unimplemented);
     assert_eq!(error_code(&err), ErrorCode::DriverUnavailable as i32);
+    assert!(err.message().contains("S3"), "{}", err.message());
     assert_eq!(frame_count(&svc).await, 2);
 
+    // Durable on a host that cannot fingerprint its VMs: refused before T1 too.
+    let err = svc
+        .checkpoint(Request::new(checkpoint("cp", FrameDurability::Durable)))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+    assert!(
+        err.message().contains("no fingerprint"),
+        "{}",
+        err.message()
+    );
+    assert_eq!(frame_count(&svc).await, 2);
+
+    // Durable with a fingerprint: T1 runs, the dev tree backend keeps no block images, and the
+    // Preparing frame is deleted again. The same key gets the same answer, not a replay.
+    *sandbox.fingerprint.lock().unwrap() = Some(aos_meta::VmSnapshotMeta {
+        firecracker_version: "v1.18.0".into(),
+        kernel_sha256: "aa".into(),
+        initrd_sha256: "bb".into(),
+        vcpus: 1,
+        mem_mib: 512,
+        cpu_id_sha256: "cc".into(),
+    });
+    for _ in 0..2 {
+        let err = svc
+            .checkpoint(Request::new(checkpoint("cp", FrameDurability::Durable)))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unimplemented);
+        assert!(err.message().contains("block images"), "{}", err.message());
+        assert_eq!(frame_count(&svc).await, 2);
+    }
+
     // A stale fencing token is still refused first.
-    let mut stale = checkpoint("cp2");
+    let mut stale = checkpoint("cp2", FrameDurability::Volatile);
     stale.fencing_token = Some(FencingToken { value: 999 });
     let err = svc.checkpoint(Request::new(stale)).await.unwrap_err();
     assert_ne!(err.code(), tonic::Code::Unimplemented);

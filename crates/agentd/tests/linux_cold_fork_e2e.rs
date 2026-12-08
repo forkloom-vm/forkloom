@@ -1393,6 +1393,165 @@ fn live_firecracker_world_execs_and_is_destroyed_or_reaped() {
     assert_eq!(jail_mount_count(&jail), 1);
 }
 
+/// R-014 §三: a Checkpoint of a running Firecracker world, two worlds restored from it that see
+/// its disk and processes but not each other, and a restore refused before claiming anything on
+/// an agentd configured differently. Nothing of the worlds is left once they are destroyed.
+#[test]
+fn live_firecracker_checkpoint_restores_isolated_worlds() {
+    use std::os::unix::fs::MetadataExt;
+    let Some(flags) = firecracker_flags() else {
+        return;
+    };
+    let Some(mut h) = E2eHarness::new() else {
+        return;
+    };
+    let (aos, _, block) = start_with_block_frame(&mut h, &flags);
+    let worlds = h.pool_dir.join("worlds");
+    let jail = h.base_dir.join("run/jail");
+    let files = |wid: &str| {
+        [".disk.img", ".mem.snap", ".vmstate.snap"].map(|s| worlds.join(format!("w-{wid}{s}")))
+    };
+    let stdout = |r: &serde_json::Value| r["stdout"]["head"].as_str().unwrap().to_owned();
+
+    let (src, src_fence) = create_fc_world(&aos, &h, &block, "600000");
+    assert!(files(&src).iter().all(|p| p.exists()));
+    let (ok, _, err) = run_aos(
+        &aos,
+        &h.sock_path,
+        &[
+            "world", "exec", &src, "--fence", &src_fence, "--detach", "--", "sleep", "302",
+        ],
+    );
+    assert!(ok, "detach: {err}");
+    let r = fc_exec(
+        &aos,
+        &h,
+        &src,
+        &src_fence,
+        &[],
+        "echo one > /root/m && cat /root/m",
+    );
+    assert_eq!(stdout(&r), "one\n", "{r}");
+
+    let (ok, out, err) = run_aos(
+        &aos,
+        &h.sock_path,
+        &["--json", "world", "checkpoint", &src, "--fence", &src_fence],
+    );
+    assert!(
+        ok,
+        "checkpoint: {err}\n{}",
+        fs::read_to_string(h.base_dir.join("agentd.log")).unwrap_or_default()
+    );
+    let cp = json_of(&out);
+    assert_eq!(cp["disk_clean"], true, "{cp}");
+    let frame = cp["frame_id"].as_str().unwrap().to_owned();
+    let mut objects: Vec<String> = dir_entries(&h.pool_dir.join("objects"))
+        .into_iter()
+        .filter(|n| n.starts_with(&format!("f-{frame}-")))
+        .collect();
+    objects.sort();
+    assert_eq!(
+        objects,
+        ["disk.img", "mem.img", "vmstate"].map(|k| format!("f-{frame}-{k}")),
+    );
+    for name in &objects {
+        let md = fs::metadata(h.pool_dir.join("objects").join(name)).unwrap();
+        assert_eq!((md.uid(), md.mode() & 0o7777), (0, 0o444), "{name}");
+    }
+    // The source runs on, its staging files empty again (D10).
+    let r = fc_exec(
+        &aos,
+        &h,
+        &src,
+        &src_fence,
+        &[],
+        "cat /root/m; echo two > /root/m",
+    );
+    assert_eq!(stdout(&r), "one\n", "{r}");
+    for p in &files(&src)[1..] {
+        assert_eq!(fs::metadata(p).unwrap().len(), 0, "{}", p.display());
+    }
+
+    // Two restores: each sees the disk and the detached process of the Checkpoint, writes only
+    // its own disk and has its own randomness.
+    let clones = [
+        create_fc_world(&aos, &h, &frame, "600000"),
+        create_fc_world(&aos, &h, &frame, "600000"),
+    ];
+    let mut random = Vec::new();
+    for (wid, fence) in &clones {
+        let r = fc_exec(
+            &aos,
+            &h,
+            wid,
+            fence,
+            &[],
+            "cat /root/m; ps -o args | grep -c '^sleep 302'",
+        );
+        assert_eq!(stdout(&r), "one\n1\n", "{r}");
+        let r = fc_exec(
+            &aos,
+            &h,
+            wid,
+            fence,
+            &[],
+            "head -c 16 /dev/urandom | od -An -tx1",
+        );
+        random.push(stdout(&r));
+    }
+    assert_ne!(random[0], random[1]);
+    let (c1, f1) = &clones[0];
+    fc_exec(&aos, &h, c1, f1, &[], "echo clone > /root/m");
+    let (c2, f2) = &clones[1];
+    assert_eq!(
+        stdout(&fc_exec(&aos, &h, c2, f2, &[], "cat /root/m")),
+        "one\n"
+    );
+    assert_eq!(
+        stdout(&fc_exec(&aos, &h, &src, &src_fence, &[], "cat /root/m")),
+        "two\n"
+    );
+
+    for (wid, fence) in clones.iter().chain([&(src.clone(), src_fence.clone())]) {
+        let (ok, _, err) = run_aos(
+            &aos,
+            &h.sock_path,
+            &["world", "destroy", wid, "--fence", fence],
+        );
+        assert!(ok, "destroy {wid}: {err}");
+        assert!(files(wid).iter().all(|p| !p.exists()), "{wid}");
+    }
+    assert_eq!(dir_entries(&worlds), Vec::<String>::new());
+    assert_eq!(dir_entries(&jail.join("firecracker")), Vec::<String>::new());
+    assert_eq!(jail_mount_count(&jail), 1);
+
+    // With another guest memory size the frame no longer matches this host (D3).
+    h.stop_agentd();
+    let mut other = flags.clone();
+    let i = other.iter().position(|f| f == "--fc-mem-mib").unwrap();
+    other[i + 1] = "128".into();
+    let args: Vec<&str> = other.iter().map(String::as_str).collect();
+    h.start_agentd_with(&PathBuf::from(env!("CARGO_BIN_EXE_agentd")), &args);
+    let (ok, _, err) = run_aos(
+        &aos,
+        &h.sock_path,
+        &[
+            "world",
+            "create",
+            "--base",
+            &frame,
+            "--driver",
+            "firecracker",
+        ],
+    );
+    assert!(!ok);
+    assert!(err.contains("ERROR_CODE_SNAPSHOT_INCOMPATIBLE"), "{err}");
+    assert!(err.contains("mem_mib: frame 256, host 128"), "{err}");
+    assert_eq!(dir_entries(&worlds), Vec::<String>::new());
+    assert_eq!(dir_entries(&jail.join("firecracker")), Vec::<String>::new());
+}
+
 #[test]
 fn live_kill_9_during_a_firecracker_world_and_a_materialize_leaves_nothing_after_restart() {
     let Some(flags) = firecracker_flags() else { return };

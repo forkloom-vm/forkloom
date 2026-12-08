@@ -91,6 +91,9 @@ enum ErrorCode {
   ERROR_CODE_FRAME_MARKED_FOR_DELETION = 18;
   ERROR_CODE_PREPARED_FRAME_ABORTED = 19;
   ERROR_CODE_INTERNAL = 20;
+  // A snapshot frame cannot be restored on this host as configured (Firecracker version,
+  // kernel, initramfs, vCPUs, memory or CPU differ), or is not a whole snapshot.
+  ERROR_CODE_SNAPSHOT_INCOMPATIBLE = 21;
 }
 
 message ErrorDetail {

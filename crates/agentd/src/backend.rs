@@ -126,6 +126,12 @@ pub trait OciImportSession {
 
 /// Storage backend interface for `TreeStore` (Phase 1 cold fork).
 pub trait TreeBackend: Send + Sync {
+    /// The block store of the pool, for Firecracker snapshots; `None` if images are not kept.
+    #[cfg(target_os = "linux")]
+    fn block_store(&self) -> Option<aos_store::BlockStore> {
+        None
+    }
+
     /// Where to collect an `ImportTar` stream.
     fn new_tar_input(&self) -> Result<ImportInput, BackendError> {
         Ok(ImportInput::Memory(Vec::new()))
@@ -293,6 +299,17 @@ pub struct SpawnWorldSpec {
     pub driver: DriverKind,
     /// Writable rootfs path created by [`TreeBackend::create_writable_clone`].
     pub rootfs_path: PathBuf,
+    /// The frame objects a Firecracker world is restored from; `None` boots it.
+    pub snapshot: Option<SnapshotPaths>,
+}
+
+/// The sealed `MemImage` and `VmState` objects of a snapshot frame (R-014 design §五).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotPaths {
+    /// `objects/f-<frame>-mem.img`.
+    pub mem: PathBuf,
+    /// `objects/f-<frame>-vmstate`.
+    pub vmstate: PathBuf,
 }
 
 /// Command request handed to [`SandboxBackend::exec`].
@@ -373,6 +390,30 @@ pub trait SandboxBackend: Send + Sync {
 
     /// Deterministically destroy the sandbox (`cgroup.kill` + `netns` teardown; idempotent).
     fn destroy_world(&self, world_id: WorldId) -> Result<(), BackendError>;
+
+    /// What a Firecracker snapshot taken here records, and what a restore here must match
+    /// (R-014 D3).
+    fn vm_fingerprint(&self) -> Result<aos_meta::VmSnapshotMeta, BackendError> {
+        Err(BackendError::DriverUnavailable(
+            "this sandbox backend takes no VM snapshots".to_owned(),
+        ))
+    }
+
+    /// Snapshot the running Firecracker world `world_id` into `targets`; the world runs on
+    /// (R-014 design §四, step 3).
+    #[cfg(target_os = "linux")]
+    fn checkpoint_vm(
+        &self,
+        world_id: WorldId,
+        store: &aos_store::BlockStore,
+        targets: &aos_store::SnapshotTargets,
+        perform_syncfs: bool,
+    ) -> Result<aos_sandbox::VmCheckpoint, BackendError> {
+        let _ = (world_id, store, targets, perform_syncfs);
+        Err(BackendError::DriverUnavailable(
+            "this sandbox backend takes no VM snapshots".to_owned(),
+        ))
+    }
 }
 
 // ============================================================================
@@ -1154,6 +1195,11 @@ impl TreeStoreBackend {
 }
 
 impl TreeBackend for TreeStoreBackend {
+    #[cfg(target_os = "linux")]
+    fn block_store(&self) -> Option<aos_store::BlockStore> {
+        Some(aos_store::BlockStore::new(self.store.clone()))
+    }
+
     fn new_tar_input(&self) -> Result<ImportInput, BackendError> {
         #[cfg(target_os = "linux")]
         {
@@ -1666,9 +1712,11 @@ impl NamespaceSandboxBackend {
             BackendError::DriverUnavailable("the firecracker driver is not enabled".to_owned())
         })?;
         let files = firecracker_world_files(&spec.rootfs_path)?;
-        driver
-            .spawn(spec.world_id, &files)
-            .map_err(|e| map_sandbox_error(spec.world_id, e))
+        match &spec.snapshot {
+            None => driver.spawn(spec.world_id, &files),
+            Some(s) => driver.restore(spec.world_id, &files, &s.mem, &s.vmstate),
+        }
+        .map_err(|e| map_sandbox_error(spec.world_id, e))
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -1807,6 +1855,47 @@ impl SandboxBackend for NamespaceSandboxBackend {
         };
         let reply = handle.freeze_and_sync(opts).map_err(|e| map_sandbox_error(world_id, e))?;
         Ok(reply.disk_clean)
+    }
+
+    fn vm_fingerprint(&self) -> Result<aos_meta::VmSnapshotMeta, BackendError> {
+        #[cfg(target_os = "linux")]
+        if let Some(driver) = &self.firecracker {
+            let f = driver
+                .fingerprint()
+                .map_err(|e| BackendError::FailedPrecondition(e.to_string()))?;
+            return Ok(aos_meta::VmSnapshotMeta {
+                firecracker_version: f.firecracker_version,
+                kernel_sha256: f.kernel_sha256,
+                initrd_sha256: f.initrd_sha256,
+                vcpus: f.vcpus,
+                mem_mib: f.mem_mib,
+                cpu_id_sha256: f.cpu_id_sha256,
+            });
+        }
+        Err(BackendError::DriverUnavailable(
+            "the firecracker driver is not enabled".to_owned(),
+        ))
+    }
+
+    /// Holds the world's handle lock for the whole snapshot, so an `Exec` waits for it.
+    #[cfg(target_os = "linux")]
+    fn checkpoint_vm(
+        &self,
+        world_id: WorldId,
+        store: &aos_store::BlockStore,
+        targets: &aos_store::SnapshotTargets,
+        perform_syncfs: bool,
+    ) -> Result<aos_sandbox::VmCheckpoint, BackendError> {
+        let world_arc = self.get_world(world_id)?;
+        let mut handle = world_arc.lock().unwrap();
+        let opts = if perform_syncfs {
+            FreezeOptions::disk_clean()
+        } else {
+            FreezeOptions::default()
+        };
+        handle
+            .checkpoint_vm(store, targets, opts)
+            .map_err(|e| map_sandbox_error(world_id, e))
     }
 
     fn unfreeze(&self, world_id: WorldId) -> Result<(), BackendError> {

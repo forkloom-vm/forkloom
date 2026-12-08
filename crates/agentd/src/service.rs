@@ -17,9 +17,9 @@ use aos_gw::{
 use aos_meta::{
     CommitFrameRequest, CommitProofBundle, CreateWorldRequest as MetaCreateWorldRequest,
     DeleteOutcome, FencingToken as MetaFencingToken, FrameDurability as MetaDurability,
-    FrameRecord, FrameState, GcPass, GcReport, Hold, IdempotencyKey as MetaIdempotencyKey, Labels, ManagedObject,
-    MetaEngine, ObjectKind, PinSpec as MetaPinSpec, PrepareFrameRequest, TimelineTarget,
-    WorldFence, WorldRecord, WorldState,
+    FrameRecord, FrameState, GcPass, GcReport, Hold, IdempotencyKey as MetaIdempotencyKey, Labels,
+    ManagedObject, MetaEngine, ObjectKind, PinSpec as MetaPinSpec, PrepareFrameRequest,
+    PreparedFrame, TimelineTarget, WorldFence, WorldRecord, WorldState,
 };
 use aos_types::{FrameId, Persisted, WorldId};
 use tokio::sync::{mpsc, Mutex as AsyncMutex, OwnedMutexGuard};
@@ -28,8 +28,8 @@ use tokio_stream::StreamExt;
 use tonic::{Code, Request, Response, Status, Streaming};
 
 use crate::backend::{
-    SandboxBackend, SandboxExecRequest, SandboxExecResult, SandboxOutputChunk, SpawnWorldSpec,
-    TreeBackend,
+    SandboxBackend, SandboxExecRequest, SandboxExecResult, SandboxOutputChunk, SnapshotPaths,
+    SpawnWorldSpec, TreeBackend,
 };
 use crate::error::{map_meta_error, simple_status, world_lost_status, BackendError};
 use crate::proto::frame_service_server::FrameService;
@@ -1316,7 +1316,7 @@ impl WorldService for AgentdService {
             .into());
         }
 
-        let (world_rec, base_subvol_path, op) = {
+        let (world_rec, base_subvol_path, snapshot, op) = {
             let mut meta = self.inner.meta.lock().unwrap();
             let base_rec = meta
                 .frame(base_frame)
@@ -1345,12 +1345,25 @@ impl WorldService for AgentdService {
                         base_frame.to_string(),
                     )
                 })?;
-            let subvol_path = meta.config().objects_dir().join(base_obj.name());
+            let objects_dir = meta.config().objects_dir();
+            let subvol_path = objects_dir.join(base_obj.name());
+            // A snapshot frame is restored, after its fingerprint is checked against this host
+            // and before the world claims anything (R-014 design §三.2, N3).
+            let snapshot = match driver {
+                DriverKind::Firecracker => crate::snapshot::restore_objects(&base_rec, || {
+                    self.inner.sandbox.vm_fingerprint()
+                })?
+                .map(|o| SnapshotPaths {
+                    mem: objects_dir.join(o.mem.name()),
+                    vmstate: objects_dir.join(o.vmstate.name()),
+                }),
+                DriverKind::Namespace | DriverKind::Unspecified => None,
+            };
             let rec = meta
                 .create_world(&meta_req, idem.as_ref())
                 .map_err(map_meta_error)?;
             let op = WorldOp::begin(&self.inner, rec.world_id);
-            (rec, subvol_path, op)
+            (rec, subvol_path, snapshot, op)
         };
 
         // The clone, the boot (seconds for a Firecracker handshake) and their rollback run on a
@@ -1392,6 +1405,7 @@ impl WorldService for AgentdService {
                 world_id: world_rec.world_id,
                 driver,
                 rootfs_path: rootfs_path.clone(),
+                snapshot,
             }) {
                 let _ = svc.destroy_world_root(driver, &rootfs_path);
                 abort();
@@ -1685,6 +1699,26 @@ impl WorldService for AgentdService {
         request: Request<CheckpointRequest>,
     ) -> Result<Response<CheckpointResponse>, Status> {
         let req = request.into_inner();
+        let idem = parse_idem(req.idempotency_key.clone());
+        let idem_guard = self.lock_idem(idem.as_ref()).await;
+        // The capture (seconds for a Firecracker snapshot) runs on a blocking thread that owns
+        // the idempotency lock, so a client that goes away does not stop it half way (R-014 D6).
+        let svc = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _idem = idem_guard;
+            svc.checkpoint_blocking(req)
+        })
+        .await
+        .map_err(|e| Status::internal(format!("Checkpoint task failed: {e}")))?
+    }
+}
+
+impl AgentdService {
+    /// `Checkpoint` once the caller holds the idempotency lock.
+    fn checkpoint_blocking(
+        &self,
+        req: CheckpointRequest,
+    ) -> Result<Response<CheckpointResponse>, Status> {
         let wid = parse_world_id(&req.world_id)?;
         let token = parse_fence(req.fencing_token)?;
         let durability = parse_durability(req.durability)?;
@@ -1702,7 +1736,6 @@ impl WorldService for AgentdService {
             })
         };
 
-        let _idem_guard = self.lock_idem(idem.as_ref()).await;
         let full_digest = checkpoint_request_digest(
             wid,
             &req.owner,
@@ -1715,7 +1748,7 @@ impl WorldService for AgentdService {
         );
         self.check_idem_digest(idem.as_ref(), &req.owner, "checkpoint", full_digest)?;
 
-        let (prepared, target_path, live_rootfs, newly_created, _op) = {
+        let (prepared, target_path, live_rootfs, newly_created, vm_snapshot, _op) = {
             let mut meta = self.inner.meta.lock().unwrap();
             Self::check_not_lost(&meta, wid, false)?;
             let world_rec = meta
@@ -1724,15 +1757,25 @@ impl WorldService for AgentdService {
                 .ok_or_else(|| map_meta_error(aos_meta::MetaError::WorldNotFound(wid)))?;
             meta.check_world_mutation(wid, &req.owner, token)
                 .map_err(map_meta_error)?;
-            // C9: no Preparing frame and no idempotency record for a world S1 cannot capture.
-            if world_rec.driver == "firecracker" {
-                return Err(simple_status(
-                    Code::Unimplemented,
-                    ErrorCode::DriverUnavailable,
-                    format!("Checkpoint of Firecracker world {wid} is not available until S2"),
-                    wid.to_string(),
-                ));
-            }
+            // A Firecracker world is captured as a VM snapshot that records the fingerprint a
+            // restore must match (R-014 design §三.1). Nothing below leaves a Preparing frame or
+            // an idempotency record when it fails (D7).
+            let vm_snapshot = if world_rec.driver == "firecracker" {
+                if durability == MetaDurability::Volatile {
+                    return Err(simple_status(
+                        Code::Unimplemented,
+                        ErrorCode::DriverUnavailable,
+                        format!(
+                            "Volatile Checkpoint of Firecracker world {wid} is not available \
+                             until S3; use Durable"
+                        ),
+                        wid.to_string(),
+                    ));
+                }
+                Some(self.inner.sandbox.vm_fingerprint()?)
+            } else {
+                None
+            };
             // Check live_worlds BEFORE calling meta.prepare_frame so a missing live session
             // never leaks a Preparing frame or PreparingParent hold!
             let live_rootfs = self
@@ -1762,7 +1805,15 @@ impl WorldService for AgentdService {
                         owner: req.owner.clone(),
                         durability,
                         parent: Some(world_rec.base_frame),
-                        object_kinds: vec![ObjectKind::TreeSubvol],
+                        object_kinds: if vm_snapshot.is_some() {
+                            vec![
+                                ObjectKind::DiskImage,
+                                ObjectKind::MemImage,
+                                ObjectKind::VmState,
+                            ]
+                        } else {
+                            vec![ObjectKind::TreeSubvol]
+                        },
                         labels,
                         source_world: Some(WorldFence {
                             world_id: wid,
@@ -1776,7 +1827,14 @@ impl WorldService for AgentdService {
             let obj = prep.expected_objects[0];
             let path = meta.config().objects_dir().join(obj.name());
             let is_new = !before_ids.contains(&prep.frame_id);
-            (prep, path, live_rootfs, is_new, WorldOp::begin(&self.inner, wid))
+            (
+                prep,
+                path,
+                live_rootfs,
+                is_new,
+                vm_snapshot,
+                WorldOp::begin(&self.inner, wid),
+            )
         };
 
         // Check idempotent replay of an already-existing checkpoint.
@@ -1818,31 +1876,28 @@ impl WorldService for AgentdService {
             }
         }
 
-        // Strict capture order: FreezeAndSync -> SnapshotReadonly + fsync_subvolume -> Unfreeze -> T2 Commit.
-        let disk_clean = match self.inner.sandbox.freeze_and_sync(wid, req.perform_syncfs) {
-            Ok(dc) => dc,
+        let captured = if vm_snapshot.is_some() {
+            self.capture_vm(wid, prepared.frame_id, req.perform_syncfs)
+        } else {
+            self.capture_tree(
+                wid,
+                &live_rootfs,
+                &target_path,
+                &prepared,
+                req.perform_syncfs,
+            )
+        };
+        let (disk_clean, bundle) = match captured {
+            Ok(c) => c,
             Err(e) => {
+                // Deleting the Preparing frame deletes whatever objects the capture created.
                 let mut meta = self.inner.meta.lock().unwrap();
                 let _ = meta.delete_frame(prepared.frame_id, &req.owner, None);
                 self.clear_idem_digest(idem.as_ref());
-                return Err(e.into());
+                return Err(e);
             }
         };
 
-        let snap_res = self.inner.tree.snapshot_readonly(&live_rootfs, &target_path);
-        let _ = self.inner.sandbox.unfreeze(wid);
-        let proof = match snap_res {
-            Ok(p) => p,
-            Err(e) => {
-                let mut meta = self.inner.meta.lock().unwrap();
-                let _ = meta.delete_frame(prepared.frame_id, &req.owner, None);
-                self.clear_idem_digest(idem.as_ref());
-                return Err(e.into());
-            }
-        };
-
-        let obj = prepared.expected_objects[0];
-        let bundle = CommitProofBundle::new().with_persisted(Persisted::new(obj, proof));
         let mut meta = self.inner.meta.lock().unwrap();
         let committed = match meta.commit_frame(
             &CommitFrameRequest {
@@ -1852,7 +1907,7 @@ impl WorldService for AgentdService {
                 fence: Some(token),
                 pin,
                 timeline,
-                vm_snapshot: None,
+                vm_snapshot,
             },
             bundle,
             None,
@@ -1879,6 +1934,90 @@ impl WorldService for AgentdService {
             frame: Some(frame),
             timeline: tl_info,
         }))
+    }
+
+    /// Namespace capture, in strict order: FreezeAndSync -> SnapshotReadonly +
+    /// fsync_subvolume -> Unfreeze. Returns `disk_clean` and the proof for T2.
+    fn capture_tree(
+        &self,
+        wid: WorldId,
+        live_rootfs: &Path,
+        target_path: &Path,
+        prepared: &PreparedFrame,
+        perform_syncfs: bool,
+    ) -> Result<(bool, CommitProofBundle), Status> {
+        let disk_clean = self.inner.sandbox.freeze_and_sync(wid, perform_syncfs)?;
+        let snap_res = self.inner.tree.snapshot_readonly(live_rootfs, target_path);
+        let _ = self.inner.sandbox.unfreeze(wid);
+        let proof = snap_res?;
+        let obj = prepared.expected_objects[0];
+        Ok((
+            disk_clean,
+            CommitProofBundle::new().with_persisted(Persisted::new(obj, proof)),
+        ))
+    }
+
+    /// Firecracker capture into the frame's three objects, created and sealed by the pool's
+    /// block store (R-014 design §四, steps 2 to 4).
+    #[cfg(target_os = "linux")]
+    fn capture_vm(
+        &self,
+        wid: WorldId,
+        frame: FrameId,
+        perform_syncfs: bool,
+    ) -> Result<(bool, CommitProofBundle), Status> {
+        let store = self.inner.tree.block_store().ok_or_else(|| {
+            BackendError::DriverUnavailable("this tree backend keeps no block images".to_owned())
+        })?;
+        let objects_dir = self.inner.meta.lock().unwrap().config().objects_dir();
+        let kinds = [
+            ObjectKind::DiskImage,
+            ObjectKind::MemImage,
+            ObjectKind::VmState,
+        ];
+        for kind in kinds {
+            let obj = ManagedObject::new(frame, kind);
+            if store.frame_object_path(frame, kind) != objects_dir.join(obj.name()) {
+                return Err(BackendError::Internal(format!(
+                    "the block store does not keep {} in the meta objects directory",
+                    obj.name()
+                ))
+                .into());
+            }
+        }
+        let targets = store
+            .create_snapshot_targets(frame)
+            .map_err(crate::backend::map_store_error)?;
+        let cp = self
+            .inner
+            .sandbox
+            .checkpoint_vm(wid, &store, &targets, perform_syncfs)?;
+        let sizes = aos_store::SnapshotSizes {
+            disk: cp.disk_bytes,
+            mem: cp.mem_bytes,
+        };
+        let sealed = store
+            .seal_snapshot(targets, sizes)
+            .map_err(crate::backend::map_store_error)?;
+        let mut bundle = CommitProofBundle::new();
+        for (kind, handle) in kinds
+            .into_iter()
+            .zip([sealed.disk, sealed.mem, sealed.vmstate])
+        {
+            let proof = handle.into_parts().1;
+            bundle = bundle.with_persisted(Persisted::new(ManagedObject::new(frame, kind), proof));
+        }
+        Ok((cp.disk_clean, bundle))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn capture_vm(
+        &self,
+        _wid: WorldId,
+        _frame: FrameId,
+        _perform_syncfs: bool,
+    ) -> Result<(bool, CommitProofBundle), Status> {
+        Err(BackendError::DriverUnavailable("VM snapshots need Linux".to_owned()).into())
     }
 }
 
