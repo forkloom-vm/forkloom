@@ -64,9 +64,9 @@ skopeo copy --override-os linux --override-arch amd64 docker://docker.io/library
 # 每个脚本在 OUT_DIR 写出 SHA256SUMS，agentd 用 --mkfs-ext4-sha256 / --guest-kernel-sha256 /
 # --guest-initrd-sha256 固定这些摘要。改动 aos-guest 后须重建 initramfs
 cd ~/work/forkloom-vm/forkloom
-OUT_DIR=$G/out/mke2fs guest-image/build-mke2fs.sh
-OUT_DIR=$G/out/kernel-6.18 guest-image/build-kernel.sh
-OUT_DIR=$G/out/initramfs AOS_GUEST_BIN=$G/out/aos-guest guest-image/build-guest-initramfs.sh
+OUT_DIR=$G/out/mke2fs bash guest-image/build-mke2fs.sh
+OUT_DIR=$G/out/kernel-6.18 bash guest-image/build-kernel.sh
+OUT_DIR=$G/out/initramfs AOS_GUEST_BIN=$G/out/aos-guest bash guest-image/build-guest-initramfs.sh
 # aos-sandbox 的 Firecracker 实机测试用一块 Alpine 单层 ext4 盘
 F=/var/lib/forkloom/fc-test; mkdir -p $F/root
 M=$(jq -r '.manifests[0].digest | sub("sha256:"; "")' $O/alpine/index.json)
