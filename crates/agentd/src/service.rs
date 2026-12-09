@@ -1748,7 +1748,7 @@ impl AgentdService {
         );
         self.check_idem_digest(idem.as_ref(), &req.owner, "checkpoint", full_digest)?;
 
-        let (prepared, target_path, live_rootfs, newly_created, vm_snapshot, _op) = {
+        let (prepared, target_path, live_rootfs, newly_created, is_vm, _op) = {
             let mut meta = self.inner.meta.lock().unwrap();
             Self::check_not_lost(&meta, wid, false)?;
             let world_rec = meta
@@ -1760,22 +1760,18 @@ impl AgentdService {
             // A Firecracker world is captured as a VM snapshot that records the fingerprint a
             // restore must match (R-014 design §三.1). Nothing below leaves a Preparing frame or
             // an idempotency record when it fails (D7).
-            let vm_snapshot = if world_rec.driver == "firecracker" {
-                if durability == MetaDurability::Volatile {
-                    return Err(simple_status(
-                        Code::Unimplemented,
-                        ErrorCode::DriverUnavailable,
-                        format!(
-                            "Volatile Checkpoint of Firecracker world {wid} is not available \
-                             until S3; use Durable"
-                        ),
-                        wid.to_string(),
-                    ));
-                }
-                Some(self.inner.sandbox.vm_fingerprint()?)
-            } else {
-                None
-            };
+            let is_vm = world_rec.driver == "firecracker";
+            if is_vm && durability == MetaDurability::Volatile {
+                return Err(simple_status(
+                    Code::Unimplemented,
+                    ErrorCode::DriverUnavailable,
+                    format!(
+                        "Volatile Checkpoint of Firecracker world {wid} is not available until \
+                         S3; use Durable"
+                    ),
+                    wid.to_string(),
+                ));
+            }
             // Check live_worlds BEFORE calling meta.prepare_frame so a missing live session
             // never leaks a Preparing frame or PreparingParent hold!
             let live_rootfs = self
@@ -1805,7 +1801,7 @@ impl AgentdService {
                         owner: req.owner.clone(),
                         durability,
                         parent: Some(world_rec.base_frame),
-                        object_kinds: if vm_snapshot.is_some() {
+                        object_kinds: if is_vm {
                             vec![
                                 ObjectKind::DiskImage,
                                 ObjectKind::MemImage,
@@ -1832,7 +1828,7 @@ impl AgentdService {
                 path,
                 live_rootfs,
                 is_new,
-                vm_snapshot,
+                is_vm,
                 WorldOp::begin(&self.inner, wid),
             )
         };
@@ -1876,8 +1872,16 @@ impl AgentdService {
             }
         }
 
-        let captured = if vm_snapshot.is_some() {
-            self.capture_vm(wid, prepared.frame_id, req.perform_syncfs)
+        let captured = if is_vm {
+            // Read only now, so a replay above never depends on this host's fingerprint.
+            self.inner
+                .sandbox
+                .vm_fingerprint()
+                .map_err(Status::from)
+                .and_then(|f| {
+                    let c = self.capture_vm(wid, prepared.frame_id, req.perform_syncfs)?;
+                    Ok((c, Some(f)))
+                })
         } else {
             self.capture_tree(
                 wid,
@@ -1886,8 +1890,9 @@ impl AgentdService {
                 &prepared,
                 req.perform_syncfs,
             )
+            .map(|c| (c, None))
         };
-        let (disk_clean, bundle) = match captured {
+        let ((disk_clean, bundle), vm_snapshot) = match captured {
             Ok(c) => c,
             Err(e) => {
                 // Deleting the Preparing frame deletes whatever objects the capture created.

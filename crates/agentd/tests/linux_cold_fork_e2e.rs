@@ -1434,11 +1434,17 @@ fn live_firecracker_checkpoint_restores_isolated_worlds() {
     );
     assert_eq!(stdout(&r), "one\n", "{r}");
 
-    let (ok, out, err) = run_aos(
-        &aos,
-        &h.sock_path,
-        &["--json", "world", "checkpoint", &src, "--fence", &src_fence],
-    );
+    let checkpoint_args = [
+        "--json",
+        "world",
+        "checkpoint",
+        src.as_str(),
+        "--fence",
+        src_fence.as_str(),
+        "--request-id",
+        "cp-src",
+    ];
+    let (ok, out, err) = run_aos(&aos, &h.sock_path, &checkpoint_args);
     assert!(
         ok,
         "checkpoint: {err}\n{}",
@@ -1456,6 +1462,17 @@ fn live_firecracker_checkpoint_restores_isolated_worlds() {
         objects,
         ["disk.img", "mem.img", "vmstate"].map(|k| format!("f-{frame}-{k}")),
     );
+    // The same key again is a replay: the same frame, no second snapshot.
+    let sorted_objects = || {
+        let mut v = dir_entries(&h.pool_dir.join("objects"));
+        v.sort();
+        v
+    };
+    let all_objects = sorted_objects();
+    let (ok, out, err) = run_aos(&aos, &h.sock_path, &checkpoint_args);
+    assert!(ok, "checkpoint replay: {err}");
+    assert_eq!(json_of(&out)["frame_id"], frame.as_str(), "{out}");
+    assert_eq!(sorted_objects(), all_objects);
     for name in &objects {
         let md = fs::metadata(h.pool_dir.join("objects").join(name)).unwrap();
         assert_eq!((md.uid(), md.mode() & 0o7777), (0, 0o444), "{name}");

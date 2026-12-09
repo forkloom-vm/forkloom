@@ -2391,7 +2391,7 @@ async fn a_firecracker_checkpoint_that_cannot_run_leaves_nothing() {
     assert!(err.message().contains("S3"), "{}", err.message());
     assert_eq!(frame_count(&svc).await, 2);
 
-    // Durable on a host that cannot fingerprint its VMs: refused before T1 too.
+    // Durable on a host that cannot fingerprint its VMs: refused, T1 rolled back.
     let err = svc
         .checkpoint(Request::new(checkpoint("cp", FrameDurability::Durable)))
         .await
