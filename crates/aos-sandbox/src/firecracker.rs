@@ -1793,6 +1793,183 @@ mod linux_impl {
             ));
         }
 
+        /// A guest on the other end of `sock` that acknowledges one `FreezeAndSync`.
+        fn guest_that_freezes(sock: UnixStream) {
+            use aos_guest::{FrameCodec, GuestResponse, RequestEnvelope, ResponseEnvelope};
+            thread::spawn(move || {
+                let codec = FrameCodec::default();
+                let (mut r, mut w) = (sock.try_clone().unwrap(), sock);
+                let req: RequestEnvelope = codec.read_frame(&mut r).unwrap().unwrap();
+                let resp = GuestResponse::FrozenAck {
+                    disk_clean: true,
+                    frozen_elapsed_ms: 0,
+                    syncfs_elapsed_ms: 0,
+                    synced_paths: 0,
+                };
+                codec
+                    .write_frame(&mut w, &ResponseEnvelope::new(req.req_id, resp))
+                    .unwrap();
+                thread::sleep(Duration::from_secs(1));
+            });
+        }
+
+        /// A Firecracker API on `<dir>/root/api.sock` that answers up to `n` requests with the
+        /// status `answer` gives for `"<method> <path> <body>"`, or closes the connection
+        /// unanswered for `None`. Returns those request lines, once `n` came or 3 s passed.
+        fn fake_api(
+            dir: &Path,
+            n: usize,
+            mut answer: impl FnMut(&str) -> Option<u16> + Send + 'static,
+        ) -> thread::JoinHandle<Vec<String>> {
+            fs::create_dir_all(dir.join("root")).unwrap();
+            let listener = UnixListener::bind(dir.join("root/api.sock")).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            thread::spawn(move || {
+                let end = Instant::now() + Duration::from_secs(3);
+                let mut seen = Vec::new();
+                while seen.len() < n && Instant::now() < end {
+                    let mut s = match listener.accept() {
+                        Ok((s, _)) => s,
+                        Err(_) => {
+                            thread::sleep(Duration::from_millis(10));
+                            continue;
+                        }
+                    };
+                    s.set_nonblocking(false).unwrap();
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    let head = loop {
+                        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break i;
+                        }
+                        let k = s.read(&mut chunk).unwrap();
+                        buf.extend_from_slice(&chunk[..k]);
+                    };
+                    let text = String::from_utf8_lossy(&buf[..head]).into_owned();
+                    let len: usize = text
+                        .lines()
+                        .find_map(|l| l.strip_prefix("Content-Length: "))
+                        .map_or(0, |v| v.trim().parse().unwrap());
+                    while buf.len() < head + 4 + len {
+                        let k = s.read(&mut chunk).unwrap();
+                        buf.extend_from_slice(&chunk[..k]);
+                    }
+                    let first = text.lines().next().unwrap_or("");
+                    let line = format!(
+                        "{} {}",
+                        first.trim_end_matches(" HTTP/1.1"),
+                        String::from_utf8_lossy(&buf[head + 4..head + 4 + len])
+                    );
+                    if let Some(status) = answer(&line) {
+                        let _ = s.write_all(format!("HTTP/1.1 {status} \r\n\r\n").as_bytes());
+                    }
+                    seen.push(line);
+                }
+                seen
+            })
+        }
+
+        /// A backend whose chroot is `<dir>/root` with its API answered by [`fake_api`], its
+        /// guest by [`guest_that_freezes`], and a block store over `<dir>/pool` that holds the
+        /// World's staging files. Its cgroup does not exist, so the reconnect after the
+        /// snapshot fails and poisons the handle.
+        fn backend_with_fake_vm(dir: &Path) -> (FirecrackerWorldBackend, BlockStore, PathBuf) {
+            let (a, b) = UnixStream::pair().unwrap();
+            guest_that_freezes(b);
+            let mut be = backend_over(a, Duration::from_millis(500));
+            be.world.dir = dir.to_path_buf();
+            be.h = linux_sys::current_euid_egid().0;
+            let tree = aos_store::TreeStore::open(aos_store::TreeStoreConfig::for_testing(
+                dir.join("pool"),
+            ))
+            .unwrap();
+            let store = BlockStore::new(tree);
+            let [mem, _] = store
+                .create_world_staging(&format!("w-{}", be.info.world_id))
+                .unwrap();
+            (be, store, mem)
+        }
+
+        fn fake_vm_dir(name: &str) -> PathBuf {
+            let dir = std::env::temp_dir().join(format!("fc-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir(&dir).unwrap();
+            dir
+        }
+
+        /// Firecracker answers its API one request at a time, so once it answers `Resumed`, a
+        /// `snapshot/create` the driver gave up on has finished writing; what it wrote after
+        /// the first truncation must not stay in the staging file.
+        #[test]
+        fn a_snapshot_written_after_the_driver_gave_up_is_truncated_once_resumed() {
+            let dir = fake_vm_dir("late-snapshot");
+            let (mut be, store, mem) = backend_with_fake_vm(&dir);
+            let late = mem.clone();
+            let api = fake_api(&dir, 3, move |line| {
+                if line.contains("/snapshot/create") {
+                    None
+                } else {
+                    if line.contains("Resumed") {
+                        fs::write(&late, b"memory written late").unwrap();
+                    }
+                    Some(204)
+                }
+            });
+            let targets = store
+                .create_snapshot_targets(aos_types::FrameId::random())
+                .unwrap();
+            let err = be
+                .checkpoint_vm(&store, &targets, FreezeOptions::disk_clean())
+                .unwrap_err();
+            let seen = api.join().unwrap();
+            assert!(
+                matches!(
+                    err,
+                    SandboxError::SnapshotFailed {
+                        stage: "snapshot_create",
+                        ..
+                    }
+                ),
+                "{err:?}"
+            );
+            assert_eq!(seen.len(), 3, "{seen:?}");
+            assert!(seen[2].contains("Resumed"), "{seen:?}");
+            assert_eq!(
+                fs::metadata(&mem).unwrap().len(),
+                0,
+                "the late snapshot stayed"
+            );
+            assert!(be.poisoned, "the fake guest cannot be reconnected");
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        /// A `Paused` request without an answer may still have paused the VM: `Resumed` is
+        /// sent anyway, and its refusal (the VM was running) is not an error by itself.
+        #[test]
+        fn a_pause_without_an_answer_is_still_resumed() {
+            let dir = fake_vm_dir("unanswered-pause");
+            let (mut be, store, _) = backend_with_fake_vm(&dir);
+            let api = fake_api(&dir, 2, |line| (!line.contains("Paused")).then_some(400));
+            let targets = store
+                .create_snapshot_targets(aos_types::FrameId::random())
+                .unwrap();
+            let err = be
+                .checkpoint_vm(&store, &targets, FreezeOptions::disk_clean())
+                .unwrap_err();
+            let seen = api.join().unwrap();
+            assert!(
+                matches!(err, SandboxError::SnapshotFailed { stage: "pause", .. }),
+                "{err:?}"
+            );
+            assert_eq!(seen.len(), 2, "{seen:?}");
+            assert!(seen[0].contains("Paused"), "{seen:?}");
+            assert!(
+                seen[1].starts_with("PATCH /vm") && seen[1].contains("Resumed"),
+                "{seen:?}"
+            );
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
         /// R-013-N2: a reply dribbled one byte at a time, each within the per-read timeout,
         /// must still end at the request's deadline.
         #[test]
