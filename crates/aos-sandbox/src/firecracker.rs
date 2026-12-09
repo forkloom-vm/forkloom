@@ -1345,6 +1345,17 @@ mod linux_impl {
         }
     }
 
+    /// How far pausing the VM for a snapshot got.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Pause {
+        /// `Paused` was never sent.
+        NotSent,
+        /// `Paused` was sent without an answer: the VM may be paused.
+        Unanswered,
+        /// Firecracker answered `Paused`.
+        Paused,
+    }
+
     struct FirecrackerWorldBackend {
         info: WorldInfo,
         /// `None` once a snapshot closed it and no reseed opened a new one.
@@ -1429,20 +1440,22 @@ mod linux_impl {
             Ok(self.poison_on_transport_error(r)?.disk_clean)
         }
 
-        /// Steps 3.3–3.5 while the guest is frozen and its connection closed. Sets `paused`
-        /// once the VM is paused.
+        /// Steps 3.3–3.5 while the guest is frozen and its connection closed. Records in
+        /// `pause` how far pausing the VM got.
         fn snapshot_frozen(
             &self,
             root_fd: &OwnedFd,
             store: &BlockStore,
             targets: &SnapshotTargets,
             sizes: SnapshotSizes,
-            paused: &mut bool,
+            pause: &mut Pause,
         ) -> Result<(), SandboxError> {
             let failed = |stage, e: io::Error| SandboxError::SnapshotFailed {
                 stage,
                 message: e.to_string(),
             };
+            // Without an answer the VM may be paused or not.
+            *pause = Pause::Unanswered;
             api_call(
                 root_fd,
                 self.h,
@@ -1452,7 +1465,7 @@ mod linux_impl {
                 API_TIMEOUT,
             )
             .map_err(|e| failed("pause", e))?;
-            *paused = true;
+            *pause = Pause::Paused;
             api_call(
                 root_fd,
                 self.h,
@@ -1473,31 +1486,48 @@ mod linux_impl {
                 })
         }
 
-        /// Step 3.7: resume the VM if it was paused, reconnect and thaw the guest with
+        /// Step 3.7, first half: resume the VM unless it was surely never paused. After a
+        /// `Paused` without an answer a refused `Resumed` (the VM was running) is no error:
+        /// the reconnect decides.
+        fn resume_vm(
+            &self,
+            root_fd: &io::Result<OwnedFd>,
+            pause: Pause,
+        ) -> Result<(), SandboxError> {
+            let root_fd = root_fd.as_ref().map_err(|e| SandboxError::SnapshotFailed {
+                stage: "resume",
+                message: format!("opening the chroot: {e}"),
+            })?;
+            if pause == Pause::NotSent {
+                return Ok(());
+            }
+            let res = api_call(
+                root_fd,
+                self.h,
+                "PATCH",
+                "/vm",
+                r#"{"state":"Resumed"}"#,
+                API_TIMEOUT,
+            );
+            match (res, pause) {
+                (Err(e), Pause::Paused) => Err(SandboxError::SnapshotFailed {
+                    stage: "resume",
+                    message: e.to_string(),
+                }),
+                _ => Ok(()),
+            }
+        }
+
+        /// Step 3.7, second half: reconnect and thaw the guest with
         /// `PostForkReseed(kill_external_tcp = false)` (R-014 D2).
-        fn resume_after_snapshot(
+        fn reconnect_after_snapshot(
             &mut self,
             root_fd: &io::Result<OwnedFd>,
-            paused: bool,
         ) -> Result<VsockConn, SandboxError> {
             let root_fd = root_fd.as_ref().map_err(|e| SandboxError::SnapshotFailed {
                 stage: "resume",
                 message: format!("opening the chroot: {e}"),
             })?;
-            if paused {
-                api_call(
-                    root_fd,
-                    self.h,
-                    "PATCH",
-                    "/vm",
-                    r#"{"state":"Resumed"}"#,
-                    API_TIMEOUT,
-                )
-                .map_err(|e| SandboxError::SnapshotFailed {
-                    stage: "resume",
-                    message: e.to_string(),
-                })?;
-            }
             let deadline = Instant::now() + self.ping_timeout;
             let world_id = self.info.world_id.to_string();
             reseed_guest(
@@ -1564,17 +1594,26 @@ mod linux_impl {
                 mem: self.mem_bytes,
             };
             let root_fd = self.world.open_root();
-            let mut paused = false;
+            let mut pause = Pause::NotSent;
             let snapshot = match &root_fd {
-                Ok(fd) => self.snapshot_frozen(fd, store, targets, sizes, &mut paused),
+                Ok(fd) => self.snapshot_frozen(fd, store, targets, sizes, &mut pause),
                 Err(e) => Err(SandboxError::SnapshotFailed {
                     stage: "open_chroot",
                     message: e.to_string(),
                 }),
             };
             // 3.6 on success (D10), and on every failure so no snapshot is left behind (N2).
-            let truncated = store.truncate_world_staging(&format!("w-{}", self.info.world_id));
-            match self.resume_after_snapshot(&root_fd, paused) {
+            let world = format!("w-{}", self.info.world_id);
+            let truncated = store.truncate_world_staging(&world);
+            let resumed = self.resume_vm(&root_fd, pause);
+            if resumed.is_ok() && snapshot.is_err() {
+                // Firecracker answers its API one request at a time: once it has answered
+                // `Resumed`, a `snapshot/create` given up on has finished, and what it wrote
+                // after the truncation above goes too. If `Resumed` fails, the World is
+                // poisoned and its staging files go with it at DestroyWorld.
+                let _ = store.truncate_world_staging(&world);
+            }
+            match resumed.and_then(|()| self.reconnect_after_snapshot(&root_fd)) {
                 Ok(conn) => self.conn = Some(conn),
                 Err(e) => {
                     // D11: the World stays up but unusable until DestroyWorld.
