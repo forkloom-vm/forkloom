@@ -68,6 +68,10 @@ impl Live {
     }
 
     fn with(tag: &str, jail_size_mib: u64, jail_root: PathBuf) -> Option<Self> {
+        Self::with_mem(tag, jail_size_mib, jail_root, 256)
+    }
+
+    fn with_mem(tag: &str, jail_size_mib: u64, jail_root: PathBuf, mem_mib: u64) -> Option<Self> {
         if !fc_live() {
             return None;
         }
@@ -88,7 +92,7 @@ impl Live {
             jail_root,
             jail_size_mib,
             vcpus: 1,
-            mem_mib: 256,
+            mem_mib,
             vmm_overhead_mib: 128,
             cgroup_root: Path::new(DEFAULT_CGROUP_SLICE_ROOT).join(format!("test-fc-{tag}-{pid}")),
             epoch: EpochId::new(7).unwrap(),
@@ -579,4 +583,77 @@ fn live_restore_refuses_objects_of_the_wrong_size_before_claiming_anything() {
         .expect("restore must fail");
     assert!(err.to_string().contains("check_frame_object"), "{err}");
     assert!(!live.epoch_cgroup().join(format!("w-{clone_id}")).exists());
+}
+
+/// R-015-C3: a guest of more than 3 GiB has its memory split around the 32-bit MMIO gap. Its
+/// snapshot memory file must still be exactly `mem_mib` MiB, a disk smaller than the memory
+/// must not trip `RLIMIT_FSIZE` (`fsize = max(disk, memory)`), and memory above 4 GiB of guest
+/// physical addresses must come back in a clone. Needs `FORKLOOM_FC_BIG_MEM=1` besides
+/// `FORKLOOM_FC_LIVE=1`: about 9 GiB of pool space and 4.2 GiB of host memory per VM.
+#[test]
+fn live_a_4_gib_guest_checkpoints_and_restores() {
+    if std::env::var("FORKLOOM_FC_BIG_MEM").as_deref() != Ok("1") {
+        eprintln!("skipping: FORKLOOM_FC_BIG_MEM is not 1");
+        return;
+    }
+    let pid = std::process::id();
+    let jail = PathBuf::from(format!("/run/forkloom-test/jail-bigmem-{pid}"));
+    let Some(live) = Live::with_mem("bigmem", 256, jail, 4096) else {
+        return;
+    };
+    let long = |handle: &mut aos_sandbox::WorldHandle, script: &str| {
+        let mut req = ExecRequest::new("t", vec!["/bin/sh".into(), "-c".into(), script.into()]);
+        req.timeout = Some(Duration::from_secs(600));
+        let reply = handle.exec(req).expect("exec");
+        (
+            reply.exit_code,
+            String::from_utf8_lossy(&reply.stdout.head.0)
+                .trim()
+                .to_owned(),
+        )
+    };
+    let bs = pool(&live);
+    let src_id = WorldId::random();
+    let src_files = pool_world(&bs, src_id);
+    assert!(fs::metadata(&src_files.disk).unwrap().len() < 4096 << 20);
+    let mut src = live.driver.spawn(src_id, &src_files).expect("spawn");
+    // 3300 MiB of random data in a guest tmpfs: guest memory past the MMIO gap is in use.
+    let (code, sum) = long(
+        &mut src,
+        "mkdir -p /big && mount -t tmpfs -o size=3400m tmpfs /big \
+         && dd if=/dev/urandom of=/big/fill bs=1M count=3300 2>/dev/null \
+         && sha256sum /big/fill | cut -d' ' -f1",
+    );
+    assert_eq!(code, Some(0), "{sum}");
+    assert_eq!(sum.len(), 64, "{sum}");
+
+    let (frame, _) = checkpoint(&bs, &mut src).expect("checkpoint");
+    let mem = bs.frame_object_path(frame, ObjectKind::MemImage);
+    assert_eq!(fs::metadata(&mem).unwrap().len(), 4096 << 20);
+    assert_eq!(long(&mut src, "echo alive"), (Some(0), "alive".into()));
+    src.destroy().unwrap();
+
+    let clone_id = WorldId::random();
+    let clone_name = format!("w-{clone_id}");
+    drop(bs.clone_image_for_world(frame, &clone_name, 0).unwrap());
+    let [mem_staging, vmstate_staging] = bs.create_world_staging(&clone_name).unwrap();
+    let clone_files = WorldFiles {
+        disk: bs.world_image_path(&clone_name).unwrap(),
+        mem_staging,
+        vmstate_staging,
+    };
+    let mut clone = live
+        .driver
+        .restore(
+            clone_id,
+            &clone_files,
+            &bs.open_frame_object(frame, ObjectKind::MemImage).unwrap(),
+            &bs.open_frame_object(frame, ObjectKind::VmState).unwrap(),
+        )
+        .expect("restore");
+    assert_eq!(
+        long(&mut clone, "sha256sum /big/fill | cut -d' ' -f1"),
+        (Some(0), sum)
+    );
+    clone.destroy().unwrap();
 }
