@@ -19,6 +19,17 @@ use crate::error::SandboxError;
 pub trait WorldBackend: Send {
     fn info(&self) -> &WorldInfo;
 
+    /// The host uid the World runs as, where the driver gives each World its own (Firecracker).
+    fn host_uid(&self) -> Option<u32> {
+        None
+    }
+
+    /// Whether the World is unusable until it is destroyed (an I/O or snapshot error left it
+    /// in an unknown state). A poisoned Firecracker World may still be writing a snapshot.
+    fn is_poisoned(&self) -> bool {
+        false
+    }
+
     fn ping(&mut self, nonce: u64) -> Result<PingReply, SandboxError>;
 
     fn exec_streaming(
@@ -42,8 +53,10 @@ pub trait WorldBackend: Send {
     /// runs again; on any error it either runs again or is poisoned.
     ///
     /// For `Volatile` targets `vmem` is the World's tmpfs staging file, which the caller has
-    /// reserved: the memory is written there, left in place on success, and truncated on
-    /// failure once Firecracker can no longer write it (R-016 design §四).
+    /// reserved: the memory is written there and left in place on success. On every error
+    /// it is truncated, unless `snapshot/create` was sent and `Resumed` was not answered:
+    /// then Firecracker may still write it, the World is poisoned, and it keeps its pages
+    /// until DestroyWorld (R-016 design §四). The caller never truncates it after an error.
     #[cfg(target_os = "linux")]
     fn checkpoint_vm(
         &mut self,
@@ -52,7 +65,10 @@ pub trait WorldBackend: Send {
         freeze: FreezeOptions,
         vmem: Option<&std::fs::File>,
     ) -> Result<VmCheckpoint, SandboxError> {
-        let _ = (store, targets, freeze, vmem);
+        let _ = (store, targets, freeze);
+        if let Some(f) = vmem {
+            let _ = f.set_len(0);
+        }
         Err(SandboxError::UnsupportedPlatform(
             "only Firecracker worlds take VM snapshots",
         ))
@@ -95,6 +111,16 @@ impl WorldHandle {
 
     pub fn is_destroyed(&self) -> bool {
         self.destroyed
+    }
+
+    /// See [`WorldBackend::host_uid`].
+    pub fn host_uid(&self) -> Option<u32> {
+        self.backend.host_uid()
+    }
+
+    /// See [`WorldBackend::is_poisoned`].
+    pub fn is_poisoned(&self) -> bool {
+        self.backend.is_poisoned()
     }
 
     fn ensure_alive(&self) -> Result<(), SandboxError> {
@@ -149,7 +175,13 @@ impl WorldHandle {
         freeze: FreezeOptions,
         vmem: Option<&std::fs::File>,
     ) -> Result<VmCheckpoint, SandboxError> {
-        self.ensure_alive()?;
+        if let Err(e) = self.ensure_alive() {
+            // Nothing was sent to Firecracker.
+            if let Some(f) = vmem {
+                let _ = f.set_len(0);
+            }
+            return Err(e);
+        }
         self.backend.checkpoint_vm(store, targets, freeze, vmem)
     }
 

@@ -65,9 +65,10 @@ pub struct FirecrackerConfig {
 }
 
 /// The files of one Firecracker World in the pool: its disk and the two staging files its
-/// Firecracker writes snapshots into (R-014 design §六). All are handed to the World's host id
-/// while it runs and back to root when it is destroyed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Firecracker writes snapshots into (R-014 design §六), and its tmpfs staging file when
+/// `Volatile` checkpoints are available (R-016 design §六). All are handed to the World's host
+/// id while it runs and back to root when it is destroyed.
+#[derive(Debug)]
 pub struct WorldFiles {
     /// `worlds/w-<id>.disk.img`.
     pub disk: PathBuf,
@@ -75,9 +76,10 @@ pub struct WorldFiles {
     pub mem_staging: PathBuf,
     /// `worlds/w-<id>.vmstate.snap`.
     pub vmstate_staging: PathBuf,
-    /// `VOL/worlds/w-<id>.mem.vsnap` in the tmpfs, bound to [`SNAPSHOT_STAGING_VMEM`], when
-    /// `Volatile` checkpoints are available (R-016 design §六); `None` otherwise.
-    pub vmem_staging: Option<PathBuf>,
+    /// `VOL/worlds/w-<id>.mem.vsnap` in the tmpfs, opened read-write by the caller through
+    /// the `VOL` root fd (`VolatileStore::open_world_staging`, R-016-N4) and bound to
+    /// [`SNAPSHOT_STAGING_VMEM`]; `None` when `Volatile` checkpoints are unavailable.
+    pub vmem_staging: Option<std::fs::File>,
 }
 
 /// Kernel command line of every World: serial off, the initramfs's `/init` is `aos-guest`,
@@ -612,7 +614,7 @@ mod linux_impl {
                 netns: cfg.jail_root.join("netns").join(&name),
                 disk: None,
                 staging: Vec::new(),
-                volatile_staging: false,
+                vmem: None,
                 disk_size: 0,
                 jailer: None,
             };
@@ -704,18 +706,21 @@ mod linux_impl {
                 f.set_permissions(fs::Permissions::from_mode(0o600))?;
                 staging.push(f);
             }
-            // The tmpfs staging file of `Volatile` snapshots, the same way (R-016 design §六).
-            let vmem = match &files.vmem_staging {
-                None => None,
-                Some(path) => {
-                    let f = open_singly_linked(path, true, "open_volatile_staging_file")?;
-                    world.staging.push(path.clone());
-                    std::os::unix::fs::fchown(&f, Some(h), Some(h))?;
-                    f.set_permissions(fs::Permissions::from_mode(0o600))?;
-                    world.volatile_staging = true;
-                    Some(f)
+            // The tmpfs staging file of `Volatile` snapshots, checked and handed to H the same
+            // way on the fd the caller opened (R-016 design §六). The World keeps a duplicate,
+            // so its teardown hands this inode back to root without a path lookup.
+            if let Some(f) = &files.vmem_staging {
+                let md = f.metadata()?;
+                if !md.is_file() || md.nlink() != 1 {
+                    return Err(SandboxError::spawn(
+                        "open_volatile_staging_file",
+                        "the tmpfs staging file is not a singly linked regular file".to_owned(),
+                    ));
                 }
-            };
+                world.vmem = Some(f.try_clone()?);
+                std::os::unix::fs::fchown(f, Some(h), Some(h))?;
+                f.set_permissions(fs::Permissions::from_mode(0o600))?;
+            }
 
             // The World cgroup, limits in place before the jailer is born in it.
             let epoch_dir = world.cgroup.parent().expect("world cgroup has a parent");
@@ -744,7 +749,7 @@ mod linux_impl {
                 (Bind::Fd(&staging[0], false), &SNAPSHOT_STAGING_MEM[1..]),
                 (Bind::Fd(&staging[1], false), &SNAPSHOT_STAGING_VMSTATE[1..]),
             ];
-            if let Some(f) = &vmem {
+            if let Some(f) = &files.vmem_staging {
                 binds.push((Bind::Fd(f, false), &SNAPSHOT_STAGING_VMEM[1..]));
             }
             match &restore {
@@ -772,7 +777,7 @@ mod linux_impl {
                     SandboxError::spawn("bind_into_chroot", format!("{}: {e}", target.display()))
                 })?;
             }
-            drop((disk_file, staging, vmem));
+            drop((disk_file, staging));
             OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -1197,8 +1202,8 @@ mod linux_impl {
         disk: Option<PathBuf>,
         /// The staging files handed to H so far.
         staging: Vec<PathBuf>,
-        /// Whether the tmpfs staging file is bound to [`SNAPSHOT_STAGING_VMEM`].
-        volatile_staging: bool,
+        /// The tmpfs staging file bound to [`SNAPSHOT_STAGING_VMEM`], once handed to H.
+        vmem: Option<File>,
         /// Bytes of the disk, read while root owned it.
         disk_size: u64,
         /// The jailer while not yet reaped.
@@ -1253,6 +1258,11 @@ mod linux_impl {
             // and a failure there must not leave a file owned by an id that gets reused. Every
             // file is tried; the first error is returned.
             let mut first = None;
+            if let Some(f) = &self.vmem
+                && let Err(e) = std::os::unix::fs::fchown(f, Some(0), Some(0))
+            {
+                first.get_or_insert(e);
+            }
             for path in self.disk.iter().chain(&self.staging) {
                 let res = OpenOptions::new()
                     .read(true)
@@ -1586,6 +1596,14 @@ mod linux_impl {
             &self.info
         }
 
+        fn host_uid(&self) -> Option<u32> {
+            Some(self.h)
+        }
+
+        fn is_poisoned(&self) -> bool {
+            self.poisoned
+        }
+
         fn ping(&mut self, nonce: u64) -> Result<PingReply, SandboxError> {
             let at = Instant::now() + self.ping_timeout;
             let r = self.conn()?.until(Some(at), |c| c.ping(nonce));
@@ -1624,18 +1642,6 @@ mod linux_impl {
             freeze: FreezeOptions,
             vmem: Option<&File>,
         ) -> Result<VmCheckpoint, SandboxError> {
-            if targets.is_volatile() != vmem.is_some() {
-                return Err(SandboxError::InvalidConfig(
-                    "a Volatile snapshot takes the tmpfs staging file, a Durable one does not"
-                        .into(),
-                ));
-            }
-            if vmem.is_some() && !self.world.volatile_staging {
-                return Err(SandboxError::InvalidConfig(format!(
-                    "World {} was spawned without a tmpfs staging file",
-                    self.info.world_id
-                )));
-            }
             // R-016 design §四 failure table: on failure the tmpfs staging file the caller
             // reserved is truncated here, but only where Firecracker no longer writes it:
             // `snapshot/create` was never sent (R-016 P2 C6), or `Resumed` was answered, so a
@@ -1643,6 +1649,23 @@ mod linux_impl {
             // truncation would be charged to the World. If `Resumed` fails it keeps its pages
             // until DestroyWorld. On success the caller copies it and truncates it.
             let truncate_vmem = || vmem.map(|f| f.set_len(0));
+            let refused = if targets.is_volatile() != vmem.is_some() {
+                Some(
+                    "a Volatile snapshot takes the tmpfs staging file, a Durable one does not"
+                        .into(),
+                )
+            } else if vmem.is_some() && self.world.vmem.is_none() {
+                Some(format!(
+                    "World {} was spawned without a tmpfs staging file",
+                    self.info.world_id
+                ))
+            } else {
+                None
+            };
+            if let Some(why) = refused {
+                let _ = truncate_vmem();
+                return Err(SandboxError::InvalidConfig(why));
+            }
             let disk_clean = match self.freeze_for_snapshot(freeze) {
                 Ok(clean) => clean,
                 Err(e) => {
@@ -1845,7 +1868,7 @@ mod linux_impl {
                 netns: "/nonexistent/netns".into(),
                 disk: None,
                 staging: Vec::new(),
-                volatile_staging: false,
+                vmem: None,
                 disk_size: 0,
                 jailer: None,
             };
@@ -2106,7 +2129,6 @@ mod linux_impl {
             dir: &Path,
         ) -> (FirecrackerWorldBackend, BlockStore, File, SnapshotTargets) {
             let (mut be, store, _) = backend_with_fake_vm(dir);
-            be.world.volatile_staging = true;
             let vmem = OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -2114,6 +2136,7 @@ mod linux_impl {
                 .open(dir.join("vsnap"))
                 .unwrap();
             vmem.set_len(RESERVED).unwrap();
+            be.world.vmem = Some(vmem.try_clone().unwrap());
             let targets = store
                 .create_volatile_snapshot_targets(aos_types::FrameId::random())
                 .unwrap();
@@ -2142,13 +2165,37 @@ mod linux_impl {
             });
             let (_, store, vmem, targets) = volatile_backend(&dir);
             let mut be = backend_over(a, Duration::from_millis(500));
-            be.world.volatile_staging = true;
+            be.world.vmem = Some(vmem.try_clone().unwrap());
             let err = be
                 .checkpoint_vm(&store, &targets, FreezeOptions::disk_clean(), Some(&vmem))
                 .unwrap_err();
             assert!(matches!(err, SandboxError::GuestError { .. }), "{err:?}");
             assert_eq!(vmem.metadata().unwrap().len(), 0);
             assert!(!be.poisoned);
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        /// R-016 P2 C6: a `Paused` without an answer means `snapshot/create` was never sent,
+        /// so the tmpfs staging file is truncated.
+        #[test]
+        fn a_failed_pause_truncates_the_tmpfs_staging_file() {
+            let dir = fake_vm_dir("volatile-failed-pause");
+            let (mut be, store, vmem, targets) = volatile_backend(&dir);
+            let api = fake_api(&dir, 2, |_| Some(400));
+            let err = be
+                .checkpoint_vm(&store, &targets, FreezeOptions::disk_clean(), Some(&vmem))
+                .unwrap_err();
+            let seen = api.join().unwrap();
+            assert!(
+                matches!(err, SandboxError::SnapshotFailed { stage: "pause", .. }),
+                "{err:?}"
+            );
+            assert_eq!(seen.len(), 2, "{seen:?}");
+            assert!(
+                !seen.iter().any(|l| l.contains("/snapshot/create")),
+                "{seen:?}"
+            );
+            assert_eq!(vmem.metadata().unwrap().len(), 0);
             fs::remove_dir_all(&dir).unwrap();
         }
 
@@ -2253,13 +2300,15 @@ mod linux_impl {
                 ),
                 "{err:?}"
             );
-            assert!(be.poisoned);
+            assert!(be.is_poisoned());
+            assert_eq!(be.host_uid(), Some(be.h));
             assert_eq!(vmem.metadata().unwrap().len(), RESERVED);
             fs::remove_dir_all(&dir).unwrap();
         }
 
         /// The memory target and the tmpfs staging file must agree, and a World spawned
-        /// without one takes no `Volatile` snapshot; nothing reaches the guest.
+        /// without one takes no `Volatile` snapshot; nothing reaches the guest, and a staging
+        /// file passed in is truncated (nothing can write it).
         #[test]
         fn a_mismatched_memory_target_is_refused_before_the_freeze() {
             let dir = fake_vm_dir("volatile-mismatch");
@@ -2267,22 +2316,25 @@ mod linux_impl {
             let durable = store
                 .create_snapshot_targets(aos_types::FrameId::random())
                 .unwrap();
-            for (t, v) in [(&targets, None), (&durable, Some(&vmem))] {
-                let err = be
-                    .checkpoint_vm(&store, t, FreezeOptions::disk_clean(), v)
-                    .unwrap_err();
-                assert!(matches!(err, SandboxError::InvalidConfig(_)), "{err:?}");
-            }
-            be.world.volatile_staging = false;
             let err = be
-                .checkpoint_vm(&store, &targets, FreezeOptions::disk_clean(), Some(&vmem))
+                .checkpoint_vm(&store, &targets, FreezeOptions::disk_clean(), None)
                 .unwrap_err();
             assert!(matches!(err, SandboxError::InvalidConfig(_)), "{err:?}");
+            assert_eq!(vmem.metadata().unwrap().len(), RESERVED);
+            let unbound = be.world.vmem.take();
+            for (t, bound) in [(&durable, unbound), (&targets, None)] {
+                be.world.vmem = bound;
+                vmem.set_len(RESERVED).unwrap();
+                let err = be
+                    .checkpoint_vm(&store, t, FreezeOptions::disk_clean(), Some(&vmem))
+                    .unwrap_err();
+                assert!(matches!(err, SandboxError::InvalidConfig(_)), "{err:?}");
+                assert_eq!(vmem.metadata().unwrap().len(), 0);
+            }
             assert!(
                 be.conn.is_some() && !be.poisoned,
                 "the guest was not asked to freeze"
             );
-            assert_eq!(vmem.metadata().unwrap().len(), RESERVED);
             fs::remove_dir_all(&dir).unwrap();
         }
 
@@ -2339,7 +2391,7 @@ mod linux_impl {
                 netns: "/nonexistent/netns".into(),
                 disk: None,
                 staging: Vec::new(),
-                volatile_staging: false,
+                vmem: None,
                 disk_size: 0,
                 jailer: None,
             };
