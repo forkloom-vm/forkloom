@@ -55,9 +55,17 @@ def remove_cgroup_tree(root: Path) -> None:
 class LiveAgentdHarness:
     """Manages an isolated live `agentd --backend production` daemon on Linux/WSL2."""
 
-    def __init__(self, workspace_root: Path, extra_args: list[str] | None = None) -> None:
+    def __init__(
+        self,
+        workspace_root: Path,
+        extra_args: list[str] | None = None,
+        volatile_tmpfs_mib: int | None = None,
+    ) -> None:
         self.workspace_root = workspace_root
         self.extra_args = extra_args or []
+        # A sized tmpfs at `--tmpfs-dir` turns on Volatile checkpoints (R-016 design §六).
+        self.volatile_tmpfs_mib = volatile_tmpfs_mib
+        self.tmpfs_mounted = False
         nanos = time.time_ns()
         pid = os.getpid()
         self.base_dir = Path(f"/tmp/forkloom-sdk-e2e-{pid}-{nanos}")
@@ -78,6 +86,17 @@ class LiveAgentdHarness:
         self.meta_dir.mkdir(parents=True, exist_ok=True)
         self.tmpfs_dir.mkdir(parents=True, exist_ok=True)
         self.cgroup_root.mkdir(parents=True, exist_ok=True)
+        if self.volatile_tmpfs_mib is not None:
+            subprocess.run(
+                [
+                    "mount", "-t", "tmpfs",
+                    "-o", f"size={self.volatile_tmpfs_mib}m,mode=0700,nosuid,nodev,noexec",
+                    "tmpfs", str(self.tmpfs_dir),
+                ],
+                check=True,
+                capture_output=True,
+            )
+            self.tmpfs_mounted = True
 
         # 512 MiB loop Btrfs pool
         with open(self.img_path, "wb") as f:
@@ -200,6 +219,10 @@ class LiveAgentdHarness:
         # disk binds keep the pool busy.
         if self.jail_root.exists():
             subprocess.run(["umount", "-R", str(self.jail_root)], capture_output=True)
+        if self.tmpfs_mounted:
+            if subprocess.run(["umount", str(self.tmpfs_dir)], capture_output=True).returncode != 0:
+                subprocess.run(["umount", "-l", str(self.tmpfs_dir)], capture_output=True)
+            self.tmpfs_mounted = False
 
         # Unmount Btrfs loop
         if self.mounted:
@@ -506,6 +529,81 @@ def test_live_firecracker_world_from_an_oci_image() -> None:
 
             dw = client.destroy_world(wid, owner, token, idempotency_key=idempotency_key(owner, "dw-1"))
             assert dw.world.state == pb.WORLD_STATE_DESTROYED
+    except Exception:
+        harness.teardown(print_log_on_error=True)
+        raise
+    else:
+        harness.teardown(print_log_on_error=False)
+
+
+@pytest.mark.skipif(
+    os.environ.get("FORKLOOM_LIVE_E2E") != "1" or os.environ.get("FORKLOOM_FC_LIVE") != "1",
+    reason="Live Firecracker test requires FORKLOOM_LIVE_E2E=1 and FORKLOOM_FC_LIVE=1",
+)
+def test_live_firecracker_volatile_checkpoint_is_restored() -> None:
+    """R-016 design §十一: a Volatile Checkpoint keeps the memory in the tmpfs; a new world is
+    restored from it."""
+    if sys.platform != "linux":
+        pytest.skip("Live agentd production test requires Linux/WSL2")
+    layout = Path(os.environ["FORKLOOM_OCI_ALPINE_DIR"])
+
+    workspace_root = Path(__file__).resolve().parent.parent.parent.parent
+    # Twice the 256 MiB of guest memory while the checkpoint runs, and some room.
+    harness = LiveAgentdHarness(workspace_root, extra_args=firecracker_args(), volatile_tmpfs_mib=640)
+    harness.setup()
+    try:
+        owner = "fc-volatile"
+        with ForkloomClient.connect(target=f"unix://{harness.sock_path}") as client:
+            image = client.import_oci(owner, oci_layout_tar(layout), timeline_name="images")
+            block = client.materialize_block(
+                owner,
+                image.frame.frame_id,
+                disk_size_mib=128,
+                idempotency_key=idempotency_key(owner, "mb-1"),
+            )
+            cw = client.create_world(
+                owner,
+                block.frame.frame_id,
+                driver=DriverKind.DRIVER_KIND_FIRECRACKER,
+                lease_ttl_ms=300_000,
+                idempotency_key=idempotency_key(owner, "cw-1"),
+            )
+            wid, token = cw.world.world_id, cw.world.fencing_token
+            res = client.exec_collect(wid, owner, token, ["/bin/sh", "-c", "echo volatile-ok > /root/out"])
+            assert res.exit_code == 0, res.stderr.head
+
+            cp = client.checkpoint(
+                wid,
+                owner,
+                token,
+                durability=FrameDurability.FRAME_DURABILITY_VOLATILE,
+                idempotency_key=idempotency_key(owner, "cp-1"),
+            )
+            frame = cp.frame
+            assert frame.durability == FrameDurability.FRAME_DURABILITY_VOLATILE
+            assert len(frame.objects) == 3, frame.objects
+            # The memory is a sealed tmpfs object, not a pool object.
+            mem = harness.tmpfs_dir / "objects" / f"f-{frame.frame_id}-mem.img"
+            st = mem.stat()
+            assert (st.st_size, st.st_uid, stat.S_IMODE(st.st_mode)) == (256 << 20, 0, 0o444)
+            assert not (harness.pool_dir / "objects" / mem.name).exists()
+
+            restored = client.create_world(
+                owner,
+                frame.frame_id,
+                driver=DriverKind.DRIVER_KIND_FIRECRACKER,
+                lease_ttl_ms=300_000,
+                idempotency_key=idempotency_key(owner, "cw-2"),
+            )
+            rid, rtoken = restored.world.world_id, restored.world.fencing_token
+            res = client.exec_collect(rid, owner, rtoken, ["/bin/cat", "/root/out"])
+            assert res.exit_code == 0, res.stderr.head
+            assert res.stdout.head == b"volatile-ok\n", res.stdout.head
+
+            for w, t, key in ((rid, rtoken, "dw-2"), (wid, token, "dw-1")):
+                dw = client.destroy_world(w, owner, t, idempotency_key=idempotency_key(owner, key))
+                assert dw.world.state == pb.WORLD_STATE_DESTROYED
+            assert list((harness.tmpfs_dir / "worlds").iterdir()) == []
     except Exception:
         harness.teardown(print_log_on_error=True)
         raise

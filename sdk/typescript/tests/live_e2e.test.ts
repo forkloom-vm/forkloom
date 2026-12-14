@@ -107,6 +107,8 @@ describe("TypeScript SDK Live agentd E2E", { skip: !isLiveE2e || !isLinux }, () 
   let jailRoot = "";
   let daemonProc: ChildProcess | undefined;
   let mounted = false;
+  let tmpfsDir = "";
+  let tmpfsMounted = false;
 
   before(() => {
     if (sockPath && existsSync(sockPath)) {
@@ -122,7 +124,7 @@ describe("TypeScript SDK Live agentd E2E", { skip: !isLiveE2e || !isLinux }, () 
     baseDir = `/tmp/forkloom-ts-e2e-${pid}-${nanos}`;
     poolDir = join(baseDir, "pool");
     const metaDir = join(baseDir, "meta");
-    const tmpfsDir = join(baseDir, "volatile");
+    tmpfsDir = join(baseDir, "volatile");
     imgPath = join(baseDir, "pool.btrfs.img");
     cgroupRoot = `/sys/fs/cgroup/forkloom.slice/ts-e2e-${pid}-${nanos}`;
     sockPath = join(baseDir, "run", "agentd.sock");
@@ -132,6 +134,16 @@ describe("TypeScript SDK Live agentd E2E", { skip: !isLiveE2e || !isLinux }, () 
     mkdirSync(metaDir, { recursive: true });
     mkdirSync(tmpfsDir, { recursive: true });
     mkdirSync(cgroupRoot, { recursive: true });
+    if (isFcLive) {
+      // A sized tmpfs at `--tmpfs-dir` turns on Volatile checkpoints (R-016 design §六): twice
+      // the 256 MiB of guest memory while a checkpoint runs, and some room.
+      execFileSync("mount", [
+        "-t", "tmpfs",
+        "-o", "size=640m,mode=0700,nosuid,nodev,noexec",
+        "tmpfs", tmpfsDir,
+      ]);
+      tmpfsMounted = true;
+    }
     mkdirSync(dirname(sockPath), { recursive: true, mode: 0o700 });
 
     const fd = openSync(imgPath, "w");
@@ -226,6 +238,16 @@ describe("TypeScript SDK Live agentd E2E", { skip: !isLiveE2e || !isLinux }, () 
       try {
         execFileSync("umount", ["-R", jailRoot]);
       } catch {}
+    }
+    if (tmpfsMounted) {
+      try {
+        execFileSync("umount", [tmpfsDir]);
+      } catch {
+        try {
+          execFileSync("umount", ["-l", tmpfsDir]);
+        } catch {}
+      }
+      tmpfsMounted = false;
     }
     if (mounted) {
       for (let i = 0; i < 10; i += 1) {
@@ -457,6 +479,91 @@ describe("TypeScript SDK Live agentd E2E", { skip: !isLiveE2e || !isLinux }, () 
         idempotencyKey: idempotencyKey(owner, "dw-1"),
       });
       assert.equal(dw.world.state, "WORLD_STATE_DESTROYED");
+    } finally {
+      client.close();
+    }
+  });
+
+  // R-016 design §十一: a Volatile Checkpoint keeps the memory in the tmpfs; a new world is
+  // restored from it.
+  it("restores a FIRECRACKER world from a Volatile checkpoint", { skip: !isFcLive }, async () => {
+    if (!sockPath || !existsSync(sockPath)) {
+      return;
+    }
+    const layout = requiredEnv("FORKLOOM_OCI_ALPINE_DIR");
+    const owner = "ts-fc-volatile";
+    const client = await ForkloomClient.connect({ target: `unix://${sockPath}` });
+    try {
+      const tarPath = join(baseDir, "alpine-oci-volatile.tar");
+      execFileSync("tar", ["--format=ustar", "-cf", tarPath, "-C", layout, "oci-layout", "index.json", "blobs"]);
+      const image = await client.importOci({
+        owner,
+        archive: readFileSync(tarPath),
+        timelineName: "volatile-images",
+      });
+      const block = await client.materializeBlock({
+        owner,
+        frameId: image.frame.frameId,
+        diskSizeMib: 128,
+        idempotencyKey: idempotencyKey(owner, "mb-1"),
+      });
+      const { world } = await client.createWorld({
+        owner,
+        baseFrameId: block.frame.frameId,
+        driver: DriverKind.FIRECRACKER,
+        idempotencyKey: idempotencyKey(owner, "cw-1"),
+      });
+      const res = await client.execCollect({
+        worldId: world.worldId,
+        owner,
+        fencingToken: world.fencingToken,
+        argv: ["/bin/sh", "-c", "echo volatile-ok > /root/out"],
+      });
+      assert.equal(res.exitCode, 0, Buffer.from(res.stderr.head).toString("utf8"));
+
+      const { frame } = await client.checkpoint({
+        worldId: world.worldId,
+        owner,
+        fencingToken: world.fencingToken,
+        durability: FrameDurability.VOLATILE,
+        idempotencyKey: idempotencyKey(owner, "cp-1"),
+      });
+      assert.equal(frame.durability, FrameDurability.VOLATILE);
+      assert.equal(frame.objects.length, 3, String(frame.objects));
+      // The memory is a sealed tmpfs object, not a pool object.
+      const memName = `f-${frame.frameId}-mem.img`;
+      const st = statSync(join(tmpfsDir, "objects", memName));
+      assert.deepEqual([st.size, st.uid, st.mode & 0o7777], [256 * 1024 * 1024, 0, 0o444]);
+      assert.equal(existsSync(join(poolDir, "objects", memName)), false);
+
+      const { world: restored } = await client.createWorld({
+        owner,
+        baseFrameId: frame.frameId,
+        driver: DriverKind.FIRECRACKER,
+        idempotencyKey: idempotencyKey(owner, "cw-2"),
+      });
+      const out = await client.execCollect({
+        worldId: restored.worldId,
+        owner,
+        fencingToken: restored.fencingToken,
+        argv: ["/bin/cat", "/root/out"],
+      });
+      assert.equal(out.exitCode, 0, Buffer.from(out.stderr.head).toString("utf8"));
+      assert.equal(Buffer.from(out.stdout.head).toString("utf8"), "volatile-ok\n");
+
+      for (const [w, key] of [
+        [restored, "dw-2"],
+        [world, "dw-1"],
+      ] as const) {
+        const dw = await client.destroyWorld({
+          worldId: w.worldId,
+          owner,
+          fencingToken: w.fencingToken,
+          idempotencyKey: idempotencyKey(owner, key),
+        });
+        assert.equal(dw.world.state, "WORLD_STATE_DESTROYED");
+      }
+      assert.deepEqual(readdirSync(join(tmpfsDir, "worlds")), []);
     } finally {
       client.close();
     }
