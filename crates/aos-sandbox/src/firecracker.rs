@@ -2012,6 +2012,70 @@ mod linux_impl {
             fs::remove_dir_all(&dir).unwrap();
         }
 
+        /// R-015-C1: the guest may reset a vsock connection it already accepted (a restored
+        /// VM handles its transport reset late). The first `Ping` is retried on a new
+        /// connection until the handshake deadline.
+        #[test]
+        fn a_connection_reset_after_ok_is_retried_until_the_deadline() {
+            use aos_guest::{
+                AgentState, FrameCodec, GuestRequest, GuestResponse, RequestEnvelope,
+                ResponseEnvelope,
+            };
+            let dir = fake_vm_dir("vsock-reset");
+            fs::create_dir_all(dir.join("root")).unwrap();
+            fs::create_dir_all(dir.join("cg")).unwrap();
+            fs::write(dir.join("cg/cgroup.events"), "populated 1\nfrozen 0\n").unwrap();
+            let listener = UnixListener::bind(dir.join("root/v.sock")).unwrap();
+            let guest = thread::spawn(move || {
+                for i in 0..2 {
+                    let (mut s, _) = listener.accept().unwrap();
+                    let mut line = Vec::new();
+                    let mut b = [0u8; 1];
+                    while b[0] != b'\n' {
+                        s.read_exact(&mut b).unwrap();
+                        line.push(b[0]);
+                    }
+                    assert_eq!(line, format!("CONNECT {GUEST_VSOCK_PORT}\n").as_bytes());
+                    s.write_all(format!("OK {}\n", 1000 + i).as_bytes()).unwrap();
+                    if i == 0 {
+                        continue; // reset: closed right after OK
+                    }
+                    let codec = FrameCodec::default();
+                    let req: RequestEnvelope = codec.read_frame(&mut s).unwrap().unwrap();
+                    let GuestRequest::Ping { nonce } = req.payload else {
+                        panic!("expected Ping, got {:?}", req.payload);
+                    };
+                    let pong = GuestResponse::Pong {
+                        nonce,
+                        state: AgentState::Ready,
+                        uptime_ms: 0,
+                        pid: 1,
+                        epoch_generation: 0,
+                    };
+                    codec
+                        .write_frame(&mut s, &ResponseEnvelope::new(req.req_id, pong))
+                        .unwrap();
+                    thread::sleep(Duration::from_millis(200));
+                }
+            });
+            let mut world = WorldPaths {
+                cgroup: dir.join("cg"),
+                dir: dir.clone(),
+                netns: "/nonexistent/netns".into(),
+                disk: None,
+                staging: Vec::new(),
+                disk_size: 0,
+                jailer: None,
+            };
+            let root_fd = OwnedFd::from(File::open(dir.join("root")).unwrap());
+            let h = linux_sys::current_euid_egid().0;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let (_conn, pong) = connect_guest(&mut world, &root_fd, h, deadline).unwrap();
+            assert_eq!(pong.state, AgentState::Ready);
+            guest.join().unwrap();
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
         /// R-013-N2: a reply dribbled one byte at a time, each within the per-read timeout,
         /// must still end at the request's deadline.
         #[test]
