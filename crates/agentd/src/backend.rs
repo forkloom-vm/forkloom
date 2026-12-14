@@ -300,16 +300,17 @@ pub struct SpawnWorldSpec {
     /// Writable rootfs path created by [`TreeBackend::create_writable_clone`].
     pub rootfs_path: PathBuf,
     /// The frame objects a Firecracker world is restored from; `None` boots it.
-    pub snapshot: Option<SnapshotPaths>,
+    pub snapshot: Option<SnapshotFiles>,
 }
 
-/// The sealed `MemImage` and `VmState` objects of a snapshot frame (R-014 design §五).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SnapshotPaths {
+/// The sealed `MemImage` and `VmState` objects of a snapshot frame (R-014 design §五), opened
+/// read-only through the pool root (`BlockStore::open_frame_object`, R-015-N1).
+#[derive(Debug, Clone)]
+pub struct SnapshotFiles {
     /// `objects/f-<frame>-mem.img`.
-    pub mem: PathBuf,
+    pub mem: Arc<std::fs::File>,
     /// `objects/f-<frame>-vmstate`.
-    pub vmstate: PathBuf,
+    pub vmstate: Arc<std::fs::File>,
 }
 
 /// Command request handed to [`SandboxBackend::exec`].

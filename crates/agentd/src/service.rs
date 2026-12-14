@@ -28,7 +28,7 @@ use tokio_stream::StreamExt;
 use tonic::{Code, Request, Response, Status, Streaming};
 
 use crate::backend::{
-    SandboxBackend, SandboxExecRequest, SandboxExecResult, SandboxOutputChunk, SnapshotPaths,
+    SandboxBackend, SandboxExecRequest, SandboxExecResult, SandboxOutputChunk, SnapshotFiles,
     SpawnWorldSpec, TreeBackend,
 };
 use crate::error::{map_meta_error, simple_status, world_lost_status, BackendError};
@@ -1353,10 +1353,8 @@ impl WorldService for AgentdService {
                 DriverKind::Firecracker => crate::snapshot::restore_objects(&base_rec, || {
                     self.inner.sandbox.vm_fingerprint()
                 })?
-                .map(|o| SnapshotPaths {
-                    mem: objects_dir.join(o.mem.name()),
-                    vmstate: objects_dir.join(o.vmstate.name()),
-                }),
+                .map(|o| self.open_snapshot_files(o.mem, o.vmstate))
+                .transpose()?,
                 DriverKind::Namespace | DriverKind::Unspecified => None,
             };
             let rec = meta
@@ -2022,6 +2020,38 @@ impl AgentdService {
         _frame: FrameId,
         _perform_syncfs: bool,
     ) -> Result<(bool, CommitProofBundle), Status> {
+        Err(BackendError::DriverUnavailable("VM snapshots need Linux".to_owned()).into())
+    }
+
+    /// Open a snapshot frame's `MemImage` and `VmState` through the pool root for a restore
+    /// (R-015-N1); the driver checks them on the open files.
+    #[cfg(target_os = "linux")]
+    fn open_snapshot_files(
+        &self,
+        mem: ManagedObject,
+        vmstate: ManagedObject,
+    ) -> Result<SnapshotFiles, Status> {
+        let store = self.inner.tree.block_store().ok_or_else(|| {
+            BackendError::DriverUnavailable("this tree backend keeps no block images".to_owned())
+        })?;
+        let open = |o: ManagedObject| {
+            store
+                .open_frame_object(o.frame, o.kind)
+                .map(std::sync::Arc::new)
+                .map_err(|e| Status::from(crate::backend::map_store_error(e)))
+        };
+        Ok(SnapshotFiles {
+            mem: open(mem)?,
+            vmstate: open(vmstate)?,
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn open_snapshot_files(
+        &self,
+        _mem: ManagedObject,
+        _vmstate: ManagedObject,
+    ) -> Result<SnapshotFiles, Status> {
         Err(BackendError::DriverUnavailable("VM snapshots need Linux".to_owned()).into())
     }
 }

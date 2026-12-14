@@ -561,25 +561,27 @@ mod linux_impl {
 
         /// Restore World `world_id` from a snapshot frame (R-014 design §五 steps 2–7): its
         /// disk in `files` is already a copy of the frame's, `frame_mem` and `frame_vmstate`
-        /// are the frame's sealed objects. They must be root-owned `0444` regular files with
-        /// one link and the snapshot sizes; they are bound read-only into the chroot. The
-        /// caller has checked the frame's fingerprint against [`Self::fingerprint`].
+        /// are the frame's sealed objects, opened read-only by the caller through the pool
+        /// root (`BlockStore::open_frame_object`, R-015-N1). They must be root-owned `0444`
+        /// regular files with one link and the snapshot sizes; they are bound read-only into
+        /// the chroot. The caller has checked the frame's fingerprint against
+        /// [`Self::fingerprint`].
         pub fn restore(
             &self,
             world_id: WorldId,
             files: &WorldFiles,
-            frame_mem: &Path,
-            frame_vmstate: &Path,
+            frame_mem: &File,
+            frame_vmstate: &File,
         ) -> Result<WorldHandle, SandboxError> {
             self.fingerprint()?;
-            let mem = open_frame_object(frame_mem, self.mem_bytes(), self.mem_bytes())?;
-            let vmstate = open_frame_object(frame_vmstate, 1, MAX_VMSTATE_BYTES)?;
+            check_frame_object(frame_mem, "mem", self.mem_bytes(), self.mem_bytes())?;
+            check_frame_object(frame_vmstate, "vmstate", 1, MAX_VMSTATE_BYTES)?;
             self.start(
                 world_id,
                 files,
                 Some(Restore {
-                    mem: &mem,
-                    vmstate: &vmstate,
+                    mem: frame_mem,
+                    vmstate: frame_vmstate,
                 }),
             )
         }
@@ -933,12 +935,13 @@ mod linux_impl {
         Ok(f)
     }
 
-    /// Open a sealed frame object for a restore: a root-owned `0444` regular file with one
-    /// link of `min..=max` bytes.
-    fn open_frame_object(path: &Path, min: u64, max: u64) -> Result<File, SandboxError> {
-        let f = open_singly_linked(path, false, "open_frame_object")?;
+    /// Check a sealed frame object opened for a restore: a root-owned `0444` regular file
+    /// with one link of `min..=max` bytes.
+    fn check_frame_object(f: &File, what: &str, min: u64, max: u64) -> Result<(), SandboxError> {
         let md = f.metadata()?;
-        let problem = if md.uid() != 0 || md.gid() != 0 {
+        let problem = if !md.is_file() || md.nlink() != 1 {
+            Some("not a singly linked regular file".to_owned())
+        } else if md.uid() != 0 || md.gid() != 0 {
             Some(format!("owned by {}:{}, expected 0:0", md.uid(), md.gid()))
         } else if md.mode() & 0o7777 != 0o444 {
             Some(format!("mode {:o}, expected 444", md.mode() & 0o7777))
@@ -949,10 +952,10 @@ mod linux_impl {
         };
         match problem {
             Some(p) => Err(SandboxError::spawn(
-                "open_frame_object",
-                format!("{}: {p}", path.display()),
+                "check_frame_object",
+                format!("frame {what}: {p}"),
             )),
-            None => Ok(f),
+            None => Ok(()),
         }
     }
 

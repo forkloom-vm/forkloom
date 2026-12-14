@@ -308,15 +308,16 @@ impl BlockStore {
         })
     }
 
-    /// Open `frame`'s object of `kind` read-only for a restore.
+    /// Open `frame`'s object of `kind` read-only for a restore, through the pool root fd
+    /// (R-015-N1). The caller checks the file (owner, mode, links, size) on the fd.
     pub fn open_frame_object(&self, frame: FrameId, kind: ObjectKind) -> Result<File> {
-        use std::os::unix::fs::OpenOptionsExt;
-        let path = self.frame_object_path(frame, kind);
-        std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&path)
-            .map_err(|e| StoreError::io(format!("opening {}", path.display()), e))
+        let name = ManagedObject::new(frame, kind).name();
+        at::open_file_in_root_readonly(&self.root()?, &format!("{OBJECTS_DIR}/{name}")).map_err(
+            |e| {
+                let path = self.frame_object_path(frame, kind);
+                StoreError::io(format!("opening {}", path.display()), e)
+            },
+        )
     }
 
     /// Make `worlds/<world>.disk.img` a `FICLONE` of the sealed frame image (a plain copy on a

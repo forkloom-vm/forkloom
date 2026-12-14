@@ -15,6 +15,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use aos_meta::ObjectKind;
 use aos_sandbox::firecracker::{FirecrackerConfig, FirecrackerDriver, WorldFiles};
 use aos_sandbox::{DEFAULT_CGROUP_SLICE_ROOT, ExecRequest, FreezeOptions, SandboxError};
 use aos_types::{EpochId, FrameId, WorldId};
@@ -500,8 +501,8 @@ fn live_a_checkpoint_resumes_the_world_and_restores_into_an_isolated_clone() {
         .restore(
             clone_id,
             &clone_files,
-            sealed.mem.value().path(),
-            sealed.vmstate.value().path(),
+            &bs.open_frame_object(frame, ObjectKind::MemImage).unwrap(),
+            &bs.open_frame_object(frame, ObjectKind::VmState).unwrap(),
         )
         .expect("restore");
     assert_eq!(sh(&mut clone, "cat /m"), (Some(0), "one".into()));
@@ -565,21 +566,17 @@ fn live_restore_refuses_objects_of_the_wrong_size_before_claiming_anything() {
     let id = WorldId::random();
     let files = pool_world(&bs, id);
     let mut src = live.driver.spawn(id, &files).expect("spawn");
-    let (_, sealed) = checkpoint(&bs, &mut src).expect("checkpoint");
+    let (frame, _) = checkpoint(&bs, &mut src).expect("checkpoint");
     src.destroy().unwrap();
 
     let clone_id = WorldId::random();
     // The `vmstate` where the memory belongs.
+    let vmstate = bs.open_frame_object(frame, ObjectKind::VmState).unwrap();
     let err = live
         .driver
-        .restore(
-            clone_id,
-            &files,
-            sealed.vmstate.value().path(),
-            sealed.vmstate.value().path(),
-        )
+        .restore(clone_id, &files, &vmstate, &vmstate)
         .err()
         .expect("restore must fail");
-    assert!(err.to_string().contains("open_frame_object"), "{err}");
+    assert!(err.to_string().contains("check_frame_object"), "{err}");
     assert!(!live.epoch_cgroup().join(format!("w-{clone_id}")).exists());
 }
