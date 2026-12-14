@@ -1451,12 +1451,15 @@ impl WorldService for AgentdService {
             let objects_dir = meta.config().objects_dir();
             let subvol_path = objects_dir.join(base_obj.name());
             // A snapshot frame is restored, after its fingerprint is checked against this host
-            // and before the world claims anything (R-014 design §三.2, N3).
+            // and before the world claims anything (R-014 design §三.2, N3; R-016 design §五).
             let snapshot = match driver {
-                DriverKind::Firecracker => crate::snapshot::restore_objects(&base_rec, || {
-                    self.inner.sandbox.vm_fingerprint()
-                })?
-                .map(|o| self.open_snapshot_files(o.mem, o.vmstate))
+                DriverKind::Firecracker => crate::snapshot::restore_objects(
+                    &base_rec,
+                    meta.current_boot(),
+                    self.volatile_unavailable().as_deref(),
+                    || self.inner.sandbox.vm_fingerprint(),
+                )?
+                .map(|o| self.open_snapshot_files(o))
                 .transpose()?,
                 DriverKind::Namespace | DriverKind::Unspecified => None,
             };
@@ -2332,13 +2335,13 @@ impl AgentdService {
         Err(BackendError::DriverUnavailable("VM snapshots need Linux".to_owned()).into())
     }
 
-    /// Open a snapshot frame's `MemImage` and `VmState` through the pool root for a restore
-    /// (R-015-N1); the driver checks them on the open files.
+    /// Open a snapshot frame's `MemImage` and `VmState` for a restore: through the pool root
+    /// (R-015-N1), a `Volatile` frame's memory through the tmpfs root (R-016 design §五.2). The
+    /// driver checks them on the open files.
     #[cfg(target_os = "linux")]
     fn open_snapshot_files(
         &self,
-        mem: ManagedObject,
-        vmstate: ManagedObject,
+        objects: crate::snapshot::SnapshotObjects,
     ) -> Result<SnapshotFiles, Status> {
         let store = self.inner.tree.block_store().ok_or_else(|| {
             BackendError::DriverUnavailable("this tree backend keeps no block images".to_owned())
@@ -2349,17 +2352,30 @@ impl AgentdService {
                 .map(std::sync::Arc::new)
                 .map_err(|e| Status::from(crate::backend::map_store_error(e)))
         };
+        let mem = if objects.volatile {
+            // `restore_objects` refused this frame if Volatile is unavailable.
+            let vol = self
+                .inner
+                .volatile
+                .as_ref()
+                .map_err(|why| BackendError::FailedPrecondition(why.clone()))?;
+            vol.store
+                .open_frame_object(objects.mem.frame)
+                .map(std::sync::Arc::new)
+                .map_err(|e| Status::from(crate::backend::map_store_error(e)))?
+        } else {
+            open(objects.mem)?
+        };
         Ok(SnapshotFiles {
-            mem: open(mem)?,
-            vmstate: open(vmstate)?,
+            mem,
+            vmstate: open(objects.vmstate)?,
         })
     }
 
     #[cfg(not(target_os = "linux"))]
     fn open_snapshot_files(
         &self,
-        _mem: ManagedObject,
-        _vmstate: ManagedObject,
+        _objects: crate::snapshot::SnapshotObjects,
     ) -> Result<SnapshotFiles, Status> {
         Err(BackendError::DriverUnavailable("VM snapshots need Linux".to_owned()).into())
     }

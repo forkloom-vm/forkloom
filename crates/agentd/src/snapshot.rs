@@ -1,9 +1,10 @@
 //! Which Firecracker base frames are restored from a snapshot, and whether this host may restore
-//! them (R-014 design §三.2, D3, N3).
+//! them (R-014 design §三.2, D3, N3; R-016 design §五 for `Volatile` frames).
 
 use aos_meta::{
     FrameDurability, FrameRecord, FrameState, ManagedObject, ObjectKind, VmSnapshotMeta,
 };
+use aos_types::BootId;
 
 use crate::error::BackendError;
 
@@ -14,22 +15,29 @@ pub struct SnapshotObjects {
     pub mem: ManagedObject,
     /// The `VmState` object.
     pub vmstate: ManagedObject,
+    /// The `MemImage` object is in the tmpfs (a `Volatile` frame of this boot), not the pool.
+    pub volatile: bool,
 }
 
 /// What a Firecracker world created from `base` starts from: `None` for a cold boot from its
 /// `DiskImage` (no `MemImage` or `VmState` object, or a frame `meta.create_world` refuses anyway
 /// because it is not `Committed`), else the objects to restore from.
 ///
-/// A frame with either snapshot object must be a whole snapshot: `Durable`, all three objects
-/// and a recorded fingerprint equal to `host` field by field. Anything else is
-/// [`BackendError::SnapshotIncompatible`], never a cold boot. `host` is only called for a
-/// snapshot frame.
+/// A frame with either snapshot object must be a whole snapshot: all three objects, `Durable` or
+/// `Volatile` from `current_boot`, and a recorded fingerprint equal to `host` field by field.
+/// Anything else is [`BackendError::SnapshotIncompatible`], never a cold boot. A `Volatile`
+/// frame of this boot on an agentd that takes no `Volatile` checkpoints (`volatile_unavailable`
+/// says why) is [`BackendError::FailedPrecondition`]. `host` is only called for a snapshot frame
+/// that passed every other check.
 pub fn restore_objects(
     base: &FrameRecord,
+    current_boot: BootId,
+    volatile_unavailable: Option<&str>,
     host: impl FnOnce() -> Result<VmSnapshotMeta, BackendError>,
 ) -> Result<Option<SnapshotObjects>, BackendError> {
     let FrameState::Committed {
         durability,
+        boot_id,
         objects,
         vm_snapshot,
         ..
@@ -51,9 +59,27 @@ pub fn restore_objects(
     let (Some(mem), Some(vmstate), Some(_)) = (mem, vmstate, find(ObjectKind::DiskImage)) else {
         return refuse("it does not have all of DiskImage, MemImage and VmState".into());
     };
-    if *durability != FrameDurability::Durable {
-        return refuse("it is not Durable".into());
-    }
+    let volatile = match durability {
+        FrameDurability::Durable => false,
+        // R1 has already moved other boots' Volatile frames to Deleting; this does not depend
+        // on that (R-016 design §五.1).
+        FrameDurability::Volatile if *boot_id != current_boot => {
+            return refuse(format!(
+                "it is a Volatile frame of another boot ({boot_id}), its memory is gone"
+            ));
+        }
+        FrameDurability::Volatile => {
+            // Before the host fingerprint: a control plane without a Firecracker driver would
+            // otherwise answer SNAPSHOT_INCOMPATIBLE (R-016 design §五.6).
+            if let Some(why) = volatile_unavailable {
+                return Err(BackendError::FailedPrecondition(format!(
+                    "frame {} is a Volatile snapshot: {why}",
+                    base.frame_id
+                )));
+            }
+            true
+        }
+    };
     let Some(frame) = vm_snapshot else {
         return refuse("it records no VM fingerprint".into());
     };
@@ -65,7 +91,11 @@ pub fn restore_objects(
     if !diff.is_empty() {
         return refuse(format!("the host differs in {}", diff.join("; ")));
     }
-    Ok(Some(SnapshotObjects { mem, vmstate }))
+    Ok(Some(SnapshotObjects {
+        mem,
+        vmstate,
+        volatile,
+    }))
 }
 
 /// `field: frame <a>, host <b>` for each field in which `frame` and `host` differ.
@@ -109,7 +139,7 @@ fn fingerprint_mismatches(frame: &VmSnapshotMeta, host: &VmSnapshotMeta) -> Vec<
 mod tests {
     use super::*;
     use aos_meta::Labels;
-    use aos_types::{BootId, EpochId, FrameId};
+    use aos_types::{EpochId, FrameId};
 
     fn meta() -> VmSnapshotMeta {
         VmSnapshotMeta {
@@ -122,6 +152,22 @@ mod tests {
         }
     }
 
+    fn boot() -> BootId {
+        BootId::parse("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa").unwrap()
+    }
+
+    fn other_boot() -> BootId {
+        BootId::parse("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb").unwrap()
+    }
+
+    /// `restore_objects` on this boot with `Volatile` available.
+    fn restore(
+        f: &FrameRecord,
+        host: impl FnOnce() -> Result<VmSnapshotMeta, BackendError>,
+    ) -> Result<Option<SnapshotObjects>, BackendError> {
+        restore_objects(f, boot(), None, host)
+    }
+
     fn frame(
         durability: FrameDurability,
         kinds: &[ObjectKind],
@@ -132,7 +178,7 @@ mod tests {
             frame_id,
             state: FrameState::Committed {
                 durability,
-                boot_id: BootId::parse("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa").unwrap(),
+                boot_id: boot(),
                 parent: None,
                 objects: kinds
                     .iter()
@@ -168,13 +214,13 @@ mod tests {
     #[test]
     fn a_disk_only_frame_is_cold_booted_without_reading_the_host() {
         let f = frame(FrameDurability::Durable, &[ObjectKind::DiskImage], None);
-        assert_eq!(restore_objects(&f, host_unused).unwrap(), None);
+        assert_eq!(restore(&f, host_unused).unwrap(), None);
     }
 
     #[test]
     fn a_whole_matching_snapshot_is_restored_from_its_objects() {
         let f = frame(FrameDurability::Durable, &ALL, Some(meta()));
-        let got = restore_objects(&f, || Ok(meta())).unwrap().unwrap();
+        let got = restore(&f, || Ok(meta())).unwrap().unwrap();
         assert_eq!(
             got.mem,
             ManagedObject::new(f.frame_id, ObjectKind::MemImage)
@@ -183,6 +229,47 @@ mod tests {
             got.vmstate,
             ManagedObject::new(f.frame_id, ObjectKind::VmState)
         );
+        assert!(!got.volatile);
+        // Whether this agentd takes Volatile checkpoints does not matter to a Durable frame.
+        let got = restore_objects(&f, other_boot(), Some("off"), || Ok(meta()));
+        assert!(!got.unwrap().unwrap().volatile);
+    }
+
+    /// R-016 design §五.1.
+    #[test]
+    fn a_volatile_frame_of_this_boot_is_restored_from_the_tmpfs() {
+        let f = frame(FrameDurability::Volatile, &ALL, Some(meta()));
+        let got = restore(&f, || Ok(meta())).unwrap().unwrap();
+        assert!(got.volatile);
+        assert_eq!(
+            got.mem,
+            ManagedObject::new(f.frame_id, ObjectKind::MemImage)
+        );
+        let mut host = meta();
+        host.vcpus = 2;
+        assert!(refused(restore(&f, || Ok(host))).contains("vcpus: frame 1, host 2"));
+    }
+
+    /// R-016 design §五.1: a second line of defence behind R1.
+    #[test]
+    fn a_volatile_frame_of_another_boot_is_refused_before_the_host_is_read() {
+        let f = frame(FrameDurability::Volatile, &ALL, Some(meta()));
+        for unavailable in [None, Some("off")] {
+            let m = refused(restore_objects(&f, other_boot(), unavailable, host_unused));
+            assert!(m.contains("another boot"), "{m}");
+        }
+    }
+
+    /// R-016 design §五.6 (r2): FAILED_PRECONDITION, and before the host fingerprint.
+    #[test]
+    fn with_volatile_off_a_volatile_frame_of_this_boot_is_a_failed_precondition() {
+        let f = frame(FrameDurability::Volatile, &ALL, Some(meta()));
+        match restore_objects(&f, boot(), Some("no tmpfs here"), host_unused) {
+            Err(BackendError::FailedPrecondition(m)) => {
+                assert!(m.contains("no tmpfs here"), "{m}")
+            }
+            other => panic!("expected FailedPrecondition, got {other:?}"),
+        }
     }
 
     #[test]
@@ -193,13 +280,13 @@ mod tests {
             &[ObjectKind::MemImage, ObjectKind::VmState][..],
         ] {
             let f = frame(FrameDurability::Durable, kinds, Some(meta()));
-            let m = refused(restore_objects(&f, || Ok(meta())));
+            let m = refused(restore(&f, || Ok(meta())));
             assert!(m.contains("all of DiskImage"), "{kinds:?}: {m}");
         }
         let f = frame(FrameDurability::Durable, &ALL, None);
-        assert!(refused(restore_objects(&f, || Ok(meta()))).contains("no VM fingerprint"));
-        let f = frame(FrameDurability::Volatile, &ALL, Some(meta()));
-        assert!(refused(restore_objects(&f, || Ok(meta()))).contains("not Durable"));
+        assert!(refused(restore(&f, || Ok(meta()))).contains("no VM fingerprint"));
+        let f = frame(FrameDurability::Volatile, &ALL, None);
+        assert!(refused(restore(&f, || Ok(meta()))).contains("no VM fingerprint"));
     }
 
     #[test]
@@ -208,7 +295,7 @@ mod tests {
         let mut host = meta();
         host.mem_mib = 256;
         host.cpu_id_sha256 = "dd".into();
-        let m = refused(restore_objects(&f, || Ok(host)));
+        let m = refused(restore(&f, || Ok(host)));
         assert!(m.contains("mem_mib: frame 512, host 256"), "{m}");
         assert!(m.contains("cpu_id_sha256: frame cc, host dd"), "{m}");
         assert!(!m.contains("vcpus"), "{m}");
@@ -217,7 +304,7 @@ mod tests {
     #[test]
     fn a_host_without_a_fingerprint_refuses_every_snapshot() {
         let f = frame(FrameDurability::Durable, &ALL, Some(meta()));
-        let m = refused(restore_objects(&f, || {
+        let m = refused(restore(&f, || {
             Err(BackendError::FailedPrecondition("no cpu identity".into()))
         }));
         assert!(m.contains("no cpu identity"), "{m}");

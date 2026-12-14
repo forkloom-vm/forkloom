@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -24,7 +25,7 @@ use agentd::proto::frame_service_server::FrameService;
 use agentd::proto::world_service_server::WorldService;
 use agentd::proto::{
     CheckpointRequest, CreateWorldRequest, DestroyWorldRequest, DriverKind, ErrorCode,
-    FrameDurability, IdempotencyKey, ListFramesRequest, WorldInfo,
+    FrameDurability, FrameStateKind, IdempotencyKey, ListFramesRequest, WorldInfo,
 };
 use agentd::service::{AgentdService, VolatileResources};
 use aos_meta::{
@@ -68,6 +69,9 @@ struct FakeVm {
     max_in_flight: AtomicUsize,
     /// Size and allocated bytes of the staging file at each snapshot's start and end.
     seen: Mutex<Vec<(u64, u64)>>,
+    /// The memory file each world restored from a snapshot got.
+    restored: Mutex<HashMap<WorldId, Arc<fs::File>>>,
+    fingerprints: AtomicU32,
 }
 
 impl FakeVm {
@@ -96,6 +100,12 @@ impl SandboxBackend for FakeVm {
             .lock()
             .unwrap()
             .insert(spec.world_id, spec.vmem_staging.clone());
+        if let Some(snapshot) = spec.snapshot.take() {
+            self.restored
+                .lock()
+                .unwrap()
+                .insert(spec.world_id, snapshot.mem);
+        }
         spec.driver = DriverKind::Namespace;
         spec.vmem_staging = None;
         self.inner.spawn_world(spec)
@@ -119,6 +129,7 @@ impl SandboxBackend for FakeVm {
         self.inner.destroy_world(world_id)
     }
     fn vm_fingerprint(&self) -> Result<VmSnapshotMeta, BackendError> {
+        self.fingerprints.fetch_add(1, Ordering::SeqCst);
         Ok(VmSnapshotMeta {
             firecracker_version: "v1.18.0".into(),
             kernel_sha256: "aa".into(),
@@ -192,7 +203,11 @@ struct Env {
     root: PathBuf,
     vol: PathBuf,
     cgroup_root: PathBuf,
-    svc: AgentdService,
+    store: TreeStore,
+    volatile: VolatileStore,
+    cgroup: Arc<OwnedFd>,
+    /// `None` only inside [`Env::restart`].
+    svc: Option<AgentdService>,
     vm: Arc<FakeVm>,
     base: String,
 }
@@ -233,11 +248,30 @@ impl Env {
         let store = TreeStore::open(TreeStoreConfig::for_testing(root.join("pool"))).unwrap();
         let volatile = VolatileStore::open(&vol).unwrap();
         let cgroup = aos_sandbox::firecracker::prepare_volatile_cgroup(&cgroup_root).unwrap();
-        let mut hooks = ProductionRecoveryHooks::new(store.clone(), &cgroup_root);
+        let mut env = Self {
+            root,
+            vol,
+            cgroup_root,
+            store,
+            volatile,
+            cgroup: Arc::new(cgroup),
+            svc: None,
+            vm: Arc::default(),
+            base: String::new(),
+        };
+        env.restart(volatile_on);
+        Some(env)
+    }
+
+    /// Stop the service and start another on the same pool, tmpfs and cgroup (recovery runs),
+    /// with a new fake driver; with `volatile_on` false as if the tmpfs check had failed.
+    fn restart(&mut self, volatile_on: bool) {
+        drop(self.svc.take());
+        let mut hooks = ProductionRecoveryHooks::new(self.store.clone(), &self.cgroup_root);
         if volatile_on {
-            hooks = hooks.with_volatile(volatile.clone());
+            hooks = hooks.with_volatile(self.volatile.clone());
         }
-        let mut cfg = MetaConfig::new(root.join("meta"), root.join("pool"));
+        let mut cfg = MetaConfig::new(self.root.join("meta"), self.root.join("pool"));
         cfg.allow_same_fs_for_testing = true;
         let (mut meta, _) = MetaEngine::open_and_recover(
             cfg,
@@ -246,25 +280,25 @@ impl Env {
             Arc::new(SystemClock),
         )
         .unwrap();
-        let base = disk_image_frame(&mut meta, &store);
-        let vm = Arc::new(FakeVm::default());
-        let svc = AgentdService::new(meta, Arc::new(TreeStoreBackend::new(store)), vm.clone())
-            .with_volatile(if volatile_on {
+        if self.base.is_empty() {
+            self.base = disk_image_frame(&mut meta, &self.store).to_string();
+        }
+        self.vm = Arc::default();
+        let tree = Arc::new(TreeStoreBackend::new(self.store.clone()));
+        self.svc = Some(
+            AgentdService::new(meta, tree, self.vm.clone()).with_volatile(if volatile_on {
                 Ok(VolatileResources {
-                    store: volatile,
-                    cgroup: Arc::new(cgroup),
+                    store: self.volatile.clone(),
+                    cgroup: self.cgroup.clone(),
                 })
             } else {
                 Err("the test turned Volatile off".into())
-            });
-        Some(Self {
-            root,
-            vol,
-            cgroup_root,
-            svc,
-            vm,
-            base: base.to_string(),
-        })
+            }),
+        );
+    }
+
+    fn svc(&self) -> &AgentdService {
+        self.svc.as_ref().unwrap()
     }
 
     fn entries(&self, dir: &str) -> Vec<String> {
@@ -281,10 +315,14 @@ impl Env {
     }
 
     async fn create(&self) -> Result<WorldInfo, tonic::Status> {
-        self.svc
+        self.create_from(&self.base).await
+    }
+
+    async fn create_from(&self, base: &str) -> Result<WorldInfo, tonic::Status> {
+        self.svc()
             .create_world(Request::new(CreateWorldRequest {
                 owner: "bob".into(),
-                base_frame_id: self.base.clone(),
+                base_frame_id: base.into(),
                 driver: DriverKind::Firecracker as i32,
                 lease_ttl_ms: 60_000,
                 ..Default::default()
@@ -294,7 +332,7 @@ impl Env {
     }
 
     async fn checkpoint(&self, w: &WorldInfo, key: &str) -> Result<String, tonic::Status> {
-        self.svc
+        self.svc()
             .checkpoint(Request::new(CheckpointRequest {
                 world_id: w.world_id.clone(),
                 owner: "bob".into(),
@@ -312,7 +350,7 @@ impl Env {
     }
 
     async fn destroy(&self, w: &WorldInfo) {
-        self.svc
+        self.svc()
             .destroy_world(Request::new(DestroyWorldRequest {
                 world_id: w.world_id.clone(),
                 owner: "bob".into(),
@@ -324,7 +362,7 @@ impl Env {
     }
 
     async fn frames(&self) -> Vec<agentd::proto::FrameInfo> {
-        self.svc
+        self.svc()
             .list_frames(Request::new(ListFramesRequest {
                 owner: "bob".into(),
                 include_non_committed: true,
@@ -617,5 +655,80 @@ async fn a_failed_create_world_leaves_no_staging_file() {
             .mode()
             & 0o7777,
         0o700
+    );
+}
+
+/// R-016 design §五: a Volatile frame of this boot is restored from its tmpfs object, and the
+/// new world gets a staging file of its own, so its Volatile frames can follow (a chain).
+#[tokio::test]
+async fn a_volatile_frame_is_restored_from_the_tmpfs_and_checkpointed_again() {
+    let Some(env) = Env::new("restore", 64) else {
+        return;
+    };
+    let w = env.create().await.unwrap();
+    let frame = env.checkpoint(&w, "cp").await.unwrap();
+    let w2 = env.create_from(&frame).await.unwrap();
+    let mem = env.vm.restored.lock().unwrap()[&w2.world_id.parse().unwrap()].clone();
+    let object = fs::metadata(env.vol.join(format!("objects/f-{frame}-mem.img"))).unwrap();
+    let md = mem.metadata().unwrap();
+    assert_eq!((md.dev(), md.ino()), (object.dev(), object.ino()));
+    let mut head = vec![0; FakeVm::marker(0).len()];
+    mem.read_exact_at(&mut head, 0).unwrap();
+    assert_eq!(head, FakeVm::marker(0));
+    drop(mem);
+
+    assert!(env.staging(&w2).exists());
+    let frame2 = env.checkpoint(&w2, "cp2").await.unwrap();
+    let info = env
+        .frames()
+        .await
+        .into_iter()
+        .find(|f| f.frame_id == frame2)
+        .unwrap();
+    assert_eq!(info.durability, FrameDurability::Volatile as i32);
+    let bytes = fs::read(env.vol.join(format!("objects/f-{frame2}-mem.img"))).unwrap();
+    assert!(bytes.starts_with(&FakeVm::marker(1)));
+}
+
+/// R-016 design §五.6 (r2) and D9: after a restart on which the tmpfs is unusable, a Volatile
+/// frame of this boot stays Committed, and CreateWorld from it is FAILED_PRECONDITION +
+/// DRIVER_UNAVAILABLE before the host fingerprint is read and before the world claims
+/// anything. Once the tmpfs is usable again, the frame is restored.
+#[tokio::test]
+async fn after_a_restart_without_volatile_a_volatile_frame_waits_for_it() {
+    let Some(mut env) = Env::new("restart-off", 64) else {
+        return;
+    };
+    let w = env.create().await.unwrap();
+    let frame = env.checkpoint(&w, "cp").await.unwrap();
+    env.restart(false);
+    let committed = |frames: Vec<agentd::proto::FrameInfo>| {
+        frames
+            .iter()
+            .any(|f| f.frame_id == frame && f.state == FrameStateKind::FrameStateCommitted as i32)
+    };
+    assert!(committed(env.frames().await));
+    let pool_worlds = env.entries("pool/worlds");
+    let err = env.create_from(&frame).await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err:?}");
+    assert_eq!(error_code(&err), ErrorCode::DriverUnavailable as i32);
+    assert!(
+        err.message().contains("turned Volatile off"),
+        "{}",
+        err.message()
+    );
+    assert_eq!(env.vm.fingerprints.load(Ordering::SeqCst), 0);
+    assert_eq!(env.entries("pool/worlds"), pool_worlds);
+    assert!(env.vm.vmem.lock().unwrap().is_empty());
+    assert!(committed(env.frames().await));
+
+    env.restart(true);
+    let w2 = env.create_from(&frame).await.unwrap();
+    assert!(
+        env.vm
+            .restored
+            .lock()
+            .unwrap()
+            .contains_key(&w2.world_id.parse().unwrap())
     );
 }
