@@ -86,6 +86,20 @@ struct LiveWorldMeta {
     driver: DriverKind,
     rootfs_path: PathBuf,
     lease_ttl_ms: u64,
+    /// Whether the world has a tmpfs staging file, so `Volatile` checkpoints (R-016 §六).
+    vmem: bool,
+    /// One `Checkpoint` of the world at a time (R-016 design §四, D14).
+    checkpoint_lock: Arc<AsyncMutex<()>>,
+}
+
+/// What a `Volatile` capture of a Firecracker world needs (R-016 design §四).
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy)]
+struct VolatileCapture {
+    /// Bytes of guest memory, from this host's VM fingerprint.
+    mem_bytes: u64,
+    /// The world's host uid, which owns its tmpfs staging file.
+    host_uid: u32,
 }
 
 type IdemKey = (String, String);
@@ -380,13 +394,75 @@ impl AgentdService {
     /// for this one: the sandbox backend returns at once for a world it already dropped, and the
     /// rootfs must not be deleted while the sandbox is still being torn down.
     /// Delete a world's writable root: a subvolume, or a Firecracker world's disk.
-    fn destroy_world_root(&self, driver: DriverKind, path: &Path) -> Result<(), BackendError> {
+    /// A Firecracker world's tmpfs staging file goes with its disk (R-016 design §六).
+    fn destroy_world_root(
+        &self,
+        driver: DriverKind,
+        wid: WorldId,
+        path: &Path,
+    ) -> Result<(), BackendError> {
         match driver {
-            DriverKind::Firecracker => self.inner.tree.destroy_world_disk(path),
+            DriverKind::Firecracker => {
+                let disk = self.inner.tree.destroy_world_disk(path);
+                let vmem = self.destroy_world_vmem(wid);
+                disk.and(vmem)
+            }
             DriverKind::Namespace | DriverKind::Unspecified => {
                 self.inner.tree.destroy_subvolume(path)
             }
         }
+    }
+
+    /// Create Firecracker world `wid`'s tmpfs staging file when `Volatile` is available and
+    /// open it through the `VOL` root fd (R-016 design §六, R-016-N4): empty and root-owned;
+    /// the driver hands it to the world's host id.
+    #[cfg(target_os = "linux")]
+    fn create_world_vmem(
+        &self,
+        driver: DriverKind,
+        wid: WorldId,
+    ) -> Result<Option<Arc<std::fs::File>>, BackendError> {
+        let (DriverKind::Firecracker, Ok(vol)) = (driver, &self.inner.volatile) else {
+            return Ok(None);
+        };
+        let world = format!("w-{wid}");
+        vol.store
+            .create_world_staging(&world)
+            .map_err(crate::backend::map_store_error)?;
+        match vol.store.open_world_staging(&world, 0) {
+            Ok(f) => Ok(Some(Arc::new(f))),
+            Err(e) => {
+                let _ = vol.store.destroy_world_staging(&world);
+                Err(crate::backend::map_store_error(e))
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn create_world_vmem(
+        &self,
+        _driver: DriverKind,
+        _wid: WorldId,
+    ) -> Result<Option<Arc<std::fs::File>>, BackendError> {
+        Ok(None)
+    }
+
+    /// Delete world `wid`'s tmpfs staging file, if `Volatile` is available; a missing one is
+    /// success.
+    #[cfg(target_os = "linux")]
+    fn destroy_world_vmem(&self, wid: WorldId) -> Result<(), BackendError> {
+        match &self.inner.volatile {
+            Ok(vol) => vol
+                .store
+                .destroy_world_staging(&format!("w-{wid}"))
+                .map_err(crate::backend::map_store_error),
+            Err(_) => Ok(()),
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn destroy_world_vmem(&self, _wid: WorldId) -> Result<(), BackendError> {
+        Ok(())
     }
 
     fn teardown_world(&self, wid: WorldId) {
@@ -404,7 +480,7 @@ impl AgentdService {
         }
         let live = self.inner.live_worlds.lock().unwrap().remove(&wid);
         if let Some(live) = live
-            && let Err(e) = self.destroy_world_root(live.driver, &live.rootfs_path)
+            && let Err(e) = self.destroy_world_root(live.driver, wid, &live.rootfs_path)
         {
             eprintln!("agentd: destroying rootfs of world {wid} failed: {e}");
         }
@@ -1426,13 +1502,24 @@ impl WorldService for AgentdService {
                     return Err(e.into());
                 }
             };
+            // Its failure deletes the disk and both pool staging files too (R-016 design §六).
+            let vmem_staging = match svc.create_world_vmem(driver, world_rec.world_id) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = svc.destroy_world_root(driver, world_rec.world_id, &rootfs_path);
+                    abort();
+                    return Err(e.into());
+                }
+            };
+            let vmem = vmem_staging.is_some();
             if let Err(e) = svc.inner.sandbox.spawn_world(SpawnWorldSpec {
                 world_id: world_rec.world_id,
                 driver,
                 rootfs_path: rootfs_path.clone(),
                 snapshot,
+                vmem_staging,
             }) {
-                let _ = svc.destroy_world_root(driver, &rootfs_path);
+                let _ = svc.destroy_world_root(driver, world_rec.world_id, &rootfs_path);
                 abort();
                 return Err(e.into());
             }
@@ -1440,7 +1527,7 @@ impl WorldService for AgentdService {
                 svc.bind_world_gateway_policy(world_rec.world_id, CapabilityPolicy::deny_all())
             {
                 let _ = svc.inner.sandbox.destroy_world(world_rec.world_id);
-                let _ = svc.destroy_world_root(driver, &rootfs_path);
+                let _ = svc.destroy_world_root(driver, world_rec.world_id, &rootfs_path);
                 abort();
                 return Err(e);
             }
@@ -1453,6 +1540,8 @@ impl WorldService for AgentdService {
                     driver,
                     rootfs_path,
                     lease_ttl_ms,
+                    vmem,
+                    checkpoint_lock: Arc::default(),
                 },
             );
             svc.store_idem_digest(idem.as_ref(), "create_world", full_digest);
@@ -1726,11 +1815,28 @@ impl WorldService for AgentdService {
         let req = request.into_inner();
         let idem = parse_idem(req.idempotency_key.clone());
         let idem_guard = self.lock_idem(idem.as_ref()).await;
+        // R-016 design §四 (C1/N1, D14): one Checkpoint of a world at a time, for every
+        // durability. Taken after the idempotency lock and before the blocking thread, so a
+        // queued Checkpoint waits here without holding a thread. Every check below runs again
+        // under it (R-016 P2 C6.2); a world that is not live gets no lock and is refused there.
+        let checkpoint_lock = parse_world_id(&req.world_id).ok().and_then(|wid| {
+            self.inner
+                .live_worlds
+                .lock()
+                .unwrap()
+                .get(&wid)
+                .map(|w| w.checkpoint_lock.clone())
+        });
+        let checkpoint_guard = match checkpoint_lock {
+            Some(lock) => Some(lock.lock_owned().await),
+            None => None,
+        };
         // The capture (seconds for a Firecracker snapshot) runs on a blocking thread that owns
         // the idempotency lock, so a client that goes away does not stop it half way (R-014 D6).
         let svc = self.clone();
         tokio::task::spawn_blocking(move || {
             let _idem = idem_guard;
+            let _checkpoint = checkpoint_guard;
             svc.checkpoint_blocking(req)
         })
         .await
@@ -1772,6 +1878,10 @@ impl AgentdService {
             req.perform_syncfs,
         );
         self.check_idem_digest(idem.as_ref(), &req.owner, "checkpoint", full_digest)?;
+        // Taken before the `meta` lock: it waits for the world's handle lock (R-016 design §四).
+        let vm_status = (durability == MetaDurability::Volatile)
+            .then(|| self.inner.sandbox.vm_world_status(wid))
+            .flatten();
 
         let (prepared, target_path, live_rootfs, newly_created, is_vm, _op) = {
             let mut meta = self.inner.meta.lock().unwrap();
@@ -1786,26 +1896,15 @@ impl AgentdService {
             // restore must match (R-014 design §三.1). Nothing below leaves a Preparing frame or
             // an idempotency record when it fails (D7).
             let is_vm = world_rec.driver == "firecracker";
-            if is_vm && durability == MetaDurability::Volatile {
-                return Err(simple_status(
-                    Code::Unimplemented,
-                    ErrorCode::DriverUnavailable,
-                    format!(
-                        "Volatile Checkpoint of Firecracker world {wid} is not available until \
-                         S3; use Durable"
-                    ),
-                    wid.to_string(),
-                ));
-            }
             // Check live_worlds BEFORE calling meta.prepare_frame so a missing live session
             // never leaks a Preparing frame or PreparingParent hold!
-            let live_rootfs = self
+            let (live_rootfs, live_vmem) = self
                 .inner
                 .live_worlds
                 .lock()
                 .unwrap()
                 .get(&wid)
-                .map(|w| w.rootfs_path.clone())
+                .map(|w| (w.rootfs_path.clone(), w.vmem))
                 .ok_or_else(|| {
                     simple_status(
                         Code::FailedPrecondition,
@@ -1814,6 +1913,9 @@ impl AgentdService {
                         wid.to_string(),
                     )
                 })?;
+            if is_vm && durability == MetaDurability::Volatile {
+                self.volatile_precheck(wid, live_vmem, vm_status)?;
+            }
             let before_ids: HashSet<FrameId> = meta
                 .frames()
                 .map_err(map_meta_error)?
@@ -1904,7 +2006,14 @@ impl AgentdService {
                 .vm_fingerprint()
                 .map_err(Status::from)
                 .and_then(|f| {
-                    let c = self.capture_vm(wid, prepared.frame_id, req.perform_syncfs)?;
+                    let c = self.capture_vm(
+                        wid,
+                        prepared.frame_id,
+                        req.perform_syncfs,
+                        durability,
+                        f.mem_mib,
+                        vm_status,
+                    )?;
                     Ok((c, Some(f)))
                 })
         } else {
@@ -1987,25 +2096,85 @@ impl AgentdService {
         ))
     }
 
-    /// Firecracker capture into the frame's three objects, created and sealed by the pool's
-    /// block store (R-014 design §四, steps 2 to 4).
+    /// R-016 design §三.1: a `Volatile` Checkpoint of Firecracker world `wid` needs `Volatile`
+    /// on this agentd and a tmpfs staging file on the world (`vmem`). On top of the design, a
+    /// poisoned world is refused: its Firecracker may still be writing an earlier snapshot into
+    /// the staging file, which step 4 would truncate. Runs before T1.
+    fn volatile_precheck(
+        &self,
+        wid: WorldId,
+        vmem: bool,
+        status: Option<crate::backend::VmWorldStatus>,
+    ) -> Result<(), Status> {
+        let refuse = |why: String| -> Result<(), Status> {
+            Err(BackendError::FailedPrecondition(format!(
+                "Volatile Checkpoint of Firecracker world {wid}: {why}"
+            ))
+            .into())
+        };
+        if let Some(why) = self.volatile_unavailable() {
+            return refuse(why);
+        }
+        if !vmem {
+            return refuse(
+                "the world was created while Volatile checkpoints were unavailable".into(),
+            );
+        }
+        match status {
+            None => refuse("the world is not running".into()),
+            Some(s) if s.poisoned => {
+                refuse("the world is unusable after an earlier failure; destroy it".into())
+            }
+            Some(_) => Ok(()),
+        }
+    }
+
+    /// Why this agentd takes no `Volatile` checkpoints of Firecracker worlds, if it takes none.
+    fn volatile_unavailable(&self) -> Option<String> {
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.volatile.as_ref().err().cloned()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Some("Volatile checkpoints of Firecracker worlds need Linux".to_owned())
+        }
+    }
+
+    /// Firecracker capture into the frame's objects (R-014 design §四, steps 2 to 4): all three
+    /// in the pool, created and sealed by its block store, or for a `Volatile` frame the memory
+    /// in the tmpfs (R-016 design §四).
     #[cfg(target_os = "linux")]
     fn capture_vm(
         &self,
         wid: WorldId,
         frame: FrameId,
         perform_syncfs: bool,
+        durability: MetaDurability,
+        mem_mib: u64,
+        status: Option<crate::backend::VmWorldStatus>,
     ) -> Result<(bool, CommitProofBundle), Status> {
         let store = self.inner.tree.block_store().ok_or_else(|| {
             BackendError::DriverUnavailable("this tree backend keeps no block images".to_owned())
         })?;
+        let volatile = match durability {
+            MetaDurability::Volatile => Some(VolatileCapture {
+                mem_bytes: mem_mib.saturating_mul(1 << 20),
+                host_uid: status.ok_or(BackendError::WorldNotRunning(wid))?.host_uid,
+            }),
+            _ => None,
+        };
         let objects_dir = self.inner.meta.lock().unwrap().config().objects_dir();
         let kinds = [
             ObjectKind::DiskImage,
             ObjectKind::MemImage,
             ObjectKind::VmState,
         ];
-        for kind in kinds {
+        let pool_kinds: &[ObjectKind] = match volatile {
+            Some(_) => &[ObjectKind::DiskImage, ObjectKind::VmState],
+            None => &kinds,
+        };
+        for &kind in pool_kinds {
             let obj = ManagedObject::new(frame, kind);
             if store.frame_object_path(frame, kind) != objects_dir.join(obj.name()) {
                 return Err(BackendError::Internal(format!(
@@ -2015,13 +2184,16 @@ impl AgentdService {
                 .into());
             }
         }
+        if let Some(v) = volatile {
+            return self.capture_vm_volatile(wid, frame, perform_syncfs, &store, v);
+        }
         let targets = store
             .create_snapshot_targets(frame)
             .map_err(crate::backend::map_store_error)?;
         let cp = self
             .inner
             .sandbox
-            .checkpoint_vm(wid, &store, &targets, perform_syncfs)?;
+            .checkpoint_vm(wid, &store, &targets, perform_syncfs, None)?;
         let sizes = aos_store::SnapshotSizes {
             disk: cp.disk_bytes,
             mem: cp.mem_bytes,
@@ -2040,12 +2212,122 @@ impl AgentdService {
         Ok((cp.disk_clean, bundle))
     }
 
+    /// R-016 design §四 steps 3–8 for a `Volatile` frame, after T1. Every object made here
+    /// goes with the Preparing frame when the caller deletes it on an error. After a driver
+    /// error the tmpfs staging file is left as the driver left it.
+    #[cfg(target_os = "linux")]
+    fn capture_vm_volatile(
+        &self,
+        wid: WorldId,
+        frame: FrameId,
+        perform_syncfs: bool,
+        store: &aos_store::BlockStore,
+        v: VolatileCapture,
+    ) -> Result<(bool, CommitProofBundle), Status> {
+        use crate::backend::map_store_error;
+        let vol = self
+            .inner
+            .volatile
+            .as_ref()
+            .map_err(|why| BackendError::FailedPrecondition(why.clone()))?;
+        let internal =
+            |what: &str, e: std::io::Error| BackendError::Internal(format!("{what}: {e}"));
+        // Step 3.
+        let targets = store
+            .create_volatile_snapshot_targets(frame)
+            .map_err(map_store_error)?;
+        let object = vol.store.create_object(frame).map_err(map_store_error)?;
+        // Step 4. The staging file stays open until the copy. Truncated first, so every page
+        // reserved below is charged to `<cgroup_root>/volatile` and none to the world.
+        let vmem = vol
+            .store
+            .open_world_staging(&format!("w-{wid}"), v.host_uid)
+            .map_err(map_store_error)?;
+        vmem.set_len(0)
+            .map_err(|e| internal("truncating the tmpfs staging file", e))?;
+        if let Err(e) =
+            aos_sandbox::linux_sys::volatile_reserve(&*vol.cgroup, [&object, &vmem], v.mem_bytes)
+        {
+            let _ = vmem.set_len(0);
+            return Err(if e.kind() == std::io::ErrorKind::StorageFull {
+                BackendError::ResourceExhausted(format!(
+                    "the tmpfs {} has no room for this checkpoint ({} bytes of memory, twice \
+                     while it runs)",
+                    vol.store.path().display(),
+                    v.mem_bytes
+                ))
+            } else {
+                internal("reserving tmpfs memory", e)
+            }
+            .into());
+        }
+        // Step 5: the driver truncates the staging file itself when it fails.
+        let cp =
+            self.inner
+                .sandbox
+                .checkpoint_vm(wid, store, &targets, perform_syncfs, Some(&vmem))?;
+        // Step 6: exactly the memory, from a staging file nobody shortened or lengthened.
+        let copied = (|| {
+            if cp.mem_bytes != v.mem_bytes {
+                return Err(BackendError::Internal(format!(
+                    "the driver took {} bytes of memory, the fingerprint says {}",
+                    cp.mem_bytes, v.mem_bytes
+                )));
+            }
+            let len = vmem
+                .metadata()
+                .map_err(|e| internal("fstat of the tmpfs staging file", e))?
+                .len();
+            if len != v.mem_bytes {
+                return Err(BackendError::Internal(format!(
+                    "the tmpfs staging file has {len} bytes, expected {}",
+                    v.mem_bytes
+                )));
+            }
+            aos_sandbox::linux_sys::volatile_copy(&*vol.cgroup, &vmem, &object, v.mem_bytes)
+                .map_err(|e| internal("copying the memory into the tmpfs object", e))
+        })();
+        let _ = vmem.set_len(0);
+        drop(vmem);
+        copied?;
+        vol.store
+            .seal_object(frame, &object, v.mem_bytes)
+            .map_err(map_store_error)?;
+        drop(object);
+        // Step 7.
+        let sizes = aos_store::SnapshotSizes {
+            disk: cp.disk_bytes,
+            mem: cp.mem_bytes,
+        };
+        let sealed = store
+            .seal_snapshot(targets, sizes)
+            .map_err(map_store_error)?;
+        // Step 8's proofs: the memory is bound to this boot.
+        let boot = self.inner.meta.lock().unwrap().current_boot();
+        let mut bundle =
+            CommitProofBundle::new().with_ephemeral(aos_types::Ephemeral::new_for_boot(
+                ManagedObject::new(frame, ObjectKind::MemImage),
+                boot,
+            ));
+        for (kind, handle) in [
+            (ObjectKind::DiskImage, sealed.disk),
+            (ObjectKind::VmState, sealed.vmstate),
+        ] {
+            let proof = handle.into_parts().1;
+            bundle = bundle.with_persisted(Persisted::new(ManagedObject::new(frame, kind), proof));
+        }
+        Ok((cp.disk_clean, bundle))
+    }
+
     #[cfg(not(target_os = "linux"))]
     fn capture_vm(
         &self,
         _wid: WorldId,
         _frame: FrameId,
         _perform_syncfs: bool,
+        _durability: MetaDurability,
+        _mem_mib: u64,
+        _status: Option<crate::backend::VmWorldStatus>,
     ) -> Result<(bool, CommitProofBundle), Status> {
         Err(BackendError::DriverUnavailable("VM snapshots need Linux".to_owned()).into())
     }

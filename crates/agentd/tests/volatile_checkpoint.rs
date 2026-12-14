@@ -1,0 +1,621 @@
+//! `Volatile` checkpoints of Firecracker worlds in `agentd` (R-016 design §四–§六) over a real
+//! tmpfs, a real `<cgroup_root>/volatile` and a `TreeStore` pool, with a fake VM driver that
+//! writes the memory into the world's tmpfs staging file the way Firecracker does.
+//!
+//! Needs root (mounts and cgroup v2); without it every test prints `skipped`.
+
+#![cfg(target_os = "linux")]
+#![allow(clippy::result_large_err)]
+
+use std::collections::HashMap;
+use std::fs;
+use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use agentd::backend::{
+    InMemorySandboxBackend, ProductionRecoveryHooks, SandboxBackend, SandboxExecRequest,
+    SandboxExecResult, SandboxOutputChunk, SpawnWorldSpec, TreeStoreBackend, VmWorldStatus,
+};
+use agentd::error::{BackendError, decode_error_detail};
+use agentd::proto::frame_service_server::FrameService;
+use agentd::proto::world_service_server::WorldService;
+use agentd::proto::{
+    CheckpointRequest, CreateWorldRequest, DestroyWorldRequest, DriverKind, ErrorCode,
+    FrameDurability, IdempotencyKey, ListFramesRequest, WorldInfo,
+};
+use agentd::service::{AgentdService, VolatileResources};
+use aos_meta::{
+    CommitFrameRequest, CommitProofBundle, FrameDurability as MetaDurability, ManagedObject,
+    MetaConfig, MetaEngine, ObjectKind, PrepareFrameRequest, SystemClock, VmSnapshotMeta,
+};
+use aos_store::{BlockStore, TreeStore, TreeStoreConfig, VolatileStore};
+use aos_types::{BootId, FrameId, Persisted, WorldId};
+use tonic::Request;
+
+const MIB: u64 = 1 << 20;
+/// Guest memory of the fake VM.
+const MEM_MIB: u64 = 4;
+const MEM: u64 = MEM_MIB * MIB;
+static SEQ: AtomicU32 = AtomicU32::new(0);
+
+fn is_root() -> bool {
+    aos_sandbox::linux_sys::current_euid_egid().0 == 0
+}
+
+fn run(cmd: &str, args: &[&str]) {
+    let st = std::process::Command::new(cmd).args(args).status().unwrap();
+    assert!(st.success(), "{cmd} {args:?}");
+}
+
+/// Fake Firecracker driver: worlds live in the in-memory sandbox, a snapshot writes a marker
+/// into the tmpfs staging file and the `vmstate` staging file, then captures the pool files.
+#[derive(Default)]
+struct FakeVm {
+    inner: InMemorySandboxBackend,
+    /// Each world's tmpfs staging file, as the driver got it.
+    vmem: Mutex<HashMap<WorldId, Option<Arc<fs::File>>>>,
+    fail_spawn: AtomicBool,
+    fail_snapshot: AtomicBool,
+    /// Leave the staging file at half its size, as a compromised Firecracker could.
+    shorten: AtomicBool,
+    poisoned: AtomicBool,
+    delay_ms: AtomicU32,
+    snapshots: AtomicU32,
+    in_flight: AtomicUsize,
+    max_in_flight: AtomicUsize,
+    /// Size and allocated bytes of the staging file at each snapshot's start and end.
+    seen: Mutex<Vec<(u64, u64)>>,
+}
+
+impl FakeVm {
+    fn marker(n: u32) -> Vec<u8> {
+        format!("memory of snapshot {n}").into_bytes()
+    }
+
+    fn record(&self, f: &fs::File) {
+        let md = f.metadata().unwrap();
+        self.seen
+            .lock()
+            .unwrap()
+            .push((md.len(), md.blocks() * 512));
+    }
+}
+
+impl SandboxBackend for FakeVm {
+    fn enabled_drivers(&self) -> Vec<String> {
+        vec!["firecracker".into()]
+    }
+    fn spawn_world(&self, mut spec: SpawnWorldSpec) -> Result<(), BackendError> {
+        if self.fail_spawn.load(Ordering::SeqCst) {
+            return Err(BackendError::Internal("injected spawn failure".into()));
+        }
+        self.vmem
+            .lock()
+            .unwrap()
+            .insert(spec.world_id, spec.vmem_staging.clone());
+        spec.driver = DriverKind::Namespace;
+        spec.vmem_staging = None;
+        self.inner.spawn_world(spec)
+    }
+    fn exec(
+        &self,
+        world_id: WorldId,
+        req: SandboxExecRequest,
+        tx: tokio::sync::mpsc::Sender<SandboxOutputChunk>,
+    ) -> Result<SandboxExecResult, BackendError> {
+        self.inner.exec(world_id, req, tx)
+    }
+    fn freeze_and_sync(&self, world_id: WorldId, sync: bool) -> Result<bool, BackendError> {
+        self.inner.freeze_and_sync(world_id, sync)
+    }
+    fn unfreeze(&self, world_id: WorldId) -> Result<(), BackendError> {
+        self.inner.unfreeze(world_id)
+    }
+    fn destroy_world(&self, world_id: WorldId) -> Result<(), BackendError> {
+        self.vmem.lock().unwrap().remove(&world_id);
+        self.inner.destroy_world(world_id)
+    }
+    fn vm_fingerprint(&self) -> Result<VmSnapshotMeta, BackendError> {
+        Ok(VmSnapshotMeta {
+            firecracker_version: "v1.18.0".into(),
+            kernel_sha256: "aa".into(),
+            initrd_sha256: "bb".into(),
+            vcpus: 1,
+            mem_mib: MEM_MIB,
+            cpu_id_sha256: "cc".into(),
+        })
+    }
+    fn vm_world_status(&self, world_id: WorldId) -> Option<VmWorldStatus> {
+        self.vmem
+            .lock()
+            .unwrap()
+            .contains_key(&world_id)
+            .then(|| VmWorldStatus {
+                poisoned: self.poisoned.load(Ordering::SeqCst),
+                host_uid: 0,
+            })
+    }
+    fn checkpoint_vm(
+        &self,
+        world_id: WorldId,
+        store: &BlockStore,
+        targets: &aos_store::SnapshotTargets,
+        perform_syncfs: bool,
+        vmem: Option<&fs::File>,
+    ) -> Result<aos_sandbox::VmCheckpoint, BackendError> {
+        let n = self.snapshots.fetch_add(1, Ordering::SeqCst);
+        let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max_in_flight.fetch_max(now, Ordering::SeqCst);
+        let res = (|| {
+            let vmem = vmem.expect("a Volatile snapshot gets the staging file");
+            assert!(targets.is_volatile());
+            if self.fail_snapshot.load(Ordering::SeqCst) {
+                // What the driver does before `snapshot/create` is sent.
+                vmem.set_len(0).unwrap();
+                return Err(BackendError::Internal("injected snapshot failure".into()));
+            }
+            self.record(vmem);
+            vmem.write_all_at(&Self::marker(n), 0).unwrap();
+            vmem.write_all_at(&Self::marker(n), MEM - 64).unwrap();
+            std::thread::sleep(Duration::from_millis(
+                self.delay_ms.load(Ordering::SeqCst).into(),
+            ));
+            self.record(vmem);
+            if self.shorten.load(Ordering::SeqCst) {
+                vmem.set_len(MEM / 2).unwrap();
+            }
+            let world = format!("w-{world_id}");
+            let worlds = store.tree_store().worlds_dir();
+            fs::write(worlds.join(format!("{world}.vmstate.snap")), b"vmstate").unwrap();
+            let disk = fs::metadata(worlds.join(format!("{world}.disk.img")))
+                .unwrap()
+                .len();
+            let sizes = aos_store::SnapshotSizes { disk, mem: MEM };
+            store
+                .capture_world(&world, 0, targets, sizes)
+                .map_err(|e| BackendError::Internal(e.to_string()))?;
+            Ok(aos_sandbox::VmCheckpoint {
+                disk_clean: perform_syncfs,
+                disk_bytes: disk,
+                mem_bytes: MEM,
+            })
+        })();
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        res
+    }
+}
+
+struct Env {
+    root: PathBuf,
+    vol: PathBuf,
+    cgroup_root: PathBuf,
+    svc: AgentdService,
+    vm: Arc<FakeVm>,
+    base: String,
+}
+
+impl Env {
+    /// `None` (after printing `skipped`) when not root.
+    fn new(tag: &str, tmpfs_mib: u64) -> Option<Self> {
+        Self::with(tag, tmpfs_mib, "", true)
+    }
+
+    fn with(tag: &str, tmpfs_mib: u64, extra_opts: &str, volatile_on: bool) -> Option<Self> {
+        if !is_root() {
+            eprintln!("skipped: needs root (tmpfs mount, cgroup v2)");
+            return None;
+        }
+        let id = format!(
+            "{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::SeqCst)
+        );
+        let root = std::env::temp_dir().join(format!("forkloom-volatile-{id}"));
+        let _ = fs::remove_dir_all(&root);
+        let vol = root.join("vol");
+        fs::create_dir_all(&vol).unwrap();
+        run(
+            "mount",
+            &[
+                "-t",
+                "tmpfs",
+                "-o",
+                &format!("size={tmpfs_mib}m,mode=0700,nosuid,nodev,noexec{extra_opts}"),
+                "tmpfs",
+                vol.to_str().unwrap(),
+            ],
+        );
+        let cgroup_root =
+            Path::new(aos_sandbox::DEFAULT_CGROUP_SLICE_ROOT).join(format!("test-agentd-vol-{id}"));
+        let store = TreeStore::open(TreeStoreConfig::for_testing(root.join("pool"))).unwrap();
+        let volatile = VolatileStore::open(&vol).unwrap();
+        let cgroup = aos_sandbox::firecracker::prepare_volatile_cgroup(&cgroup_root).unwrap();
+        let mut hooks = ProductionRecoveryHooks::new(store.clone(), &cgroup_root);
+        if volatile_on {
+            hooks = hooks.with_volatile(volatile.clone());
+        }
+        let mut cfg = MetaConfig::new(root.join("meta"), root.join("pool"));
+        cfg.allow_same_fs_for_testing = true;
+        let (mut meta, _) = MetaEngine::open_and_recover(
+            cfg,
+            BootId::current().unwrap(),
+            Box::new(hooks),
+            Arc::new(SystemClock),
+        )
+        .unwrap();
+        let base = disk_image_frame(&mut meta, &store);
+        let vm = Arc::new(FakeVm::default());
+        let svc = AgentdService::new(meta, Arc::new(TreeStoreBackend::new(store)), vm.clone())
+            .with_volatile(if volatile_on {
+                Ok(VolatileResources {
+                    store: volatile,
+                    cgroup: Arc::new(cgroup),
+                })
+            } else {
+                Err("the test turned Volatile off".into())
+            });
+        Some(Self {
+            root,
+            vol,
+            cgroup_root,
+            svc,
+            vm,
+            base: base.to_string(),
+        })
+    }
+
+    fn entries(&self, dir: &str) -> Vec<String> {
+        let mut v: Vec<String> = fs::read_dir(self.root.join(dir))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    }
+
+    fn staging(&self, w: &WorldInfo) -> PathBuf {
+        self.vol.join(format!("worlds/w-{}.mem.vsnap", w.world_id))
+    }
+
+    async fn create(&self) -> Result<WorldInfo, tonic::Status> {
+        self.svc
+            .create_world(Request::new(CreateWorldRequest {
+                owner: "bob".into(),
+                base_frame_id: self.base.clone(),
+                driver: DriverKind::Firecracker as i32,
+                lease_ttl_ms: 60_000,
+                ..Default::default()
+            }))
+            .await
+            .map(|r| r.into_inner().world.unwrap())
+    }
+
+    async fn checkpoint(&self, w: &WorldInfo, key: &str) -> Result<String, tonic::Status> {
+        self.svc
+            .checkpoint(Request::new(CheckpointRequest {
+                world_id: w.world_id.clone(),
+                owner: "bob".into(),
+                fencing_token: w.fencing_token,
+                durability: FrameDurability::Volatile as i32,
+                idempotency_key: Some(IdempotencyKey {
+                    owner: "bob".into(),
+                    request_id: key.into(),
+                }),
+                perform_syncfs: true,
+                ..Default::default()
+            }))
+            .await
+            .map(|r| r.into_inner().frame.unwrap().frame_id)
+    }
+
+    async fn destroy(&self, w: &WorldInfo) {
+        self.svc
+            .destroy_world(Request::new(DestroyWorldRequest {
+                world_id: w.world_id.clone(),
+                owner: "bob".into(),
+                fencing_token: w.fencing_token,
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+    }
+
+    async fn frames(&self) -> Vec<agentd::proto::FrameInfo> {
+        self.svc
+            .list_frames(Request::new(ListFramesRequest {
+                owner: "bob".into(),
+                include_non_committed: true,
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .frames
+    }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        // The service still holds the tmpfs root fd: detach the mount now, it goes with the fd.
+        let _ = std::process::Command::new("umount")
+            .arg("-l")
+            .arg(&self.vol)
+            .status();
+        let _ = fs::remove_dir(
+            self.cgroup_root
+                .join(aos_sandbox::firecracker::VOLATILE_CGROUP),
+        );
+        let _ = fs::remove_dir(&self.cgroup_root);
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+/// A committed `Durable` frame holding a 1 MiB `DiskImage`, as `MaterializeBlock` makes one.
+fn disk_image_frame(meta: &mut MetaEngine, store: &TreeStore) -> FrameId {
+    let prep = meta
+        .prepare_frame(
+            &PrepareFrameRequest {
+                owner: "bob".into(),
+                durability: MetaDurability::Durable,
+                parent: None,
+                object_kinds: vec![ObjectKind::DiskImage],
+                labels: Default::default(),
+                source_world: None,
+            },
+            None,
+        )
+        .unwrap();
+    let block = BlockStore::new(store.clone());
+    drop(block.create_image_target(prep.frame_id, MIB).unwrap());
+    let proof = block.seal_image(prep.frame_id, MIB).unwrap().into_parts().1;
+    let bundle = CommitProofBundle::new().with_persisted(Persisted::new(
+        ManagedObject::new(prep.frame_id, ObjectKind::DiskImage),
+        proof,
+    ));
+    meta.commit_frame(
+        &CommitFrameRequest {
+            frame_id: prep.frame_id,
+            owner: "bob".into(),
+            disk_clean: true,
+            fence: None,
+            pin: None,
+            timeline: None,
+            vm_snapshot: None,
+        },
+        bundle,
+        None,
+    )
+    .unwrap();
+    prep.frame_id
+}
+
+fn error_code(err: &tonic::Status) -> i32 {
+    decode_error_detail(err).unwrap().code
+}
+
+/// R-016 design §四: the memory goes into a sealed tmpfs object, the disk and `vmstate` into the
+/// pool, and the staging file is empty again afterwards; DestroyWorld removes the staging file.
+#[tokio::test]
+async fn a_volatile_checkpoint_keeps_the_memory_in_the_tmpfs() {
+    let Some(env) = Env::new("basic", 64) else {
+        return;
+    };
+    let w = env.create().await.unwrap();
+    let staging = env.staging(&w);
+    let md = fs::metadata(&staging).unwrap();
+    assert_eq!((md.len(), md.uid(), md.mode() & 0o7777), (0, 0, 0o600));
+    assert!(env.vm.vmem.lock().unwrap()[&w.world_id.parse().unwrap()].is_some());
+
+    let frame = env.checkpoint(&w, "cp").await.unwrap();
+    let info = env
+        .frames()
+        .await
+        .into_iter()
+        .find(|f| f.frame_id == frame)
+        .unwrap();
+    assert_eq!(info.durability, FrameDurability::Volatile as i32);
+    let object = env.vol.join(format!("objects/f-{frame}-mem.img"));
+    let md = fs::metadata(&object).unwrap();
+    assert_eq!((md.len(), md.uid(), md.mode() & 0o7777), (MEM, 0, 0o444));
+    let bytes = fs::read(&object).unwrap();
+    assert!(bytes.starts_with(&FakeVm::marker(0)));
+    assert_eq!(
+        &bytes[(MEM - 64) as usize..][..FakeVm::marker(0).len()],
+        FakeVm::marker(0)
+    );
+    assert_eq!(
+        env.entries("pool/objects")
+            .iter()
+            .filter(|n| n.contains(&frame))
+            .collect::<Vec<_>>(),
+        [
+            &format!("f-{frame}-disk.img"),
+            &format!("f-{frame}-vmstate")
+        ]
+    );
+    // Reserved before the driver ran (2 copies of the memory in the tmpfs), empty after.
+    let seen = env.vm.seen.lock().unwrap()[0];
+    assert_eq!(seen.0, MEM);
+    assert!(seen.1 >= MEM, "the staging file was reserved: {seen:?}");
+    assert_eq!(fs::metadata(&staging).unwrap().len(), 0);
+
+    env.destroy(&w).await;
+    assert!(!staging.exists());
+    assert_eq!(env.entries("pool/worlds"), Vec::<String>::new());
+    assert!(object.exists(), "the frame keeps its memory");
+}
+
+/// R-016 design §三.1, G12: a tmpfs too small for the memory twice is `RESOURCE_EXHAUSTED`
+/// before the guest is touched; no frame, no object, an empty staging file.
+#[tokio::test]
+async fn a_full_tmpfs_is_resource_exhausted_before_the_guest_is_touched() {
+    let Some(env) = Env::new("enospc", 6) else {
+        return;
+    };
+    let w = env.create().await.unwrap();
+    let frames = env.frames().await.len();
+    let err = env.checkpoint(&w, "cp").await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::ResourceExhausted, "{err:?}");
+    assert_eq!(error_code(&err), ErrorCode::ResourceExhausted as i32);
+    assert_eq!(env.vm.snapshots.load(Ordering::SeqCst), 0);
+    assert_eq!(env.frames().await.len(), frames);
+    assert_eq!(env.entries("vol/objects"), Vec::<String>::new());
+    assert_eq!(fs::metadata(env.staging(&w)).unwrap().len(), 0);
+    // The key is free again.
+    let err = env.checkpoint(&w, "cp").await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::ResourceExhausted);
+}
+
+/// R-016 design §四 (C1/N1): two Checkpoints of one world with different keys run one after
+/// the other: the second does not truncate or reserve the staging file under the first.
+#[tokio::test]
+async fn volatile_checkpoints_of_one_world_do_not_interleave() {
+    let Some(env) = Env::new("concurrent", 64) else {
+        return;
+    };
+    let w = env.create().await.unwrap();
+    env.vm.delay_ms.store(300, Ordering::SeqCst);
+    let (a, b) = tokio::join!(env.checkpoint(&w, "a"), env.checkpoint(&w, "b"));
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert_eq!(env.vm.max_in_flight.load(Ordering::SeqCst), 1);
+    for (size, allocated) in env.vm.seen.lock().unwrap().iter() {
+        assert_eq!(*size, MEM);
+        assert!(*allocated >= MEM, "{allocated}");
+    }
+    let mut markers = Vec::new();
+    for f in [a, b] {
+        let bytes = fs::read(env.vol.join(format!("objects/f-{f}-mem.img"))).unwrap();
+        markers.push(bytes[..FakeVm::marker(0).len()].to_vec());
+    }
+    markers.sort();
+    assert_eq!(markers, [FakeVm::marker(0), FakeVm::marker(1)]);
+}
+
+/// R-016 design §四 failure table: a failed snapshot deletes the frame with its tmpfs and pool
+/// objects; the driver left the staging file empty, and the key is free again.
+#[tokio::test]
+async fn a_failed_snapshot_leaves_no_frame_and_no_object() {
+    let Some(env) = Env::new("fail", 64) else {
+        return;
+    };
+    let w = env.create().await.unwrap();
+    let frames = env.frames().await.len();
+    env.vm.fail_snapshot.store(true, Ordering::SeqCst);
+    let err = env.checkpoint(&w, "cp").await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::Internal, "{err:?}");
+    assert_eq!(env.frames().await.len(), frames);
+    assert_eq!(env.entries("vol/objects"), Vec::<String>::new());
+    assert!(
+        env.entries("pool/objects").len() == 1,
+        "only the base image: {:?}",
+        env.entries("pool/objects")
+    );
+    assert_eq!(fs::metadata(env.staging(&w)).unwrap().len(), 0);
+    env.vm.fail_snapshot.store(false, Ordering::SeqCst);
+    env.checkpoint(&w, "cp").await.unwrap();
+}
+
+/// R-016 design §四 step 6: a staging file of the wrong size is not copied (a compromised
+/// Firecracker can shorten it); the frame goes, the staging file is emptied.
+#[tokio::test]
+async fn a_shortened_staging_file_fails_the_copy() {
+    let Some(env) = Env::new("short", 64) else {
+        return;
+    };
+    let w = env.create().await.unwrap();
+    let frames = env.frames().await.len();
+    env.vm.shorten.store(true, Ordering::SeqCst);
+    let err = env.checkpoint(&w, "cp").await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::Internal, "{err:?}");
+    assert!(
+        err.message().contains("staging file has"),
+        "{}",
+        err.message()
+    );
+    assert_eq!(env.frames().await.len(), frames);
+    assert_eq!(env.entries("vol/objects"), Vec::<String>::new());
+    assert_eq!(fs::metadata(env.staging(&w)).unwrap().len(), 0);
+}
+
+/// Addition to R-016 design §三.1: a poisoned world's Firecracker may still be writing an
+/// earlier snapshot into the staging file, so its Checkpoint is refused before T1 and before
+/// the staging file is touched.
+#[tokio::test]
+async fn a_poisoned_world_is_refused_before_its_staging_file_is_touched() {
+    let Some(env) = Env::new("poisoned", 64) else {
+        return;
+    };
+    let w = env.create().await.unwrap();
+    let frames = env.frames().await.len();
+    fs::write(env.staging(&w), b"still being written").unwrap();
+    env.vm.poisoned.store(true, Ordering::SeqCst);
+    let err = env.checkpoint(&w, "cp").await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err:?}");
+    assert_eq!(error_code(&err), ErrorCode::DriverUnavailable as i32);
+    assert!(err.message().contains("unusable"), "{}", err.message());
+    assert_eq!(env.frames().await.len(), frames);
+    assert_eq!(fs::read(env.staging(&w)).unwrap(), b"still being written");
+}
+
+/// R-016 design §三.1, §六: with `Volatile` off a Firecracker world gets no staging file and
+/// its `Volatile` Checkpoint is `FAILED_PRECONDITION` + `DRIVER_UNAVAILABLE` before T1.
+#[tokio::test]
+async fn with_volatile_off_a_world_gets_no_staging_file_and_no_volatile_checkpoint() {
+    let Some(env) = Env::with("off", 64, "", false) else {
+        return;
+    };
+    let w = env.create().await.unwrap();
+    assert!(!env.staging(&w).exists());
+    assert!(env.vm.vmem.lock().unwrap()[&w.world_id.parse().unwrap()].is_none());
+    let frames = env.frames().await.len();
+    let err = env.checkpoint(&w, "cp").await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err:?}");
+    assert_eq!(error_code(&err), ErrorCode::DriverUnavailable as i32);
+    assert!(
+        err.message().contains("turned Volatile off"),
+        "{}",
+        err.message()
+    );
+    assert_eq!(env.frames().await.len(), frames);
+}
+
+/// R-016 design §六 (r2): wherever CreateWorld fails, neither the tmpfs staging file nor the
+/// disk and pool staging files stay behind.
+#[tokio::test]
+async fn a_failed_create_world_leaves_no_staging_file() {
+    // Few inodes, so the staging file can be made to fail.
+    let Some(env) = Env::with("create-fail", 64, ",nr_inodes=16", true) else {
+        return;
+    };
+    env.vm.fail_spawn.store(true, Ordering::SeqCst);
+    env.create().await.unwrap_err();
+    assert_eq!(env.entries("vol/worlds"), Vec::<String>::new());
+    assert_eq!(env.entries("pool/worlds"), Vec::<String>::new());
+    env.vm.fail_spawn.store(false, Ordering::SeqCst);
+
+    let mut fillers = 0;
+    while fs::write(env.vol.join(format!("objects/filler-{fillers}")), b"").is_ok() {
+        fillers += 1;
+    }
+    assert!(fillers > 0);
+    let err = env.create().await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::ResourceExhausted, "{err:?}");
+    assert_eq!(env.entries("vol/worlds"), Vec::<String>::new());
+    assert_eq!(env.entries("pool/worlds"), Vec::<String>::new());
+    for i in 0..fillers {
+        fs::remove_file(env.vol.join(format!("objects/filler-{i}"))).unwrap();
+    }
+    let w = env.create().await.unwrap();
+    assert!(env.staging(&w).exists());
+    assert_eq!(
+        fs::metadata(env.vol.join("worlds"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o700
+    );
+}

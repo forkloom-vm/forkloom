@@ -2350,8 +2350,8 @@ async fn a_failed_firecracker_spawn_leaves_no_disk() {
     assert_eq!(world_entries(&env), Vec::<String>::new());
 }
 
-/// R-014 D7 and the failure paths before a VM snapshot exists: no Preparing frame stays behind
-/// and the idempotency key is free again.
+/// The failure paths before a VM snapshot exists: no Preparing frame stays behind and the
+/// idempotency key is free again.
 #[tokio::test]
 async fn a_firecracker_checkpoint_that_cannot_run_leaves_nothing() {
     let env = TestEnv::new("fc-checkpoint");
@@ -2378,14 +2378,19 @@ async fn a_firecracker_checkpoint_that_cannot_run_leaves_nothing() {
         ..Default::default()
     };
 
-    // Volatile: refused before T1 (D7).
+    // Volatile on an agentd without a tmpfs: refused before T1 (R-016 design §三.1).
     let err = svc
         .checkpoint(Request::new(checkpoint("cp", FrameDurability::Volatile)))
         .await
         .unwrap_err();
-    assert_eq!(err.code(), tonic::Code::Unimplemented);
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition);
     assert_eq!(error_code(&err), ErrorCode::DriverUnavailable as i32);
-    assert!(err.message().contains("S3"), "{}", err.message());
+    let why = if cfg!(target_os = "linux") {
+        "not set up"
+    } else {
+        "need Linux"
+    };
+    assert!(err.message().contains(why), "{}", err.message());
     assert_eq!(frame_count(&svc).await, 2);
 
     // Durable on a host that cannot fingerprint its VMs: refused, T1 rolled back.
@@ -2431,7 +2436,7 @@ async fn a_firecracker_checkpoint_that_cannot_run_leaves_nothing() {
     let mut stale = checkpoint("cp2", FrameDurability::Volatile);
     stale.fencing_token = Some(FencingToken { value: 999 });
     let err = svc.checkpoint(Request::new(stale)).await.unwrap_err();
-    assert_ne!(err.code(), tonic::Code::Unimplemented);
+    assert_ne!(error_code(&err), ErrorCode::DriverUnavailable as i32);
 }
 
 #[tokio::test]

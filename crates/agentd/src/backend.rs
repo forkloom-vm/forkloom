@@ -302,6 +302,9 @@ pub struct SpawnWorldSpec {
     pub rootfs_path: PathBuf,
     /// The frame objects a Firecracker world is restored from; `None` boots it.
     pub snapshot: Option<SnapshotFiles>,
+    /// A Firecracker world's tmpfs staging file (`VOL/worlds/w-<id>.mem.vsnap`), opened
+    /// through the `VOL` root fd; `None` when `Volatile` is off (R-016 design §六).
+    pub vmem_staging: Option<Arc<std::fs::File>>,
 }
 
 /// The sealed `MemImage` and `VmState` objects of a snapshot frame (R-014 design §五), opened
@@ -402,7 +405,9 @@ pub trait SandboxBackend: Send + Sync {
     }
 
     /// Snapshot the running Firecracker world `world_id` into `targets`; the world runs on
-    /// (R-014 design §四, step 3).
+    /// (R-014 design §四, step 3). For `Volatile` targets `vmem` is the world's reserved tmpfs
+    /// staging file, truncated on an error as `WorldBackend::checkpoint_vm` says: the caller
+    /// never truncates it after an error.
     #[cfg(target_os = "linux")]
     fn checkpoint_vm(
         &self,
@@ -410,12 +415,32 @@ pub trait SandboxBackend: Send + Sync {
         store: &aos_store::BlockStore,
         targets: &aos_store::SnapshotTargets,
         perform_syncfs: bool,
+        vmem: Option<&std::fs::File>,
     ) -> Result<aos_sandbox::VmCheckpoint, BackendError> {
         let _ = (world_id, store, targets, perform_syncfs);
+        if let Some(f) = vmem {
+            let _ = f.set_len(0);
+        }
         Err(BackendError::DriverUnavailable(
             "this sandbox backend takes no VM snapshots".to_owned(),
         ))
     }
+
+    /// What a `Volatile` checkpoint of the running Firecracker world `world_id` needs to know
+    /// about it (R-016 design §四); `None` for a world this backend does not run as a VM.
+    fn vm_world_status(&self, world_id: WorldId) -> Option<VmWorldStatus> {
+        let _ = world_id;
+        None
+    }
+}
+
+/// See [`SandboxBackend::vm_world_status`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VmWorldStatus {
+    /// The world is unusable until destroyed; its Firecracker may still write a snapshot.
+    pub poisoned: bool,
+    /// The host uid the world runs as, which owns its staging files.
+    pub host_uid: u32,
 }
 
 // ============================================================================
@@ -1764,7 +1789,15 @@ impl NamespaceSandboxBackend {
         let driver = self.firecracker.as_ref().ok_or_else(|| {
             BackendError::DriverUnavailable("the firecracker driver is not enabled".to_owned())
         })?;
-        let files = firecracker_world_files(&spec.rootfs_path)?;
+        let mut files = firecracker_world_files(&spec.rootfs_path)?;
+        files.vmem_staging = spec
+            .vmem_staging
+            .as_ref()
+            .map(|f| f.try_clone())
+            .transpose()
+            .map_err(|e| {
+                BackendError::Internal(format!("duplicating the tmpfs staging file: {e}"))
+            })?;
         match &spec.snapshot {
             None => driver.spawn(spec.world_id, &files),
             Some(s) => driver.restore(spec.world_id, &files, &s.mem, &s.vmstate),
@@ -1938,8 +1971,18 @@ impl SandboxBackend for NamespaceSandboxBackend {
         store: &aos_store::BlockStore,
         targets: &aos_store::SnapshotTargets,
         perform_syncfs: bool,
+        vmem: Option<&std::fs::File>,
     ) -> Result<aos_sandbox::VmCheckpoint, BackendError> {
-        let world_arc = self.get_world(world_id)?;
+        let world_arc = match self.get_world(world_id) {
+            Ok(w) => w,
+            Err(e) => {
+                // Nothing reached a Firecracker.
+                if let Some(f) = vmem {
+                    let _ = f.set_len(0);
+                }
+                return Err(e);
+            }
+        };
         let mut handle = world_arc.lock().unwrap();
         let opts = if perform_syncfs {
             FreezeOptions::disk_clean()
@@ -1947,8 +1990,17 @@ impl SandboxBackend for NamespaceSandboxBackend {
             FreezeOptions::default()
         };
         handle
-            .checkpoint_vm(store, targets, opts, None)
+            .checkpoint_vm(store, targets, opts, vmem)
             .map_err(|e| map_sandbox_error(world_id, e))
+    }
+
+    fn vm_world_status(&self, world_id: WorldId) -> Option<VmWorldStatus> {
+        let world_arc = self.get_world(world_id).ok()?;
+        let handle = world_arc.lock().unwrap();
+        handle.host_uid().map(|host_uid| VmWorldStatus {
+            poisoned: handle.is_poisoned(),
+            host_uid,
+        })
     }
 
     fn unfreeze(&self, world_id: WorldId) -> Result<(), BackendError> {
