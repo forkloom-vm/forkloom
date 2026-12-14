@@ -1084,16 +1084,28 @@ impl TreeStore {
 #[derive(Debug, Clone)]
 pub struct TreeStoreRecoveryHooks {
     store: TreeStore,
-    volatile_root: PathBuf,
+    /// The checked tmpfs; `None` while `Volatile` is disabled this run (R-016 design §六).
+    #[cfg(target_os = "linux")]
+    volatile: Option<crate::volatile_store::VolatileStore>,
 }
 
 impl TreeStoreRecoveryHooks {
-    /// Construct recovery hooks backed by `store` and a volatile `tmpfs` root.
-    pub fn new(store: TreeStore, volatile_root: impl Into<PathBuf>) -> Self {
+    /// Recovery hooks backed by `store`, with `Volatile` disabled until
+    /// [`Self::with_volatile`].
+    pub fn new(store: TreeStore) -> Self {
         Self {
             store,
-            volatile_root: volatile_root.into(),
+            #[cfg(target_os = "linux")]
+            volatile: None,
         }
+    }
+
+    /// Use the checked tmpfs `volatile` for volatile objects.
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub fn with_volatile(mut self, volatile: crate::volatile_store::VolatileStore) -> Self {
+        self.volatile = Some(volatile);
+        self
     }
 }
 
@@ -1116,13 +1128,43 @@ impl RecoveryHooks for TreeStoreRecoveryHooks {
         .map_err(|e| io::Error::other(e.to_string()))
     }
 
+    /// Without a checked tmpfs the object cannot be reached; that is done, not an error
+    /// (R-016 design §六).
     fn destroy_volatile_object(&mut self, object: &ManagedObject) -> io::Result<()> {
-        aos_meta::hooks::remove_path(
-            &self
-                .volatile_root
-                .join(aos_meta::hooks::VOLATILE_OBJECTS_DIR)
-                .join(object.name()),
-        )
+        #[cfg(target_os = "linux")]
+        if let Some(v) = &self.volatile {
+            return v.destroy_object(&object.name());
+        }
+        let _ = object;
+        Ok(())
+    }
+
+    fn volatile_available(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        return self.volatile.is_some();
+        #[cfg(not(target_os = "linux"))]
+        false
+    }
+
+    fn volatile_object_exists(&mut self, object: &ManagedObject) -> io::Result<bool> {
+        #[cfg(target_os = "linux")]
+        if let Some(v) = &self.volatile {
+            return v.object_exists(&object.name());
+        }
+        let _ = object;
+        Ok(true)
+    }
+
+    fn remove_volatile_orphans(
+        &mut self,
+        known: &std::collections::HashSet<String>,
+    ) -> io::Result<Vec<std::ffi::OsString>> {
+        #[cfg(target_os = "linux")]
+        if let Some(v) = &self.volatile {
+            return v.remove_orphans(known).map(|s| s.removed);
+        }
+        let _ = known;
+        Ok(Vec::new())
     }
 
     /// A sealed subvolume cannot be renamed into another directory while it is read-only, and

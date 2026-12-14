@@ -1491,13 +1491,10 @@ pub struct ProductionRecoveryHooks {
 pub const DEFAULT_STALE_KILL_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl ProductionRecoveryHooks {
-    /// Construct production recovery hooks for `store`, `volatile_root`, and `cgroup_root`.
-    pub fn new(
-        store: TreeStore,
-        volatile_root: impl Into<PathBuf>,
-        cgroup_root: impl Into<PathBuf>,
-    ) -> Self {
-        let tree_hooks = TreeStoreRecoveryHooks::new(store.clone(), volatile_root);
+    /// Construct production recovery hooks for `store` and `cgroup_root`, with `Volatile`
+    /// disabled until [`Self::with_volatile`].
+    pub fn new(store: TreeStore, cgroup_root: impl Into<PathBuf>) -> Self {
+        let tree_hooks = TreeStoreRecoveryHooks::new(store.clone());
         Self {
             store,
             tree_hooks,
@@ -1506,6 +1503,14 @@ impl ProductionRecoveryHooks {
             stale_kill_timeout: DEFAULT_STALE_KILL_TIMEOUT,
             fc_jail_root: None,
         }
+    }
+
+    /// Use the tmpfs `VolatileStore::open` checked for volatile objects (R-016 design §六).
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub fn with_volatile(mut self, volatile: aos_store::VolatileStore) -> Self {
+        self.tree_hooks = self.tree_hooks.with_volatile(volatile);
+        self
     }
 
     /// Have R2 unmount and delete the Firecracker jail root `root` (and every mount below it)
@@ -1620,6 +1625,21 @@ impl RecoveryHooks for ProductionRecoveryHooks {
 
     fn destroy_volatile_object(&mut self, object: &ManagedObject) -> io::Result<()> {
         self.tree_hooks.destroy_volatile_object(object)
+    }
+
+    fn volatile_available(&self) -> bool {
+        self.tree_hooks.volatile_available()
+    }
+
+    fn volatile_object_exists(&mut self, object: &ManagedObject) -> io::Result<bool> {
+        self.tree_hooks.volatile_object_exists(object)
+    }
+
+    fn remove_volatile_orphans(
+        &mut self,
+        known: &std::collections::HashSet<String>,
+    ) -> io::Result<Vec<std::ffi::OsString>> {
+        self.tree_hooks.remove_volatile_orphans(known)
     }
 
     fn quarantine_object(&mut self, from: &Path, to: &Path) -> io::Result<()> {

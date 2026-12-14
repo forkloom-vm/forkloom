@@ -197,6 +197,20 @@ pub mod linux_impl {
         Ok(File::from(fd))
     }
 
+    /// Open an existing file relative to `root_fd` read-write, never creating it, using
+    /// `openat2(O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, RESOLVE_IN_ROOT |
+    /// RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS)`. Callers check the file type.
+    pub fn open_file_in_root_readwrite(root_fd: &OwnedFd, rel_path: &str) -> io::Result<File> {
+        let c = to_cstring(rel_path)?;
+        let how = OpenHow {
+            flags: (libc::O_RDWR | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC) as u64,
+            mode: 0,
+            resolve: RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS,
+        };
+        let fd = openat2_raw(root_fd.as_raw_fd(), &c, &how)?;
+        Ok(File::from(fd))
+    }
+
     /// Open an existing regular file inside `parent_fd` read-only using
     /// `openat2(RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS)`.
     pub fn open_child_file_readonly(parent_fd: &OwnedFd, leaf: &str) -> io::Result<File> {
@@ -272,6 +286,40 @@ pub mod linux_impl {
         // SAFETY: `parent_fd` is a valid directory fd; `c` is one NUL-terminated component.
         let rc = unsafe { libc::unlinkat(parent_fd.as_raw_fd(), c.as_ptr(), 0) };
         if rc == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+    }
+
+    /// `unlinkat(parent_fd, leaf, 0)` for a single component `leaf` given as raw bytes (any
+    /// name a directory listing returns): removes a non-directory entry, never following it.
+    pub fn unlink_in_dir_os(parent_fd: &OwnedFd, leaf: &std::ffi::OsStr) -> io::Result<()> {
+        let bytes = leaf.as_bytes();
+        if bytes.is_empty() || bytes.contains(&b'/') || bytes == b"." || bytes == b".." {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a single path component",
+            ));
+        }
+        let c = to_cstring_os(leaf)?;
+        // SAFETY: `parent_fd` is a valid directory fd; `c` is one NUL-terminated component.
+        let rc = unsafe { libc::unlinkat(parent_fd.as_raw_fd(), c.as_ptr(), 0) };
+        if rc == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+    }
+
+    /// `fstatfs(fd)`.
+    pub fn fstatfs_fd(fd: &impl AsRawFd) -> io::Result<libc::statfs> {
+        // SAFETY: an all-zero `statfs` is a valid value of this plain C struct.
+        let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+        // SAFETY: `fd` is valid, `st` is writable.
+        let rc = unsafe { libc::fstatfs(fd.as_raw_fd(), &mut st) };
+        if rc == 0 { Ok(st) } else { Err(io::Error::last_os_error()) }
+    }
+
+    /// `fstatvfs(fd)`.
+    pub fn fstatvfs_fd(fd: &impl AsRawFd) -> io::Result<libc::statvfs> {
+        // SAFETY: an all-zero `statvfs` is a valid value of this plain C struct.
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        // SAFETY: `fd` is valid, `st` is writable.
+        let rc = unsafe { libc::fstatvfs(fd.as_raw_fd(), &mut st) };
+        if rc == 0 { Ok(st) } else { Err(io::Error::last_os_error()) }
     }
 
     /// `fchown(fd, uid, gid)`.

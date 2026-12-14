@@ -252,7 +252,7 @@ fn meta_engine_integration_with_persisted_subvol_proof_and_recovery_hooks() {
     cfg.allow_same_fs_for_testing = true;
 
     let boot = BootId::parse("11111111-1111-1111-1111-111111111111").unwrap();
-    let hooks = Box::new(TreeStoreRecoveryHooks::new(store.clone(), &volatile_dir));
+    let hooks = Box::new(TreeStoreRecoveryHooks::new(store.clone()));
     let (mut meta, _summary) =
         MetaEngine::open_and_recover(cfg, boot, hooks, Arc::new(SystemClock)).unwrap();
 

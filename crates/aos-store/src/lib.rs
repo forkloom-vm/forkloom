@@ -29,6 +29,8 @@ pub mod safe_tar;
 mod test_fault;
 pub mod tree_store;
 pub mod unpack_ipc;
+#[cfg(target_os = "linux")]
+pub mod volatile_store;
 
 #[cfg(target_os = "linux")]
 pub use block_store::{
@@ -42,6 +44,14 @@ pub const WORLD_DISK_SUFFIX: &str = ".disk.img";
 pub const WORLD_MEM_STAGING_SUFFIX: &str = ".mem.snap";
 /// Suffix of a Firecracker world's `vmstate` staging file (`w-<id>.vmstate.snap`).
 pub const WORLD_VMSTATE_STAGING_SUFFIX: &str = ".vmstate.snap";
+/// Suffix of a Firecracker world's tmpfs memory staging file for `Volatile` snapshots
+/// (`VOL/worlds/w-<id>.mem.vsnap`, R-016 design §六).
+pub const WORLD_VMEM_STAGING_SUFFIX: &str = ".mem.vsnap";
+#[cfg(target_os = "linux")]
+pub use volatile_store::{
+    MountFacts, OrphanSweep, TMPFS_MAGIC, VOLATILE_WORLDS_DIR, VolatileStore, check_mount,
+    mem_total_bytes,
+};
 pub use kind::{BlockImageHandle, StorageKind, StoreObject, SubvolHandle};
 pub use oci::{
     DEFAULT_MAX_OCI_UNPACKED_BYTES, MAX_IMAGE_CONFIG_BYTES, MAX_IMAGE_CONFIG_ITEMS,

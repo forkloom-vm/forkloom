@@ -50,7 +50,6 @@ const TEST_BOOT: &str = "44444444-4444-4444-8444-444444444444";
 struct GwTestEnv {
     root: PathBuf,
     cfg: MetaConfig,
-    tmpfs: PathBuf,
     clock: Arc<ManualClock>,
 }
 
@@ -64,14 +63,11 @@ impl GwTestEnv {
         let _ = std::fs::remove_dir_all(&root);
         let meta = root.join("meta");
         let pool = root.join("pool");
-        let tmpfs = root.join("tmpfs");
-        std::fs::create_dir_all(&tmpfs).unwrap();
         let mut cfg = MetaConfig::new(meta, pool);
         cfg.allow_same_fs_for_testing = true;
         Self {
             root,
             cfg,
-            tmpfs,
             clock: Arc::new(ManualClock::new(1_760_000_000_000)),
         }
     }
@@ -141,7 +137,7 @@ async fn r2_recovery_fences_and_cancels_inflight_gateway_stream() {
 
     // 1. Boot Epoch 1 with ProductionRecoveryHooks wired to `fence`.
     let hooks1 = Box::new(
-        ProductionRecoveryHooks::new(store.clone(), &env.tmpfs, env.root.join("cgroups"))
+        ProductionRecoveryHooks::new(store.clone(), env.root.join("cgroups"))
             .with_gateway_fence(fence.clone()),
     );
     let (engine1, summary1) =
@@ -216,7 +212,7 @@ async fn r2_recovery_fences_and_cancels_inflight_gateway_stream() {
     //    into Epoch 2 with `ProductionRecoveryHooks::with_gateway_fence(fence.clone())`.
     drop(engine1);
     let hooks2 = Box::new(
-        ProductionRecoveryHooks::new(store, &env.tmpfs, env.root.join("cgroups"))
+        ProductionRecoveryHooks::new(store, env.root.join("cgroups"))
             .with_gateway_fence(fence.clone()),
     );
     let (_engine2, summary2) =
@@ -262,7 +258,7 @@ async fn destroy_world_unbinds_gateway_and_crypto_shreds_audit() {
     );
     let store = TreeStore::open(TreeStoreConfig::for_testing(&env.cfg.pool_root)).unwrap();
     let hooks = Box::new(
-        ProductionRecoveryHooks::new(store, &env.tmpfs, env.root.join("cgroups"))
+        ProductionRecoveryHooks::new(store, env.root.join("cgroups"))
             .with_gateway_fence(fence.clone()),
     );
     let boot = BootId::parse(TEST_BOOT).unwrap();

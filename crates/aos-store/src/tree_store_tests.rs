@@ -33,7 +33,7 @@ fn r3_rollback_of_a_disk_image_on_a_full_pool_releases_the_ballast_and_fsyncs_ob
     let (_dir, store) = pool("r3-disk");
     let obj = ManagedObject::new(FrameId::random(), ObjectKind::DiskImage);
     let path = file_at(&store.objects_dir().join(obj.name()));
-    let mut hooks = TreeStoreRecoveryHooks::new(store.clone(), store.pool_root().join("volatile"));
+    let mut hooks = TreeStoreRecoveryHooks::new(store.clone());
 
     test_fault::take_trace();
     test_fault::fail_unlinks_with_enospc(1);
@@ -59,8 +59,7 @@ fn every_file_object_kind_goes_through_the_same_delete() {
         let (_dir, store) = pool("kinds");
         let obj = ManagedObject::new(FrameId::random(), kind);
         let path = file_at(&store.objects_dir().join(obj.name()));
-        let mut hooks =
-            TreeStoreRecoveryHooks::new(store.clone(), store.pool_root().join("volatile"));
+        let mut hooks = TreeStoreRecoveryHooks::new(store.clone());
         test_fault::take_trace();
         hooks.destroy_pool_object(&path, &obj).unwrap();
         assert!(!path.exists());
@@ -121,7 +120,7 @@ fn a_second_enospc_after_the_ballast_is_spent_is_reported() {
 fn a_missing_file_object_is_already_deleted() {
     let (_dir, store) = pool("missing");
     let obj = ManagedObject::new(FrameId::random(), ObjectKind::DiskImage);
-    let mut hooks = TreeStoreRecoveryHooks::new(store.clone(), store.pool_root().join("volatile"));
+    let mut hooks = TreeStoreRecoveryHooks::new(store.clone());
     hooks
         .destroy_pool_object(&store.objects_dir().join(obj.name()), &obj)
         .unwrap();

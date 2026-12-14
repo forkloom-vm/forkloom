@@ -770,7 +770,7 @@ fn live_quarantined_btrfs_orphans_are_purged_only_after_their_grace_period() {
     let open = || {
         let store = TreeStore::open(TreeStoreConfig::new(&h.pool_dir).with_ballast_bytes(1 << 20));
         let store = store.unwrap();
-        let hooks = ProductionRecoveryHooks::new(store, &h.tmpfs_dir, &h.cgroup_root);
+        let hooks = ProductionRecoveryHooks::new(store, &h.cgroup_root);
         let mut cfg = MetaConfig::new(&h.meta_dir, &h.pool_dir);
         cfg.max_small_pool_orphans = 10;
         let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();

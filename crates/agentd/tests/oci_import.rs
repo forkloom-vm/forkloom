@@ -67,11 +67,7 @@ impl Env {
 
     fn service(&self) -> AgentdService {
         let store = TreeStore::open(TreeStoreConfig::for_testing(&self.cfg.pool_root)).unwrap();
-        let hooks = Box::new(ProductionRecoveryHooks::new(
-            store.clone(),
-            &self.tmpfs,
-            self.root.join("cgroups"),
-        ));
+        let hooks = Box::new(ProductionRecoveryHooks::new(store.clone(), self.root.join("cgroups")));
         let (engine, _) =
             MetaEngine::open_and_recover(self.cfg.clone(), BootId::parse(BOOT).unwrap(), hooks, self.clock.clone())
                 .unwrap();

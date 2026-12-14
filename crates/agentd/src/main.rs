@@ -218,7 +218,6 @@ async fn main() -> Result<()> {
         ),
         BackendMode::Dev => None,
     };
-    std::fs::create_dir_all(&cli.tmpfs_dir)?;
 
     let mut cfg = MetaConfig::new(&cli.meta_dir, &cli.pool_dir);
     cfg.allow_same_fs_for_testing = cli.allow_same_fs;
@@ -240,6 +239,7 @@ async fn main() -> Result<()> {
         Arc<dyn SandboxBackend>,
     ) = match cli.backend {
         BackendMode::Dev => {
+            std::fs::create_dir_all(&cli.tmpfs_dir)?;
             let hooks: Box<dyn RecoveryHooks> = Box::new(FsArtifactBackend::new(&cli.tmpfs_dir));
             let (meta, summary) =
                 MetaEngine::open_and_recover(cfg, boot_id, hooks, Arc::new(SystemClock))
@@ -264,12 +264,21 @@ async fn main() -> Result<()> {
                     ballast / (1024 * 1024)
                 );
             }
-            let hooks: Box<dyn RecoveryHooks> = Box::new(
-                ProductionRecoveryHooks::new(store.clone(), &cli.tmpfs_dir, &cli.cgroup_root)
-                    .with_gateway_fence(gateway_fence.clone())
-                    .with_stale_kill_timeout(Duration::from_secs(cli.stale_kill_timeout_secs))
-                    .with_fc_jail_root(&cli.fc_jail_root),
-            );
+            // The operator-mounted tmpfs is checked before recovery, which deletes volatile
+            // objects through it; a failed check disables Volatile only (R-016 design §六, D6).
+            let hooks = ProductionRecoveryHooks::new(store.clone(), &cli.cgroup_root)
+                .with_gateway_fence(gateway_fence.clone())
+                .with_stale_kill_timeout(Duration::from_secs(cli.stale_kill_timeout_secs))
+                .with_fc_jail_root(&cli.fc_jail_root);
+            #[cfg(target_os = "linux")]
+            let hooks = match aos_store::VolatileStore::open(&cli.tmpfs_dir) {
+                Ok(vol) => hooks.with_volatile(vol),
+                Err(why) => {
+                    eprintln!("agentd: warning: Volatile checkpoints are unavailable: {why}");
+                    hooks
+                }
+            };
+            let hooks: Box<dyn RecoveryHooks> = Box::new(hooks);
             let (meta, summary) =
                 MetaEngine::open_and_recover(cfg, boot_id, hooks, Arc::new(SystemClock))
                     .map_err(|e| anyhow!("MetaEngine::open_and_recover failed: {e}"))?;

@@ -260,7 +260,7 @@ fn btrfs_full_cold_fork_openat2_tar_patch_export_and_meta_integration() {
     let (mut meta, _summary) = MetaEngine::open_and_recover(
         MetaConfig::new(&meta_dir, pool.mnt()),
         BootId::current().unwrap(),
-        Box::new(TreeStoreRecoveryHooks::new(store.clone(), &vol_dir)),
+        Box::new(TreeStoreRecoveryHooks::new(store.clone())),
         Arc::new(SystemClock),
     )
     .unwrap();
@@ -571,7 +571,7 @@ fn r6_quarantines_a_sealed_subvolume_on_a_full_pool_and_keeps_it_sealed() {
     let qdir = pool.mnt().join("quarantine/epoch-9");
     fs::create_dir_all(&qdir).unwrap();
     let to = qdir.join(orphan.name());
-    let mut hooks = TreeStoreRecoveryHooks::new(store.clone(), pool.mnt().join("volatile"));
+    let mut hooks = TreeStoreRecoveryHooks::new(store.clone());
     hooks
         .quarantine_object(orphan.path(), &to)
         .expect("R6 must get past a full pool by releasing the ballast");

@@ -893,11 +893,7 @@ async fn tree_store_backend_and_production_recovery_hooks_roundtrip() {
     let cgroup = unpack_support::TestCgroup::new("treestore-prod-hooks");
     let env = TestEnv::new("treestore-prod-hooks");
     let store = TreeStore::open(TreeStoreConfig::for_testing(&env.cfg.pool_root)).unwrap();
-    let hooks = Box::new(ProductionRecoveryHooks::new(
-        store.clone(),
-        &env.tmpfs,
-        env.root.join("cgroups"),
-    ));
+    let hooks = Box::new(ProductionRecoveryHooks::new(store.clone(), env.root.join("cgroups")));
     let boot = BootId::parse(TEST_BOOT).unwrap();
     let (engine, _) = MetaEngine::open_and_recover(
         env.cfg.clone(),

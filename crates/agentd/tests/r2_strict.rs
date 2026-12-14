@@ -19,8 +19,7 @@ use aos_types::EpochId;
 
 fn hooks(root: &std::path::Path, timeout: Duration) -> ProductionRecoveryHooks {
     let store = TreeStore::open(TreeStoreConfig::for_testing(root.join("pool"))).unwrap();
-    ProductionRecoveryHooks::new(store, root.join("tmpfs"), root.join("cgroups"))
-        .with_stale_kill_timeout(timeout)
+    ProductionRecoveryHooks::new(store, root.join("cgroups")).with_stale_kill_timeout(timeout)
 }
 
 fn fake_cgroup(dir: &std::path::Path, populated: bool) {

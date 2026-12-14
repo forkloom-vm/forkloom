@@ -40,7 +40,6 @@ const MIB: u64 = 1024 * 1024;
 struct Env {
     root: PathBuf,
     cfg: MetaConfig,
-    tmpfs: PathBuf,
     cgroup: TestCgroup,
 }
 
@@ -62,16 +61,14 @@ impl Env {
         let cgroup = TestCgroup::new(tag);
         let root = std::env::temp_dir().join(format!("forkloom-unpack-{}", cgroup.root.file_name().unwrap().to_string_lossy()));
         let _ = std::fs::remove_dir_all(&root);
-        let tmpfs = root.join("tmpfs");
-        std::fs::create_dir_all(&tmpfs).unwrap();
         let mut cfg = MetaConfig::new(root.join("meta"), root.join("pool"));
         cfg.allow_same_fs_for_testing = true;
-        Self { root, cfg, tmpfs, cgroup }
+        Self { root, cfg, cgroup }
     }
 
     fn service(&self, bin: PathBuf, memory_max: u64, timeout: Duration) -> AgentdService {
         let store = TreeStore::open(TreeStoreConfig::for_testing(&self.cfg.pool_root)).unwrap();
-        let hooks = Box::new(ProductionRecoveryHooks::new(store.clone(), &self.tmpfs, self.root.join("cgroups")));
+        let hooks = Box::new(ProductionRecoveryHooks::new(store.clone(), self.root.join("cgroups")));
         let clock = Arc::new(ManualClock::new(1_760_000_000_000));
         let (engine, _) =
             MetaEngine::open_and_recover(self.cfg.clone(), BootId::parse(BOOT).unwrap(), hooks, clock).unwrap();
