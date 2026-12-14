@@ -474,3 +474,141 @@ fn an_idle_gc_pass_writes_nothing() {
     }
     assert_eq!(std::fs::metadata(&db).unwrap().modified().unwrap(), before);
 }
+
+#[test]
+fn a_volatile_frame_whose_tmpfs_object_is_gone_is_deleted_with_its_pin() {
+    let h = Harness::new("r1-volatile-missing");
+    let (mut e, _) = h.open(boot_a());
+    let keep = h.volatile(&mut e);
+    let gone = h.volatile(&mut e);
+    for f in [keep, gone] {
+        e.pin_frame(
+            f,
+            &PinSpec {
+                pin_id: "p".into(),
+                owner: "alice".into(),
+                lease_ttl_ms: HOUR,
+            },
+        )
+        .unwrap();
+    }
+    let mem = e
+        .frame(gone)
+        .unwrap()
+        .unwrap()
+        .state
+        .objects()
+        .iter()
+        .copied()
+        .find(|o| o.kind == ObjectKind::MemImage)
+        .unwrap();
+    drop(e);
+    // The tmpfs was mounted again within the boot: the memory object is gone.
+    std::fs::remove_file(h.vol_objects().join(mem.name())).unwrap();
+
+    let (mut e, s) = h.open(boot_a());
+    assert!(!s.boot_changed);
+    assert_eq!(s.volatile_missing, 1);
+    assert_eq!(s.deleting_completed, 1);
+    assert!(e.frame(gone).unwrap().is_none());
+    assert!(e.holds(gone).unwrap().is_empty());
+    assert_eq!(
+        h.pool_objects().len(),
+        2,
+        "only the kept frame's disk + vmstate"
+    );
+    // R1 renewed the pin in memory before the step; that lease must be gone too.
+    assert!(matches!(
+        e.renew_pin_lease(gone, "p", "alice"),
+        Err(MetaError::PinNotFound { .. })
+    ));
+    e.renew_pin_lease(keep, "p", "alice").unwrap();
+    assert!(matches!(
+        e.frame(keep).unwrap().unwrap().state,
+        FrameState::Committed { .. }
+    ));
+}
+
+#[test]
+fn an_unavailable_tmpfs_deletes_no_frame_for_a_missing_object() {
+    let h = Harness::new("r1-volatile-off");
+    let (mut e, _) = h.open(boot_a());
+    let v = h.volatile(&mut e);
+    drop(e);
+    for name in h.tmpfs_objects() {
+        std::fs::remove_file(h.vol_objects().join(name)).unwrap();
+    }
+    std::fs::write(h.vol_objects().join("stray"), b"x").unwrap();
+    h.ctl.volatile_off.store(true, Ordering::SeqCst);
+    let (e, s) = h.open(boot_a());
+    assert_eq!(s.volatile_missing, 0);
+    assert_eq!(s.volatile_orphans_removed, 0);
+    assert!(matches!(
+        e.frame(v).unwrap().unwrap().state,
+        FrameState::Committed { .. }
+    ));
+    assert!(
+        h.vol_objects().join("stray").exists(),
+        "R6 leaves an unavailable tmpfs alone"
+    );
+}
+
+#[test]
+fn tmpfs_leftovers_of_frames_deleted_while_it_was_off_do_not_trip_the_breaker() {
+    // R-016-C2 / R-016-N2: three Volatile frames deleted while the tmpfs failed its checks
+    // leave their memory objects behind; once it passes again they are deleted, not counted.
+    let h = Harness::new("r6-volatile-leftovers");
+    let (mut e, _) = h.open(boot_a());
+    let frames: Vec<FrameId> = (0..3).map(|_| h.volatile(&mut e)).collect();
+    let durable = h.durable(&mut e);
+    drop(e);
+
+    h.ctl.volatile_off.store(true, Ordering::SeqCst);
+    let (mut e, _) = h.open(boot_a());
+    for f in &frames {
+        e.delete_frame(*f, "alice", None).unwrap();
+    }
+    assert_eq!(h.tmpfs_objects().len(), 3, "the off tmpfs was not touched");
+    drop(e);
+
+    // Junk the tmpfs should not hold, whatever its name.
+    std::fs::write(h.vol_objects().join("not-a-managed-name"), b"x").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let raw = std::ffi::OsStr::from_bytes(b"bad-\xff-name");
+        std::fs::write(h.vol_objects().join(raw), b"x").unwrap();
+    }
+
+    h.ctl.volatile_off.store(false, Ordering::SeqCst);
+    let (e, s) = h.open(boot_a());
+    let junk = if cfg!(unix) { 2 } else { 1 };
+    assert_eq!(s.volatile_orphans_removed, 3 + junk);
+    assert_eq!(s.orphans_quarantined, 0);
+    assert!(h.tmpfs_objects().is_empty());
+    assert!(e.frame(durable).unwrap().is_some());
+}
+
+#[test]
+fn tmpfs_objects_do_not_dilute_the_pool_orphan_ratio() {
+    // R-016-C2: 21 known pool objects + 3 orphans is 12.5 % and must trip the breaker, however
+    // many objects the tmpfs holds.
+    let h = Harness::new("r6-volatile-ratio");
+    let (mut e, _) = h.open(boot_a());
+    for _ in 0..10 {
+        h.volatile(&mut e);
+    }
+    h.durable(&mut e);
+    drop(e);
+    assert_eq!(h.pool_objects().len(), 22);
+    for i in 0..3 {
+        std::fs::write(h.objects_dir().join(format!("stray-{i}")), b"x").unwrap();
+    }
+    assert!(matches!(
+        h.try_open(boot_a()),
+        Err(MetaError::OrphanCircuitBreakerTriggered {
+            orphan_count: 3,
+            total_objects: 25
+        })
+    ));
+}

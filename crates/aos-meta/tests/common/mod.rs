@@ -3,7 +3,8 @@
 
 #![allow(dead_code)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
+use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -34,6 +35,9 @@ pub struct HookCtl {
     pub fail_fence: AtomicBool,
     pub fail_kill: AtomicBool,
     pub fail_destroy: AtomicBool,
+    /// Act as production hooks do while the tmpfs failed its checks: report it unavailable and
+    /// treat every tmpfs delete as done without touching anything.
+    pub volatile_off: AtomicBool,
     /// Fail only for the pool path or quarantine entry with this file name.
     pub fail_destroy_of: Mutex<Option<String>>,
     pub calls: Mutex<Vec<String>>,
@@ -93,7 +97,22 @@ impl RecoveryHooks for TestHooks {
         if self.ctl.fail_destroy.load(Ordering::SeqCst) {
             return Err(injected("destroy"));
         }
+        if self.ctl.volatile_off.load(Ordering::SeqCst) {
+            return Ok(());
+        }
         self.inner.destroy_volatile_object(object)
+    }
+
+    fn volatile_available(&self) -> bool {
+        !self.ctl.volatile_off.load(Ordering::SeqCst)
+    }
+
+    fn volatile_object_exists(&mut self, object: &ManagedObject) -> io::Result<bool> {
+        self.inner.volatile_object_exists(object)
+    }
+
+    fn remove_volatile_orphans(&mut self, known: &HashSet<String>) -> io::Result<Vec<OsString>> {
+        self.inner.remove_volatile_orphans(known)
     }
 
     fn purge_quarantined(&mut self, path: &Path) -> io::Result<()> {
@@ -132,7 +151,7 @@ impl Harness {
         let mut cfg = MetaConfig::new(root.join("meta"), root.join("pool"));
         cfg.allow_same_fs_for_testing = true;
         let vol = root.join("tmpfs");
-        std::fs::create_dir_all(&vol).unwrap();
+        std::fs::create_dir_all(vol.join("objects")).unwrap();
         Self {
             root,
             cfg,
@@ -165,7 +184,7 @@ impl Harness {
     pub fn path_of(&self, o: &ManagedObject, d: FrameDurability) -> PathBuf {
         match o.location(d) {
             ObjectLocation::Pool => self.objects_dir().join(o.name()),
-            ObjectLocation::VolatileTmpfs => self.vol.join(o.name()),
+            ObjectLocation::VolatileTmpfs => self.vol_objects().join(o.name()),
         }
     }
 
@@ -287,7 +306,12 @@ impl Harness {
     }
 
     pub fn tmpfs_objects(&self) -> BTreeSet<String> {
-        list(&self.vol)
+        list(&self.vol_objects())
+    }
+
+    /// `<tmpfs>/objects`, where volatile memory objects live (R-016 design §六).
+    pub fn vol_objects(&self) -> PathBuf {
+        self.vol.join("objects")
     }
 
     /// `epoch-<n>/<name>` for every quarantined entry.

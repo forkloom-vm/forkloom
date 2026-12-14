@@ -244,8 +244,8 @@ fn fifty_rounds_of_random_crashes_keep_metadata_and_pool_in_lockstep() {
         let mut expected_deleting = failed_deletes;
         if rebooted {
             boot = if boot == boot_a() { boot_b() } else { boot_a() };
-            // Real host reboot wipes volatile tmpfs.
-            for entry in std::fs::read_dir(&h.vol).unwrap() {
+            // Real host reboot wipes volatile tmpfs (agentd recreates `objects/` on start).
+            for entry in std::fs::read_dir(h.vol_objects()).unwrap() {
                 let _ = aos_meta::hooks::remove_path(&entry.unwrap().path());
             }
             for f in m.ids(Some(FrameDurability::Volatile)) {

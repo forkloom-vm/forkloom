@@ -1117,7 +1117,12 @@ impl RecoveryHooks for TreeStoreRecoveryHooks {
     }
 
     fn destroy_volatile_object(&mut self, object: &ManagedObject) -> io::Result<()> {
-        aos_meta::hooks::remove_path(&self.volatile_root.join(object.name()))
+        aos_meta::hooks::remove_path(
+            &self
+                .volatile_root
+                .join(aos_meta::hooks::VOLATILE_OBJECTS_DIR)
+                .join(object.name()),
+        )
     }
 
     /// A sealed subvolume cannot be renamed into another directory while it is read-only, and

@@ -38,6 +38,9 @@ pub struct RecoverySummary {
     pub boot_changed: bool,
     /// Volatile committed frames of an older boot moved to `Deleting` (R1).
     pub volatile_expired: usize,
+    /// Volatile committed frames of this boot whose tmpfs object was gone, moved to `Deleting`
+    /// right after R1 (R-016 design §八).
+    pub volatile_missing: usize,
     /// Pins whose lease was reset to `now + lease_ttl` (R1).
     pub pins_renewed_on_boot: usize,
     /// Running worlds of older epochs declared `Lost` (R2).
@@ -50,6 +53,9 @@ pub struct RecoverySummary {
     pub orphans_quarantined: usize,
     /// Entries in `objects/` when R6 ran.
     pub objects_scanned: usize,
+    /// Unreferenced entries deleted from the tmpfs object directory by R6; not counted by the
+    /// circuit breaker (R-016 D8).
+    pub volatile_orphans_removed: usize,
 }
 
 struct R1Outcome {
@@ -318,19 +324,91 @@ impl MetaEngine {
             new_epoch: r1.epoch,
             boot_changed: r1.boot_changed,
             volatile_expired: r1.volatile_expired,
+            volatile_missing: 0,
             pins_renewed_on_boot: r1.pins_renewed,
             worlds_marked_lost: 0,
             preparing_rolled_back: 0,
             deleting_completed: 0,
             orphans_quarantined: 0,
             objects_scanned: 0,
+            volatile_orphans_removed: 0,
         };
 
+        engine.r1_volatile_missing(&mut s)?;
         engine.r2_fence_and_lose_worlds(&mut s)?;
         engine.r3_rollback_preparing(&mut s)?;
         engine.r5_finish_deletions(&mut s)?;
         engine.r6_quarantine_orphans(&mut s)?;
         Ok((engine, s))
+    }
+
+    /// Right after R1, while the tmpfs is available: a `Committed` volatile frame of this boot
+    /// whose tmpfs object is gone becomes `Deleting(VolatileMissing)`, losing its holds, its
+    /// deferred reclaim mark and the pin leases R1 just renewed. R5 then deletes its pool
+    /// objects. With the tmpfs unavailable nothing is touched: one bad setting must not delete
+    /// frames (R-016 D9).
+    fn r1_volatile_missing(&mut self, s: &mut RecoverySummary) -> Result<()> {
+        if !self.hooks.volatile_available() {
+            return Ok(());
+        }
+        let mut missing = Vec::new();
+        for rec in self.frames()? {
+            let FrameState::Committed {
+                durability: FrameDurability::Volatile,
+                objects,
+                ..
+            } = &rec.state
+            else {
+                continue;
+            };
+            for o in objects {
+                if o.location(FrameDurability::Volatile) != ObjectLocation::VolatileTmpfs {
+                    continue;
+                }
+                let exists = self
+                    .hooks
+                    .volatile_object_exists(o)
+                    .map_err(|source| MetaError::Hook {
+                        stage: "volatile_object_exists",
+                        source,
+                    })?;
+                if !exists {
+                    missing.push(rec.clone());
+                    break;
+                }
+            }
+        }
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let now = self.now_ms();
+        let tx = begin_write(&self.db)?;
+        {
+            let mut frames = tx.open_table(FRAMES)?;
+            let mut holds = tx.open_table(HOLDS)?;
+            let mut pending = tx.open_table(PENDING_RECLAIM)?;
+            for rec in &missing {
+                let key = frame_key(&rec.frame_id);
+                let next = FrameRecord {
+                    frame_id: rec.frame_id,
+                    state: FrameState::Deleting {
+                        durability: FrameDurability::Volatile,
+                        objects: rec.state.objects().to_vec(),
+                        reason: DeleteReason::VolatileMissing,
+                        marked_at_ms: now,
+                        owner: rec.state.owner().map(str::to_owned),
+                    },
+                };
+                tables::put_json(&mut frames, &key, &next)?;
+                tables::clear_holds(&mut holds, &rec.frame_id)?;
+                pending.remove(key.as_str())?;
+            }
+        }
+        tx.commit()?;
+        let gone: HashSet<FrameId> = missing.iter().map(|r| r.frame_id).collect();
+        self.pin_leases.retain(|(f, _), _| !gone.contains(f));
+        s.volatile_missing = missing.len();
+        Ok(())
     }
 
     /// R2: gateway fence, then kill old epochs, then mark their worlds `Lost`.
@@ -468,15 +546,19 @@ impl MetaEngine {
 
     /// R6: move unreferenced `objects/` entries into `quarantine/epoch-<n>/`, unless there are
     /// so many that the metadata itself is suspect (then touch nothing and refuse to start).
+    /// Once the pool passed, unreferenced tmpfs objects are deleted outright, outside the
+    /// breaker (R-016 design §八, D8).
     fn r6_quarantine_orphans(&mut self, s: &mut RecoverySummary) -> Result<()> {
         let frames = self.frames()?;
         let mut known = HashSet::new();
+        let mut known_volatile = HashSet::new();
         for rec in &frames {
             let d = rec.state.durability();
             for o in rec.state.objects() {
-                if o.location(d) == ObjectLocation::Pool {
-                    known.insert(o.name());
-                }
+                match o.location(d) {
+                    ObjectLocation::Pool => known.insert(o.name()),
+                    ObjectLocation::VolatileTmpfs => known_volatile.insert(o.name()),
+                };
             }
         }
         let entries = pool::list_objects(&self.cfg)?;
@@ -509,6 +591,16 @@ impl MetaEngine {
                     }
                 }
             }
+        }
+        if self.hooks.volatile_available() {
+            let removed = self
+                .hooks
+                .remove_volatile_orphans(&known_volatile)
+                .map_err(|source| MetaError::Hook {
+                    stage: "remove_volatile_orphans",
+                    source,
+                })?;
+            s.volatile_orphans_removed = removed.len();
         }
         if n == 0 {
             return Ok(());

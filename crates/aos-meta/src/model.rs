@@ -331,6 +331,9 @@ pub enum DeleteReason {
     Reclaimed,
     /// Volatile frame of a previous host boot (R1).
     StaleBoot,
+    /// Volatile frame of this boot whose tmpfs object is gone, e.g. the tmpfs was unmounted
+    /// and mounted again within the boot (R-016 design §八, D9).
+    VolatileMissing,
 }
 
 /// What a Firecracker snapshot frame was taken with (R-014 design §七, D3). A restore needs

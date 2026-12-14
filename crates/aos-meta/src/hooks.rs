@@ -1,5 +1,7 @@
 //! Side-effect hooks driven by recovery and garbage collection.
 
+use std::collections::HashSet;
+use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -23,8 +25,28 @@ pub trait RecoveryHooks: Send {
     /// Destroy a pool object located at `path` (`pool_root/objects/<name>`).
     fn destroy_pool_object(&mut self, path: &Path, object: &ManagedObject) -> io::Result<()>;
 
-    /// Destroy a volatile (tmpfs) object.
+    /// Destroy a volatile (tmpfs) object. While the tmpfs is unavailable this run
+    /// ([`Self::volatile_available`] is `false`) it must succeed without touching anything: the
+    /// object cannot be reached, and recovery must not stop on it (R-016 design §六).
     fn destroy_volatile_object(&mut self, object: &ManagedObject) -> io::Result<()>;
+
+    /// Whether the tmpfs holding volatile objects passed its checks this run. Only then do the
+    /// `VolatileMissing` step and the tmpfs part of R6 run (R-016 design §六, §八).
+    fn volatile_available(&self) -> bool {
+        false
+    }
+
+    /// Whether `object`'s tmpfs file exists. Asked only while [`Self::volatile_available`].
+    fn volatile_object_exists(&mut self, _object: &ManagedObject) -> io::Result<bool> {
+        Ok(true)
+    }
+
+    /// R6: delete every entry of the tmpfs object directory whose name is not in `known`,
+    /// whatever the name, and return the names deleted. Asked only while
+    /// [`Self::volatile_available`]. Not counted by the orphan circuit breaker (R-016 D8).
+    fn remove_volatile_orphans(&mut self, _known: &HashSet<String>) -> io::Result<Vec<OsString>> {
+        Ok(Vec::new())
+    }
 
     /// R6: move an orphaned pool object into the quarantine directory.
     fn quarantine_object(&mut self, from: &Path, to: &Path) -> io::Result<()> {
@@ -54,6 +76,9 @@ pub struct FsArtifactBackend {
     volatile_root: PathBuf,
 }
 
+/// Subdirectory of the volatile root holding frame memory objects (R-016 design §六).
+pub const VOLATILE_OBJECTS_DIR: &str = "objects";
+
 impl FsArtifactBackend {
     /// `volatile_root` is the tmpfs directory holding volatile memory images.
     pub fn new(volatile_root: impl Into<PathBuf>) -> Self {
@@ -62,10 +87,12 @@ impl FsArtifactBackend {
         }
     }
 
-    /// Path of a volatile object.
+    /// Path of a volatile object: `<volatile_root>/objects/<name>`.
     #[must_use]
     pub fn volatile_path(&self, object: &ManagedObject) -> PathBuf {
-        self.volatile_root.join(object.name())
+        self.volatile_root
+            .join(VOLATILE_OBJECTS_DIR)
+            .join(object.name())
     }
 }
 
@@ -84,6 +111,37 @@ impl RecoveryHooks for FsArtifactBackend {
 
     fn destroy_volatile_object(&mut self, object: &ManagedObject) -> io::Result<()> {
         remove_path(&self.volatile_path(object))
+    }
+
+    fn volatile_available(&self) -> bool {
+        true
+    }
+
+    fn volatile_object_exists(&mut self, object: &ManagedObject) -> io::Result<bool> {
+        match std::fs::symlink_metadata(self.volatile_path(object)) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn remove_volatile_orphans(&mut self, known: &HashSet<String>) -> io::Result<Vec<OsString>> {
+        let dir = self.volatile_root.join(VOLATILE_OBJECTS_DIR);
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        let mut removed = Vec::new();
+        for entry in entries {
+            let name = entry?.file_name();
+            if name.to_str().is_some_and(|n| known.contains(n)) {
+                continue;
+            }
+            ignore_not_found(remove_path(&dir.join(&name)))?;
+            removed.push(name);
+        }
+        Ok(removed)
     }
 }
 
