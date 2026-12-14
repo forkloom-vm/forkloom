@@ -225,7 +225,7 @@ python3 -m venv ~/work/forkloom-vm/venv
    - **快照**：
      - 顺序：客体 `FreezeAndSync` → 关闭 vsock → `Paused` → `snapshot/create` 写入 World 的暂存文件 → 仍在暂停中，把盘与两个暂存文件 `FICLONE` 成 root 所有的帧对象，克隆之后再校验大小 → 截断暂存文件 → `Resumed` → 重连 vsock → `PostForkReseed` 解冻源 World；
      - 任一步失败都尽力恢复源 World 并删除未提交的帧；源 World 也恢复不了时句柄中毒，不自动销毁；
-     - `snapshot/create` 与 `snapshot/load` 的时限由 `--fc-snapshot-timeout-secs`（默认 120 s）设定；
+     - 客体 `FreezeAndSync`（含 `syncfs` 刷盘）、`snapshot/create` 与 `snapshot/load` 的时限都由 `--fc-snapshot-timeout-secs`（默认 120 s）设定；
      - `Checkpoint` 整体在阻塞线程上运行（两种驱动都是）。
    - **恢复**：新 jail、新宿主 id；`mem` 与 `vmstate` 以只读方式绑定进 chroot，盘是帧盘的 `FICLONE` 副本；`PostForkReseed` 注入宿主熵并校准时钟后才解冻。
    - **World 文件**：每个 Firecracker World 在 `pool/worlds/` 有盘与两个暂存文件（`w-<id>.mem.snap`、`w-<id>.vmstate.snap`），销毁时一并删除；所有 Firecracker 进程带 `RLIMIT_FSIZE = max(盘大小, 内存字节数)`。
