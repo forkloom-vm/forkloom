@@ -527,6 +527,38 @@ fn prepare_validates_parent_kinds_and_labels() {
     ));
 }
 
+/// R-015-C2: a frame holding `MemImage` or `VmState` must hold all of `DiskImage`, `MemImage`
+/// and `VmState`, with a fingerprint; any part of a VM snapshot alone never commits.
+#[test]
+fn a_frame_with_only_part_of_a_vm_snapshot_never_commits() {
+    let h = Harness::new("vm-snapshot-parts");
+    let (mut e, _) = h.open(boot_a());
+    for (kinds, meta) in [
+        (&[ObjectKind::DiskImage, ObjectKind::MemImage][..], false),
+        (&[ObjectKind::DiskImage, ObjectKind::MemImage][..], true),
+        (&[ObjectKind::DiskImage, ObjectKind::VmState][..], false),
+        (&[ObjectKind::MemImage, ObjectKind::VmState][..], true),
+        (&[ObjectKind::MemImage][..], false),
+        (&[ObjectKind::TreeSubvol, ObjectKind::MemImage, ObjectKind::VmState][..], true),
+    ] {
+        let p = e
+            .prepare_frame(
+                &Harness::prepare_req("alice", FrameDurability::Durable, None, kinds),
+                None,
+            )
+            .unwrap();
+        let bundle = h.produce(&p, e.current_boot());
+        let mut req = Harness::commit_req(p.frame_id, "alice");
+        req.vm_snapshot = meta.then(vm_meta);
+        let r = e.commit_frame(&req, bundle, None);
+        assert!(matches!(r, Err(MetaError::InvalidArgument(_))), "{kinds:?} {meta}: {r:?}");
+        assert!(matches!(
+            e.frame(p.frame_id).unwrap().unwrap().state,
+            FrameState::Preparing { .. }
+        ));
+    }
+}
+
 /// R-014 §七: a frame with `MemImage` and `VmState` commits only with a fingerprint, and any
 /// other frame only without one; the fingerprint is stored and read back.
 #[test]
