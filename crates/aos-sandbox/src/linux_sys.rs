@@ -1965,11 +1965,360 @@ pub fn spawn_exec_in_cgroup(
     Ok(pid as i32)
 }
 
+/// What a Volatile helper child does (R-016 design §四 steps 4 and 6, §七).
+#[derive(Debug, Clone, Copy)]
+enum VolatileOp {
+    /// `fallocate(fd, 0, 0, len)` on each fd.
+    Reserve([RawFd; 2]),
+    /// Copy exactly `len` bytes from offset 0 of `src` to offset 0 of `dst`; with
+    /// `copy_file_range` false only by `pread`/`pwrite`.
+    Copy {
+        src: RawFd,
+        dst: RawFd,
+        copy_file_range: bool,
+    },
+}
+
+/// Reserve `len` bytes in each of `files` (`fallocate(fd, 0, 0, len)`) from a short-lived
+/// child born in the cgroup `cgroup_dirfd` refers to, so the tmpfs pages are charged to that
+/// cgroup, not to `agentd` or a World (R-016 design §四 step 4, §七). `ENOSPC` is returned as
+/// is; a file reserved before a failure keeps its pages until the caller truncates it.
+pub fn volatile_reserve(cgroup_dirfd: &impl AsRawFd, files: [&File; 2], len: u64) -> io::Result<()> {
+    run_volatile_child(
+        cgroup_dirfd.as_raw_fd(),
+        VolatileOp::Reserve([files[0].as_raw_fd(), files[1].as_raw_fd()]),
+        len,
+    )
+}
+
+/// Copy exactly `len` bytes from offset 0 of `src` to offset 0 of `dst` (the fds' own
+/// offsets are not used) from a child as [`volatile_reserve`] makes, by `copy_file_range`,
+/// falling back to `pread`/`pwrite` where the kernel refuses it (R-016 design §四 step 6).
+/// A source that ends before `len` bytes fails with `EIO`.
+pub fn volatile_copy(cgroup_dirfd: &impl AsRawFd, src: &File, dst: &File, len: u64) -> io::Result<()> {
+    run_volatile_child(
+        cgroup_dirfd.as_raw_fd(),
+        VolatileOp::Copy {
+            src: src.as_raw_fd(),
+            dst: dst.as_raw_fd(),
+            copy_file_range: true,
+        },
+        len,
+    )
+}
+
+/// The ranges `close_range` gets in the child: every fd except the two in `kept`, as closed
+/// ranges `first..=last` with `first <= last`, from fd 0 (R-016 design §七, R-016 P2 C7.2).
+fn close_ranges_around(kept: [RawFd; 2]) -> ([(libc::c_uint, libc::c_uint); 3], usize) {
+    let lo = kept[0].min(kept[1]) as libc::c_uint;
+    let hi = kept[0].max(kept[1]) as libc::c_uint;
+    let candidates = [
+        lo.checked_sub(1).map(|last| (0, last)),
+        lo.checked_add(1).zip(hi.checked_sub(1)),
+        hi.checked_add(1).map(|first| (first, libc::c_uint::MAX)),
+    ];
+    let mut out = [(0, 0); 3];
+    let mut n = 0;
+    for (first, last) in candidates.into_iter().flatten() {
+        if first <= last {
+            out[n] = (first, last);
+            n += 1;
+        }
+    }
+    (out, n)
+}
+
+/// Run `op` in a child made by `clone3(CLONE_INTO_CGROUP)` into `cgroup_dirfd` and reap it.
+/// The child never `execve`s, so it is created and waited for on this one thread: its
+/// `PR_SET_PDEATHSIG` fires when the creating thread exits (R-016 design §七).
+fn run_volatile_child(cgroup_dirfd: RawFd, op: VolatileOp, len: u64) -> io::Result<()> {
+    let len = libc::off_t::try_from(len).map_err(|_| io::Error::from_raw_os_error(libc::EFBIG))?;
+    let kept = match op {
+        VolatileOp::Reserve(fds) => fds,
+        VolatileOp::Copy { src, dst, .. } => [src, dst],
+    };
+    let (ranges, n_ranges) = close_ranges_around(kept);
+    let parent = std::process::id() as libc::pid_t;
+    let args = CloneArgs {
+        flags: CLONE_INTO_CGROUP,
+        pidfd: 0,
+        child_tid: 0,
+        parent_tid: 0,
+        exit_signal: libc::SIGCHLD as u64,
+        stack: 0,
+        stack_size: 0,
+        tls: 0,
+        set_tid: 0,
+        set_tid_size: 0,
+        cgroup: cgroup_dirfd as u64,
+    };
+    // SAFETY: `args` has the exact `struct clone_args` layout. The child runs only
+    // `volatile_child`, which makes async-signal-safe raw syscalls and never returns.
+    let pid = unsafe { libc::syscall(SYS_CLONE3, &args as *const CloneArgs, mem::size_of::<CloneArgs>()) };
+    if pid < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if pid == 0 {
+        // SAFETY: we are the cloned child; see `volatile_child`.
+        unsafe { volatile_child(parent, &ranges[..n_ranges], op, len) }
+    }
+    match wait_child(pid as i32, false)? {
+        Some(ChildExit::Exited(0)) => Ok(()),
+        Some(ChildExit::Exited(errno)) => Err(io::Error::from_raw_os_error(errno)),
+        other => Err(io::Error::other(format!("the Volatile helper ended with {other:?}"))),
+    }
+}
+
+/// End the child with `_exit(code)` (`exit_group`).
+unsafe fn child_exit(code: libc::c_int) -> ! {
+    // SAFETY: `_exit` is async-signal-safe and never returns.
+    unsafe { libc::_exit(code & 0xff) }
+}
+
+/// The Volatile helper child (R-016 design §七): only raw async-signal-safe syscalls on stack
+/// data, no heap, no locks, no panics; its exit status is 0 or an errno. It dies with its
+/// creator, keeps only the fds `op` names, then does `op`.
+#[inline(never)]
+unsafe fn volatile_child(
+    parent: libc::pid_t,
+    close: &[(libc::c_uint, libc::c_uint)],
+    op: VolatileOp,
+    len: libc::off_t,
+) -> ! {
+    // SAFETY: raw syscalls on values prepared before `clone3`.
+    unsafe {
+        if libc::syscall(libc::SYS_prctl, libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
+            child_exit(raw_errno());
+        }
+        // `agentd` may have died between `clone3` and `prctl`.
+        if libc::syscall(libc::SYS_getppid) as libc::pid_t != parent {
+            child_exit(libc::ESRCH);
+        }
+        // Flags 0: closed now. The child never `execve`s, so `O_CLOEXEC` would not close the
+        // host and pool locks it inherited.
+        for &(first, last) in close {
+            if libc::syscall(SYS_CLOSE_RANGE, first, last, 0 as libc::c_uint) != 0 {
+                child_exit(raw_errno());
+            }
+        }
+        let rc = match op {
+            VolatileOp::Reserve(fds) => {
+                let mut rc = 0;
+                for fd in fds {
+                    rc = loop {
+                        if libc::syscall(libc::SYS_fallocate, fd, 0 as libc::c_int, 0 as libc::off_t, len) == 0 {
+                            break 0;
+                        }
+                        let e = raw_errno();
+                        if e != libc::EINTR {
+                            break e;
+                        }
+                    };
+                    if rc != 0 {
+                        break;
+                    }
+                }
+                rc
+            }
+            VolatileOp::Copy {
+                src,
+                dst,
+                copy_file_range,
+            } => child_copy(src, dst, len, copy_file_range),
+        };
+        child_exit(rc)
+    }
+}
+
+/// Copy exactly `len` bytes at offset 0 from `src` to `dst`; 0 or an errno, `EIO` when `src`
+/// ends early (R-016 P2 C7.1).
+#[inline(never)]
+unsafe fn child_copy(src: RawFd, dst: RawFd, len: libc::off_t, mut use_cfr: bool) -> libc::c_int {
+    let mut buf = [0u8; 64 * 1024];
+    let mut off: libc::off_t = 0;
+    // SAFETY: raw syscalls on the kept fds, the stack buffer and stack offsets.
+    unsafe {
+        while off < len {
+            let want = (len - off).min(1 << 30) as usize;
+            if use_cfr {
+                let mut off_in: libc::loff_t = off;
+                let mut off_out: libc::loff_t = off;
+                let n = libc::syscall(
+                    libc::SYS_copy_file_range,
+                    src,
+                    &mut off_in as *mut libc::loff_t,
+                    dst,
+                    &mut off_out as *mut libc::loff_t,
+                    want,
+                    0 as libc::c_uint,
+                );
+                if n > 0 {
+                    off += n as libc::off_t;
+                    continue;
+                }
+                if n == 0 {
+                    return libc::EIO;
+                }
+                match raw_errno() {
+                    libc::EINTR => {}
+                    libc::EXDEV | libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP => use_cfr = false,
+                    e => return e,
+                }
+                continue;
+            }
+            let chunk = want.min(buf.len());
+            let n = libc::syscall(libc::SYS_pread64, src, buf.as_mut_ptr(), chunk, off);
+            if n == 0 {
+                return libc::EIO;
+            }
+            if n < 0 {
+                match raw_errno() {
+                    libc::EINTR => continue,
+                    e => return e,
+                }
+            }
+            let n = n as usize;
+            let mut done = 0;
+            while done < n {
+                let w = libc::syscall(
+                    libc::SYS_pwrite64,
+                    dst,
+                    buf.as_ptr().add(done),
+                    n - done,
+                    off + done as libc::off_t,
+                );
+                if w < 0 {
+                    match raw_errno() {
+                        libc::EINTR => continue,
+                        e => return e,
+                    }
+                }
+                if w == 0 {
+                    return libc::EIO;
+                }
+                done += w as usize;
+            }
+            off += n as libc::off_t;
+        }
+    }
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Write;
+    use std::os::unix::fs::{FileExt, MetadataExt};
 
     use super::*;
+
+    /// This process's own cgroup v2 directory, or `None` (with a note) where a test cannot
+    /// `clone3(CLONE_INTO_CGROUP)` into it: not root or no cgroup v2.
+    fn own_cgroup() -> Option<OwnedFd> {
+        if current_euid_egid().0 != 0 {
+            eprintln!("skipped: needs root for CLONE_INTO_CGROUP");
+            return None;
+        }
+        let rel = std::fs::read_to_string("/proc/self/cgroup")
+            .ok()?
+            .lines()
+            .find_map(|l| l.strip_prefix("0::").map(str::to_owned))?;
+        let dir = Path::new("/sys/fs/cgroup").join(rel.trim_start_matches('/'));
+        match open_dir_nofollow_cloexec(&dir) {
+            Ok(fd) => Some(fd),
+            Err(e) => {
+                eprintln!("skipped: no cgroup v2 directory {}: {e}", dir.display());
+                None
+            }
+        }
+    }
+
+    fn scratch(name: &str, bytes: &[u8]) -> (std::path::PathBuf, File) {
+        let path = std::env::temp_dir().join(format!("vol-helper-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        f.write_all_at(bytes, 0).unwrap();
+        (path, f)
+    }
+
+    #[test]
+    fn the_child_keeps_exactly_its_two_fds() {
+        let all = |kept| {
+            let (r, n) = close_ranges_around(kept);
+            r[..n].to_vec()
+        };
+        let max = libc::c_uint::MAX;
+        assert_eq!(all([3, 4]), [(0, 2), (5, max)]);
+        assert_eq!(all([4, 3]), [(0, 2), (5, max)]);
+        assert_eq!(all([0, 7]), [(1, 6), (8, max)]);
+        assert_eq!(all([5, 5]), [(0, 4), (6, max)]);
+        assert_eq!(all([9, 4]), [(0, 3), (5, 8), (10, max)]);
+        assert_eq!(all([0, 1]), [(2, max)]);
+    }
+
+    #[test]
+    fn reserve_allocates_both_files_in_the_cgroup() {
+        let Some(cg) = own_cgroup() else { return };
+        let len = 3 << 20;
+        let (pa, a) = scratch("reserve-a", b"");
+        let (pb, b) = scratch("reserve-b", b"");
+        volatile_reserve(&cg, [&a, &b], len).unwrap();
+        for f in [&a, &b] {
+            let md = f.metadata().unwrap();
+            assert_eq!(md.len(), len);
+            assert!(md.blocks() * 512 >= len, "{} blocks", md.blocks());
+        }
+        for p in [pa, pb] {
+            std::fs::remove_file(p).unwrap();
+        }
+    }
+
+    #[test]
+    fn copy_takes_exactly_len_bytes_from_offset_0_either_way() {
+        let Some(cg) = own_cgroup() else { return };
+        let len: usize = 200 * 1024 + 7;
+        let data: Vec<u8> = (0..len + 4096).map(|i| (i % 251) as u8).collect();
+        for cfr in [true, false] {
+            let (ps, mut src) = scratch(&format!("copy-src-{cfr}"), &data);
+            let (pd, dst) = scratch(&format!("copy-dst-{cfr}"), b"");
+            dst.set_len(len as u64).unwrap();
+            // The fds' own offsets are not used.
+            std::io::Seek::seek(&mut src, std::io::SeekFrom::Start(100)).unwrap();
+            let op = VolatileOp::Copy {
+                src: src.as_raw_fd(),
+                dst: dst.as_raw_fd(),
+                copy_file_range: cfr,
+            };
+            run_volatile_child(cg.as_raw_fd(), op, len as u64).unwrap();
+            assert_eq!(std::fs::read(&pd).unwrap(), data[..len], "copy_file_range {cfr}");
+            for p in [ps, pd] {
+                std::fs::remove_file(p).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_source_shorter_than_len_fails_with_eio_either_way() {
+        let Some(cg) = own_cgroup() else { return };
+        for cfr in [true, false] {
+            let (ps, src) = scratch(&format!("short-src-{cfr}"), &[7u8; 1000]);
+            let (pd, dst) = scratch(&format!("short-dst-{cfr}"), b"");
+            let op = VolatileOp::Copy {
+                src: src.as_raw_fd(),
+                dst: dst.as_raw_fd(),
+                copy_file_range: cfr,
+            };
+            let err = run_volatile_child(cg.as_raw_fd(), op, 4096).unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(libc::EIO), "copy_file_range {cfr}: {err}");
+            for p in [ps, pd] {
+                std::fs::remove_file(p).unwrap();
+            }
+        }
+    }
 
     #[test]
     fn read_to_end_within_stops_at_the_deadline_while_the_writer_stays_open() {

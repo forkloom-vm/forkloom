@@ -11,7 +11,10 @@
 //!   world's Firecracker writes a snapshot ([`BlockStore::create_world_staging`]).
 //! * Snapshot frame objects: `objects/f-<frame>-{disk.img,mem.img,vmstate}`, created empty by
 //!   [`BlockStore::create_snapshot_targets`], filled from the world's disk and staging files by
-//!   [`BlockStore::capture_world`], sealed by [`BlockStore::seal_snapshot`].
+//!   [`BlockStore::capture_world`], sealed by [`BlockStore::seal_snapshot`]. A `Volatile`
+//!   snapshot keeps only `disk.img` and `vmstate` in the pool
+//!   ([`BlockStore::create_volatile_snapshot_targets`]); its memory goes to the tmpfs
+//!   (`VolatileStore`, R-016 design §四).
 //!
 //! Every open goes through the pool root fd with `openat2(RESOLVE_IN_ROOT |
 //! RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)`. Deletes go through
@@ -42,19 +45,24 @@ const SNAPSHOT_KINDS: [ObjectKind; 3] = [
     ObjectKind::VmState,
 ];
 
+/// The pool objects of a `Volatile` snapshot frame: its memory is in the tmpfs.
+const VOLATILE_SNAPSHOT_KINDS: [ObjectKind; 2] = [ObjectKind::DiskImage, ObjectKind::VmState];
+
 /// Disk images in a [`TreeStore`] pool.
 #[derive(Debug, Clone)]
 pub struct BlockStore {
     store: TreeStore,
 }
 
-/// The three objects of snapshot frame [`Self::frame`], open for writing. Made by
-/// [`BlockStore::create_snapshot_targets`].
+/// The pool objects of snapshot frame [`Self::frame`], open for writing: all three, made by
+/// [`BlockStore::create_snapshot_targets`], or without the memory for a `Volatile` snapshot,
+/// made by [`BlockStore::create_volatile_snapshot_targets`].
 #[derive(Debug)]
 pub struct SnapshotTargets {
     frame: FrameId,
     disk: File,
-    mem: File,
+    /// `None` for a `Volatile` snapshot.
+    mem: Option<File>,
     vmstate: File,
 }
 
@@ -65,12 +73,18 @@ impl SnapshotTargets {
         self.frame
     }
 
-    fn file(&self, kind: ObjectKind) -> &File {
-        match kind {
-            ObjectKind::MemImage => &self.mem,
-            ObjectKind::VmState => &self.vmstate,
-            _ => &self.disk,
-        }
+    /// Whether the snapshot's memory goes to the tmpfs, not the pool.
+    #[must_use]
+    pub fn is_volatile(&self) -> bool {
+        self.mem.is_none()
+    }
+
+    /// The targets with their kinds, in the order the store handles them.
+    fn files(&self) -> Vec<(ObjectKind, &File)> {
+        let mut files = vec![(ObjectKind::DiskImage, &self.disk)];
+        files.extend(self.mem.as_ref().map(|f| (ObjectKind::MemImage, f)));
+        files.push((ObjectKind::VmState, &self.vmstate));
+        files
     }
 }
 
@@ -84,13 +98,13 @@ pub struct SnapshotSizes {
     pub mem: u64,
 }
 
-/// The sealed objects of a snapshot frame, with their proofs.
+/// The sealed pool objects of a snapshot frame, with their proofs.
 #[derive(Debug)]
 pub struct SealedSnapshot {
     /// `f-<frame>-disk.img`.
     pub disk: Persisted<BlockImageHandle>,
-    /// `f-<frame>-mem.img`.
-    pub mem: Persisted<BlockImageHandle>,
+    /// `f-<frame>-mem.img`; `None` for a `Volatile` snapshot.
+    pub mem: Option<Persisted<BlockImageHandle>>,
     /// `f-<frame>-vmstate`.
     pub vmstate: Persisted<BlockImageHandle>,
 }
@@ -194,30 +208,52 @@ impl BlockStore {
     /// root-owned). Call it only after T1 recorded the frame. On failure the objects this call
     /// created are deleted again; one that already existed is left alone.
     pub fn create_snapshot_targets(&self, frame: FrameId) -> Result<SnapshotTargets> {
+        let [disk, mem, vmstate] = self.create_objects(frame, SNAPSHOT_KINDS)?;
+        Ok(SnapshotTargets {
+            frame,
+            disk,
+            mem: Some(mem),
+            vmstate,
+        })
+    }
+
+    /// [`Self::create_snapshot_targets`] for a `Volatile` snapshot: only the disk and the
+    /// `vmstate` objects; the memory object is in the tmpfs.
+    pub fn create_volatile_snapshot_targets(&self, frame: FrameId) -> Result<SnapshotTargets> {
+        let [disk, vmstate] = self.create_objects(frame, VOLATILE_SNAPSHOT_KINDS)?;
+        Ok(SnapshotTargets {
+            frame,
+            disk,
+            mem: None,
+            vmstate,
+        })
+    }
+
+    /// Create `frame`'s empty objects of `kinds`; on failure delete those this call created.
+    fn create_objects<const N: usize>(
+        &self,
+        frame: FrameId,
+        kinds: [ObjectKind; N],
+    ) -> Result<[File; N]> {
         let root = self.root()?;
-        let mut files = Vec::with_capacity(SNAPSHOT_KINDS.len());
-        for kind in SNAPSHOT_KINDS {
+        let mut files = Vec::with_capacity(N);
+        for kind in kinds {
             match self.create_object(&root, frame, kind) {
                 Ok(f) => files.push(f),
                 Err(e) => {
-                    for made in SNAPSHOT_KINDS.iter().take(files.len()) {
+                    for made in kinds.iter().take(files.len()) {
                         let _ = self.destroy_image(&self.frame_object_path(frame, *made));
                     }
                     return Err(e);
                 }
             }
         }
-        let [disk, mem, vmstate]: [File; 3] = files.try_into().expect("three kinds");
-        Ok(SnapshotTargets {
-            frame,
-            disk,
-            mem,
-            vmstate,
-        })
+        Ok(files.try_into().expect("one file per kind"))
     }
 
     /// Fill `targets` from world `world`'s disk and staging files while its Firecracker is
-    /// paused (R-014 design §四 step 3.5). First opens all three sources (`O_NOFOLLOW`) and
+    /// paused (R-014 design §四 step 3.5). For `Volatile` targets the memory staging file is
+    /// not read (R-016 design §四 step 5.3). First opens the sources (`O_NOFOLLOW`) and
     /// requires each to be a regular file with one link owned by `owner_uid`, the world's host
     /// id. Then `FICLONE`s each into its target (on a non-Btrfs test pool, copies at most one
     /// byte more than the target may hold). Sizes are checked only on the root-owned targets,
@@ -230,11 +266,20 @@ impl BlockStore {
         sizes: SnapshotSizes,
     ) -> Result<()> {
         let root = self.root()?;
-        let names = [
-            world_file_name(world, WORLD_DISK_SUFFIX)?,
-            world_file_name(world, WORLD_MEM_STAGING_SUFFIX)?,
-            world_file_name(world, WORLD_VMSTATE_STAGING_SUFFIX)?,
-        ];
+        let files = targets.files();
+        let names = files
+            .iter()
+            .map(|(kind, _)| {
+                world_file_name(
+                    world,
+                    match kind {
+                        ObjectKind::MemImage => WORLD_MEM_STAGING_SUFFIX,
+                        ObjectKind::VmState => WORLD_VMSTATE_STAGING_SUFFIX,
+                        _ => WORLD_DISK_SUFFIX,
+                    },
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
         let mut sources = Vec::with_capacity(names.len());
         for name in &names {
             let path = self.store.worlds_dir().join(name);
@@ -256,8 +301,7 @@ impl BlockStore {
             }
             sources.push(src);
         }
-        for ((kind, src), name) in SNAPSHOT_KINDS.into_iter().zip(&sources).zip(&names) {
-            let dst = targets.file(kind);
+        for (((kind, dst), src), name) in files.into_iter().zip(&sources).zip(&names) {
             let target = self.frame_object_path(targets.frame, kind);
             let ctx = |what: &str| format!("capturing {name} into {}: {what}", target.display());
             let rule = SizeRule::for_snapshot(kind, sizes);
@@ -289,7 +333,7 @@ impl BlockStore {
         )
     }
 
-    /// Seal the three objects of a captured snapshot as [`Self::seal_image`] does, with the
+    /// Seal the pool objects of a captured snapshot as [`Self::seal_image`] does, with the
     /// sizes [`Self::capture_world`] checked. Closes the targets' write fds first. On failure
     /// the objects are left for the caller to delete with the frame.
     pub fn seal_snapshot(
@@ -298,12 +342,17 @@ impl BlockStore {
         sizes: SnapshotSizes,
     ) -> Result<SealedSnapshot> {
         let frame = targets.frame;
+        let volatile = targets.is_volatile();
         drop(targets);
         let root = self.root()?;
         let seal = |kind| self.seal_object(&root, frame, kind, SizeRule::for_snapshot(kind, sizes));
         Ok(SealedSnapshot {
             disk: seal(ObjectKind::DiskImage)?,
-            mem: seal(ObjectKind::MemImage)?,
+            mem: if volatile {
+                None
+            } else {
+                Some(seal(ObjectKind::MemImage)?)
+            },
             vmstate: seal(ObjectKind::VmState)?,
         })
     }

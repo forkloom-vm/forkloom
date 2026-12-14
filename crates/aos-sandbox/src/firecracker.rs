@@ -75,6 +75,9 @@ pub struct WorldFiles {
     pub mem_staging: PathBuf,
     /// `worlds/w-<id>.vmstate.snap`.
     pub vmstate_staging: PathBuf,
+    /// `VOL/worlds/w-<id>.mem.vsnap` in the tmpfs, bound to [`SNAPSHOT_STAGING_VMEM`], when
+    /// `Volatile` checkpoints are available (R-016 design §六); `None` otherwise.
+    pub vmem_staging: Option<PathBuf>,
 }
 
 /// Kernel command line of every World: serial off, the initramfs's `/init` is `aos-guest`,
@@ -227,6 +230,9 @@ pub fn read_vsock_reply<R: Read>(r: &mut R) -> io::Result<u32> {
 pub const SNAPSHOT_STAGING_VMSTATE: &str = "/snap.vmstate";
 /// See [`SNAPSHOT_STAGING_VMSTATE`].
 pub const SNAPSHOT_STAGING_MEM: &str = "/snap.mem";
+/// Where the World's Firecracker writes the memory of a `Volatile` snapshot: the World's
+/// tmpfs staging file (R-016 design §四 step 5.2).
+pub const SNAPSHOT_STAGING_VMEM: &str = "/snap.vmem";
 /// Where a restoring Firecracker reads the frame's `vmstate` inside its chroot (read-only bind).
 pub const RESTORE_VMSTATE: &str = "/vmstate";
 /// Where a restoring Firecracker reads the frame's memory inside its chroot (read-only bind).
@@ -276,13 +282,14 @@ pub fn cpu_identity_sha256(cpuinfo: &str) -> Result<String, String> {
     Ok(hex(&Sha256::digest(canonical.as_bytes())))
 }
 
-/// Body of `PUT /snapshot/create`: a full snapshot into the bound staging files.
+/// Body of `PUT /snapshot/create`: a full snapshot into the bound staging files, the memory
+/// into `mem_file_path` ([`SNAPSHOT_STAGING_MEM`] or [`SNAPSHOT_STAGING_VMEM`]).
 #[must_use]
-pub fn snapshot_create_body() -> serde_json::Value {
+pub fn snapshot_create_body(mem_file_path: &str) -> serde_json::Value {
     serde_json::json!({
         "snapshot_type": "Full",
         "snapshot_path": SNAPSHOT_STAGING_VMSTATE,
-        "mem_file_path": SNAPSHOT_STAGING_MEM,
+        "mem_file_path": mem_file_path,
     })
 }
 
@@ -605,6 +612,7 @@ mod linux_impl {
                 netns: cfg.jail_root.join("netns").join(&name),
                 disk: None,
                 staging: Vec::new(),
+                volatile_staging: false,
                 disk_size: 0,
                 jailer: None,
             };
@@ -696,6 +704,18 @@ mod linux_impl {
                 f.set_permissions(fs::Permissions::from_mode(0o600))?;
                 staging.push(f);
             }
+            // The tmpfs staging file of `Volatile` snapshots, the same way (R-016 design §六).
+            let vmem = match &files.vmem_staging {
+                None => None,
+                Some(path) => {
+                    let f = open_singly_linked(path, true, "open_volatile_staging_file")?;
+                    world.staging.push(path.clone());
+                    std::os::unix::fs::fchown(&f, Some(h), Some(h))?;
+                    f.set_permissions(fs::Permissions::from_mode(0o600))?;
+                    world.volatile_staging = true;
+                    Some(f)
+                }
+            };
 
             // The World cgroup, limits in place before the jailer is born in it.
             let epoch_dir = world.cgroup.parent().expect("world cgroup has a parent");
@@ -724,6 +744,9 @@ mod linux_impl {
                 (Bind::Fd(&staging[0], false), &SNAPSHOT_STAGING_MEM[1..]),
                 (Bind::Fd(&staging[1], false), &SNAPSHOT_STAGING_VMSTATE[1..]),
             ];
+            if let Some(f) = &vmem {
+                binds.push((Bind::Fd(f, false), &SNAPSHOT_STAGING_VMEM[1..]));
+            }
             match &restore {
                 None => binds.extend([
                     (Bind::Path(boot_dir.join("vmlinux")), "vmlinux"),
@@ -749,7 +772,7 @@ mod linux_impl {
                     SandboxError::spawn("bind_into_chroot", format!("{}: {e}", target.display()))
                 })?;
             }
-            drop((disk_file, staging));
+            drop((disk_file, staging, vmem));
             OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -1174,6 +1197,8 @@ mod linux_impl {
         disk: Option<PathBuf>,
         /// The staging files handed to H so far.
         staging: Vec<PathBuf>,
+        /// Whether the tmpfs staging file is bound to [`SNAPSHOT_STAGING_VMEM`].
+        volatile_staging: bool,
         /// Bytes of the disk, read while root owned it.
         disk_size: u64,
         /// The jailer while not yet reaped.
@@ -1450,15 +1475,19 @@ mod linux_impl {
             Ok(self.poison_on_transport_error(r)?.disk_clean)
         }
 
-        /// Steps 3.3–3.5 while the guest is frozen and its connection closed. Records in
-        /// `pause` how far pausing the VM got.
+        /// Steps 3.3–3.5 while the guest is frozen and its connection closed, the memory
+        /// written to `mem_path`. Records in `pause` how far pausing the VM got and in
+        /// `create_sent` whether `snapshot/create` was sent.
+        #[allow(clippy::too_many_arguments)]
         fn snapshot_frozen(
             &self,
             root_fd: &OwnedFd,
             store: &BlockStore,
             targets: &SnapshotTargets,
             sizes: SnapshotSizes,
+            mem_path: &str,
             pause: &mut Pause,
+            create_sent: &mut bool,
         ) -> Result<(), SandboxError> {
             let failed = |stage, e: io::Error| SandboxError::SnapshotFailed {
                 stage,
@@ -1476,12 +1505,13 @@ mod linux_impl {
             )
             .map_err(|e| failed("pause", e))?;
             *pause = Pause::Paused;
+            *create_sent = true;
             api_call(
                 root_fd,
                 self.h,
                 "PUT",
                 "/snapshot/create",
-                &snapshot_create_body().to_string(),
+                &snapshot_create_body(mem_path).to_string(),
                 self.snapshot_timeout,
             )
             .map_err(|e| failed("snapshot_create", e))?;
@@ -1592,8 +1622,34 @@ mod linux_impl {
             store: &BlockStore,
             targets: &SnapshotTargets,
             freeze: FreezeOptions,
+            vmem: Option<&File>,
         ) -> Result<VmCheckpoint, SandboxError> {
-            let disk_clean = self.freeze_for_snapshot(freeze)?;
+            if targets.is_volatile() != vmem.is_some() {
+                return Err(SandboxError::InvalidConfig(
+                    "a Volatile snapshot takes the tmpfs staging file, a Durable one does not"
+                        .into(),
+                ));
+            }
+            if vmem.is_some() && !self.world.volatile_staging {
+                return Err(SandboxError::InvalidConfig(format!(
+                    "World {} was spawned without a tmpfs staging file",
+                    self.info.world_id
+                )));
+            }
+            // R-016 design §四 failure table: on failure the tmpfs staging file the caller
+            // reserved is truncated here, but only where Firecracker no longer writes it:
+            // `snapshot/create` was never sent (R-016 P2 C6), or `Resumed` was answered, so a
+            // `snapshot/create` given up on has finished. Pages written after an earlier
+            // truncation would be charged to the World. If `Resumed` fails it keeps its pages
+            // until DestroyWorld. On success the caller copies it and truncates it.
+            let truncate_vmem = || vmem.map(|f| f.set_len(0));
+            let disk_clean = match self.freeze_for_snapshot(freeze) {
+                Ok(clean) => clean,
+                Err(e) => {
+                    let _ = truncate_vmem();
+                    return Err(e);
+                }
+            };
             // 3.2: the snapshot must not carry a live connection; the guest is frozen and
             // waits for a new one.
             if let Some(conn) = self.conn.take() {
@@ -1605,8 +1661,22 @@ mod linux_impl {
             };
             let root_fd = self.world.open_root();
             let mut pause = Pause::NotSent;
+            let mut create_sent = false;
+            let mem_path = if vmem.is_some() {
+                SNAPSHOT_STAGING_VMEM
+            } else {
+                SNAPSHOT_STAGING_MEM
+            };
             let snapshot = match &root_fd {
-                Ok(fd) => self.snapshot_frozen(fd, store, targets, sizes, &mut pause),
+                Ok(fd) => self.snapshot_frozen(
+                    fd,
+                    store,
+                    targets,
+                    sizes,
+                    mem_path,
+                    &mut pause,
+                    &mut create_sent,
+                ),
                 Err(e) => Err(SandboxError::SnapshotFailed {
                     stage: "open_chroot",
                     message: e.to_string(),
@@ -1616,30 +1686,37 @@ mod linux_impl {
             let world = format!("w-{}", self.info.world_id);
             let truncated = store.truncate_world_staging(&world);
             let resumed = self.resume_vm(&root_fd, pause);
-            if resumed.is_ok() && snapshot.is_err() {
+            let resumed_ok = resumed.is_ok();
+            if resumed_ok && snapshot.is_err() {
                 // Firecracker answers its API one request at a time: once it has answered
                 // `Resumed`, a `snapshot/create` given up on has finished, and what it wrote
                 // after the truncation above goes too. If `Resumed` fails, the World is
                 // poisoned and its staging files go with it at DestroyWorld.
                 let _ = store.truncate_world_staging(&world);
             }
-            match resumed.and_then(|()| self.reconnect_after_snapshot(&root_fd)) {
-                Ok(conn) => self.conn = Some(conn),
+            let result = match resumed.and_then(|()| self.reconnect_after_snapshot(&root_fd)) {
+                Ok(conn) => {
+                    self.conn = Some(conn);
+                    snapshot.and_then(|()| {
+                        truncated.map_err(|e| SandboxError::SnapshotFailed {
+                            stage: "truncate_staging",
+                            message: e.to_string(),
+                        })
+                    })
+                }
                 Err(e) => {
                     // D11: the World stays up but unusable until DestroyWorld.
                     self.poisoned = true;
-                    return Err(match snapshot {
+                    Err(match snapshot {
                         Err(first) => first,
                         Ok(()) => e,
-                    });
+                    })
                 }
+            };
+            if result.is_err() && (resumed_ok || !create_sent) {
+                let _ = truncate_vmem();
             }
-            snapshot?;
-            truncated.map_err(|e| SandboxError::SnapshotFailed {
-                stage: "truncate_staging",
-                message: e.to_string(),
-            })?;
-            Ok(VmCheckpoint {
+            result.map(|()| VmCheckpoint {
                 disk_clean,
                 disk_bytes: sizes.disk,
                 mem_bytes: sizes.mem,
@@ -1768,6 +1845,7 @@ mod linux_impl {
                 netns: "/nonexistent/netns".into(),
                 disk: None,
                 staging: Vec::new(),
+                volatile_staging: false,
                 disk_size: 0,
                 jailer: None,
             };
@@ -1968,7 +2046,7 @@ mod linux_impl {
                 .create_snapshot_targets(aos_types::FrameId::random())
                 .unwrap();
             let err = be
-                .checkpoint_vm(&store, &targets, FreezeOptions::disk_clean())
+                .checkpoint_vm(&store, &targets, FreezeOptions::disk_clean(), None)
                 .unwrap_err();
             let seen = api.join().unwrap();
             assert!(
@@ -2003,7 +2081,7 @@ mod linux_impl {
                 .create_snapshot_targets(aos_types::FrameId::random())
                 .unwrap();
             let err = be
-                .checkpoint_vm(&store, &targets, FreezeOptions::disk_clean())
+                .checkpoint_vm(&store, &targets, FreezeOptions::disk_clean(), None)
                 .unwrap_err();
             let seen = api.join().unwrap();
             assert!(
@@ -2016,6 +2094,195 @@ mod linux_impl {
                 seen[1].starts_with("PATCH /vm") && seen[1].contains("Resumed"),
                 "{seen:?}"
             );
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        /// Bytes of the reserved tmpfs staging file in the tests below.
+        const RESERVED: u64 = 1 << 20;
+
+        /// [`backend_with_fake_vm`] spawned with a tmpfs staging file: `<dir>/vsnap`, already
+        /// reserved to [`RESERVED`] bytes, and `Volatile` targets.
+        fn volatile_backend(
+            dir: &Path,
+        ) -> (FirecrackerWorldBackend, BlockStore, File, SnapshotTargets) {
+            let (mut be, store, _) = backend_with_fake_vm(dir);
+            be.world.volatile_staging = true;
+            let vmem = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(dir.join("vsnap"))
+                .unwrap();
+            vmem.set_len(RESERVED).unwrap();
+            let targets = store
+                .create_volatile_snapshot_targets(aos_types::FrameId::random())
+                .unwrap();
+            (be, store, vmem, targets)
+        }
+
+        /// R-016 P2 C6: Firecracker writes the tmpfs staging file only after `snapshot/create`,
+        /// so a refused `FreezeAndSync` frees the reserved pages at once.
+        #[test]
+        fn a_refused_freeze_truncates_the_tmpfs_staging_file_at_once() {
+            use aos_guest::{FrameCodec, GuestResponse, RequestEnvelope, ResponseEnvelope};
+            let dir = fake_vm_dir("volatile-refused-freeze");
+            let (a, b) = UnixStream::pair().unwrap();
+            thread::spawn(move || {
+                let codec = FrameCodec::default();
+                let (mut r, mut w) = (b.try_clone().unwrap(), b);
+                let req: RequestEnvelope = codec.read_frame(&mut r).unwrap().unwrap();
+                let resp = GuestResponse::Error {
+                    code: aos_guest::ErrorCode::InvalidStateTransition,
+                    message: "busy".into(),
+                };
+                codec
+                    .write_frame(&mut w, &ResponseEnvelope::new(req.req_id, resp))
+                    .unwrap();
+                thread::sleep(Duration::from_secs(1));
+            });
+            let (_, store, vmem, targets) = volatile_backend(&dir);
+            let mut be = backend_over(a, Duration::from_millis(500));
+            be.world.volatile_staging = true;
+            let err = be
+                .checkpoint_vm(&store, &targets, FreezeOptions::disk_clean(), Some(&vmem))
+                .unwrap_err();
+            assert!(matches!(err, SandboxError::GuestError { .. }), "{err:?}");
+            assert_eq!(vmem.metadata().unwrap().len(), 0);
+            assert!(!be.poisoned);
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        /// R-016 P2 C6: when the chroot cannot be opened, `snapshot/create` is never sent and
+        /// `Resumed` cannot be, so the World is poisoned, yet the tmpfs staging file is
+        /// truncated: Firecracker never writes it.
+        #[test]
+        fn an_unopenable_chroot_still_truncates_the_tmpfs_staging_file() {
+            let dir = fake_vm_dir("volatile-no-chroot");
+            let (mut be, store, vmem, targets) = volatile_backend(&dir);
+            be.world.dir = dir.join("gone");
+            let err = be
+                .checkpoint_vm(&store, &targets, FreezeOptions::disk_clean(), Some(&vmem))
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    SandboxError::SnapshotFailed {
+                        stage: "open_chroot",
+                        ..
+                    }
+                ),
+                "{err:?}"
+            );
+            assert!(be.poisoned);
+            assert_eq!(vmem.metadata().unwrap().len(), 0);
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        /// R-016 design §四 (R-016-C3): after a `snapshot/create` given up on, the tmpfs
+        /// staging file keeps its pages until `Resumed` is answered, then is truncated.
+        #[test]
+        fn a_volatile_snapshot_given_up_on_is_truncated_only_once_resumed() {
+            let dir = fake_vm_dir("volatile-late-snapshot");
+            let (mut be, store, vmem, targets) = volatile_backend(&dir);
+            let at_resume = Arc::new(Mutex::new(None));
+            let (seen_len, path) = (at_resume.clone(), dir.join("vsnap"));
+            let api = fake_api(&dir, 3, move |line| {
+                if line.contains("/snapshot/create") {
+                    None
+                } else {
+                    if line.contains("Resumed") {
+                        *seen_len.lock().unwrap() = Some(fs::metadata(&path).unwrap().len());
+                    }
+                    Some(204)
+                }
+            });
+            let err = be
+                .checkpoint_vm(&store, &targets, FreezeOptions::disk_clean(), Some(&vmem))
+                .unwrap_err();
+            let seen = api.join().unwrap();
+            assert!(
+                matches!(
+                    err,
+                    SandboxError::SnapshotFailed {
+                        stage: "snapshot_create",
+                        ..
+                    }
+                ),
+                "{err:?}"
+            );
+            assert!(
+                seen[1].contains("\"mem_file_path\":\"/snap.vmem\""),
+                "{seen:?}"
+            );
+            assert_eq!(
+                *at_resume.lock().unwrap(),
+                Some(RESERVED),
+                "truncated before Resumed"
+            );
+            assert_eq!(vmem.metadata().unwrap().len(), 0);
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        /// R-016 design §四: if `Resumed` fails after `snapshot/create` was sent, Firecracker
+        /// may still write the tmpfs staging file, so it keeps its reserved pages and the
+        /// handle is poisoned.
+        #[test]
+        fn a_failed_resume_keeps_the_tmpfs_staging_file_reserved() {
+            let dir = fake_vm_dir("volatile-failed-resume");
+            let (mut be, store, vmem, targets) = volatile_backend(&dir);
+            let api = fake_api(&dir, 3, |line| {
+                if line.contains("/snapshot/create") {
+                    None
+                } else if line.contains("Resumed") {
+                    Some(400)
+                } else {
+                    Some(204)
+                }
+            });
+            let err = be
+                .checkpoint_vm(&store, &targets, FreezeOptions::disk_clean(), Some(&vmem))
+                .unwrap_err();
+            assert_eq!(api.join().unwrap().len(), 3);
+            assert!(
+                matches!(
+                    err,
+                    SandboxError::SnapshotFailed {
+                        stage: "snapshot_create",
+                        ..
+                    }
+                ),
+                "{err:?}"
+            );
+            assert!(be.poisoned);
+            assert_eq!(vmem.metadata().unwrap().len(), RESERVED);
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        /// The memory target and the tmpfs staging file must agree, and a World spawned
+        /// without one takes no `Volatile` snapshot; nothing reaches the guest.
+        #[test]
+        fn a_mismatched_memory_target_is_refused_before_the_freeze() {
+            let dir = fake_vm_dir("volatile-mismatch");
+            let (mut be, store, vmem, targets) = volatile_backend(&dir);
+            let durable = store
+                .create_snapshot_targets(aos_types::FrameId::random())
+                .unwrap();
+            for (t, v) in [(&targets, None), (&durable, Some(&vmem))] {
+                let err = be
+                    .checkpoint_vm(&store, t, FreezeOptions::disk_clean(), v)
+                    .unwrap_err();
+                assert!(matches!(err, SandboxError::InvalidConfig(_)), "{err:?}");
+            }
+            be.world.volatile_staging = false;
+            let err = be
+                .checkpoint_vm(&store, &targets, FreezeOptions::disk_clean(), Some(&vmem))
+                .unwrap_err();
+            assert!(matches!(err, SandboxError::InvalidConfig(_)), "{err:?}");
+            assert!(
+                be.conn.is_some() && !be.poisoned,
+                "the guest was not asked to freeze"
+            );
+            assert_eq!(vmem.metadata().unwrap().len(), RESERVED);
             fs::remove_dir_all(&dir).unwrap();
         }
 
@@ -2072,6 +2339,7 @@ mod linux_impl {
                 netns: "/nonexistent/netns".into(),
                 disk: None,
                 staging: Vec::new(),
+                volatile_staging: false,
                 disk_size: 0,
                 jailer: None,
             };
@@ -2413,12 +2681,16 @@ mod tests {
     #[test]
     fn snapshot_bodies_name_the_bound_files() {
         assert_eq!(
-            snapshot_create_body(),
+            snapshot_create_body(SNAPSHOT_STAGING_MEM),
             serde_json::json!({
                 "snapshot_type": "Full",
                 "snapshot_path": "/snap.vmstate",
                 "mem_file_path": "/snap.mem",
             })
+        );
+        assert_eq!(
+            snapshot_create_body(SNAPSHOT_STAGING_VMEM)["mem_file_path"],
+            "/snap.vmem"
         );
         assert_eq!(
             snapshot_load_body(),

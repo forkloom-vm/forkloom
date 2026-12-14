@@ -773,7 +773,7 @@ fn block_store_captures_a_snapshot_with_ficlone() {
     let t = bs.create_snapshot_targets(frame).unwrap();
     bs.capture_world("w-src", uid, &t, sizes).unwrap();
     let sealed = bs.seal_snapshot(t, sizes).unwrap();
-    let mem_obj = sealed.mem.value().path().to_path_buf();
+    let mem_obj = sealed.mem.as_ref().unwrap().value().path().to_path_buf();
     let out = run(
         "btrfs",
         &["filesystem", "du", "--raw", "-s", mem_obj.to_str().unwrap()],

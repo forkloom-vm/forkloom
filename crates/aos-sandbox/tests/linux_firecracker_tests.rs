@@ -133,6 +133,7 @@ fn staged(disk: PathBuf) -> WorldFiles {
         mem_staging: disk.with_extension("mem.snap"),
         vmstate_staging: disk.with_extension("vmstate.snap"),
         disk,
+        vmem_staging: None,
     };
     for p in [&files.mem_staging, &files.vmstate_staging] {
         use std::os::unix::fs::OpenOptionsExt;
@@ -444,6 +445,7 @@ fn pool_world(bs: &aos_store::BlockStore, world_id: WorldId) -> WorldFiles {
         disk,
         mem_staging,
         vmstate_staging,
+        vmem_staging: None,
     }
 }
 
@@ -454,7 +456,7 @@ fn checkpoint(
 ) -> Result<(FrameId, aos_store::SealedSnapshot), SandboxError> {
     let frame = FrameId::random();
     let targets = bs.create_snapshot_targets(frame).unwrap();
-    let cp = handle.checkpoint_vm(bs, &targets, FreezeOptions::disk_clean())?;
+    let cp = handle.checkpoint_vm(bs, &targets, FreezeOptions::disk_clean(), None)?;
     assert!(cp.disk_clean);
     let sizes = aos_store::SnapshotSizes {
         disk: cp.disk_bytes,
@@ -499,6 +501,7 @@ fn live_a_checkpoint_resumes_the_world_and_restores_into_an_isolated_clone() {
         disk: bs.world_image_path(&clone_name).unwrap(),
         mem_staging,
         vmstate_staging,
+        vmem_staging: None,
     };
     let mut clone = live
         .driver
@@ -516,7 +519,7 @@ fn live_a_checkpoint_resumes_the_world_and_restores_into_an_isolated_clone() {
     );
     assert_eq!(sh(&mut src, "cat /m"), (Some(0), "two".into()));
     // The frame's objects are untouched by either World.
-    for h in [&sealed.mem, &sealed.vmstate] {
+    for h in [sealed.mem.as_ref().unwrap(), &sealed.vmstate] {
         let md = fs::metadata(h.value().path()).unwrap();
         assert_eq!((md.uid(), md.mode() & 0o7777), (0, 0o444));
     }
@@ -641,6 +644,7 @@ fn live_a_4_gib_guest_checkpoints_and_restores() {
         disk: bs.world_image_path(&clone_name).unwrap(),
         mem_staging,
         vmstate_staging,
+        vmem_staging: None,
     };
     let mut clone = live
         .driver

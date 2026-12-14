@@ -40,14 +40,19 @@ pub trait WorldBackend: Send {
     /// pause the VM, write the snapshot, capture the disk and staging files into `targets`
     /// with `store`, truncate the staging files and resume the World. On success the World
     /// runs again; on any error it either runs again or is poisoned.
+    ///
+    /// For `Volatile` targets `vmem` is the World's tmpfs staging file, which the caller has
+    /// reserved: the memory is written there, left in place on success, and truncated on
+    /// failure once Firecracker can no longer write it (R-016 design §四).
     #[cfg(target_os = "linux")]
     fn checkpoint_vm(
         &mut self,
         store: &aos_store::BlockStore,
         targets: &aos_store::SnapshotTargets,
         freeze: FreezeOptions,
+        vmem: Option<&std::fs::File>,
     ) -> Result<VmCheckpoint, SandboxError> {
-        let _ = (store, targets, freeze);
+        let _ = (store, targets, freeze, vmem);
         Err(SandboxError::UnsupportedPlatform(
             "only Firecracker worlds take VM snapshots",
         ))
@@ -142,9 +147,10 @@ impl WorldHandle {
         store: &aos_store::BlockStore,
         targets: &aos_store::SnapshotTargets,
         freeze: FreezeOptions,
+        vmem: Option<&std::fs::File>,
     ) -> Result<VmCheckpoint, SandboxError> {
         self.ensure_alive()?;
-        self.backend.checkpoint_vm(store, targets, freeze)
+        self.backend.checkpoint_vm(store, targets, freeze, vmem)
     }
 
     /// Deterministically tear down the world (`cgroup.kill` + reap + cleanup).

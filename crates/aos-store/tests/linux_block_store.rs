@@ -242,7 +242,7 @@ fn a_captured_snapshot_is_a_sealed_copy_of_disk_memory_and_vmstate() {
         mem.clone(),
         vmstate.clone(),
     ];
-    let handles = [sealed.disk, sealed.mem, sealed.vmstate];
+    let handles = [sealed.disk, sealed.mem.unwrap(), sealed.vmstate];
     for ((kind, src), h) in KINDS.into_iter().zip(&sources).zip(handles) {
         let path = object(&bs, frame, kind);
         assert_eq!(fs::read(&path).unwrap(), fs::read(src).unwrap(), "{kind:?}");
@@ -266,6 +266,46 @@ fn a_captured_snapshot_is_a_sealed_copy_of_disk_memory_and_vmstate() {
         fs::read(object(&bs, frame, ObjectKind::MemImage)).unwrap(),
         before
     );
+}
+
+/// R-016 design §四: a `Volatile` snapshot keeps only the disk and `vmstate` in the pool and
+/// never reads the pool memory staging file.
+#[test]
+fn a_volatile_capture_takes_only_the_disk_and_the_vmstate() {
+    if !is_root() {
+        eprintln!("skipped: needs root (fchown)");
+        return;
+    }
+    let (_d, bs) = store();
+    snapshotted_world(&bs, "w-vol");
+    let [mem, _] = bs.world_staging_paths("w-vol").unwrap();
+    fs::remove_file(&mem).unwrap();
+    std::os::unix::fs::symlink("/etc/passwd", &mem).unwrap();
+    let frame = FrameId::random();
+    let t = bs.create_volatile_snapshot_targets(frame).unwrap();
+    assert!(t.is_volatile());
+    assert!(!object(&bs, frame, ObjectKind::MemImage).exists());
+    bs.capture_world("w-vol", H, &t, SIZES).unwrap();
+    let sealed = bs.seal_snapshot(t, SIZES).unwrap();
+    assert!(sealed.mem.is_none());
+    assert!(!object(&bs, frame, ObjectKind::MemImage).exists());
+    for kind in [ObjectKind::DiskImage, ObjectKind::VmState] {
+        let md = fs::symlink_metadata(object(&bs, frame, kind)).unwrap();
+        assert_eq!(md.permissions().mode() & 0o7777, 0o444, "{kind:?}");
+    }
+    assert_eq!(
+        fs::read(object(&bs, frame, ObjectKind::VmState)).unwrap(),
+        b"vmstate bytes"
+    );
+
+    // A planted `vmstate` fails the call; the disk it made is removed again.
+    let other = FrameId::random();
+    fs::write(object(&bs, other, ObjectKind::VmState), b"planted").unwrap();
+    assert!(matches!(
+        bs.create_volatile_snapshot_targets(other),
+        Err(StoreError::AlreadyExists { .. })
+    ));
+    assert!(!object(&bs, other, ObjectKind::DiskImage).exists());
 }
 
 #[test]

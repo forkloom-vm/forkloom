@@ -2003,10 +2003,10 @@ impl AgentdService {
             .seal_snapshot(targets, sizes)
             .map_err(crate::backend::map_store_error)?;
         let mut bundle = CommitProofBundle::new();
-        for (kind, handle) in kinds
-            .into_iter()
-            .zip([sealed.disk, sealed.mem, sealed.vmstate])
-        {
+        let mem = sealed
+            .mem
+            .ok_or_else(|| Status::internal("a Durable snapshot has no memory object"))?;
+        for (kind, handle) in kinds.into_iter().zip([sealed.disk, mem, sealed.vmstate]) {
             let proof = handle.into_parts().1;
             bundle = bundle.with_persisted(Persisted::new(ManagedObject::new(frame, kind), proof));
         }

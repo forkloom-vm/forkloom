@@ -260,6 +260,7 @@ pub fn firecracker_world_files(
         disk: disk.to_path_buf(),
         mem_staging: dir.join(format!("{stem}{}", aos_store::WORLD_MEM_STAGING_SUFFIX)),
         vmstate_staging: dir.join(format!("{stem}{}", aos_store::WORLD_VMSTATE_STAGING_SUFFIX)),
+        vmem_staging: None,
     })
 }
 
@@ -1915,7 +1916,7 @@ impl SandboxBackend for NamespaceSandboxBackend {
             FreezeOptions::default()
         };
         handle
-            .checkpoint_vm(store, targets, opts)
+            .checkpoint_vm(store, targets, opts, None)
             .map_err(|e| map_sandbox_error(world_id, e))
     }
 
