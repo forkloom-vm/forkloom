@@ -308,6 +308,17 @@ impl BlockStore {
         })
     }
 
+    /// Open `frame`'s object of `kind` read-only for a restore.
+    pub fn open_frame_object(&self, frame: FrameId, kind: ObjectKind) -> Result<File> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let path = self.frame_object_path(frame, kind);
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&path)
+            .map_err(|e| StoreError::io(format!("opening {}", path.display()), e))
+    }
+
     /// Make `worlds/<world>.disk.img` a `FICLONE` of the sealed frame image (a plain copy on a
     /// non-Btrfs test pool), owned by `uid:uid` with mode `0600`. Fails if it already exists.
     pub fn clone_image_for_world(

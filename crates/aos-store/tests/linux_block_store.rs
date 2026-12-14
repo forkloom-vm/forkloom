@@ -398,6 +398,35 @@ fn sealing_a_snapshot_rechecks_every_size() {
     assert!(err.contains("refused") && err.contains("vmstate"), "{err}");
 }
 
+/// R-015-N1: a sealed object is opened through the pool root fd, so no component below the
+/// pool root, `objects/` included, may be a symlink.
+#[test]
+fn a_frame_object_opens_only_through_the_pool_root() {
+    let (d, bs) = store();
+    let frame = FrameId::random();
+    let path = object(&bs, frame, ObjectKind::MemImage);
+    fs::write(&path, b"mem").unwrap();
+    let mut s = String::new();
+    std::io::Read::read_to_string(
+        &mut bs.open_frame_object(frame, ObjectKind::MemImage).unwrap(),
+        &mut s,
+    )
+    .unwrap();
+    assert_eq!(s, "mem");
+
+    // The object itself a symlink.
+    let other = FrameId::random();
+    std::os::unix::fs::symlink(&path, object(&bs, other, ObjectKind::MemImage)).unwrap();
+    assert!(bs.open_frame_object(other, ObjectKind::MemImage).is_err());
+
+    // `objects/` a symlink to a directory holding the same object.
+    let pool = d.path().join("pool");
+    fs::rename(pool.join("objects"), pool.join("objects.real")).unwrap();
+    std::os::unix::fs::symlink(pool.join("objects.real"), pool.join("objects")).unwrap();
+    assert!(path.exists(), "the path still resolves through the symlink");
+    assert!(bs.open_frame_object(frame, ObjectKind::MemImage).is_err());
+}
+
 #[test]
 fn staging_files_are_new_root_0600_files_and_go_with_the_world() {
     let (_d, bs) = store();
