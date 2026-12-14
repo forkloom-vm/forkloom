@@ -235,6 +235,7 @@ python3 -m venv ~/work/forkloom-vm/venv
      - 两个恢复出的 World 看到快照时的磁盘与后台进程，互不影响，随机数不同；对恢复出的 World 再快照、再恢复；
      - 各 World 使用不同的宿主 id 段，销毁后归还；
      - 改 `--fc-mem-mib` 后重启，恢复在认领任何资源之前被拒；
+     - 4096 MiB 客体（内存跨过 4 GiB 以下的 MMIO 空洞，盘 256 MiB 小于内存）：`mem` 对象恰为 4096 MiB，`fsize` 不被触发，恢复出的 World 读到的客体内存内容与快照前一致（`FORKLOOM_FC_BIG_MEM=1`）；
      - 快照中途杀掉 Firecracker、快照中销毁 World、快照中 `kill -9 agentd` 重启，均不留 `Preparing` 帧、残缺帧或 World 残留；
      - 200 轮"恢复 → Exec → 销毁"（每 10 轮穿插 Checkpoint 并换帧）的烤机，每轮检查无残留：`FORKLOOM_FC_SOAK=1`，轮数由 `FORKLOOM_FC_SOAK_ROUNDS` 设定，v0.5 发版前以 10000 轮手动跑一次（R-014 D8）；
      - 两个 SDK 各有一条 Checkpoint → 恢复的实机用例。
