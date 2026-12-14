@@ -795,9 +795,23 @@ impl MetaEngine {
             if req.timeline.is_some() && durability == FrameDurability::Volatile {
                 return Err(MetaError::VolatileInTimelineForbidden(req.frame_id));
             }
-            let is_vm_snapshot = [ObjectKind::MemImage, ObjectKind::VmState]
-                .iter()
-                .all(|k| expected_objects.iter().any(|o| o.kind == *k));
+            let has = |k: ObjectKind| expected_objects.iter().any(|o| o.kind == k);
+            let has_vm_part = has(ObjectKind::MemImage) || has(ObjectKind::VmState);
+            let is_vm_snapshot = expected_objects.len() == 3
+                && [
+                    ObjectKind::DiskImage,
+                    ObjectKind::MemImage,
+                    ObjectKind::VmState,
+                ]
+                .into_iter()
+                .all(has);
+            if has_vm_part && !is_vm_snapshot {
+                return Err(MetaError::InvalidArgument(format!(
+                    "frame {}: a frame holding MemImage or VmState must hold exactly DiskImage, \
+                     MemImage and VmState",
+                    req.frame_id
+                )));
+            }
             if is_vm_snapshot != req.vm_snapshot.is_some() {
                 return Err(MetaError::InvalidArgument(format!(
                     "frame {}: vm_snapshot must be set iff the frame has MemImage and VmState",

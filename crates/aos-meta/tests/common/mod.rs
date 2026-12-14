@@ -269,7 +269,7 @@ impl Harness {
             e,
             FrameDurability::Durable,
             None,
-            &[ObjectKind::DiskImage, ObjectKind::VmState],
+            &[ObjectKind::DiskImage, ObjectKind::TreeSubvol],
         )
     }
 

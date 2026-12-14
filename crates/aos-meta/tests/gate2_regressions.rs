@@ -15,7 +15,7 @@ use aos_types::{Ephemeral, PersistProof, Persisted};
 use common::*;
 use redb::{Database, TableDefinition};
 
-const DISK_VM: &[ObjectKind] = &[ObjectKind::DiskImage, ObjectKind::VmState];
+const DISK_VM: &[ObjectKind] = &[ObjectKind::DiskImage, ObjectKind::TreeSubvol];
 const HOUR: u64 = 3600 * 1000;
 
 // ============================================================================ P0-1
@@ -68,7 +68,7 @@ fn p0_2_verify_unchanged_at_commit_and_missing_committed_object_on_recovery() {
         )
         .unwrap();
     let disk = ManagedObject::new(p.frame_id, ObjectKind::DiskImage);
-    let vm = ManagedObject::new(p.frame_id, ObjectKind::VmState);
+    let vm = ManagedObject::new(p.frame_id, ObjectKind::TreeSubvol);
     let disk_path = h.create_object(&disk, FrameDurability::Durable);
     let vm_path = h.create_object(&vm, FrameDurability::Durable);
 
@@ -85,7 +85,7 @@ fn p0_2_verify_unchanged_at_commit_and_missing_committed_object_on_recovery() {
 
     // Proof taken before the file is unlinked after fsync: must be rejected at commit.
     let vanished_vm = h.persisted(&vm);
-    std::fs::remove_file(&vm_path).unwrap();
+    std::fs::remove_dir_all(&vm_path).unwrap();
     let bundle = CommitProofBundle::new()
         .with_persisted(h.persisted(&disk))
         .with_persisted(vanished_vm);
@@ -94,7 +94,7 @@ fn p0_2_verify_unchanged_at_commit_and_missing_committed_object_on_recovery() {
         Err(MetaError::ProofRejected { .. })
     ));
 
-    // Re-create vmstate and commit properly.
+    // Re-create the subvolume and commit properly.
     h.create_object(&vm, FrameDurability::Durable);
     let bundle = CommitProofBundle::new()
         .with_persisted(h.persisted(&disk))

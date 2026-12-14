@@ -107,6 +107,16 @@ fn fifty_rounds_of_random_crashes_keep_metadata_and_pool_in_lockstep() {
                     if kinds.is_empty() {
                         kinds.push(ObjectKind::DiskImage);
                     }
+                    if kinds
+                        .iter()
+                        .any(|k| matches!(k, ObjectKind::MemImage | ObjectKind::VmState))
+                    {
+                        kinds = vec![
+                            ObjectKind::DiskImage,
+                            ObjectKind::MemImage,
+                            ObjectKind::VmState,
+                        ];
+                    }
                     let cands: Vec<FrameId> = m
                         .ids(Some(FrameDurability::Durable))
                         .into_iter()

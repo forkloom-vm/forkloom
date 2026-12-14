@@ -11,7 +11,7 @@ use aos_meta::{
 use aos_types::{Ephemeral, PersistProof, Persisted};
 use common::*;
 
-const DISK_VM: &[ObjectKind] = &[ObjectKind::DiskImage, ObjectKind::VmState];
+const DISK_VM: &[ObjectKind] = &[ObjectKind::DiskImage, ObjectKind::TreeSubvol];
 
 #[test]
 fn crash_after_prepare_rolls_back_half_written_objects_only() {
@@ -87,7 +87,7 @@ fn durable_commit_demands_exact_persisted_proofs() {
         )
         .unwrap();
     let disk = ManagedObject::new(p.frame_id, ObjectKind::DiskImage);
-    let vm = ManagedObject::new(p.frame_id, ObjectKind::VmState);
+    let vm = ManagedObject::new(p.frame_id, ObjectKind::TreeSubvol);
     h.create_object(&disk, FrameDurability::Durable);
     h.create_object(&vm, FrameDurability::Durable);
     let req = Harness::commit_req(p.frame_id, "alice");
@@ -118,7 +118,7 @@ fn durable_commit_demands_exact_persisted_proofs() {
         Err(MetaError::ProofRejected { .. })
     ));
     // Proof for an object of another frame / duplicate proof.
-    let foreign = ManagedObject::new(aos_types::FrameId::random(), ObjectKind::VmState);
+    let foreign = ManagedObject::new(aos_types::FrameId::random(), ObjectKind::TreeSubvol);
     h.create_object(&foreign, FrameDurability::Durable);
     let bundle = CommitProofBundle::new()
         .with_persisted(h.persisted(&disk))
@@ -152,7 +152,7 @@ fn durable_commit_demands_exact_persisted_proofs() {
         .with_persisted(h.persisted(&disk))
         .with_persisted(h.persisted(&vm));
     let c = e.commit_frame(&req, bundle, None).unwrap();
-    assert_eq!(c.objects, vec![disk, vm]);
+    assert_eq!(c.objects, vec![vm, disk]);
     let bundle = CommitProofBundle::new();
     assert!(matches!(
         e.commit_frame(&req, bundle, None),
@@ -284,29 +284,37 @@ fn volatile_memory_proof_from_another_boot_is_rejected() {
                 "alice",
                 FrameDurability::Volatile,
                 None,
-                &[ObjectKind::MemImage],
+                &[ObjectKind::DiskImage, ObjectKind::MemImage, ObjectKind::VmState],
             ),
             None,
         )
         .unwrap();
-    let mem = p.expected_objects[0];
-    h.create_object(&mem, FrameDurability::Volatile);
-    let stale = CommitProofBundle::new().with_ephemeral(Ephemeral::new_for_boot(mem, boot_b()));
+    let [disk, mem, vm] = [0, 1, 2].map(|i| p.expected_objects[i]);
+    assert_eq!(mem.kind, ObjectKind::MemImage);
+    for o in [disk, mem, vm] {
+        h.create_object(&o, FrameDurability::Volatile);
+    }
+    let pool = || {
+        CommitProofBundle::new()
+            .with_persisted(h.persisted(&disk))
+            .with_persisted(h.persisted(&vm))
+    };
+    let req = Harness::snap_commit_req(p.frame_id, "alice");
+    let stale = pool().with_ephemeral(Ephemeral::new_for_boot(mem, boot_b()));
     assert!(matches!(
-        e.commit_frame(&Harness::commit_req(p.frame_id, "alice"), stale, None),
+        e.commit_frame(&req, stale, None),
         Err(MetaError::ProofRejected { .. })
     ));
     // A Persisted proof cannot stand in for a tmpfs memory image either.
     std::fs::write(h.objects_dir().join(mem.name()), b"x").unwrap();
-    let wrong = CommitProofBundle::new().with_persisted(h.persisted(&mem));
+    let wrong = pool().with_persisted(h.persisted(&mem));
     assert!(matches!(
-        e.commit_frame(&Harness::commit_req(p.frame_id, "alice"), wrong, None),
+        e.commit_frame(&req, wrong, None),
         Err(MetaError::ProofRejected { .. })
     ));
     std::fs::remove_file(h.objects_dir().join(mem.name())).unwrap();
-    let ok = CommitProofBundle::new().with_ephemeral(Ephemeral::new_for_boot(mem, boot_a()));
-    e.commit_frame(&Harness::commit_req(p.frame_id, "alice"), ok, None)
-        .unwrap();
+    let ok = pool().with_ephemeral(Ephemeral::new_for_boot(mem, boot_a()));
+    e.commit_frame(&req, ok, None).unwrap();
 }
 
 #[test]
@@ -539,7 +547,14 @@ fn a_frame_with_only_part_of_a_vm_snapshot_never_commits() {
         (&[ObjectKind::DiskImage, ObjectKind::VmState][..], false),
         (&[ObjectKind::MemImage, ObjectKind::VmState][..], true),
         (&[ObjectKind::MemImage][..], false),
-        (&[ObjectKind::TreeSubvol, ObjectKind::MemImage, ObjectKind::VmState][..], true),
+        (
+            &[
+                ObjectKind::TreeSubvol,
+                ObjectKind::MemImage,
+                ObjectKind::VmState,
+            ][..],
+            true,
+        ),
     ] {
         let p = e
             .prepare_frame(
@@ -551,7 +566,10 @@ fn a_frame_with_only_part_of_a_vm_snapshot_never_commits() {
         let mut req = Harness::commit_req(p.frame_id, "alice");
         req.vm_snapshot = meta.then(vm_meta);
         let r = e.commit_frame(&req, bundle, None);
-        assert!(matches!(r, Err(MetaError::InvalidArgument(_))), "{kinds:?} {meta}: {r:?}");
+        assert!(
+            matches!(r, Err(MetaError::InvalidArgument(_))),
+            "{kinds:?} {meta}: {r:?}"
+        );
         assert!(matches!(
             e.frame(p.frame_id).unwrap().unwrap().state,
             FrameState::Preparing { .. }
