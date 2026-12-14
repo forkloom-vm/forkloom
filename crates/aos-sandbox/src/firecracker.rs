@@ -319,7 +319,11 @@ pub fn host_unavailable(cfg: &FirecrackerConfig) -> Option<String> {
 }
 
 #[cfg(target_os = "linux")]
-pub use linux_impl::FirecrackerDriver;
+pub use linux_impl::{FirecrackerDriver, prepare_volatile_cgroup};
+
+/// The cgroup below `--cgroup-root` that `Volatile` checkpoint memory is charged to: the
+/// helper children run there (R-016 design §七). Outside every `epoch-<n>`.
+pub const VOLATILE_CGROUP: &str = "volatile";
 
 #[cfg(target_os = "linux")]
 mod linux_impl {
@@ -961,6 +965,43 @@ mod linux_impl {
             ));
         }
         Ok(f)
+    }
+
+    /// Make `<cgroup_root>/volatile` ready for the `Volatile` helper children (R-016 design §六
+    /// check 9, §七): `memory` enabled in `cgroup_root` and its ancestors, the directory made
+    /// if missing (never removed), `memory.max` `max` (the tmpfs size is the budget) and
+    /// `memory.swap.max` `0` where the kernel has it. It holds processes, so its own
+    /// `cgroup.subtree_control` is not written. Fails when the `memory` controller does not
+    /// reach it. Returns its directory fd for `clone3(CLONE_INTO_CGROUP)`.
+    pub fn prepare_volatile_cgroup(cgroup_root: &Path) -> Result<OwnedFd, SandboxError> {
+        fs::create_dir_all(cgroup_root).map_err(|e| SandboxError::cgroup(cgroup_root, e))?;
+        let memory = ResourceLimits {
+            memory_max_bytes: Some(0),
+            pids_max: None,
+            cpu_max_percent: None,
+        };
+        enable_cgroup_controllers(cgroup_root, &memory)?;
+        let cg = cgroup_root.join(VOLATILE_CGROUP);
+        match fs::create_dir(&cg) {
+            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => {
+                return Err(SandboxError::cgroup(&cg, e));
+            }
+            _ => {}
+        }
+        // Never created: a missing file means no `memory` controller (or no cgroup at all).
+        let write = |file: &str, value: &str| {
+            let path = cg.join(file);
+            OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .and_then(|mut f| f.write_all(value.as_bytes()))
+                .map_err(|e| SandboxError::cgroup(&path, e))
+        };
+        write("memory.max", "max")?;
+        if cg.join("memory.swap.max").exists() {
+            write("memory.swap.max", "0")?;
+        }
+        linux_sys::open_dir_nofollow_cloexec(&cg).map_err(|e| SandboxError::cgroup(&cg, e))
     }
 
     /// Check a sealed frame object opened for a restore: a root-owned `0444` regular file
@@ -1847,6 +1888,49 @@ mod linux_impl {
                 "nothing outside the chroot"
             );
             fs::remove_dir_all(&dir).unwrap();
+        }
+
+        /// R-016 design §六 check 9: a `cgroup_root` the `memory` controller does not reach
+        /// (here not a cgroup at all) fails, so `Volatile` stays off.
+        #[test]
+        fn a_volatile_cgroup_without_the_memory_controller_is_refused() {
+            let dir = fake_vm_dir("volatile-no-cgroup");
+            let err = prepare_volatile_cgroup(&dir.join("forkloom.slice")).unwrap_err();
+            assert!(matches!(err, SandboxError::Cgroup { .. }), "{err:?}");
+            assert!(
+                !dir.join("forkloom.slice/volatile/memory.max").exists(),
+                "no file is made up"
+            );
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        /// R-016 design §七: `<cgroup_root>/volatile` gets `memory.max` `max` and keeps working
+        /// when it already exists. Needs root and cgroup v2.
+        #[test]
+        fn the_volatile_cgroup_is_set_up_and_reused() {
+            if linux_sys::current_euid_egid().0 != 0 {
+                eprintln!("skipped: needs root for cgroup v2");
+                return;
+            }
+            let root = Path::new(crate::DEFAULT_CGROUP_SLICE_ROOT)
+                .join(format!("test-volatile-{}", std::process::id()));
+            for _ in 0..2 {
+                let fd = prepare_volatile_cgroup(&root).unwrap();
+                drop(fd);
+                let cg = root.join(VOLATILE_CGROUP);
+                assert_eq!(
+                    fs::read_to_string(cg.join("memory.max")).unwrap().trim(),
+                    "max"
+                );
+                assert!(
+                    fs::read_to_string(root.join("cgroup.subtree_control"))
+                        .unwrap()
+                        .split_whitespace()
+                        .any(|c| c == "memory")
+                );
+            }
+            fs::remove_dir(root.join(VOLATILE_CGROUP)).unwrap();
+            fs::remove_dir(&root).unwrap();
         }
 
         /// A backend over one end of a socketpair; nothing on the host is ever torn down.

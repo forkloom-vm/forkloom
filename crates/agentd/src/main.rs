@@ -31,6 +31,8 @@ use aos_sandbox::firecracker::{
     DEFAULT_FC_HANDSHAKE_TIMEOUT, DEFAULT_FC_SNAPSHOT_TIMEOUT, FirecrackerConfig,
 };
 use aos_sandbox::materialize_worker::MaterializeConfig;
+#[cfg(target_os = "linux")]
+use agentd::service::VolatileResources;
 use agentd::service::{AgentdService, DEFAULT_MAX_CONCURRENT_TAR_IMPORTS};
 use agentd::unpack::UnpackSettings;
 use aos_sandbox::unpack_worker::UnpackWorkerConfig;
@@ -232,6 +234,11 @@ async fn main() -> Result<()> {
         .map_err(|e| anyhow!("AuditStore::open failed: {e}"))?,
     );
 
+    // Why `Volatile` checkpoints are off, or what they use (R-016 design §六).
+    #[cfg(target_os = "linux")]
+    let mut volatile: Result<VolatileResources, String> =
+        Err("the dev backend takes no Volatile checkpoints of Firecracker worlds".into());
+
     let (meta, summary, tree, sandbox): (
         MetaEngine,
         _,
@@ -271,11 +278,14 @@ async fn main() -> Result<()> {
                 .with_stale_kill_timeout(Duration::from_secs(cli.stale_kill_timeout_secs))
                 .with_fc_jail_root(&cli.fc_jail_root);
             #[cfg(target_os = "linux")]
-            let hooks = match aos_store::VolatileStore::open(&cli.tmpfs_dir) {
-                Ok(vol) => hooks.with_volatile(vol),
-                Err(why) => {
-                    eprintln!("agentd: warning: Volatile checkpoints are unavailable: {why}");
-                    hooks
+            let hooks = {
+                volatile = open_volatile(&cli.tmpfs_dir, &cli.cgroup_root, cli.no_cgroup);
+                match &volatile {
+                    Ok(v) => hooks.with_volatile(v.store.clone()),
+                    Err(why) => {
+                        eprintln!("agentd: warning: Volatile checkpoints are unavailable: {why}");
+                        hooks
+                    }
                 }
             };
             let hooks: Box<dyn RecoveryHooks> = Box::new(hooks);
@@ -417,6 +427,8 @@ async fn main() -> Result<()> {
     )
     .with_max_concurrent_tar_imports(cli.max_concurrent_tar_imports)
     .with_max_disk_size_mib(cli.max_disk_size_mib);
+    #[cfg(target_os = "linux")]
+    let service = service.with_volatile(volatile);
 
     let reaper = service.clone();
     tokio::spawn(async move {
@@ -478,6 +490,26 @@ async fn main() -> Result<()> {
     .await;
     drop(host_lock);
     served
+}
+
+/// The `Volatile` checks of R-016 design §六: `--tmpfs-dir` (checks 1–8, `VolatileStore::open`),
+/// then `<cgroup_root>/volatile` (check 9).
+#[cfg(target_os = "linux")]
+fn open_volatile(
+    tmpfs_dir: &std::path::Path,
+    cgroup_root: &std::path::Path,
+    no_cgroup: bool,
+) -> std::result::Result<VolatileResources, String> {
+    let store = aos_store::VolatileStore::open(tmpfs_dir)?;
+    if no_cgroup {
+        return Err("--no-cgroup is set: Volatile memory needs its own cgroup".into());
+    }
+    let cgroup = aos_sandbox::firecracker::prepare_volatile_cgroup(cgroup_root)
+        .map_err(|e| format!("its cgroup cannot be set up: {e}"))?;
+    Ok(VolatileResources {
+        store,
+        cgroup: Arc::new(cgroup),
+    })
 }
 
 /// Enable `FIRECRACKER` worlds when the host, the pinned binaries and the guest kernel and

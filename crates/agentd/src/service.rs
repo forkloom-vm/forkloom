@@ -90,6 +90,17 @@ struct LiveWorldMeta {
 
 type IdemKey = (String, String);
 
+/// What `Volatile` checkpoints of Firecracker worlds use, once `--tmpfs-dir` and
+/// `<cgroup_root>/volatile` passed the checks of R-016 design §六.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone)]
+pub struct VolatileResources {
+    /// The checked tmpfs.
+    pub store: aos_store::VolatileStore,
+    /// `<cgroup_root>/volatile`, where the helper children run (R-016 design §七).
+    pub cgroup: Arc<std::os::fd::OwnedFd>,
+}
+
 struct AgentdInner {
     meta: Mutex<MetaEngine>,
     tree: Arc<dyn TreeBackend>,
@@ -122,6 +133,9 @@ struct AgentdInner {
     /// Active gateway slot binding per running world.
     world_slots: Mutex<HashMap<WorldId, SlotId>>,
     next_slot_id: AtomicU64,
+    /// `Volatile` checkpoints of Firecracker worlds, or why they are off.
+    #[cfg(target_os = "linux")]
+    volatile: Result<VolatileResources, String>,
 }
 
 /// Keeps the lease reaper away from a world while an operation on it is in flight.
@@ -201,8 +215,21 @@ impl AgentdService {
                 audit_store: None,
                 world_slots: Mutex::new(HashMap::new()),
                 next_slot_id: AtomicU64::new(1),
+                #[cfg(target_os = "linux")]
+                volatile: Err("Volatile checkpoints of Firecracker worlds are not set up".into()),
             }),
         }
+    }
+
+    /// Take `Volatile` checkpoints of Firecracker worlds with `volatile`, or refuse them with
+    /// its reason (R-016 design §三.1).
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub fn with_volatile(mut self, volatile: Result<VolatileResources, String>) -> Self {
+        let inner = Arc::get_mut(&mut self.inner)
+            .expect("AgentdService::with_volatile must be called before cloning the service");
+        inner.volatile = volatile;
+        self
     }
 
     /// Attach a shared [`aos_gw::EpochFenceRegistry`] and optional [`aos_gw::AuditStore`].

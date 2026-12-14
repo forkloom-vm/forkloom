@@ -65,6 +65,87 @@ fn an_unreadable_populated_flag_fails_r2() {
         .expect_err("a cgroup.events without a populated line is an error");
 }
 
+/// R-016 design §七, §八: R2 kills what an earlier run left in `<cgroup_root>/volatile` but
+/// keeps the directory (the pages charged to it stay); one that never empties fails R2.
+#[test]
+fn r2_kills_the_volatile_cgroup_and_keeps_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let volatile = tmp.path().join("cgroups/volatile");
+    // A leftover helper child that dies on `cgroup.kill`.
+    fake_cgroup(&volatile, true);
+    let dir = volatile.clone();
+    let child = std::thread::spawn(move || {
+        while !dir.join("cgroup.kill").exists() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        fake_cgroup(&dir, false);
+    });
+    let mut h = hooks(tmp.path(), Duration::from_secs(5));
+    h.kill_stale_epochs(EpochId::new(2).unwrap()).unwrap();
+    child.join().unwrap();
+    assert_eq!(
+        fs::read_to_string(volatile.join("cgroup.kill"))
+            .unwrap()
+            .trim(),
+        "1"
+    );
+    assert!(
+        volatile.join("cgroup.events").exists(),
+        "the directory stays"
+    );
+
+    let mut h = hooks(tmp.path(), Duration::from_millis(200));
+
+    fake_cgroup(&volatile, true);
+    let err = h
+        .kill_stale_epochs(EpochId::new(2).unwrap())
+        .expect_err("R2 must not go on while a helper child may still run");
+    assert!(err.to_string().contains("volatile"), "{err}");
+}
+
+/// R-016 design §八: with `Volatile` available R2 deletes the old epoch's tmpfs staging files;
+/// without it (R2 never touches an unchecked `VOL`) they stay.
+#[cfg(target_os = "linux")]
+#[test]
+fn r2_clears_the_tmpfs_staging_files_only_when_volatile_is_available() {
+    if !is_root() {
+        eprintln!("skipped: needs root to mount a tmpfs");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let vol = tmp.path().join("vol");
+    fs::create_dir(&vol).unwrap();
+    mount(&[
+        "-t",
+        "tmpfs",
+        "-o",
+        "size=4m,mode=0700,nosuid,nodev,noexec",
+        "tmpfs",
+        vol.to_str().unwrap(),
+    ]);
+    let res = std::panic::catch_unwind(|| {
+        let store = aos_store::VolatileStore::open(&vol).unwrap();
+        let staging = store.create_world_staging("w-old").unwrap();
+
+        hooks(tmp.path(), Duration::from_millis(200))
+            .kill_stale_epochs(EpochId::new(2).unwrap())
+            .unwrap();
+        assert!(staging.exists(), "Volatile is off: VOL is not touched");
+
+        hooks(tmp.path(), Duration::from_millis(200))
+            .with_volatile(store)
+            .kill_stale_epochs(EpochId::new(2).unwrap())
+            .unwrap();
+        assert!(!staging.exists());
+    });
+    let st = std::process::Command::new("umount")
+        .arg(&vol)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    res.unwrap();
+}
+
 fn is_root() -> bool {
     use std::os::unix::fs::MetadataExt;
     fs::metadata("/proc/self").is_ok_and(|m| m.uid() == 0)

@@ -1486,6 +1486,9 @@ pub struct ProductionRecoveryHooks {
     stale_kill_timeout: Duration,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     fc_jail_root: Option<PathBuf>,
+    /// The checked tmpfs, when `Volatile` is available this run.
+    #[cfg(target_os = "linux")]
+    volatile: Option<aos_store::VolatileStore>,
 }
 
 /// Default upper bound for R2 to see a stale epoch cgroup empty (`--stale-kill-timeout-secs`).
@@ -1503,14 +1506,18 @@ impl ProductionRecoveryHooks {
             gateway_fence: None,
             stale_kill_timeout: DEFAULT_STALE_KILL_TIMEOUT,
             fc_jail_root: None,
+            #[cfg(target_os = "linux")]
+            volatile: None,
         }
     }
 
-    /// Use the tmpfs `VolatileStore::open` checked for volatile objects (R-016 design §六).
+    /// Use the tmpfs `VolatileStore::open` checked for volatile objects, and have R2 clear its
+    /// World staging files (R-016 design §六, §八).
     #[cfg(target_os = "linux")]
     #[must_use]
     pub fn with_volatile(mut self, volatile: aos_store::VolatileStore) -> Self {
-        self.tree_hooks = self.tree_hooks.with_volatile(volatile);
+        self.tree_hooks = self.tree_hooks.with_volatile(volatile.clone());
+        self.volatile = Some(volatile);
         self
     }
 
@@ -1594,7 +1601,31 @@ impl RecoveryHooks for ProductionRecoveryHooks {
             })?;
         }
 
-        // 3. Reclaim leftover world disks and subvolumes under `pool/worlds/`, after step 2 so
+        // 3. R2 (R-016 design §七, §八): kill whatever an earlier run left in
+        //    `<cgroup_root>/volatile` (a helper child) and wait for `populated 0`, keeping the
+        //    directory and the pages charged to it. Then, with `Volatile` available, delete the
+        //    tmpfs staging files of the old epoch's Worlds, which are all `Lost`; a failure there
+        //    is logged like step 4.
+        let volatile_cg = self
+            .cgroup_root
+            .join(aos_sandbox::firecracker::VOLATILE_CGROUP);
+        if volatile_cg.exists() {
+            aos_sandbox::cgroup_wait::kill_cgroup_and_wait(&volatile_cg, self.stale_kill_timeout)
+                .map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("R2: volatile cgroup {}: {e}", volatile_cg.display()),
+                )
+            })?;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(vol) = &self.volatile
+            && let Err(e) = vol.clear_world_staging()
+        {
+            eprintln!("agentd: warning: R2 could not clear the tmpfs staging files: {e}");
+        }
+
+        // 4. Reclaim leftover world disks and subvolumes under `pool/worlds/`, after step 2 so
         //    no bind mount still pins a disk image's space. A failure does not stop agentd
         //    (it may need to run to free space) but is logged (R-013-C8/N5).
         let worlds_dir = self.store.worlds_dir();
