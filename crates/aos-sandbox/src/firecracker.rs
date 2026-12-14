@@ -325,7 +325,7 @@ mod linux_impl {
     use std::thread;
     use std::time::{Duration, Instant, SystemTime};
 
-    use aos_guest::{AgentState, RESEED_ENTROPY_LEN};
+    use aos_guest::{AgentState, CodecError, RESEED_ENTROPY_LEN};
     use aos_store::openat2::linux_impl::open_child_path_nofollow;
     use aos_store::{BlockStore, MAX_VMSTATE_BYTES, SnapshotSizes, SnapshotTargets, StoreError};
     use aos_types::WorldId;
@@ -1027,10 +1027,17 @@ mod linux_impl {
                 Ok(sock) => {
                     let mut conn = VsockConn::new(sock)?;
                     // The first Ping gets what is left of the handshake (R-013-C6).
-                    let pong = conn
-                        .until(Some(deadline), |c| c.ping(HANDSHAKE_NONCE))
-                        .map_err(|e| SandboxError::HandshakeFailed(e.to_string()))?;
-                    return Ok((conn, pong));
+                    match conn.until(Some(deadline), |c| c.ping(HANDSHAKE_NONCE)) {
+                        Ok(pong) => return Ok((conn, pong)),
+                        // A connection the guest closed or reset is retried on a new one: a
+                        // restored VM may reset its vsock transport after accepting it, and
+                        // the first Ping is idempotent (R-015-C1). Whatever the guest did say
+                        // is not retried.
+                        Err(e @ (SandboxError::Io(_) | SandboxError::Codec(CodecError::Io(_)))) => {
+                            last = format!("first Ping: {e}");
+                        }
+                        Err(e) => return Err(SandboxError::HandshakeFailed(e.to_string())),
+                    }
                 }
                 Err(e) => last = e.to_string(),
             }
@@ -2012,22 +2019,22 @@ mod linux_impl {
             fs::remove_dir_all(&dir).unwrap();
         }
 
-        /// R-015-C1: the guest may reset a vsock connection it already accepted (a restored
-        /// VM handles its transport reset late). The first `Ping` is retried on a new
-        /// connection until the handshake deadline.
-        #[test]
-        fn a_connection_reset_after_ok_is_retried_until_the_deadline() {
+        /// A guest behind `<dir>/root/v.sock` (cgroup `<dir>/cg` populated) that accepts one
+        /// connection per entry of `nonce_offsets`: `None` closes it right after `OK`, `Some(d)`
+        /// answers the first `Ping` with a `Pong` whose nonce is off by `d`.
+        fn fake_vsock_guest(
+            dir: &Path,
+            nonce_offsets: Vec<Option<u64>>,
+        ) -> (WorldPaths, OwnedFd, thread::JoinHandle<()>) {
             use aos_guest::{
-                AgentState, FrameCodec, GuestRequest, GuestResponse, RequestEnvelope,
-                ResponseEnvelope,
+                FrameCodec, GuestRequest, GuestResponse, RequestEnvelope, ResponseEnvelope,
             };
-            let dir = fake_vm_dir("vsock-reset");
             fs::create_dir_all(dir.join("root")).unwrap();
             fs::create_dir_all(dir.join("cg")).unwrap();
             fs::write(dir.join("cg/cgroup.events"), "populated 1\nfrozen 0\n").unwrap();
             let listener = UnixListener::bind(dir.join("root/v.sock")).unwrap();
             let guest = thread::spawn(move || {
-                for i in 0..2 {
+                for (i, offset) in nonce_offsets.into_iter().enumerate() {
                     let (mut s, _) = listener.accept().unwrap();
                     let mut line = Vec::new();
                     let mut b = [0u8; 1];
@@ -2036,17 +2043,18 @@ mod linux_impl {
                         line.push(b[0]);
                     }
                     assert_eq!(line, format!("CONNECT {GUEST_VSOCK_PORT}\n").as_bytes());
-                    s.write_all(format!("OK {}\n", 1000 + i).as_bytes()).unwrap();
-                    if i == 0 {
+                    s.write_all(format!("OK {}\n", 1000 + i).as_bytes())
+                        .unwrap();
+                    let Some(offset) = offset else {
                         continue; // reset: closed right after OK
-                    }
+                    };
                     let codec = FrameCodec::default();
                     let req: RequestEnvelope = codec.read_frame(&mut s).unwrap().unwrap();
                     let GuestRequest::Ping { nonce } = req.payload else {
                         panic!("expected Ping, got {:?}", req.payload);
                     };
                     let pong = GuestResponse::Pong {
-                        nonce,
+                        nonce: nonce.wrapping_add(offset),
                         state: AgentState::Ready,
                         uptime_ms: 0,
                         pid: 1,
@@ -2058,9 +2066,9 @@ mod linux_impl {
                     thread::sleep(Duration::from_millis(200));
                 }
             });
-            let mut world = WorldPaths {
+            let world = WorldPaths {
                 cgroup: dir.join("cg"),
-                dir: dir.clone(),
+                dir: dir.to_path_buf(),
                 netns: "/nonexistent/netns".into(),
                 disk: None,
                 staging: Vec::new(),
@@ -2068,10 +2076,42 @@ mod linux_impl {
                 jailer: None,
             };
             let root_fd = OwnedFd::from(File::open(dir.join("root")).unwrap());
+            (world, root_fd, guest)
+        }
+
+        /// R-015-C1: the guest may reset a vsock connection it already accepted (a restored
+        /// VM handles its transport reset late). The first `Ping` is retried on a new
+        /// connection until the handshake deadline.
+        #[test]
+        fn a_connection_reset_after_ok_is_retried_until_the_deadline() {
+            let dir = fake_vm_dir("vsock-reset");
+            let (mut world, root_fd, guest) = fake_vsock_guest(&dir, vec![None, Some(0)]);
             let h = linux_sys::current_euid_egid().0;
             let deadline = Instant::now() + Duration::from_secs(5);
             let (_conn, pong) = connect_guest(&mut world, &root_fd, h, deadline).unwrap();
             assert_eq!(pong.state, AgentState::Ready);
+            guest.join().unwrap();
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        /// What the guest does say is not retried: a wrong `Pong` ends the handshake at once.
+        #[test]
+        fn a_wrong_answer_to_the_first_ping_is_not_retried() {
+            let dir = fake_vm_dir("vsock-wrong-pong");
+            let (mut world, root_fd, guest) = fake_vsock_guest(&dir, vec![Some(1)]);
+            let h = linux_sys::current_euid_egid().0;
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let Err(err) = connect_guest(&mut world, &root_fd, h, deadline) else {
+                panic!("the handshake succeeded");
+            };
+            assert!(
+                matches!(&err, SandboxError::HandshakeFailed(m) if m.contains("nonce mismatch")),
+                "{err:?}"
+            );
+            assert!(
+                Instant::now() + Duration::from_secs(25) < deadline,
+                "retried"
+            );
             guest.join().unwrap();
             fs::remove_dir_all(&dir).unwrap();
         }

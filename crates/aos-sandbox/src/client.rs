@@ -57,9 +57,11 @@ impl<R: Read, W: Write> GuestRpcClient<R, W> {
             .codec
             .read_frame::<R, ResponseEnvelope>(&mut self.reader)?
         else {
-            return Err(SandboxError::ProtocolViolation(
-                "guest transport closed unexpectedly before terminal response".to_owned(),
-            ));
+            // A transport error, not something the guest said (R-015-C1).
+            return Err(SandboxError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "guest transport closed unexpectedly before terminal response",
+            )));
         };
         if env.protocol_version != PROTOCOL_VERSION {
             return Err(SandboxError::ProtocolViolation(format!(
