@@ -803,9 +803,11 @@ async fn after_a_restart_without_volatile_a_volatile_frame_waits_for_it() {
     assert_eq!(env.entries("pool/worlds"), pool_worlds);
     assert!(env.vm.vmem.lock().unwrap().is_empty());
     assert!(committed(env.frames().await));
-    // Nor is it SNAPSHOT_INCOMPATIBLE on a control plane without the Firecracker driver.
+    // Nor is it SNAPSHOT_INCOMPATIBLE on a control plane without the Firecracker driver: the
+    // S2 check of the driver comes first, with its UNIMPLEMENTED (R-014 D7).
     env.vm.no_driver.store(true, Ordering::SeqCst);
     let err = env.create_from(&frame).await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::Unimplemented, "{err:?}");
     assert_eq!(
         error_code(&err),
         ErrorCode::DriverUnavailable as i32,
