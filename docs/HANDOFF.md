@@ -219,7 +219,7 @@ python3 -m venv ~/work/forkloom-vm/venv
      - 两个 SDK 各有一条从 OCI 镜像启动 Firecracker World 的实机用例。
 10. **Phase 2 S2：Firecracker World 的 Durable 快照与恢复（R-014 设计，R-015 实现）**：
    - **接口**（`api_minor = 3`）：
-     - Firecracker World 的 `Checkpoint`（`DURABLE`）生成一个快照 Frame，含 `DiskImage`、`MemImage`、`VmState` 三个对象，源 World 继续运行；`VOLATILE` 在建帧之前返回 `UNIMPLEMENTED`（S3）；
+     - Firecracker World 的 `Checkpoint`（`DURABLE`）生成一个快照 Frame，含 `DiskImage`、`MemImage`、`VmState` 三个对象，源 World 继续运行；`VOLATILE` 见第 11 项（S3）；
      - 以快照 Frame 为 base 的 `CreateWorld`（`FIRECRACKER`）从快照恢复，返回时克隆已重播种并解冻；只有 `DiskImage` 的块 Frame 仍是冷启动；
      - 新错误码 `ERROR_CODE_SNAPSHOT_INCOMPATIBLE`（21，`FAILED_PRECONDITION`）：快照 Frame 记录的指纹（Firecracker 版本、内核与 initramfs 摘要、`vcpus`、`mem_mib`、CPU 标识）与本机当前配置不一致，或 Frame 不是完整快照；在认领任何资源之前返回，消息列出不一致的项。SDK 对应 `SnapshotIncompatibleError`。升级 `agentd` 的客体资产或修改 `--fc-mem-mib` 后，旧快照 Frame 不能再恢复。
    - **快照**：
@@ -239,7 +239,45 @@ python3 -m venv ~/work/forkloom-vm/venv
      - 快照中途杀掉 Firecracker、快照中销毁 World、快照中 `kill -9 agentd` 重启，均不留 `Preparing` 帧、残缺帧或 World 残留；
      - 200 轮"恢复 → Exec → 销毁"（每 10 轮穿插 Checkpoint 并换帧）的烤机，每轮检查无残留：`FORKLOOM_FC_SOAK=1`，轮数由 `FORKLOOM_FC_SOAK_ROUNDS` 设定，v0.5 发版前以 10000 轮手动跑一次（R-014 D8）；
      - 两个 SDK 各有一条 Checkpoint → 恢复的实机用例。
-   - **S2 未支持**：`Volatile` 快照与预取器（S3）；块 Frame 的 `ExportPatch` 与 Inspector（S4）；网络（S5）。
+   - **S2 未支持**：`Volatile` 快照（S3，见第 11 项）；预取器（已移出 S3）；块 Frame 的 `ExportPatch` 与 Inspector（S4）；网络（S5）。
+11. **Phase 2 S3：Firecracker World 的 Volatile 快照与恢复（R-016 设计，R-017 实现）**：
+   - **接口**（`api_minor = 4`）：
+     - Firecracker World 的 `Checkpoint`（`VOLATILE`）生成快照 Frame：`DiskImage`、`VmState` 在池内，`MemImage` 在 tmpfs；帧只在本次开机内有效，源 World 继续运行；
+     - 以当前开机的 Volatile 帧为 base 的 `CreateWorld`（`FIRECRACKER`）从 tmpfs 中的内存对象恢复；其他开机的 Volatile 帧由 R1 删除，恢复时仍再查一次 `boot_id`（`SNAPSHOT_INCOMPATIBLE`）；
+     - Volatile 不可用（tmpfs 未通过启动校验）、World 创建时 Volatile 不可用因而没有 tmpfs 暂存文件、或 World 句柄已中毒时，`Checkpoint` 在建帧之前返回 `FAILED_PRECONDITION` + `ERROR_CODE_DRIVER_UNAVAILABLE`，不留帧、不记幂等键；Volatile 不可用时，从当前开机的 Volatile 帧 `CreateWorld` 也在读取指纹、认领任何资源之前返回该错误（未启用 Firecracker 驱动时仍是 S2 的 `UNIMPLEMENTED` + `ERROR_CODE_DRIVER_UNAVAILABLE`）；帧仍保持已提交，tmpfs 恢复可用后即可恢复；
+     - tmpfs 放不下两份客体内存时返回 `RESOURCE_EXHAUSTED`，此时还没有碰客体。
+   - **tmpfs（`--tmpfs-dir`）**：
+     - 由运维挂载，`agentd` 不挂载、不重挂：它的生命周期必须等于一次开机，同一次开机内重启 `agentd` 后已提交的 Volatile 帧仍要能恢复。例如 fstab：`tmpfs /var/lib/forkloom/volatile tmpfs size=<N>m,mode=0700,nosuid,nodev,noexec 0 0`；
+     - 启动时校验：是 tmpfs、有 `size` 上限且小于 `MemTotal`、以 `nosuid,nodev,noexec` 挂载、不是只读、是挂载点、属主 `0:0`、模式 `0700`；`objects/` 与 `worlds/` 是真实的 `0:0` `0700` 目录（不存在时创建）；`<cgroup_root>/volatile` 能建起并有 `memory` 控制器（`--no-cgroup` 时不可用）；
+     - 任一项不满足只禁用 Volatile 并打印原因，`agentd` 照常启动。
+   - **内存预算**：
+     - 每个 Volatile Checkpoint 在 tmpfs 中峰值占两份客体内存（World 的暂存文件与帧对象），完成后剩一份（帧对象），直到帧被删除；
+     - 运维须保证 tmpfs `size` + 所有 World 的 `memory.max` + `agentd` + 余量不超过宿主内存；若给 `forkloom.slice` 设 `MemoryMax`，它须不小于 tmpfs `size` + 所有 World 的 `memory.max`。
+   - **快照**：
+     - 顺序：前置检查 → 预留：辅助子进程生在 `<cgroup_root>/volatile` 中，`fallocate` 帧对象与 World 的暂存文件 `VOL/worlds/w-<id>.mem.vsnap`，这两份内存记在 volatile cgroup 而不是 World 上 → 与 S2 相同的暂停与 `snapshot/create`（内存写进暂存文件），盘与 `vmstate` 进池 → `Resumed` → 客体恢复运行后，辅助子进程把暂存文件复制进帧对象，再截断暂存文件 → 封存帧对象（`0444`）并提交；
+     - 同一 World 的 `Checkpoint` 逐个执行（不论档位）；复制期间 `Exec` 不受阻；
+     - 辅助子进程只保留两个 fd，随 `agentd` 退出；
+     - 任一步失败都删除未提交的帧与其 tmpfs 对象，暂存文件截断为 0（`Resumed` 失败时保留到 `DestroyWorld`）。
+   - **恢复与晋升**：
+     - 从 Volatile 帧恢复出的 World 有自己的暂存文件，可以继续做 Volatile 或 Durable `Checkpoint`；
+     - 晋升就是对这样的 World 做 Durable `Checkpoint`，内存进池；之后 Volatile 父帧被删除时，子帧的父帧 id 悬空，查询、pin 与恢复都不受影响；
+     - 没有后台异步晋升，也没有 tmpfs 水位监控：空间不足时 `Checkpoint` 返回 `RESOURCE_EXHAUSTED`。
+   - **崩溃恢复**：
+     - R1 删除内存对象已不在 tmpfs 中的本次开机 Volatile 帧，连同其 pin 与 holds；
+     - R2 杀掉 volatile cgroup 中残留的辅助子进程，并清空 `VOL/worlds/`；
+     - R6 删除 `VOL/objects/` 中未被引用的条目，不计入池的孤儿熔断；
+     - tmpfs 不可用时这些步骤都不碰它。
+   - **实机验证**（真实启动 VM；需要 tmpfs 的测试自己挂载）：
+     - 两个克隆恢复出快照时的客体内存（客体 devtmpfs 中的文件）、磁盘与后台进程；volatile cgroup 的 `memory.peak` 为两份内存、完成后 `memory.current` 为一份，World 的记账不增加；
+     - 客体先占满内存，使 World 记账再加一份内存会超过其 `memory.max`，Checkpoint 后 World 的 `oom` 与 `oom_kill` 仍为 0；
+     - tmpfs 空间不足时返回 `RESOURCE_EXHAUSTED`，源 World 照常运行，腾出空间后再 Checkpoint 成功；
+     - 晋升链"Volatile 帧 → 恢复 → Durable Checkpoint → 恢复"；同一次开机内重启 `agentd` 后 Volatile 帧仍可恢复；`boot_id` 改变后（在 `agentd` 自己的挂载命名空间里绑定一个假 `boot_id`）Volatile 帧与其内存被删除，晋升出的帧保留；
+     - 复制被挡住时 `Exec` 照常完成，排队的第二个 Checkpoint 随后完成，两帧各自保存自己那一刻的内存；复制中 `kill -9 agentd`，辅助子进程随之退出，新的 `agentd` 拿到主机锁，tmpfs 不留残余；
+     - 快照中途杀掉 Firecracker、快照中销毁 World、快照中 `kill -9 agentd` 重启，均不留残缺帧，tmpfs 不留残余；
+     - `--fc-vcpus 2` 下 Volatile 与 Durable 快照各恢复一次；
+     - 第 10 项的 200 轮烤机每 10 轮穿插一次 Volatile Checkpoint（恢复一次后删除），每轮另查 `VOL/objects/`、`VOL/worlds/` 为空与 volatile cgroup 的记账；
+     - 两个 SDK 各有一条 Volatile Checkpoint → 恢复的实机用例。
+   - **S3 未支持**：预取器（已移出 S3）；块 Frame 的 `ExportPatch` 与 Inspector（S4）；网络（S5）。
 
 ---
 
@@ -250,11 +288,11 @@ python3 -m venv ~/work/forkloom-vm/venv
    - 进度：`BlockStore` 已在 S1 完成（第二节第 9 项）；`Inspector VM` 块级 Diff 属 S4。
 2. **`crates/aos-sandbox` `FirecrackerDriver` 热分叉与 `Volatile`/`Durable` 双档记忆帧（`Forge` 负责）**：
    - 严格按 `Guest FreezeAndSync -> VMM Paused -> Snapshot Create -> Disk FICLONE -> fsync -> VMM Resume -> PostForkReseed (VMGenID + 熵重种 + SOCK_DESTROY)` 顺序实现微虚拟机热快照与 O(1) `MAP_PRIVATE` 内存共享恢复；
-   - 进度：S1 冷启动 World 与 S2 Durable 热快照、恢复已完成（第二节第 9、10 项）；`Volatile` 属 S3。
+   - 进度：S1 冷启动 World、S2 Durable 与 S3 Volatile 热快照及恢复已完成（第二节第 9、10、11 项）；预取器已移出 S3。
    - XSAVE：Firecracker v1.18.0 + 6.18 客体在 AMD Zen 3 + Linux 6.18 宿主上不带 `noxsaves` 也能正常启动（R-012 门禁）；S2 的快照恢复在同一主机上未见 `#GP`（R-014 门禁与 R-015 实机测试），其他 CPU 型号靠指纹拒绝。
 3. **`agentd` / `aos-cli` / SDK 热分叉编排与池水位保护（`Mach` 负责）**：
    - 在 `agentd` 接入 `FirecrackerDriver`（`--driver firecracker`）、`Volatile` `tmpfs` 配额水位监控与 `Durable` 异步晋升（Promotion）。
-   - 进度：`agentd` 已接入 `FirecrackerDriver`（`CreateWorld` 的 `FIRECRACKER`）；`Volatile` 水位与晋升属 S3，网络槽位属 S5。
+   - 进度：`agentd` 已接入 `FirecrackerDriver`（`CreateWorld` 的 `FIRECRACKER`）；S3 的 Volatile 快照在 tmpfs 中预留空间，满时返回 `RESOURCE_EXHAUSTED`，不做水位监控；晋升是对恢复出的 World 做 Durable Checkpoint，没有异步晋升（第二节第 11 项）；网络槽位属 S5。
 4. **已登记的非阻塞 P2 演进项（Phase 2/3 收敛）**：
    - `aos-store`：`safe_tar` 在 `reject_dotgit=false` 时将常规文件/硬链接 `.git` 代理路径一并纳入整包大小写/Unicode-NFD 折叠冲突检查；`import_local_dir` 改为流式管道以限制超大本地工作区峰值 RSS。
    - `agentd` + `aos-gw`：Phase 3 启用强制加密审计时，在 `CreateWorld` 传播 `AuditStore::ensure_world` I/O 错误，并在启动恢复阶段自动清扫已 `Destroyed` 世界的残留 `.key` 槽位。
