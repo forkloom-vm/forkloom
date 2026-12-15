@@ -1799,9 +1799,11 @@ fn live_a_firecracker_checkpoint_interrupted_leaves_nothing() {
 }
 
 /// R-014 D8: rounds of "restore -> Exec -> destroy", every tenth also checkpointing the
-/// restored world and replacing the frame with the new one. Each round checks that nothing of
-/// the world is left and that the pool holds only the live frames' objects. Gated on
-/// `FORKLOOM_FC_SOAK=1` besides `FORKLOOM_FC_LIVE=1`; `FORKLOOM_FC_SOAK_ROUNDS` (default 200).
+/// restored world and replacing the frame with the new one. Five rounds later each time, a
+/// Volatile Checkpoint of the world is restored once and deleted (R-016 design §十一). Each round
+/// checks that nothing of the world is left, that the pool holds only the live frames' objects,
+/// and that the tmpfs is empty and its memory uncharged. Gated on `FORKLOOM_FC_SOAK=1` besides
+/// `FORKLOOM_FC_LIVE=1`; `FORKLOOM_FC_SOAK_ROUNDS` (default 200).
 #[test]
 fn live_firecracker_restore_soak() {
     if std::env::var("FORKLOOM_FC_SOAK").as_deref() != Ok("1") {
@@ -1814,6 +1816,7 @@ fn live_firecracker_restore_soak() {
     let Some(mut h) = E2eHarness::new() else {
         return;
     };
+    h.mount_volatile(1280);
     let rounds: usize = std::env::var("FORKLOOM_FC_SOAK_ROUNDS")
         .ok()
         .map(|v| v.parse().expect("FORKLOOM_FC_SOAK_ROUNDS"))
@@ -1842,7 +1845,8 @@ fn live_firecracker_restore_soak() {
 
     for round in 1..=rounds {
         let (wid, fence) = create_fc_world(&aos, &h, &frame, "600000");
-        let script = format!("cat /root/m; echo {round} > /root/m && sync");
+        let script =
+            format!("cat /root/m; echo {round} > /root/m && echo {round} > /dev/fl-m && sync");
         let r = fc_exec(&aos, &h, &wid, &fence, &[], &script);
         assert_eq!(r["exit_code"], 0, "round {round}: {r}");
         assert_eq!(
@@ -1850,7 +1854,19 @@ fn live_firecracker_restore_soak() {
             format!("{expect}\n"),
             "round {round}: {r}"
         );
-        if round % 10 == 0 {
+        if round % 10 == 5 {
+            let volatile = checkpoint_as(&aos, &h, &wid, &fence, "volatile");
+            ok(&["world", "destroy", &wid, "--fence", &fence]);
+            let (v, v_fence) = create_fc_world(&aos, &h, &volatile, "600000");
+            let r = fc_exec(&aos, &h, &v, &v_fence, &[], "cat /root/m /dev/fl-m");
+            assert_eq!(
+                r["stdout"]["head"],
+                format!("{round}\n{round}\n"),
+                "round {round}: {r}"
+            );
+            ok(&["world", "destroy", &v, "--fence", &v_fence]);
+            ok(&["frame", "delete", &volatile]);
+        } else if round % 10 == 0 {
             let next = checkpoint(&wid, &fence);
             ok(&["world", "destroy", &wid, "--fence", &fence]);
             ok(&["frame", "delete", &frame]);
@@ -1886,6 +1902,18 @@ fn live_firecracker_restore_soak() {
             extra,
             ["disk.img", "mem.img", "vmstate"].map(|k| format!("f-{frame}-{k}")),
             "round {round}"
+        );
+        for dir in ["worlds", "objects"] {
+            assert_eq!(
+                dir_entries(&h.tmpfs_dir.join(dir)),
+                Vec::<String>::new(),
+                "round {round}"
+            );
+        }
+        let held = cgroup_value(&h.volatile_cgroup(), "memory.current");
+        assert!(
+            held < FC_MEM / 4,
+            "round {round}: volatile memory.current {held}"
         );
     }
     eprintln!("soak: {rounds} rounds");
