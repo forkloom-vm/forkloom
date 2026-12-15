@@ -180,6 +180,7 @@ impl SandboxBackend for FakeVm {
             }
             let world = format!("w-{world_id}");
             let worlds = store.tree_store().worlds_dir();
+            let gone = |e: std::io::Error| BackendError::Internal(format!("world files: {e}"));
             // A Durable snapshot writes the memory into the pool staging file.
             let pool_mem;
             let mem = match vmem {
@@ -200,9 +201,9 @@ impl SandboxBackend for FakeVm {
             if self.shorten.load(Ordering::SeqCst) {
                 mem.set_len(MEM / 2).unwrap();
             }
-            fs::write(worlds.join(format!("{world}.vmstate.snap")), b"vmstate").unwrap();
+            fs::write(worlds.join(format!("{world}.vmstate.snap")), b"vmstate").map_err(gone)?;
             let disk = fs::metadata(worlds.join(format!("{world}.disk.img")))
-                .unwrap()
+                .map_err(gone)?
                 .len();
             let sizes = aos_store::SnapshotSizes { disk, mem: MEM };
             store
@@ -985,4 +986,59 @@ async fn a_checkpoint_cut_short_by_a_crash_is_rolled_back_without_the_tmpfs() {
     env.restart(true);
     assert!(!object.exists());
     assert_eq!(env.entries("vol/objects"), Vec::<String>::new());
+}
+
+/// R-016 P2 C6.2: a Checkpoint that waited for the world's Checkpoint lock checks the world
+/// again once it has the lock. The world was destroyed while the first Checkpoint ran, so the
+/// second is refused before T1: it leaves no frame and never reaches the driver.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_checkpoint_that_waited_for_the_lock_finds_its_world_destroyed() {
+    let Some(env) = Env::new("queued", 64) else {
+        return;
+    };
+    let w = env.create().await.unwrap();
+    env.vm.delay_ms.store(500, Ordering::SeqCst);
+    let spawn = |key: &'static str| {
+        let svc = env.svc().clone();
+        let req = checkpoint_request(&w, key, FrameDurability::Volatile);
+        tokio::spawn(async move { svc.checkpoint(Request::new(req)).await })
+    };
+    let first = spawn("a");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while env.vm.in_flight.load(Ordering::SeqCst) == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the first Checkpoint never reached the driver"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let second = spawn("b");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !second.is_finished(),
+        "the second Checkpoint waits for the lock"
+    );
+    env.destroy(&w).await;
+
+    let _ = first.await.unwrap();
+    let err = second.await.unwrap().unwrap_err();
+    assert!(
+        matches!(
+            err.code(),
+            tonic::Code::FailedPrecondition | tonic::Code::NotFound
+        ),
+        "{err:?}"
+    );
+    assert_eq!(
+        env.vm.snapshots.load(Ordering::SeqCst),
+        1,
+        "the second Checkpoint never reached the driver"
+    );
+    assert!(
+        env.frames()
+            .await
+            .iter()
+            .all(|f| f.state != FrameStateKind::FrameStatePreparing as i32)
+    );
+    assert_eq!(env.entries("vol/worlds"), Vec::<String>::new());
 }
