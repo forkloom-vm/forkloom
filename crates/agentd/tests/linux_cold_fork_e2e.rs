@@ -2427,10 +2427,11 @@ fn live_firecracker_volatile_copy_held_lets_exec_run_and_dies_with_agentd() {
     wait_until("the copy child dies with agentd", 10, || {
         fs::read_to_string(&procs).unwrap().trim().is_empty()
     });
-    assert!(
-        !Path::new("/proc").join(&copier).exists(),
-        "copy child {copier} survived"
-    );
+    // Out of the cgroup once it exits; until its new parent reaps it, a zombie with no fds.
+    wait_until("the copy child exits", 10, || {
+        fs::read_to_string(Path::new("/proc").join(&copier).join("stat"))
+            .map_or(true, |stat| stat.rsplit(')').next().unwrap().trim_start().starts_with('Z'))
+    });
     let _ = cp3.wait_with_output();
     fs::write(vcg.join("cpu.max"), "max 100000").unwrap();
     h.start_agentd_with(&agentd_bin, &args);
