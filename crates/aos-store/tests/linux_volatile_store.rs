@@ -340,6 +340,29 @@ fn orphans_go_whatever_their_name_and_directories_stay() {
     assert!(fs::metadata("/etc/passwd").is_ok());
 }
 
+/// The store keeps its directory fds for the life of the process: every sweep lists the
+/// directory from its first entry, not from where the last sweep stopped.
+#[test]
+fn every_sweep_lists_the_directory_from_its_start() {
+    if skip() {
+        return;
+    }
+    let t = Tmpfs::standard();
+    let v = VolatileStore::open(&t.at).unwrap();
+    let objects = t.at.join("objects");
+    fs::create_dir(objects.join("dir")).unwrap();
+    for round in 0..2 {
+        fs::write(objects.join(format!("stray-{round}")), b"x").unwrap();
+        let sweep = v.remove_orphans(&HashSet::new()).unwrap();
+        assert_eq!(sweep.removed.len(), 1, "round {round}");
+        assert_eq!(
+            sweep.kept_dirs,
+            vec![OsStr::new("dir").to_owned()],
+            "round {round}"
+        );
+    }
+}
+
 fn file_name(p: &Path) -> String {
     p.file_name().unwrap().to_str().unwrap().to_owned()
 }

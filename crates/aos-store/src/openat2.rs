@@ -500,6 +500,10 @@ pub mod linux_impl {
             }
         }
         let guard = DirGuard(dirp);
+        // `dup` shares the file offset with `dir_fd`: list from the first entry, not from where
+        // an earlier listing of the same fd stopped.
+        // SAFETY: `guard.0` is a valid `DIR*`.
+        unsafe { libc::rewinddir(guard.0) };
         let mut names = Vec::new();
         loop {
             // Reset errno before readdir to distinguish end-of-stream from error.
