@@ -18,7 +18,7 @@
 //!   3. **Zero lost committed frames** (every `commit_frame` acknowledged by the child before kill
 //!      and not started for deletion survives recovery, except `Volatile` frames across a boot change,
 //!      when `tmpfs_dir` is also wiped to simulate real volatile memory loss).
-//!   4. **Zero unrecorded orphan objects** in `pool/objects/`, `tmpfs/`, or `pool/quarantine/`.
+//!   4. **Zero unrecorded orphan objects** in `pool/objects/`, `tmpfs/objects/`, or `pool/quarantine/`.
 //!   5. **Zero surviving `Running` worlds** (all prior-epoch worlds marked `Lost` in R2).
 //!   6. **R6 orphan circuit-breaker** trips cleanly without mutating objects when wild orphans exceed threshold.
 
@@ -31,6 +31,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, ensure, Context, Result};
+use aos_meta::hooks::VOLATILE_OBJECTS_DIR;
 use aos_meta::{
     Clock, CommitFrameRequest, CommitProofBundle, CreateWorldRequest, DeleteOutcome,
     FrameDurability, FrameState, FsArtifactBackend, Labels, ManagedObject, ManualClock, MetaConfig,
@@ -421,7 +422,11 @@ fn create_object_artifact(
 ) -> io::Result<PathBuf> {
     let path = match obj.location(durability) {
         ObjectLocation::Pool => cfg.objects_dir().join(obj.name()),
-        ObjectLocation::VolatileTmpfs => tmpfs_dir.join(obj.name()),
+        ObjectLocation::VolatileTmpfs => {
+            let dir = tmpfs_dir.join(VOLATILE_OBJECTS_DIR);
+            std::fs::create_dir_all(&dir)?;
+            dir.join(obj.name())
+        }
     };
     if obj.kind == ObjectKind::TreeSubvol {
         std::fs::create_dir_all(path.join("etc"))?;
@@ -1117,7 +1122,7 @@ pub fn run(ctx: &crate::Ctx, args: &Args) -> Result<ExpOutput> {
 
         // 2) Zero unrecorded orphan objects in pool/objects and tmpfs, and zero missing objects.
         let actual_pool_objs = list_dir_names(&cfg.objects_dir());
-        let actual_tmpfs_objs = list_dir_names(&args.tmpfs_dir);
+        let actual_tmpfs_objs = list_dir_names(&args.tmpfs_dir.join(VOLATILE_OBJECTS_DIR));
 
         for extra in actual_pool_objs.difference(&expected_pool_objs) {
             unrecorded_orphans += 1;
