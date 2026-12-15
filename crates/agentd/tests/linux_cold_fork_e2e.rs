@@ -49,6 +49,12 @@ struct E2eHarness {
     sock_path: PathBuf,
     mounted: bool,
     daemon: Option<Child>,
+    /// A sized tmpfs is mounted at `tmpfs_dir` ([`E2eHarness::mount_volatile`]).
+    volatile_mounted: bool,
+    /// `--world-memory-max-mib`.
+    world_memory_max_mib: &'static str,
+    /// Command and arguments that run `agentd` (appended after them); empty: run it directly.
+    agentd_wrapper: Vec<String>,
 }
 
 impl E2eHarness {
@@ -113,7 +119,39 @@ impl E2eHarness {
             sock_path,
             mounted: true,
             daemon: None,
+            volatile_mounted: false,
+            world_memory_max_mib: "512",
+            agentd_wrapper: Vec::new(),
         })
+    }
+
+    /// Mount a sized tmpfs at `--tmpfs-dir` as the operator does (R-016 design §六), which turns
+    /// Volatile checkpoints on. Without it `--tmpfs-dir` is a plain directory: Volatile is off and
+    /// agentd runs on.
+    fn mount_volatile(&mut self, mib: u64) {
+        let opts = format!("size={mib}m,mode=0700,nosuid,nodev,noexec");
+        let st = Command::new("mount")
+            .args(["-t", "tmpfs", "-o", &opts, "tmpfs"])
+            .arg(&self.tmpfs_dir)
+            .status()
+            .unwrap();
+        assert!(st.success(), "mount the tmpfs");
+        self.volatile_mounted = true;
+    }
+
+    fn volatile_cgroup(&self) -> PathBuf {
+        self.cgroup_root
+            .join(aos_sandbox::firecracker::VOLATILE_CGROUP)
+    }
+
+    /// `agentd_bin`, under [`Self::agentd_wrapper`] if one is set.
+    fn agentd_command(&self, agentd_bin: &Path) -> Command {
+        let Some((wrapper, args)) = self.agentd_wrapper.split_first() else {
+            return Command::new(agentd_bin);
+        };
+        let mut cmd = Command::new(wrapper);
+        cmd.args(args).arg(agentd_bin);
+        cmd
     }
 
     /// Per-harness host lock, so parallel tests do not contend for `/run/forkloom/host.lock`.
@@ -137,7 +175,8 @@ impl E2eHarness {
 
         // Notice: we do NOT pass `--allow-same-fs` or `--allow-non-btrfs` because `meta_dir` is on
         // ext4 and `pool_dir` is a real mounted Btrfs filesystem!
-        let child = Command::new(agentd_bin)
+        let child = self
+            .agentd_command(agentd_bin)
             .arg("--backend")
             .arg("production")
             .arg("--socket")
@@ -159,7 +198,7 @@ impl E2eHarness {
             .arg("--ballast-mib")
             .arg("32")
             .arg("--world-memory-max-mib")
-            .arg("512")
+            .arg(self.world_memory_max_mib)
             .arg("--world-pids-max")
             .arg("256")
             .args(extra_args)
@@ -217,6 +256,20 @@ impl Drop for E2eHarness {
             let _ = fs::remove_dir(&self.cgroup_root);
         }
         let _ = aos_sandbox::jail_mounts::remove_jail_root(&jail);
+        if self.volatile_mounted {
+            let umounted = Command::new("umount")
+                .arg(&self.tmpfs_dir)
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !umounted {
+                let _ = Command::new("umount")
+                    .arg("-l")
+                    .arg(&self.tmpfs_dir)
+                    .status();
+            }
+            self.volatile_mounted = false;
+        }
         if self.mounted {
             for _ in 0..10 {
                 if Command::new("umount")
@@ -1896,4 +1949,641 @@ fn live_kill_9_during_a_firecracker_world_and_a_materialize_leaves_nothing_after
         .count();
     assert_eq!(images_after, images_before, "R3 deleted the half-written image");
     assert_eq!(jail_mount_count(&jail), 1);
+}
+
+/// Guest memory of the live Firecracker worlds (`--fc-mem-mib 256`).
+const FC_MEM: u64 = 256 << 20;
+
+fn cgroup_value(cgroup: &Path, file: &str) -> u64 {
+    let v = fs::read_to_string(cgroup.join(file)).unwrap();
+    v.trim()
+        .parse()
+        .unwrap_or_else(|_| panic!("{}: {v}", cgroup.join(file).display()))
+}
+
+/// `oom` and `oom_kill` of a cgroup's `memory.events`.
+fn ooms(cgroup: &Path) -> (u64, u64) {
+    let events = fs::read_to_string(cgroup.join("memory.events")).unwrap();
+    let get = |key: &str| -> u64 {
+        events
+            .lines()
+            .find_map(|l| l.strip_prefix(key)?.strip_prefix(' ')?.parse().ok())
+            .unwrap()
+    };
+    (get("oom"), get("oom_kill"))
+}
+
+/// `aos world checkpoint --durability <durability>` of `wid`, running in the background.
+fn spawn_checkpoint(aos: &Path, h: &E2eHarness, wid: &str, fence: &str, durability: &str) -> Child {
+    Command::new(aos)
+        .arg("--socket")
+        .arg(&h.sock_path)
+        .args([
+            "--owner",
+            "e2e",
+            "--json",
+            "world",
+            "checkpoint",
+            wid,
+            "--fence",
+            fence,
+            "--durability",
+            durability,
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+/// The frame of a successful [`spawn_checkpoint`].
+fn checkpoint_frame(child: Child) -> String {
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "checkpoint: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    json_of(&String::from_utf8_lossy(&out.stdout))["frame_id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn checkpoint_as(aos: &Path, h: &E2eHarness, wid: &str, fence: &str, durability: &str) -> String {
+    checkpoint_frame(spawn_checkpoint(aos, h, wid, fence, durability))
+}
+
+/// Restore a world from `base`, read the guest-memory file `/dev/fl-m` and destroy the world.
+/// `/dev` is the guest's devtmpfs: a file there lives only in the guest's memory.
+fn restored_ram(aos: &Path, h: &E2eHarness, base: &str) -> String {
+    let (wid, fence) = create_fc_world(aos, h, base, "600000");
+    let r = fc_exec(aos, h, &wid, &fence, &[], "cat /dev/fl-m");
+    let (ok, _, err) = run_aos(
+        aos,
+        &h.sock_path,
+        &["world", "destroy", &wid, "--fence", &fence],
+    );
+    assert!(ok, "destroy {wid}: {err}");
+    r["stdout"]["head"].as_str().unwrap().to_owned()
+}
+
+/// Wait until the reserve of the Volatile Checkpoint `cp` of `wid` is done: the world's tmpfs
+/// staging file and a new (still `0600`) memory object hold the whole memory, and the reserve
+/// child is gone. Firecracker writes the snapshot next.
+fn wait_reserved(h: &E2eHarness, wid: &str, cp: &mut Child) {
+    use std::os::unix::fs::MetadataExt;
+    let staging = h.tmpfs_dir.join(format!("worlds/w-{wid}.mem.vsnap"));
+    let objects = h.tmpfs_dir.join("objects");
+    let procs = h.volatile_cgroup().join("cgroup.procs");
+    let reserved = |p: &Path| {
+        fs::metadata(p)
+            .map(|m| m.blocks() * 512 >= FC_MEM && m.mode() & 0o7777 == 0o600)
+            .unwrap_or(false)
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !(reserved(&staging)
+        && dir_entries(&objects)
+            .iter()
+            .any(|n| reserved(&objects.join(n)))
+        && fs::read_to_string(&procs).unwrap().trim().is_empty())
+    {
+        if let Some(st) = cp.try_wait().unwrap() {
+            let mut err = String::new();
+            std::io::Read::read_to_string(cp.stderr.as_mut().unwrap(), &mut err).unwrap();
+            panic!("the Checkpoint ended ({st}) before its reserve was seen: {err}");
+        }
+        assert!(std::time::Instant::now() < deadline, "no reserve");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Writes `0` into a `cgroup.freeze` file when dropped, whether the test passed or not.
+struct Thaw(PathBuf);
+
+impl Drop for Thaw {
+    fn drop(&mut self) {
+        let _ = fs::write(&self.0, "0");
+    }
+}
+
+/// Hold the copy out of the staging file (R-016 design §四 step 6) of the Volatile Checkpoint
+/// `cp` of `wid`: once its reserve is done, freeze the volatile cgroup, so the copy child starts
+/// frozen. Returns the thaw guard and the child's pids.
+fn hold_copy(h: &E2eHarness, wid: &str, cp: &mut Child) -> (Thaw, Vec<String>) {
+    wait_reserved(h, wid, cp);
+    let cgroup = h.volatile_cgroup();
+    fs::write(cgroup.join("cgroup.freeze"), "1").unwrap();
+    let thaw = Thaw(cgroup.join("cgroup.freeze"));
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let pids = fs::read_to_string(cgroup.join("cgroup.procs")).unwrap();
+        if !pids.trim().is_empty() {
+            return (thaw, pids.split_whitespace().map(str::to_owned).collect());
+        }
+        if let Some(st) = cp.try_wait().unwrap() {
+            panic!("missed the window: the Checkpoint ended ({st}) before its copy");
+        }
+        assert!(std::time::Instant::now() < deadline, "no copy child");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Objects that appeared since `pool` and `vol` were listed: none (the frame was rolled back) or
+/// exactly the disk and `vmstate` in the pool and the memory in the tmpfs of one frame.
+fn assert_volatile_all_or_nothing(h: &E2eHarness, pool: &[String], vol: &[String], what: &str) {
+    let new = |dir: PathBuf, before: &[String]| {
+        let mut v: Vec<String> = dir_entries(&dir)
+            .into_iter()
+            .filter(|n| !before.contains(n))
+            .collect();
+        v.sort();
+        v
+    };
+    let in_pool = new(h.pool_dir.join("objects"), pool);
+    let in_vol = new(h.tmpfs_dir.join("objects"), vol);
+    if in_pool.is_empty() && in_vol.is_empty() {
+        eprintln!("{what}: the frame was rolled back");
+        return;
+    }
+    assert_eq!(in_vol.len(), 1, "{what}: {in_pool:?} {in_vol:?}");
+    let prefix = in_vol[0].strip_suffix("-mem.img").unwrap();
+    assert_eq!(
+        in_pool,
+        [format!("{prefix}-disk.img"), format!("{prefix}-vmstate")],
+        "{what}"
+    );
+    eprintln!("{what}: the Checkpoint committed first");
+}
+
+fn stdout_of(r: &serde_json::Value) -> String {
+    r["stdout"]["head"].as_str().unwrap().to_owned()
+}
+
+/// R-016 design §四, §五, §十一: a Volatile Checkpoint keeps the memory in the tmpfs, charged to
+/// the volatile cgroup and not to the world; two clones restore from it; a restored world is
+/// promoted with a Durable Checkpoint; the Volatile frame survives an agentd restart within the
+/// boot but not a change of `boot_id` (agentd in a mount namespace of its own, with a bind mount
+/// over `/proc/sys/kernel/random/boot_id`), while the promoted frame stays.
+#[test]
+fn live_firecracker_volatile_checkpoint_restores_clones_is_promoted_and_ends_with_the_boot() {
+    use std::os::unix::fs::MetadataExt;
+    let Some(flags) = firecracker_flags() else {
+        return;
+    };
+    let Some(mut h) = E2eHarness::new() else {
+        return;
+    };
+    h.mount_volatile(1280);
+    let (aos, _, block) = start_with_block_frame(&mut h, &flags);
+    let args: Vec<&str> = flags.iter().map(String::as_str).collect();
+    let agentd_bin = PathBuf::from(env!("CARGO_BIN_EXE_agentd"));
+    let vol_objects = h.tmpfs_dir.join("objects");
+    let pool_objects = h.pool_dir.join("objects");
+
+    let (src, src_fence) = create_fc_world(&aos, &h, &block, "600000");
+    let (ok, _, err) = run_aos(
+        &aos,
+        &h.sock_path,
+        &[
+            "world", "exec", &src, "--fence", &src_fence, "--detach", "--", "sleep", "302",
+        ],
+    );
+    assert!(ok, "detach: {err}");
+    let r = fc_exec(
+        &aos,
+        &h,
+        &src,
+        &src_fence,
+        &[],
+        "echo one > /root/m && echo ram-one > /dev/fl-m && sync",
+    );
+    assert_eq!(r["exit_code"], 0, "{r}");
+    let world_cg = h.cgroup_root.join(format!("epoch-1/w-{src}"));
+    let world_before = cgroup_value(&world_cg, "memory.current");
+
+    let frame = checkpoint_as(&aos, &h, &src, &src_fence, "volatile");
+    let mem = vol_objects.join(format!("f-{frame}-mem.img"));
+    let md = fs::metadata(&mem).unwrap();
+    assert_eq!((md.len(), md.uid(), md.mode() & 0o7777), (FC_MEM, 0, 0o444));
+    let mut in_pool: Vec<String> = dir_entries(&pool_objects)
+        .into_iter()
+        .filter(|n| n.starts_with(&format!("f-{frame}-")))
+        .collect();
+    in_pool.sort();
+    assert_eq!(
+        in_pool,
+        [format!("f-{frame}-disk.img"), format!("f-{frame}-vmstate")]
+    );
+    let staging = h.tmpfs_dir.join(format!("worlds/w-{src}.mem.vsnap"));
+    assert_eq!(fs::metadata(&staging).unwrap().len(), 0);
+    // Two copies of the memory in the volatile cgroup at the peak, one once the staging file is
+    // empty again; the world was charged for neither (G11).
+    let vcg = h.volatile_cgroup();
+    let peak = cgroup_value(&vcg, "memory.peak");
+    assert!(peak >= 2 * FC_MEM, "volatile memory.peak {peak}");
+    let current = cgroup_value(&vcg, "memory.current");
+    assert!(
+        (FC_MEM..FC_MEM + FC_MEM / 4).contains(&current),
+        "volatile memory.current {current}"
+    );
+    let world_after = cgroup_value(&world_cg, "memory.current");
+    assert!(
+        world_after < world_before + FC_MEM / 4,
+        "world memory.current {world_before} -> {world_after}"
+    );
+    assert_eq!(ooms(&world_cg), (0, 0));
+    let r = fc_exec(&aos, &h, &src, &src_fence, &[], "cat /root/m /dev/fl-m");
+    assert_eq!(stdout_of(&r), "one\nram-one\n", "{r}");
+
+    // Two clones restore the memory (the file in /dev, the detached process) and the disk.
+    let clones = [
+        create_fc_world(&aos, &h, &frame, "600000"),
+        create_fc_world(&aos, &h, &frame, "600000"),
+    ];
+    let mut random = Vec::new();
+    for (wid, fence) in &clones {
+        let r = fc_exec(
+            &aos,
+            &h,
+            wid,
+            fence,
+            &[],
+            "cat /root/m /dev/fl-m; ps -o args | grep -c '^sleep 302'",
+        );
+        assert_eq!(stdout_of(&r), "one\nram-one\n1\n", "{r}");
+        let r = fc_exec(
+            &aos,
+            &h,
+            wid,
+            fence,
+            &[],
+            "head -c 16 /dev/urandom | od -An -tx1",
+        );
+        random.push(stdout_of(&r));
+    }
+    assert_ne!(random[0], random[1]);
+
+    // Promotion: a Durable Checkpoint of a restored world puts its memory in the pool.
+    let (c1, f1) = &clones[0];
+    fc_exec(&aos, &h, c1, f1, &[], "echo ram-two > /dev/fl-m");
+    let durable = checkpoint_as(&aos, &h, c1, f1, "durable");
+    assert!(pool_objects.join(format!("f-{durable}-mem.img")).exists());
+    assert_eq!(restored_ram(&aos, &h, &durable), "ram-two\n");
+    let source = (src.clone(), src_fence.clone());
+    for (wid, fence) in clones.iter().chain([&source]) {
+        let (ok, _, err) = run_aos(
+            &aos,
+            &h.sock_path,
+            &["world", "destroy", wid, "--fence", fence],
+        );
+        assert!(ok, "destroy {wid}: {err}");
+    }
+    assert_eq!(
+        dir_entries(&h.tmpfs_dir.join("worlds")),
+        Vec::<String>::new()
+    );
+
+    // agentd restarts within the boot: the Volatile frame is still restored.
+    h.start_agentd_with(&agentd_bin, &args);
+    assert_eq!(restored_ram(&aos, &h, &frame), "ram-one\n");
+
+    // Another boot_id: R1 deletes the Volatile frame and its memory; the promoted frame stays.
+    let fake = h.base_dir.join("boot_id");
+    fs::write(&fake, "00000000-0000-4000-8000-0000000000aa\n").unwrap();
+    h.agentd_wrapper = [
+        "unshare",
+        "-m",
+        "--propagation",
+        "private",
+        "sh",
+        "-c",
+        "mount --bind \"$0\" /proc/sys/kernel/random/boot_id && exec \"$@\"",
+        fake.to_str().unwrap(),
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    h.start_agentd_with(&agentd_bin, &args);
+    let (ok, out, err) = run_aos(&aos, &h.sock_path, &["--json", "frame", "list"]);
+    assert!(ok, "{err}");
+    let listed = |id: &str| {
+        json_of(&out)
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["frame_id"] == id)
+            .cloned()
+    };
+    assert!(listed(&frame).is_none(), "{out}");
+    // The promoted frame keeps the id of its parent, which is gone.
+    assert_eq!(listed(&durable).unwrap()["parent"], frame.as_str(), "{out}");
+    assert!(!mem.exists(), "the memory of the Volatile frame is gone");
+    h.agentd_wrapper.clear();
+    h.start_agentd_with(&agentd_bin, &args);
+    let (ok, _, err) = run_aos(
+        &aos,
+        &h.sock_path,
+        &[
+            "world",
+            "create",
+            "--base",
+            &frame,
+            "--driver",
+            "firecracker",
+        ],
+    );
+    assert!(!ok);
+    assert!(err.contains("ERROR_CODE_FRAME_NOT_FOUND"), "{err}");
+    assert_eq!(restored_ram(&aos, &h, &durable), "ram-two\n");
+    assert_eq!(dir_entries(&vol_objects), Vec::<String>::new());
+    assert_eq!(
+        dir_entries(&h.tmpfs_dir.join("worlds")),
+        Vec::<String>::new()
+    );
+}
+
+/// R-016 design §四 step 6, §十一 (r2) and C7.2: the copy out of the staging file is held (the
+/// volatile cgroup is frozen once the reserve is done, so the copy child starts frozen).
+/// Meanwhile an Exec in the world runs and a second Checkpoint queues; each frame holds the
+/// memory of its own moment. Then agentd is killed during a copy (slowed down with `cpu.max`):
+/// the child dies with it, the next agentd gets the host lock, and nothing of that Checkpoint
+/// is left in the tmpfs.
+#[test]
+fn live_firecracker_volatile_copy_held_lets_exec_run_and_dies_with_agentd() {
+    let Some(flags) = firecracker_flags() else {
+        return;
+    };
+    let Some(mut h) = E2eHarness::new() else {
+        return;
+    };
+    h.mount_volatile(1280);
+    let (aos, _, block) = start_with_block_frame(&mut h, &flags);
+    let args: Vec<&str> = flags.iter().map(String::as_str).collect();
+    let agentd_bin = PathBuf::from(env!("CARGO_BIN_EXE_agentd"));
+    let vol_objects = h.tmpfs_dir.join("objects");
+    let (wid, fence) = create_fc_world(&aos, &h, &block, "600000");
+    let r = fc_exec(&aos, &h, &wid, &fence, &[], "echo A > /dev/fl-m");
+    assert_eq!(r["exit_code"], 0, "{r}");
+
+    let mut cp1 = spawn_checkpoint(&aos, &h, &wid, &fence, "volatile");
+    let (thaw, _) = hold_copy(&h, &wid, &mut cp1);
+    let mut exec = Command::new(&aos)
+        .arg("--socket")
+        .arg(&h.sock_path)
+        .args([
+            "--owner",
+            "e2e",
+            "--json",
+            "world",
+            "exec",
+            &wid,
+            "--fence",
+            &fence,
+            "--no-stream",
+            "--",
+            "/bin/sh",
+            "-c",
+            "echo B > /dev/fl-m && echo ok",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_until("the Exec runs while the copy is held", 30, || {
+        exec.try_wait().unwrap().is_some()
+    });
+    let out = exec.wait_with_output().unwrap();
+    let r = json_of(&String::from_utf8_lossy(&out.stdout));
+    assert_eq!(stdout_of(&r), "ok\n", "{r}");
+    let cp2 = spawn_checkpoint(&aos, &h, &wid, &fence, "volatile");
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(cp1.try_wait().unwrap().is_none(), "the copy was held");
+    drop(thaw);
+    let (f1, f2) = (checkpoint_frame(cp1), checkpoint_frame(cp2));
+    assert_eq!(restored_ram(&aos, &h, &f1), "A\n");
+    assert_eq!(restored_ram(&aos, &h, &f2), "B\n");
+    assert_eq!(
+        ooms(&h.cgroup_root.join(format!("epoch-1/w-{wid}"))),
+        (0, 0)
+    );
+
+    // C7.2: agentd is killed during a copy. A frozen child would not have run yet (it sets its
+    // parent-death signal and closes the inherited fds, the host lock among them, first), so the
+    // copy is slowed down instead, and the child is taken once it holds only its two fds.
+    let vcg = h.volatile_cgroup();
+    for dir in [h.cgroup_root.parent().unwrap(), h.cgroup_root.as_path()] {
+        fs::write(dir.join("cgroup.subtree_control"), "+cpu").unwrap();
+    }
+    fs::write(vcg.join("cpu.max"), "5000 100000").unwrap();
+    let mut vol_before = dir_entries(&vol_objects);
+    vol_before.sort();
+    let mut cp3 = spawn_checkpoint(&aos, &h, &wid, &fence, "volatile");
+    wait_reserved(&h, &wid, &mut cp3);
+    let procs = vcg.join("cgroup.procs");
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let copier = loop {
+        let pids = fs::read_to_string(&procs).unwrap();
+        let ready = pids
+            .split_whitespace()
+            .find(|pid| dir_entries(&Path::new("/proc").join(pid).join("fd")).len() == 2);
+        if let Some(pid) = ready {
+            break pid.to_owned();
+        }
+        if let Some(st) = cp3.try_wait().unwrap() {
+            panic!("missed the window: the Checkpoint ended ({st}) before its copy");
+        }
+        assert!(std::time::Instant::now() < deadline, "no copy child");
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    h.stop_agentd();
+    wait_until("the copy child dies with agentd", 10, || {
+        fs::read_to_string(&procs).unwrap().trim().is_empty()
+    });
+    assert!(
+        !Path::new("/proc").join(&copier).exists(),
+        "copy child {copier} survived"
+    );
+    let _ = cp3.wait_with_output();
+    fs::write(vcg.join("cpu.max"), "max 100000").unwrap();
+    h.start_agentd_with(&agentd_bin, &args);
+    let mut vol_after = dir_entries(&vol_objects);
+    vol_after.sort();
+    assert_eq!(vol_after, vol_before);
+    assert_eq!(
+        dir_entries(&h.tmpfs_dir.join("worlds")),
+        Vec::<String>::new()
+    );
+    let (ok, out, err) = run_aos(&aos, &h.sock_path, &["--json", "frame", "list"]);
+    assert!(ok, "{err}");
+    assert!(!out.to_uppercase().contains("PREPARING"), "{out}");
+    let current = cgroup_value(&h.volatile_cgroup(), "memory.current");
+    assert!(
+        (2 * FC_MEM..2 * FC_MEM + FC_MEM / 4).contains(&current),
+        "volatile memory.current {current}"
+    );
+    assert_eq!(restored_ram(&aos, &h, &f1), "A\n");
+}
+
+/// R-016 design §十一 faults: a guest that filled its memory is checkpointed without an OOM of
+/// its world (G11); a full tmpfs is RESOURCE_EXHAUSTED and the world runs on; Firecracker killed,
+/// the world destroyed and agentd killed during a Volatile Checkpoint leave no half-made frame
+/// and nothing in the tmpfs; and a round of Volatile and Durable restores with 2 vCPUs.
+#[test]
+fn live_firecracker_volatile_faults_leave_nothing() {
+    let Some(flags) = firecracker_flags() else {
+        return;
+    };
+    let Some(mut h) = E2eHarness::new() else {
+        return;
+    };
+    h.mount_volatile(1280);
+    // Room for the guest and Firecracker, not for another copy of the memory.
+    h.world_memory_max_mib = "384";
+    let (aos, _, block) = start_with_block_frame(&mut h, &flags);
+    let args: Vec<&str> = flags.iter().map(String::as_str).collect();
+    let agentd_bin = PathBuf::from(env!("CARGO_BIN_EXE_agentd"));
+    let vol_objects = h.tmpfs_dir.join("objects");
+    let vol_worlds = h.tmpfs_dir.join("worlds");
+    let destroy = |h: &E2eHarness, wid: &str, fence: &str| {
+        let (ok, _, err) = run_aos(
+            &aos,
+            &h.sock_path,
+            &["world", "destroy", wid, "--fence", fence],
+        );
+        assert!(ok, "destroy {wid}: {err}");
+    };
+
+    // G11: the world's memory plus one more copy of the guest's is over its limit. The guest's
+    // devtmpfs (110 MiB) and the page cache of its disk fill its memory.
+    let (wid, fence) = create_fc_world(&aos, &h, &block, "600000");
+    let r = fc_exec(
+        &aos,
+        &h,
+        &wid,
+        &fence,
+        &["--timeout-ms", "60000"],
+        "dd if=/dev/urandom of=/dev/fill bs=1048576 count=100 2>/dev/null && cat /dev/vda > /dev/null \
+         && echo ram > /dev/fl-m && wc -c < /dev/fill",
+    );
+    assert_eq!(stdout_of(&r).trim(), "104857600", "{r}");
+    let world_cg = h.cgroup_root.join(format!("epoch-1/w-{wid}"));
+    let used = cgroup_value(&world_cg, "memory.current");
+    let max = cgroup_value(&world_cg, "memory.max");
+    assert!(
+        used + FC_MEM > max,
+        "the test needs a fuller guest: {used} of {max}"
+    );
+    let frame = checkpoint_as(&aos, &h, &wid, &fence, "volatile");
+    assert_eq!(ooms(&world_cg), (0, 0));
+    let r = fc_exec(&aos, &h, &wid, &fence, &[], "wc -c < /dev/fill");
+    assert_eq!(stdout_of(&r).trim(), "104857600", "{r}");
+    assert_eq!(restored_ram(&aos, &h, &frame), "ram\n");
+
+    // A tmpfs without room for two copies of the memory.
+    let avail = Command::new("df")
+        .args(["-B1", "--output=avail"])
+        .arg(&h.tmpfs_dir)
+        .output()
+        .unwrap();
+    let avail: u64 = String::from_utf8_lossy(&avail.stdout)
+        .lines()
+        .nth(1)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let filler = h.tmpfs_dir.join("filler");
+    let st = Command::new("fallocate")
+        .args(["-l", &(avail - FC_MEM).to_string()])
+        .arg(&filler)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let mut vol_before = dir_entries(&vol_objects);
+    vol_before.sort();
+    let out = spawn_checkpoint(&aos, &h, &wid, &fence, "volatile")
+        .wait_with_output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("ERROR_CODE_RESOURCE_EXHAUSTED"), "{err}");
+    let mut vol_after = dir_entries(&vol_objects);
+    vol_after.sort();
+    assert_eq!(vol_after, vol_before);
+    let staging = vol_worlds.join(format!("w-{wid}.mem.vsnap"));
+    assert_eq!(fs::metadata(&staging).unwrap().len(), 0);
+    let r = fc_exec(&aos, &h, &wid, &fence, &[], "cat /dev/fl-m");
+    assert_eq!(stdout_of(&r), "ram\n", "{r}");
+    fs::remove_file(&filler).unwrap();
+    checkpoint_as(&aos, &h, &wid, &fence, "volatile");
+    assert_eq!(ooms(&world_cg), (0, 0));
+    destroy(&h, &wid, &fence);
+
+    let listing = |dir: &Path| {
+        let mut v = dir_entries(dir);
+        v.sort();
+        v
+    };
+    // 1. Firecracker is killed during the snapshot.
+    let (wid, fence) = create_fc_world(&aos, &h, &block, "600000");
+    let (pool, vol) = (listing(&h.pool_dir.join("objects")), listing(&vol_objects));
+    let procs = h.cgroup_root.join(format!("epoch-1/w-{wid}/cgroup.procs"));
+    let mut cp = spawn_checkpoint(&aos, &h, &wid, &fence, "volatile");
+    wait_reserved(&h, &wid, &mut cp);
+    let pids = fs::read_to_string(&procs).unwrap();
+    let mut kill = Command::new("kill");
+    kill.arg("-9").args(pids.split_whitespace());
+    assert!(kill.status().unwrap().success());
+    let out = cp.wait_with_output().unwrap();
+    assert!(
+        !out.status.success(),
+        "the Checkpoint of a killed VM succeeded"
+    );
+    assert_volatile_all_or_nothing(&h, &pool, &vol, "Firecracker killed");
+    destroy(&h, &wid, &fence);
+    assert_eq!(dir_entries(&vol_worlds), Vec::<String>::new());
+
+    // 2. The world is destroyed during a Checkpoint.
+    let (wid, fence) = create_fc_world(&aos, &h, &block, "600000");
+    let (pool, vol) = (listing(&h.pool_dir.join("objects")), listing(&vol_objects));
+    let mut cp = spawn_checkpoint(&aos, &h, &wid, &fence, "volatile");
+    wait_reserved(&h, &wid, &mut cp);
+    destroy(&h, &wid, &fence);
+    let _ = cp.wait_with_output().unwrap();
+    assert_volatile_all_or_nothing(&h, &pool, &vol, "destroyed during the Checkpoint");
+    assert_eq!(dir_entries(&vol_worlds), Vec::<String>::new());
+
+    // 3. agentd is killed during a Checkpoint.
+    let (wid, fence) = create_fc_world(&aos, &h, &block, "600000");
+    let (pool, vol) = (listing(&h.pool_dir.join("objects")), listing(&vol_objects));
+    let mut cp = spawn_checkpoint(&aos, &h, &wid, &fence, "volatile");
+    wait_reserved(&h, &wid, &mut cp);
+    h.start_agentd_with(&agentd_bin, &args);
+    let _ = cp.wait_with_output().unwrap();
+    assert_volatile_all_or_nothing(&h, &pool, &vol, "agentd killed");
+    assert_eq!(dir_entries(&vol_worlds), Vec::<String>::new());
+    let (ok, out, err) = run_aos(&aos, &h.sock_path, &["--json", "frame", "list"]);
+    assert!(ok, "{err}");
+    assert!(!out.to_uppercase().contains("PREPARING"), "{out}");
+
+    // 2 vCPUs: a Volatile and a Durable Checkpoint, each restored.
+    let mut two = args.clone();
+    two.extend(["--fc-vcpus", "2"]);
+    h.start_agentd_with(&agentd_bin, &two);
+    let (wid, fence) = create_fc_world(&aos, &h, &block, "600000");
+    let r = fc_exec(
+        &aos,
+        &h,
+        &wid,
+        &fence,
+        &[],
+        "echo two-vcpus > /dev/fl-m; nproc",
+    );
+    assert_eq!(stdout_of(&r), "2\n", "{r}");
+    let volatile = checkpoint_as(&aos, &h, &wid, &fence, "volatile");
+    let durable = checkpoint_as(&aos, &h, &wid, &fence, "durable");
+    assert_eq!(restored_ram(&aos, &h, &volatile), "two-vcpus\n");
+    assert_eq!(restored_ram(&aos, &h, &durable), "two-vcpus\n");
+    destroy(&h, &wid, &fence);
+    assert_eq!(dir_entries(&vol_worlds), Vec::<String>::new());
 }
