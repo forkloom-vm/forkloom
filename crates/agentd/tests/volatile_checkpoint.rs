@@ -78,11 +78,27 @@ struct FakeVm {
     no_driver: AtomicBool,
     /// A `cgroup.freeze` file to write `1` into once a snapshot is taken.
     freeze: Mutex<Option<PathBuf>>,
+    /// `spawn_world` waits while this is set, with the world in the meta store but not live.
+    hold_spawn: AtomicBool,
+    /// `vm_world_status` waits while this is set, after the Checkpoint looked for its lock.
+    hold_status: AtomicBool,
+    /// Calls waiting in `spawn_world` or `vm_world_status`.
+    held: AtomicUsize,
+    /// The world the last `spawn_world` started.
+    spawned: Mutex<Option<WorldId>>,
 }
 
 impl FakeVm {
     fn marker(n: u32) -> Vec<u8> {
         format!("memory of snapshot {n}").into_bytes()
+    }
+
+    fn wait_while(&self, gate: &AtomicBool) {
+        self.held.fetch_add(1, Ordering::SeqCst);
+        while gate.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.held.fetch_sub(1, Ordering::SeqCst);
     }
 
     fn record(&self, f: &fs::File) {
@@ -109,6 +125,8 @@ impl SandboxBackend for FakeVm {
             .lock()
             .unwrap()
             .insert(spec.world_id, spec.vmem_staging.clone());
+        *self.spawned.lock().unwrap() = Some(spec.world_id);
+        self.wait_while(&self.hold_spawn);
         if let Some(snapshot) = spec.snapshot.take() {
             self.restored
                 .lock()
@@ -149,6 +167,7 @@ impl SandboxBackend for FakeVm {
         })
     }
     fn vm_world_status(&self, world_id: WorldId) -> Option<VmWorldStatus> {
+        self.wait_while(&self.hold_status);
         self.vmem
             .lock()
             .unwrap()
@@ -986,6 +1005,68 @@ async fn a_checkpoint_cut_short_by_a_crash_is_rolled_back_without_the_tmpfs() {
     env.restart(true);
     assert!(!object.exists());
     assert_eq!(env.entries("vol/objects"), Vec::<String>::new());
+}
+
+/// R-017 P2 C1: a Checkpoint that came while `CreateWorld` was still starting the world found
+/// no Checkpoint lock. The world is live by the time it checks again, but it holds no lock, so
+/// it is refused: otherwise a second Checkpoint could take the free lock and run alongside it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_checkpoint_that_came_before_the_world_was_live_is_refused() {
+    let Some(env) = Env::new("early", 64) else {
+        return;
+    };
+    let wait_held = |n: usize, what: &str| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while env.vm.held.load(Ordering::SeqCst) != n {
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    env.vm.hold_spawn.store(true, Ordering::SeqCst);
+    env.vm.hold_status.store(true, Ordering::SeqCst);
+    let create = {
+        let svc = env.svc().clone();
+        let base = env.base.clone();
+        tokio::spawn(async move {
+            svc.create_world(Request::new(CreateWorldRequest {
+                owner: "bob".into(),
+                base_frame_id: base,
+                driver: DriverKind::Firecracker as i32,
+                lease_ttl_ms: 60_000,
+                ..Default::default()
+            }))
+            .await
+        })
+    };
+    wait_held(1, "CreateWorld never reached the driver");
+    let wid = env.vm.spawned.lock().unwrap().unwrap();
+    let early = {
+        let svc = env.svc().clone();
+        let w = WorldInfo {
+            world_id: wid.to_string(),
+            fencing_token: Some(agentd::proto::FencingToken { value: 1 }),
+            ..Default::default()
+        };
+        let req = checkpoint_request(&w, "early", FrameDurability::Volatile);
+        tokio::spawn(async move { svc.checkpoint(Request::new(req)).await })
+    };
+    wait_held(2, "the Checkpoint never asked for the world's status");
+    env.vm.hold_spawn.store(false, Ordering::SeqCst);
+    let w = create.await.unwrap().unwrap().into_inner().world.unwrap();
+    assert_eq!(w.fencing_token.unwrap().value, 1);
+    env.vm.hold_status.store(false, Ordering::SeqCst);
+
+    let err = early.await.unwrap().unwrap_err();
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err:?}");
+    assert_eq!(env.vm.snapshots.load(Ordering::SeqCst), 0);
+    assert!(
+        env.frames()
+            .await
+            .iter()
+            .all(|f| f.durability != FrameDurability::Volatile as i32)
+    );
+    // The world takes Checkpoints once it is live.
+    env.checkpoint(&w, "later").await.unwrap();
 }
 
 /// R-016 P2 C6.2: a Checkpoint that waited for the world's Checkpoint lock checks the world
