@@ -83,7 +83,9 @@ struct FakeVm {
     hold_spawn: AtomicBool,
     /// `vm_world_status` waits while this is set, after the Checkpoint looked for its lock.
     hold_status: AtomicBool,
-    /// Calls waiting in `spawn_world` or `vm_world_status`.
+    /// `checkpoint_vm` waits while this is set, once it captured the pool files.
+    hold_captured: AtomicBool,
+    /// Calls waiting in `spawn_world`, `vm_world_status` or `checkpoint_vm`.
     held: AtomicUsize,
     /// The world the last `spawn_world` started.
     spawned: Mutex<Option<WorldId>>,
@@ -232,6 +234,7 @@ impl SandboxBackend for FakeVm {
             if let Some(freeze) = &*self.freeze.lock().unwrap() {
                 fs::write(freeze, "1").unwrap();
             }
+            self.wait_while(&self.hold_captured);
             Ok(aos_sandbox::VmCheckpoint {
                 disk_clean: perform_syncfs,
                 disk_bytes: disk,
@@ -386,6 +389,57 @@ impl Env {
             .set_len(MEM)
             .unwrap();
         prep.frame_id
+    }
+
+    /// Stop the service where a crash in a `Volatile` Checkpoint after step 7 and before T2
+    /// leaves it: a `Preparing` frame with sealed pool objects (disk, `vmstate`) and a sealed
+    /// memory object in the tmpfs, made with the calls steps 3–7 make. The recovery that opens
+    /// the meta store here has ended every world, so they are captured from stand-in files.
+    fn crash_after_the_seal(&mut self) -> FrameId {
+        drop(self.svc.take());
+        let mut meta = self.open_meta(true);
+        let frame = meta
+            .prepare_frame(
+                &PrepareFrameRequest {
+                    owner: "bob".into(),
+                    durability: MetaDurability::Volatile,
+                    parent: Some(self.base.parse().unwrap()),
+                    object_kinds: vec![
+                        ObjectKind::DiskImage,
+                        ObjectKind::MemImage,
+                        ObjectKind::VmState,
+                    ],
+                    labels: Default::default(),
+                    source_world: None,
+                },
+                None,
+            )
+            .unwrap()
+            .frame_id;
+        let block = BlockStore::new(self.store.clone());
+        let targets = block.create_volatile_snapshot_targets(frame).unwrap();
+        let world = "w-crashed";
+        let worlds = self.store.worlds_dir();
+        let files = [
+            worlds.join(format!("{world}.disk.img")),
+            worlds.join(format!("{world}.vmstate.snap")),
+        ];
+        fs::File::create(&files[0]).unwrap().set_len(MIB).unwrap();
+        fs::write(&files[1], b"vmstate").unwrap();
+        let sizes = aos_store::SnapshotSizes {
+            disk: MIB,
+            mem: MEM,
+        };
+        block.capture_world(world, 0, &targets, sizes).unwrap();
+        for f in files {
+            fs::remove_file(f).unwrap();
+        }
+        let object = self.volatile.create_object(frame).unwrap();
+        object.write_all_at(&FakeVm::marker(0), 0).unwrap();
+        object.set_len(MEM).unwrap();
+        self.volatile.seal_object(frame, &object, MEM).unwrap();
+        block.seal_snapshot(targets, sizes).unwrap();
+        frame
     }
 
     fn svc(&self) -> &AgentdService {
@@ -1182,4 +1236,91 @@ async fn a_checkpoint_that_waited_for_the_lock_finds_its_world_destroyed() {
             .all(|f| f.state != FrameStateKind::FrameStatePreparing as i32)
     );
     assert_eq!(env.entries("vol/worlds"), Vec::<String>::new());
+}
+
+/// R-017 review, unverified item: DestroyWorld lands while a `Volatile` Checkpoint runs, once
+/// the driver captured the pool files. Steps 6 and 7 do not look at the world, so the copy and
+/// both seals still run and T2 is the first to see the world gone: it is refused, and the
+/// frame goes with its sealed pool and tmpfs objects.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_world_destroyed_before_t2_leaves_no_frame_and_no_object() {
+    let Some(env) = Env::new("destroyed", 64) else {
+        return;
+    };
+    let w = env.create().await.unwrap();
+    let frames = env.frames().await.len();
+    env.vm.hold_captured.store(true, Ordering::SeqCst);
+    let cp = {
+        let svc = env.svc().clone();
+        let req = checkpoint_request(&w, "cp", FrameDurability::Volatile);
+        tokio::spawn(async move { svc.checkpoint(Request::new(req)).await })
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while env.vm.held.load(Ordering::SeqCst) != 1 {
+        assert!(
+            Instant::now() < deadline,
+            "the Checkpoint never captured the pool files"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    env.destroy(&w).await;
+    env.vm.hold_captured.store(false, Ordering::SeqCst);
+
+    let err = cp.await.unwrap().unwrap_err();
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err:?}");
+    assert_eq!(
+        error_code(&err),
+        ErrorCode::WorldNotRunning as i32,
+        "{err:?}"
+    );
+    assert_eq!(env.frames().await.len(), frames);
+    assert_eq!(env.entries("vol/objects"), Vec::<String>::new());
+    assert_eq!(
+        env.entries("pool/objects").len(),
+        1,
+        "only the base image: {:?}",
+        env.entries("pool/objects")
+    );
+    assert_eq!(env.entries("vol/worlds"), Vec::<String>::new());
+}
+
+/// R-017 review, unverified item: agentd is killed in a `Volatile` Checkpoint after step 7
+/// and before T2. A restart with an unusable tmpfs rolls the frame back and deletes its pool
+/// objects but leaves its sealed memory object; the next restart with a usable tmpfs deletes
+/// that too.
+#[tokio::test]
+async fn a_crash_after_the_seal_is_rolled_back() {
+    let Some(mut env) = Env::new("sealed", 64) else {
+        return;
+    };
+    let frame = env.crash_after_the_seal().to_string();
+    let object = env.vol.join(format!("objects/f-{frame}-mem.img"));
+    assert_eq!(fs::metadata(&object).unwrap().mode() & 0o7777, 0o444);
+    let of_frame = |env: &Env| {
+        env.entries("pool/objects")
+            .into_iter()
+            .filter(|n| n.contains(&frame))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        of_frame(&env),
+        [format!("f-{frame}-disk.img"), format!("f-{frame}-vmstate")]
+    );
+
+    // R3 deletes the pool objects with the frame; none is left for R6 to quarantine.
+    let (meta, summary) = env.recover(false);
+    assert_eq!(
+        (summary.preparing_rolled_back, summary.orphans_quarantined),
+        (1, 0),
+        "{summary:?}"
+    );
+    drop(meta);
+    env.restart(false);
+    assert!(env.frames().await.iter().all(|f| f.frame_id != frame));
+    assert_eq!(of_frame(&env), Vec::<String>::new());
+    assert!(object.exists(), "an unusable tmpfs is left alone");
+
+    env.restart(true);
+    assert!(env.frames().await.iter().all(|f| f.frame_id != frame));
+    assert_eq!(env.entries("vol/objects"), Vec::<String>::new());
 }
