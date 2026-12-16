@@ -1933,6 +1933,27 @@ mod linux_impl {
             fs::remove_dir(&root).unwrap();
         }
 
+        /// R-017 P2 C3: a `<cgroup_root>/volatile` left frozen (only root outside agentd can do
+        /// that) is thawed when it is reused, or the first helper child would hang in it.
+        /// Needs root and cgroup v2.
+        #[test]
+        fn a_frozen_volatile_cgroup_is_thawed_when_reused() {
+            if linux_sys::current_euid_egid().0 != 0 {
+                eprintln!("skipped: needs root for cgroup v2");
+                return;
+            }
+            let root = Path::new(crate::DEFAULT_CGROUP_SLICE_ROOT)
+                .join(format!("test-volatile-frozen-{}", std::process::id()));
+            let cg = root.join(VOLATILE_CGROUP);
+            drop(prepare_volatile_cgroup(&root).unwrap());
+            fs::write(cg.join("cgroup.freeze"), "1").unwrap();
+            drop(prepare_volatile_cgroup(&root).unwrap());
+            let freeze = fs::read_to_string(cg.join("cgroup.freeze")).unwrap();
+            fs::remove_dir(&cg).unwrap();
+            fs::remove_dir(&root).unwrap();
+            assert_eq!(freeze.trim(), "0");
+        }
+
         /// A backend over one end of a socketpair; nothing on the host is ever torn down.
         fn backend_over(sock: UnixStream, ping_timeout: Duration) -> FirecrackerWorldBackend {
             let world_id = WorldId::try_random().unwrap();
