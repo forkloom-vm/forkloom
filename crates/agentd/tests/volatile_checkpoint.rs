@@ -333,20 +333,29 @@ impl Env {
         self.recover(volatile_on).0
     }
 
+    /// Recovery waits for the pool lock: a child another test forks (a helper child before
+    /// its `close_range`, a `mount` before its `exec`) holds a copy of it for a moment.
     fn recover(&self, volatile_on: bool) -> (MetaEngine, RecoverySummary) {
-        let mut hooks = ProductionRecoveryHooks::new(self.store.clone(), &self.cgroup_root);
-        if volatile_on {
-            hooks = hooks.with_volatile(self.volatile.clone());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let mut hooks = ProductionRecoveryHooks::new(self.store.clone(), &self.cgroup_root);
+            if volatile_on {
+                hooks = hooks.with_volatile(self.volatile.clone());
+            }
+            let mut cfg = MetaConfig::new(self.root.join("meta"), self.root.join("pool"));
+            cfg.allow_same_fs_for_testing = true;
+            match MetaEngine::open_and_recover(
+                cfg,
+                BootId::current().unwrap(),
+                Box::new(hooks),
+                Arc::new(SystemClock),
+            ) {
+                Err(aos_meta::MetaError::PoolLocked { .. }) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                r => return r.unwrap(),
+            }
         }
-        let mut cfg = MetaConfig::new(self.root.join("meta"), self.root.join("pool"));
-        cfg.allow_same_fs_for_testing = true;
-        MetaEngine::open_and_recover(
-            cfg,
-            BootId::current().unwrap(),
-            Box::new(hooks),
-            Arc::new(SystemClock),
-        )
-        .unwrap()
     }
 
     /// Stop the service where a crash in a `Volatile` Checkpoint after the reserve leaves it:
