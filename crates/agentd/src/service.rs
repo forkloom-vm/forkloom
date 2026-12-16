@@ -1821,7 +1821,8 @@ impl WorldService for AgentdService {
         // R-016 design §四 (C1/N1, D14): one Checkpoint of a world at a time, for every
         // durability. Taken after the idempotency lock and before the blocking thread, so a
         // queued Checkpoint waits here without holding a thread. Every check below runs again
-        // under it (R-016 P2 C6.2); a world that is not live gets no lock and is refused there.
+        // under it (R-016 P2 C6.2); a world that is not live gets no lock and is refused there,
+        // even if it is live by then (R-017 P2 C1).
         let checkpoint_lock = parse_world_id(&req.world_id).ok().and_then(|wid| {
             self.inner
                 .live_worlds
@@ -1839,8 +1840,8 @@ impl WorldService for AgentdService {
         let svc = self.clone();
         tokio::task::spawn_blocking(move || {
             let _idem = idem_guard;
-            let _checkpoint = checkpoint_guard;
-            svc.checkpoint_blocking(req)
+            let held = checkpoint_guard.as_ref().map(OwnedMutexGuard::mutex);
+            svc.checkpoint_blocking(req, held)
         })
         .await
         .map_err(|e| Status::internal(format!("Checkpoint task failed: {e}")))?
@@ -1848,10 +1849,12 @@ impl WorldService for AgentdService {
 }
 
 impl AgentdService {
-    /// `Checkpoint` once the caller holds the idempotency lock.
+    /// `Checkpoint` once the caller holds the idempotency lock, and `held`, the Checkpoint lock
+    /// of the world it names if that world was live.
     fn checkpoint_blocking(
         &self,
         req: CheckpointRequest,
+        held: Option<&Arc<AsyncMutex<()>>>,
     ) -> Result<Response<CheckpointResponse>, Status> {
         let wid = parse_world_id(&req.world_id)?;
         let token = parse_fence(req.fencing_token)?;
@@ -1900,13 +1903,15 @@ impl AgentdService {
             // an idempotency record when it fails (D7).
             let is_vm = world_rec.driver == "firecracker";
             // Check live_worlds BEFORE calling meta.prepare_frame so a missing live session
-            // never leaks a Preparing frame or PreparingParent hold!
+            // never leaks a Preparing frame or PreparingParent hold! The world counts as live
+            // only under the Checkpoint lock this call holds (R-017 P2 C1).
             let (live_rootfs, live_vmem) = self
                 .inner
                 .live_worlds
                 .lock()
                 .unwrap()
                 .get(&wid)
+                .filter(|w| held.is_some_and(|l| Arc::ptr_eq(l, &w.checkpoint_lock)))
                 .map(|w| (w.rootfs_path.clone(), w.vmem))
                 .ok_or_else(|| {
                     simple_status(
