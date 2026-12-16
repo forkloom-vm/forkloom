@@ -970,7 +970,8 @@ mod linux_impl {
     /// Make `<cgroup_root>/volatile` ready for the `Volatile` helper children (R-016 design §六
     /// check 9, §七): `memory` enabled in `cgroup_root` and its ancestors, the directory made
     /// if missing (never removed), `memory.max` `max` (the tmpfs size is the budget) and
-    /// `memory.swap.max` `0` where the kernel has it. It holds processes, so its own
+    /// `memory.swap.max` `0` where the kernel has it, and thawed if something outside agentd
+    /// froze it (R-017 P2 C3). It holds processes, so its own
     /// `cgroup.subtree_control` is not written. Fails when the `memory` controller does not
     /// reach it. Returns its directory fd for `clone3(CLONE_INTO_CGROUP)`.
     pub fn prepare_volatile_cgroup(cgroup_root: &Path) -> Result<OwnedFd, SandboxError> {
@@ -1000,6 +1001,9 @@ mod linux_impl {
         write("memory.max", "max")?;
         if cg.join("memory.swap.max").exists() {
             write("memory.swap.max", "0")?;
+        }
+        if cg.join("cgroup.freeze").exists() {
+            write("cgroup.freeze", "0")?;
         }
         linux_sys::open_dir_nofollow_cloexec(&cg).map_err(|e| SandboxError::cgroup(&cg, e))
     }
