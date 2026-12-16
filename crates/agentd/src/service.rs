@@ -2007,6 +2007,12 @@ impl AgentdService {
             }
         }
 
+        if vm_status.as_ref().is_some_and(|s| s.poisoned) {
+            let mut meta = self.inner.meta.lock().unwrap();
+            let _ = meta.delete_frame(prepared.frame_id, &req.owner, None);
+            self.clear_idem_digest(idem.as_ref());
+            return Err(Self::volatile_poisoned(wid));
+        }
         let captured = if is_vm {
             // Read only now, so a replay above never depends on this host's fingerprint.
             self.inner
@@ -2105,9 +2111,8 @@ impl AgentdService {
     }
 
     /// R-016 design §三.1: a `Volatile` Checkpoint of Firecracker world `wid` needs `Volatile`
-    /// on this agentd and a tmpfs staging file on the world (`vmem`). On top of the design, a
-    /// poisoned world is refused: its Firecracker may still be writing an earlier snapshot into
-    /// the staging file, which step 4 would truncate. Runs before T1.
+    /// on this agentd and a tmpfs staging file on the world (`vmem`). Runs before T1; a
+    /// poisoned world is refused after the idempotency replay ([`Self::volatile_poisoned`]).
     fn volatile_precheck(
         &self,
         wid: WorldId,
@@ -2130,11 +2135,20 @@ impl AgentdService {
         }
         match status {
             None => refuse("the world is not running".into()),
-            Some(s) if s.poisoned => {
-                refuse("the world is unusable after an earlier failure; destroy it".into())
-            }
             Some(_) => Ok(()),
         }
+    }
+
+    /// On top of R-016 design §三.1, a `Volatile` Checkpoint of a poisoned world is refused: its
+    /// Firecracker may still be writing an earlier snapshot into the staging file, which step 4
+    /// would truncate. Checked after the idempotency replay, so a frame committed before the
+    /// world was poisoned is still returned for its key (R-017 P2 C2).
+    fn volatile_poisoned(wid: WorldId) -> Status {
+        BackendError::FailedPrecondition(format!(
+            "Volatile Checkpoint of Firecracker world {wid}: the world is unusable after an \
+             earlier failure; destroy it"
+        ))
+        .into()
     }
 
     /// Why this agentd takes no `Volatile` checkpoints of Firecracker worlds, if it takes none.
