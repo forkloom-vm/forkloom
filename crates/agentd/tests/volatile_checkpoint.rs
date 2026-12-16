@@ -700,6 +700,30 @@ async fn a_poisoned_world_is_refused_before_its_staging_file_is_touched() {
     assert_eq!(fs::read(env.staging(&w)).unwrap(), b"still being written");
 }
 
+/// R-017 P2 C2/N2: a Volatile frame committed before its world was poisoned is still replayed
+/// for its idempotency key, as a Durable one is. A new Volatile Checkpoint of the poisoned
+/// world is refused and leaves its key free.
+#[tokio::test]
+async fn a_poisoned_world_still_replays_its_committed_volatile_checkpoint() {
+    let Some(env) = Env::new("replay", 64) else {
+        return;
+    };
+    let w = env.create().await.unwrap();
+    let first = env.checkpoint(&w, "cp").await.unwrap();
+    let frames = env.frames().await.len();
+    env.vm.poisoned.store(true, Ordering::SeqCst);
+    assert_eq!(env.checkpoint(&w, "cp").await.unwrap(), first);
+
+    let err = env.checkpoint(&w, "new").await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err:?}");
+    assert_eq!(error_code(&err), ErrorCode::DriverUnavailable as i32);
+    assert!(err.message().contains("unusable"), "{}", err.message());
+    assert_eq!(env.frames().await.len(), frames);
+    assert_eq!(env.vm.snapshots.load(Ordering::SeqCst), 1);
+    env.vm.poisoned.store(false, Ordering::SeqCst);
+    assert_ne!(env.checkpoint(&w, "new").await.unwrap(), first);
+}
+
 /// R-016 design §三.1, §六: with `Volatile` off a Firecracker world gets no staging file and
 /// its `Volatile` Checkpoint is `FAILED_PRECONDITION` + `DRIVER_UNAVAILABLE` before T1.
 #[tokio::test]
