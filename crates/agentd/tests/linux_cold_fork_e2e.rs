@@ -232,30 +232,23 @@ impl Drop for E2eHarness {
         self.stop_agentd();
         // A killed agentd leaves its Firecracker jail tmpfs mounted (the next start's R2 would
         // remove it); after the cgroups below are empty nothing holds it.
+        // Thaw every level, kill the tree and wait for `populated 0`, and only then remove the
+        // cgroups: an rmdir right after `cgroup.kill` can find them still populated.
         let jail = self.base_dir.join("run/jail");
         if self.cgroup_root.exists() {
-            if let Ok(entries) = fs::read_dir(&self.cgroup_root) {
-                for e in entries.flatten() {
-                    let p = e.path();
-                    let _ = fs::write(p.join("cgroup.kill"), b"1\n");
-                    let _ = fs::write(p.join("cgroup.freeze"), b"0\n");
-                    if let Ok(sub) = fs::read_dir(&p) {
-                        for s in sub.flatten() {
-                            let sp = s.path();
-                            let _ = fs::write(sp.join("cgroup.kill"), b"1\n");
-                            let _ = fs::write(sp.join("cgroup.freeze"), b"0\n");
-                            let _ = fs::write(sp.join("cgroup.kill"), b"1\n");
-                            let _ = fs::remove_dir(sp.join("exec"));
-                            let _ = fs::remove_dir(sp.join("detached"));
-                            let _ = fs::remove_dir(&sp);
-                        }
-                    }
-                    let _ = fs::remove_dir(&p);
-                }
+            thaw_cgroup_tree(&self.cgroup_root);
+            let cleaned = aos_sandbox::cgroup_wait::kill_cgroup_and_wait(
+                &self.cgroup_root,
+                Duration::from_secs(10),
+            )
+            .and_then(|()| aos_sandbox::cgroup_wait::remove_cgroup_tree(&self.cgroup_root));
+            if let Err(e) = cleaned {
+                eprintln!("e2e cleanup: cgroup {:?}: {e}", self.cgroup_root);
             }
-            let _ = fs::remove_dir(&self.cgroup_root);
         }
-        let _ = aos_sandbox::jail_mounts::remove_jail_root(&jail);
+        if let Err(e) = aos_sandbox::jail_mounts::remove_jail_root(&jail) {
+            eprintln!("e2e cleanup: jail root {jail:?}: {e}");
+        }
         if self.volatile_mounted {
             let umounted = Command::new("umount")
                 .arg(&self.tmpfs_dir)
@@ -292,6 +285,18 @@ impl Drop for E2eHarness {
         let _ = fs::remove_dir_all(&self.base_dir);
         if let Some(parent) = self.base_dir.parent() {
             let _ = fs::remove_dir(parent);
+        }
+    }
+}
+
+/// Write `cgroup.freeze=0` into `cg` and every cgroup below it: each level has its own flag.
+fn thaw_cgroup_tree(cg: &Path) {
+    let _ = fs::write(cg.join("cgroup.freeze"), b"0");
+    if let Ok(entries) = fs::read_dir(cg) {
+        for e in entries.flatten() {
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                thaw_cgroup_tree(&e.path());
+            }
         }
     }
 }
