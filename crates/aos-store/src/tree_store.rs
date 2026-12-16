@@ -1163,7 +1163,7 @@ impl RecoveryHooks for TreeStoreRecoveryHooks {
         if let Some(v) = &self.volatile {
             return v.remove_orphans(known).map(|s| aos_meta::VolatileSweep {
                 removed: s.removed,
-                kept_dirs: Vec::new(),
+                kept_dirs: s.kept_dirs,
             });
         }
         let _ = known;
