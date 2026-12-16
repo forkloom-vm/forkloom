@@ -31,7 +31,8 @@ use agentd::proto::{
 use agentd::service::{AgentdService, VolatileResources};
 use aos_meta::{
     CommitFrameRequest, CommitProofBundle, FrameDurability as MetaDurability, ManagedObject,
-    MetaConfig, MetaEngine, ObjectKind, PrepareFrameRequest, SystemClock, VmSnapshotMeta,
+    MetaConfig, MetaEngine, ObjectKind, PrepareFrameRequest, RecoverySummary, SystemClock,
+    VmSnapshotMeta,
 };
 use aos_store::{BlockStore, TreeStore, TreeStoreConfig, VolatileStore};
 use aos_types::{BootId, FrameId, Persisted, WorldId};
@@ -329,6 +330,10 @@ impl Env {
     }
 
     fn open_meta(&self, volatile_on: bool) -> MetaEngine {
+        self.recover(volatile_on).0
+    }
+
+    fn recover(&self, volatile_on: bool) -> (MetaEngine, RecoverySummary) {
         let mut hooks = ProductionRecoveryHooks::new(self.store.clone(), &self.cgroup_root);
         if volatile_on {
             hooks = hooks.with_volatile(self.volatile.clone());
@@ -342,7 +347,6 @@ impl Env {
             Arc::new(SystemClock),
         )
         .unwrap()
-        .0
     }
 
     /// Stop the service where a crash in a `Volatile` Checkpoint after the reserve leaves it:
@@ -722,6 +726,29 @@ async fn a_poisoned_world_still_replays_its_committed_volatile_checkpoint() {
     assert_eq!(env.vm.snapshots.load(Ordering::SeqCst), 1);
     env.vm.poisoned.store(false, Ordering::SeqCst);
     assert_ne!(env.checkpoint(&w, "new").await.unwrap(), first);
+}
+
+/// R-017 P2 N1 (R-016 design §八): R6 deletes whatever the tmpfs object directory should not
+/// hold but keeps a directory there, and reports it so agentd logs it.
+#[tokio::test]
+async fn r6_keeps_a_directory_in_the_tmpfs_objects_and_reports_it() {
+    let Some(mut env) = Env::new("kept-dir", 64) else {
+        return;
+    };
+    let objects = env.vol.join("objects");
+    fs::create_dir(objects.join("stray")).unwrap();
+    fs::write(objects.join("junk"), b"x").unwrap();
+    drop(env.svc.take());
+    let (_meta, s) = env.recover(true);
+    let kept = objects.join("stray").is_dir();
+    fs::remove_dir(objects.join("stray")).unwrap();
+    assert!(kept);
+    assert!(!objects.join("junk").exists());
+    assert_eq!(s.volatile_orphans_removed, 1);
+    assert_eq!(
+        s.volatile_dirs_kept,
+        vec![std::ffi::OsString::from("stray")]
+    );
 }
 
 /// R-016 design §三.1, §六: with `Volatile` off a Firecracker world gets no staging file and

@@ -1158,13 +1158,16 @@ impl RecoveryHooks for TreeStoreRecoveryHooks {
     fn remove_volatile_orphans(
         &mut self,
         known: &std::collections::HashSet<String>,
-    ) -> io::Result<Vec<std::ffi::OsString>> {
+    ) -> io::Result<aos_meta::VolatileSweep> {
         #[cfg(target_os = "linux")]
         if let Some(v) = &self.volatile {
-            return v.remove_orphans(known).map(|s| s.removed);
+            return v.remove_orphans(known).map(|s| aos_meta::VolatileSweep {
+                removed: s.removed,
+                kept_dirs: Vec::new(),
+            });
         }
         let _ = known;
-        Ok(Vec::new())
+        Ok(aos_meta::VolatileSweep::default())
     }
 
     /// A sealed subvolume cannot be renamed into another directory while it is read-only, and

@@ -404,7 +404,7 @@ async fn main() -> Result<()> {
     };
 
     eprintln!(
-        "agentd: recovered backend={:?} epoch={} boot_changed={} preparing_rolled_back={} deleting_completed={} worlds_marked_lost={} orphans_quarantined={}",
+        "agentd: recovered backend={:?} epoch={} boot_changed={} preparing_rolled_back={} deleting_completed={} worlds_marked_lost={} orphans_quarantined={} volatile_orphans_removed={}",
         cli.backend,
         summary.new_epoch,
         summary.boot_changed,
@@ -412,7 +412,15 @@ async fn main() -> Result<()> {
         summary.deleting_completed,
         summary.worlds_marked_lost,
         summary.orphans_quarantined,
+        summary.volatile_orphans_removed,
     );
+    // R-016 design §八: only root makes a directory there; R6 keeps it and says so.
+    for dir in &summary.volatile_dirs_kept {
+        eprintln!(
+            "agentd: warning: R6 kept the directory {:?} in the Volatile tmpfs objects/",
+            dir
+        );
+    }
 
     let service = AgentdService::with_max_import_bytes(
         meta,

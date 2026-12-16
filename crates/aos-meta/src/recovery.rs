@@ -56,6 +56,8 @@ pub struct RecoverySummary {
     /// Unreferenced entries deleted from the tmpfs object directory by R6; not counted by the
     /// circuit breaker (R-016 D8).
     pub volatile_orphans_removed: usize,
+    /// Directories R6 found in the tmpfs object directory and kept (R-016 design §八).
+    pub volatile_dirs_kept: Vec<std::ffi::OsString>,
 }
 
 struct R1Outcome {
@@ -332,6 +334,7 @@ impl MetaEngine {
             orphans_quarantined: 0,
             objects_scanned: 0,
             volatile_orphans_removed: 0,
+            volatile_dirs_kept: Vec::new(),
         };
 
         engine.r1_volatile_missing(&mut s)?;
@@ -593,14 +596,15 @@ impl MetaEngine {
             }
         }
         if self.hooks.volatile_available() {
-            let removed = self
+            let sweep = self
                 .hooks
                 .remove_volatile_orphans(&known_volatile)
                 .map_err(|source| MetaError::Hook {
                     stage: "remove_volatile_orphans",
                     source,
                 })?;
-            s.volatile_orphans_removed = removed.len();
+            s.volatile_orphans_removed = sweep.removed.len();
+            s.volatile_dirs_kept = sweep.kept_dirs;
         }
         if n == 0 {
             return Ok(());

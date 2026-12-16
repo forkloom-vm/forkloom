@@ -4,7 +4,6 @@
 #![allow(dead_code)]
 
 use std::collections::{BTreeSet, HashSet};
-use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -111,7 +110,10 @@ impl RecoveryHooks for TestHooks {
         self.inner.volatile_object_exists(object)
     }
 
-    fn remove_volatile_orphans(&mut self, known: &HashSet<String>) -> io::Result<Vec<OsString>> {
+    fn remove_volatile_orphans(
+        &mut self,
+        known: &HashSet<String>,
+    ) -> io::Result<aos_meta::VolatileSweep> {
         self.inner.remove_volatile_orphans(known)
     }
 

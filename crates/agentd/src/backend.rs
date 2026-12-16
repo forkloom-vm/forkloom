@@ -1695,7 +1695,7 @@ impl RecoveryHooks for ProductionRecoveryHooks {
     fn remove_volatile_orphans(
         &mut self,
         known: &std::collections::HashSet<String>,
-    ) -> io::Result<Vec<std::ffi::OsString>> {
+    ) -> io::Result<aos_meta::VolatileSweep> {
         self.tree_hooks.remove_volatile_orphans(known)
     }
 

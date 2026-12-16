@@ -42,10 +42,11 @@ pub trait RecoveryHooks: Send {
     }
 
     /// R6: delete every entry of the tmpfs object directory whose name is not in `known`,
-    /// whatever the name, and return the names deleted. Asked only while
-    /// [`Self::volatile_available`]. Not counted by the orphan circuit breaker (R-016 D8).
-    fn remove_volatile_orphans(&mut self, _known: &HashSet<String>) -> io::Result<Vec<OsString>> {
-        Ok(Vec::new())
+    /// whatever the name, and say what was deleted and which directories were kept. Asked
+    /// only while [`Self::volatile_available`]. Not counted by the orphan circuit breaker
+    /// (R-016 D8).
+    fn remove_volatile_orphans(&mut self, _known: &HashSet<String>) -> io::Result<VolatileSweep> {
+        Ok(VolatileSweep::default())
     }
 
     /// R6: move an orphaned pool object into the quarantine directory.
@@ -125,11 +126,11 @@ impl RecoveryHooks for FsArtifactBackend {
         }
     }
 
-    fn remove_volatile_orphans(&mut self, known: &HashSet<String>) -> io::Result<Vec<OsString>> {
+    fn remove_volatile_orphans(&mut self, known: &HashSet<String>) -> io::Result<VolatileSweep> {
         let dir = self.volatile_root.join(VOLATILE_OBJECTS_DIR);
         let entries = match std::fs::read_dir(&dir) {
             Ok(e) => e,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(VolatileSweep::default()),
             Err(e) => return Err(e),
         };
         let mut removed = Vec::new();
@@ -141,8 +142,20 @@ impl RecoveryHooks for FsArtifactBackend {
             ignore_not_found(remove_path(&dir.join(&name)))?;
             removed.push(name);
         }
-        Ok(removed)
+        Ok(VolatileSweep {
+            removed,
+            kept_dirs: Vec::new(),
+        })
     }
+}
+
+/// What R6 did in the tmpfs object directory (R-016 design §八).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VolatileSweep {
+    /// Entries deleted, whatever their names.
+    pub removed: Vec<OsString>,
+    /// Directories found there and kept, for agentd to log (R-017 P2 N1).
+    pub kept_dirs: Vec<OsString>,
 }
 
 pub(crate) fn ignore_not_found(r: io::Result<()>) -> io::Result<()> {

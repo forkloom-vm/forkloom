@@ -35,7 +35,7 @@ mod tables;
 
 pub use config::{Clock, ManualClock, MetaConfig, SystemClock};
 pub use error::{MetaError, Result};
-pub use hooks::{FsArtifactBackend, RecoveryHooks};
+pub use hooks::{FsArtifactBackend, RecoveryHooks, VolatileSweep};
 pub use lease::{CreateWorldRequest, PinRenewal};
 pub use model::{
     DeleteReason, FencingToken, FrameDurability, FrameRecord, FrameState, Hold, IdempotencyKey,
