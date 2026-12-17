@@ -1,6 +1,7 @@
 # Forkloom (`agentd`) 核心运行时架构与研发规划书（v2.1 · Gate 1 修订定稿）
 
 > **文档状态**：Architecture & Roadmap Specification **v2.1**（已闭环首轮三大结构性硬伤，并合入红队 `fsck` Gate 1 复审全部强制修订项 A1~A7）  
+> **v2.3 补充（2026-12-17）**：新增第九节，记录 Phase 2 已实现部分（S1–S3）的设计取舍；正文中与实现不一致之处已就地加注并指向第九节。  
 > **所属仓库**：`forkloom-vm/forkloom`（核心主仓）  
 > **系统定位**：运行在 Linux 内核之上的单机高密度有状态沙箱与整机运行态分叉运行时（Stateful Sandbox & VM Forking Runtime）
 
@@ -102,7 +103,7 @@ flowchart TB
      - **前提**：`agentd` 以 root 运行于 x86_64、cgroup v2 可用、worker 二进制存在，否则两种导入都返回 `FailedPrecondition`。Dev 后端不变，不得接收不可信输入。
      - **剩余风险**：剥离 setuid/setgid 位只靠 worker 自身代码（World 内 `no_new_privs` 使其不生效）；池空间耗尽与 World 相同，由压舱文件与超时缓解。
 2. **本地工作区导入（替代原活目录挂载）**：CLI / MCP 将宿主本地 Git 工作区打包为可信 tar 流传入 `agentd`，走同一安全解包管线生成不可变 `Base Frame`，彻底杜绝直接挂载宿主活目录。
-3. **块镜像物化（`Tree -> Block`）**：在与解包**完全一致的 `userns` UID/GID 映射上下文**内执行 `mkfs.ext4 -d <subvol>` 生成稀疏块镜像（避免容器内文件属主偏移），明确声明物化过程为整盘写入，耗时与实际文件总字节数成正比（仅在首次导入模板时发生一次，后续分叉均走 `FICLONE`）。
+3. **块镜像物化（`Tree -> Block`）**：在与解包**完全一致的 `userns` UID/GID 映射上下文**内执行 `mkfs.ext4 -d <subvol>` 生成稀疏块镜像（避免容器内文件属主偏移），明确声明物化过程为整盘写入，耗时与实际文件总字节数成正比（仅在首次导入模板时发生一次，后续分叉均走 `FICLONE`）。**实现（S1）**：`MaterializeBlock` 在独立的隔离 worker 中运行固定摘要的静态 `mke2fs`，隔离方式与 `aos-unpack` 同类，见第 9.2 节。
 
 ### 3.3 存储持久性类型区分（修正 A1）
 在类型系统中显式区分落盘持久证明 `Persisted<T>` 与本机当次开机有效证明 `Ephemeral<T>`（携带 `boot_id`）：
@@ -137,7 +138,7 @@ pub struct Ephemeral<T> { inner: T, boot_id: u128 }
 
 ### 4.2 安全启动恢复与防误删孤儿隔离（R0 ~ R9，修正 A1 / A5 / A7）
 1. **R0 池防呆与空库保护（A5）**：获取 `pool/.lock`（校验池与外置 `meta/` 的 `POOL_UUID` 配对）；**若池 `objects/` 目录非空而独立宿主机 `meta/forkloom.redb`（位于 Btrfs 池之外，如 `/var/lib/forkloom/meta/forkloom.redb`）缺失或损坏无法打开，立即拒绝启动并报警**（严禁自动初始化新空库后触发孤儿清扫误删全池数据！）；校验 `POOL_UUID` 一致。
-2. **R1 纪元递增与跨重启 `Volatile` 失效（A1）**：读取宿主 `/proc/sys/kernel/random/boot_id`；`daemon_epoch += 1` 写入 `redb`。若检测到 `boot_id` 与上一纪元不同，立即将所有 `Volatile` 状态的 `Committed` 帧批量置为 `Expired`，移除其全部 `Hold` 并排队回收其磁盘克隆文件。
+2. **R1 纪元递增与跨重启 `Volatile` 失效（A1）**：读取宿主 `/proc/sys/kernel/random/boot_id`；`daemon_epoch += 1` 写入 `redb`。若检测到 `boot_id` 与上一纪元不同，立即将所有 `Volatile` 状态的 `Committed` 帧批量置为 `Expired`，移除其全部 `Hold` 并排队回收其磁盘克隆文件。**实现（S3）**：这些帧移入 `Deleting`（原因 `StaleBoot`），并清除其 `Hold`；紧接 R1 另有一步：tmpfs 可用时，内存对象已不在 tmpfs 中的本次开机 Volatile 帧同样移入 `Deleting`，见第 9.5 节。
 3. **R2 旧纪元进程与网关围栏清剿（A7）**：
    - **网关纪元围栏**：首先连接 `aos-gw` 下发新 `daemon_epoch`，强制 `aos-gw` 立即作废所有 `< current_epoch` 的 `(slot, world, epoch)` 凭证绑定并清空对应连接状态，收到确认后方继续；
    - **进程树全歼**：所有沙箱与 `jailer` 子进程在创建时均通过 `clone3(CLONE_INTO_CGROUP)` 直接放入 `/sys/fs/cgroup/forkloom.slice/epoch-<e>/w-<id>`，恢复时对旧纪元 cgroup 写入 `cgroup.kill` 确保零漏网进程；回收网络槽位并执行 `conntrack -D` 清空残留连接跟踪表；将旧纪元活动 `World` 置为 `Lost`。
@@ -155,11 +156,14 @@ pub struct Ephemeral<T> { inner: T, boot_id: u128 }
 3. **Step 3（排空并生成 VM 快照）**：调用 `PUT /snapshot/create` 写出 `vmstate` 与 `mem` 文件（确保 VMM 在途块 I/O 完全排空落盘）。
 4. **Step 4（克隆块镜像并持久化）**：对已静止且排空的根块镜像执行 `ioctl(FICLONE)` 生成封存盘 `f-<id>-disk.img`，随后对 `mem`、`vmstate`、`disk.img` 及其父目录执行 `fsync` 拿到 `Persisted<T>`（或 `Volatile` 模式下的 `Ephemeral<MemImage>`），最后提交 `redb` 事务 `T2`。
 
+> **注（v2.3，S2/S3 实现）**：实际顺序在上述四步基础上有调整：快照写入 World 启动时就挂入的暂存文件，暂停期间把它们与盘 `FICLONE` 成 root 新建的帧对象，克隆之后再校验大小，然后截断暂存文件、恢复 VMM 并解冻源 World；`Volatile` 的内存在 VMM 恢复运行之后才复制进 tmpfs 中的帧对象。见第 9.4、9.5 节。
+
 > **注（Namespace 冷分叉 seccomp 细节）**：`NamespaceDriver` 拦截 `BTRFS_IOCTL_MAGIC` 防止容器内建子卷时，规则必须设为返回 `EOPNOTSUPP` 错误码而非 `SECCOMP_RET_KILL`，确保容器内 `cp` 等标准工具在尝试 `FICLONE` 受阻时能平滑回退到常规拷贝。
 
 ### 5.2 热分叉恢复与重播种握手
 - **宿主安全不依赖客体配合**：网络隔离、槽位 `nftables` 防火墙、`memory.max` 限制及网关 `(slot, world, epoch)` 凭证围栏全部在宿主机侧强制生效；即便不可信 Guest 篡改或杀死了 `aos-guest`，最多导致分叉握手超时（默认 2s）被宿主机判定失败销毁，绝不危及宿主机或其他沙箱安全。
 - **正常握手流**：VMM 以 `MAP_PRIVATE` 共享映射只读 `mem` 文件（配合 `fadvise(WILLNEED)` 预热工作集）恢复运行 -> `VMGenID` 触发内核重播种 -> `aos-guest` 重连 `vsock` 注入宿主机 64 字节真随机熵并执行 `RNDRESEEDCRNG`、校准 `CLOCK_REALTIME`、调用 `ss -K` 断开失效外网 TCP 连接（保留 Guest 内 `127.0.0.1` 数据库等回环连接，前提为 Guest 内核开启 `CONFIG_INET_DIAG_DESTROY`）-> 解冻 `aos.workload` 正式就绪。
+- **注（v2.3，S2 实现）**：恢复握手沿用 `--fc-handshake-timeout-secs`（默认 10 s），不另设 2 s 的短时限，以免慢主机误判失败；`fadvise(WILLNEED)` 预热属于 Working-set 预取器，已移出 S2/S3 单独成批；S2/S3 的 World 没有网络，断开外网 TCP 连接要到 S5 接入网络后才有实际作用。见第 9.4 节。
 
 ---
 
@@ -221,6 +225,53 @@ pub struct Ephemeral<T> { inner: T, boot_id: u128 }
 - **Phase 1（第 2 ~ 6 个月）：冷分叉闭环与 MVP v0.1 开源发布**  
   交付 `aos-meta`、`TreeStore`（OCI 与本地 tar 导入 + Btrfs 子卷冷分叉 + 安全补丁导出）、`NamespaceDriver`、基础白名单网关、`agentd`、`aos` CLI 及 Python/TS 瘦 SDK；跑通真实 **SWE-bench** 并发评测基准并激活 `forkloom-mcp` / `forkloom-recipes` 卫星仓。
 - **Phase 2（第 7 ~ 13 个月）：Firecracker 整机热分叉引擎 v0.5**  
-  交付 `BlockStore`、网络槽位池、`FirecrackerDriver`、`aos-guest` 重播种握手、Working-set 预取器、`Volatile/Durable` 分级帧与 `Inspector VM` 安全补丁提取器；通过万次分叉销毁无泄漏与随机 `kill -9` 故障注入烤机。
+  交付 `BlockStore`、网络槽位池、`FirecrackerDriver`、`aos-guest` 重播种握手、Working-set 预取器、`Volatile/Durable` 分级帧与 `Inspector VM` 安全补丁提取器；通过万次分叉销毁无泄漏与随机 `kill -9` 故障注入烤机。**进度（2026-12-17）**：按 S1–S5 分刀推进，S1–S3 已实现，S4 设计评审中；预取器移出 S2/S3 单独成批；万次烤机作为手动脚本在 v0.5 发版前运行一次。见第 9.1 节。
 - **Phase 3（第 14 ~ 18 个月）：完整三层凭证网关 `aos-gw`、加密审计与 v1.0 生产定型**  
   交付完整 L1/L2/L3 `aos-gw`（含 SigV4 重签与流式防反射）、分段加密审计与回归按序回放，冻结 gRPC `v1` 协议，发布生产级单机商业可交付版本。
+
+---
+
+## 九、Phase 2 落地记录（v2.3 补充：S1–S3 已实现部分）
+
+本节记录 Phase 2 已实现部分相对前文规划的具体取舍与理由。用户可见的接口、参数与实机验证见 `HANDOFF.md` 第二节第 9–11 项，本节不重复。
+
+### 9.1 分刀与进度
+
+| 刀 | 内容 | 状态 |
+| :--- | :--- | :--- |
+| S1 | 树帧物化为块镜像（`MaterializeBlock`）、`BlockStore`、经 `jailer` 隔离的 `FirecrackerDriver` 冷启动、经 `vsock` 的 Exec | 已实现 |
+| S2 | Firecracker World 的 `Durable` Checkpoint 与从快照帧恢复，快照指纹强校验 | 已实现 |
+| S3 | `Volatile` Checkpoint（内存镜像在配额 tmpfs 中）、晋升、跨开机作废 | 已实现 |
+| S4 | Inspector VM 与 Firecracker 帧的 `ExportPatch`（第 3.4 节） | 设计评审中 |
+| S5 | 网络槽位（tap + `nftables`）与 `aos-gw` 的 `vsock` L1 身份绑定 | 未开始 |
+| — | Working-set 预取器 | 移出 S2/S3，单独成批（需要裸金属实测数据） |
+
+### 9.2 物化与 `BlockStore`（S1）
+- **把 `mke2fs` 当作已被攻破来设计**：`mke2fs -d` 是遍历不可信目录树的大型 C 程序。它运行在独立 worker 中：独立的 `user / mount / pid / net / ipc / uts` 命名空间，映射 `0 → H`；根是空的只读 tmpfs；源子卷以只读 idmapped 分离挂载交给 worker，输出是单个文件的分离挂载，宿主挂载命名空间里不留任何挂载；能力边界集只留 `CAP_DAC_READ_SEARCH`（读取镜像中属主为其他 uid 的 `0700` 目录所需），`no_new_privs`；物化专用的 seccomp 白名单；`RLIMIT_FSIZE` 等于镜像大小；独立 cgroup、内存上限与墙钟超时。`mke2fs` 必须是静态二进制，按 SHA-256 固定。
+- **封存**：worker 退出且其 cgroup 已清空后，才检查镜像是常规文件、`st_nlink == 1`、大小等于设定值，然后改为 root 所有、`0444`、`fsync`，再提交 T2。
+- **宿主从不挂载块镜像**（第 3.3 节 `Block` 的红线不变）：被攻破的 worker 至多写坏这一个镜像，而镜像本来就按不可信对待，只交给 Firecracker 的 `virtio-blk`。
+
+### 9.3 `FirecrackerDriver`（S1）
+- 每个 World 独占一个宿主 uid 段，Firecracker 以该 uid 运行；`jailer` 经 `clone3(CLONE_INTO_CGROUP)` 直接生在 `epoch-<e>/w-<id>` 中，chroot 在专用 jail tmpfs 里，每个 World 有独立的 netns 与 pid ns。
+- 客体内核与 initramfs 按 SHA-256 固定，校验后复制进 jail，再只读绑定给各 World；`aos-guest` 是 initramfs 的 `/init`，与命名空间 World 使用同一套 Exec 协议（第七节第 1 条）。
+- **安全边界在 KVM/Firecracker**：Exec 一律以客体 root 运行，不承诺客体内部的 uid 边界；物化原样保留 setuid/setgid 位（正常镜像需要），是否扫描"源帧里本不该有的 setuid"留到支持非 root Exec 之前决定。VM 逃逸的缓解是停留在上游支持期内的 Firecracker 版本并及时升级。
+- 每台主机只运行一个 `agentd`（主机锁）；R2 先等旧纪元 cgroup 清空，超时则拒绝启动，然后才清理 jail 根与 World 盘。
+
+### 9.4 `Durable` 快照与恢复（S2）
+- **暂存文件在 World 启动时挂入**：每个 World 启动时就把快照暂存文件与盘一起挂进 chroot，不在每次 Checkpoint 时往运行中的 chroot 里挂。后者要在 World uid 所有的目录下建挂载点，需额外处理符号链接与竞争。代价是被攻破的 Firecracker 随时可以写这两个文件，由所有 Firecracker 进程的 `RLIMIT_FSIZE = max(盘大小, 内存字节数)` 限住。
+- **帧对象是 root 新建的 inode**：暂停期间把盘与暂存文件 `FICLONE` 成 root 所有的帧对象，克隆之后再校验大小，然后截断暂存文件。克隆之后 World 对暂存文件的任何写入都不影响已封存的对象。`agentd` 不解析 `mem` 与 `vmstate`；帧内容由客体决定，恢复出的 World 与源 World 同一信任级别，在新 jail、新宿主 id 下运行。
+- **指纹严格相等**：快照帧记录 Firecracker 版本、内核与 initramfs 摘要、`vcpus`、`mem_mib` 与 CPU 标识，恢复时逐项比较，不一致时在认领任何资源之前返回 `SNAPSHOT_INCOMPATIBLE`。initramfs 摘要锁定了客体 `aos-guest` 的协议版本。代价是升级客体资产或修改内存配置后，旧快照帧不能再恢复；快照帧里的盘也不能直接冷启动，只能从最初的树帧祖先重新物化（Volatile 帧同样受此限制）。
+- **失败处理**：任一步失败都尽力恢复源 World 并删除未提交的帧；源 World 也恢复不了时句柄中毒，不自动销毁 World，避免 World 状态在客户端不知情时改变。
+- **恢复**：`mem` 与 `vmstate` 只读绑定进新的 chroot，盘是帧盘的 `FICLONE` 副本；克隆在 `PostForkReseed` 之前保持冻结，`VMGenID` 使内核立即重播种，`aos-guest` 再注入宿主熵并校准时钟，然后才解冻。源 World 也经 `PostForkReseed` 解冻，不另加协议请求。
+- **时限**：握手沿用 `--fc-handshake-timeout-secs`（默认 10 s）；客体 `FreezeAndSync`、`snapshot/create` 与 `snapshot/load` 另有 `--fc-snapshot-timeout-secs`（默认 120 s）。
+
+### 9.5 `Volatile` 快照与恢复（S3）
+- **tmpfs 由运维挂载，`agentd` 只校验**：它的生命周期必须等于一次开机，同一次开机内重启 `agentd` 后已提交的 Volatile 帧仍要能恢复，所以 `agentd` 不挂载也不重挂。校验不通过时只禁用 Volatile，`agentd` 照常启动，`Durable` 用户不受影响。
+- **先预留再冻结**：冻结客体之前同时 `fallocate` World 的 tmpfs 暂存文件与帧对象，空间不足时返回 `RESOURCE_EXHAUSTED`，此时还没有碰客体。不预分配时，World 会在写快照时因 tmpfs 记账被 OOM 杀死。
+- **内存对象靠复制产生**：辅助子进程把暂存文件复制进 root 新建的 inode，不改名、不硬链接。World 的 uid 仍持有暂存文件的可写 fd，改名或硬链接会让它能原地修改已封存的 `mem`，正在 `MAP_PRIVATE` 映射它的克隆会看到变化，违反第 2.1 节。另外 tmpfs 不支持 `FICLONE`。代价是 Checkpoint 期间临时多占一份客体内存。
+- **记账**：复制由生在 `<cgroup_root>/volatile` 中的短命辅助子进程完成，两份内存记在 volatile cgroup 上，不记在 World 或 `agentd` 上，因此不会让 World 或 `agentd` 被 OOM 杀死。
+- **复制时机与互斥**：复制在 VMM 恢复运行之后进行，缩短源 World 的停顿；同一 World 的 Checkpoint 由该 World 的 Checkpoint 锁串行执行（不论档位），复制期间 `Exec` 不受阻。
+- **盘与 `vmstate` 仍进池**：Volatile 帧的盘与 `vmstate` 照常 `FICLONE` + `fsync`，只有内存对象是绑定 `boot_id` 的 `Ephemeral`，`aos-meta` 的不变式 I2 无需改动；`Timeline` 头仍不能指向 Volatile 帧。
+- **晋升**：只经由对恢复出的 World 做 `Durable` Checkpoint，内存随之进池；没有独立的晋升接口、后台异步晋升或 tmpfs 水位监控。晋升出的 Durable 帧的盘、内存与 `vmstate` 都是池内的新对象，不依赖 Volatile 父帧的任何产物，父帧 id 只记录血统，因此满足第 2.1 节与 I2；父帧删除后这个 id 悬空，不影响查询、pin 与恢复。
+- **崩溃恢复**：R1 把其他开机的 Volatile 帧移入 `Deleting`；紧接 R1，tmpfs 可用时，内存对象已缺失的本次开机 Volatile 帧也移入 `Deleting`；R2 杀掉残留的辅助子进程并清空 tmpfs 中的暂存文件；R6 删除 tmpfs 中未被引用的对象，不计入池的孤儿熔断阈值（否则 Volatile 被禁用期间删除帧会误触发熔断）。
+- **宿主内存预算**：每个 Volatile Checkpoint 峰值占两份客体内存，完成后占一份直到帧被删除；运维须保证 tmpfs `size`、所有 World 的 `memory.max`、`agentd` 自身与余量之和不超过宿主内存。

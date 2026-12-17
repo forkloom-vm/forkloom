@@ -1,6 +1,6 @@
 # 跨设备研发交接与进度基线（Handoff & Progress State）
 
-> **最新同步状态**：当前版本 **`v0.1.2`**（Rust crate `0.1.2-alpha.0`，Python `forkloom-vm` `0.1.2a0`，TypeScript `@forkloom-vm/sdk` `0.1.2-alpha.0`）。`v0.1.2` 新增 OCI 镜像导入，并把 `ImportTar` / `ImportOci` 的解包移入隔离进程 `aos-unpack`（见第二节第 8 项）。**升级注意**：生产后端的两种导入现在需要 root、x86_64、cgroup v2，以及与 `agentd` 同目录的 `aos-unpack`（或 `--unpack-worker-bin`），否则返回 `FailedPrecondition`；非 root 部署的 `ImportTar` 不再可用。`v0.1.0` 发布后的加固评审查出了沙箱隔离与控制面的问题，其中包括 P0，`v0.1.1` 起已全部修复（见第二节第 7 项），**请勿再使用 `v0.1.0`**。各批修复均经红队 `fsck` 外部评审通过后合入，并在原生 Linux / WSL2（`wsl -d Forkloom-Dev`，Ubuntu 24.04，Linux `6.18.58.1-WSL2`）完成实机验证。下一里程碑：**Phase 2 — Firecracker Live Hot-Fork Engine（`v0.5`）**，按 S1–S5 分五刀推进（R-012 设计）；第一刀 **S1：Firecracker 冷启动 World**（R-013）已实现，见第二节第 9 项；第二刀 **S2：Firecracker World 的 Durable 快照与恢复**（R-015）已实现，见第二节第 10 项；两者均尚未发版。
+> **最新同步状态**：当前版本 **`v0.1.2`**（Rust crate `0.1.2-alpha.0`，Python `forkloom-vm` `0.1.2a0`，TypeScript `@forkloom-vm/sdk` `0.1.2-alpha.0`）。`v0.1.2` 新增 OCI 镜像导入，并把 `ImportTar` / `ImportOci` 的解包移入隔离进程 `aos-unpack`（见第二节第 8 项）。**升级注意**：生产后端的两种导入现在需要 root、x86_64、cgroup v2，以及与 `agentd` 同目录的 `aos-unpack`（或 `--unpack-worker-bin`），否则返回 `FailedPrecondition`；非 root 部署的 `ImportTar` 不再可用。`v0.1.0` 发布后的加固评审查出了沙箱隔离与控制面的问题，其中包括 P0，`v0.1.1` 起已全部修复（见第二节第 7 项），**请勿再使用 `v0.1.0`**。各批修复均经红队 `fsck` 外部评审通过后合入，并在原生 Linux / WSL2（`wsl -d Forkloom-Dev`，Ubuntu 24.04，Linux `6.18.58.1-WSL2`）完成实机验证。下一里程碑：**Phase 2 — Firecracker Live Hot-Fork Engine（`v0.5`）**，按 S1–S5 分五刀推进（R-012 设计）；第一刀 **S1：Firecracker 冷启动 World**（R-013）已实现，见第二节第 9 项；第二刀 **S2：Firecracker World 的 Durable 快照与恢复**（R-015）已实现，见第二节第 10 项；第三刀 **S3：Firecracker World 的 Volatile 快照与恢复**（R-017，其后 R-018、R-019 修正与补测）已实现，见第二节第 11 项；三者均尚未发版，`main` 的接口版本为 `api_minor = 4`。第四刀 **S4：Inspector VM 与 Firecracker 帧的 `ExportPatch`**（R-020）设计评审中；第五刀 S5（网络）未开始。Phase 2 的设计取舍见 `ARCHITECTURE_V2.md` 第九节。
 
 ---
 
@@ -101,7 +101,7 @@ python3 -m venv ~/work/forkloom-vm/venv
 
 ### 5. 在新电脑上无缝唤醒分级特战队（IDE 无关）
 在原生 Linux / WSL2 环境直接打开 `~/work/forkloom-vm/forkloom`（支持 Antigravity Swarm / Antigravity IDE / Cursor / VS Code 等任意客户端）。根目录的 `AGENTS.md` 会自动注入五条工程红线与 5 个角色（`fsck` 外部评审 / `Arch-Zero` / `Forge` / `Mach` / `Scout`；原 `SDK` 并入 `Mach`，`monitor` 已取消）。直接对主控会话说：
-> **“请阅读 `AGENTS.md` 和 `docs/HANDOFF.md`，按 `Arch-Zero` 总控身份接手项目，基于 `v0.1.2` 冷分叉基线启动 Phase 2（Firecracker 热分叉引擎 `v0.5`）。”**
+> **“请阅读 `AGENTS.md`、`docs/HANDOFF.md` 和 `docs/ARCHITECTURE_V2.md` 第九节，按 `Arch-Zero` 总控身份接手项目，从第三节的进度继续 Phase 2（Firecracker 热分叉引擎 `v0.5`）。”**
 
 ---
 
@@ -277,6 +277,14 @@ python3 -m venv ~/work/forkloom-vm/venv
      - `--fc-vcpus 2` 下 Volatile 与 Durable 快照各恢复一次；
      - 第 10 项的 200 轮烤机每 10 轮穿插一次 Volatile Checkpoint（恢复一次后删除），每轮另查 `VOL/objects/`、`VOL/worlds/` 为空与 volatile cgroup 的记账；
      - 两个 SDK 各有一条 Volatile Checkpoint → 恢复的实机用例。
+   - **S3 之后的修正（R-018）**：
+     - 同一 World 的 `Checkpoint` 只在持有该 World 的 Checkpoint 锁时执行：`CreateWorld` 尚在启动 World 时到达的 `Checkpoint`，在 T1 之前返回 `WORLD_NOT_RUNNING`；
+     - World 句柄中毒后，用原幂等键重试一个已提交的 Volatile `Checkpoint`，返回原来的帧（与 Durable 一致）；新的 Volatile `Checkpoint` 仍被拒绝；
+     - `agentd` 准备 volatile cgroup 时先解冻它，被外部冻结的 cgroup 不再卡住辅助子进程；
+     - R6 在 `VOL/objects/` 中保留的目录逐个记入警告日志，启动日志带 `volatile_orphans_removed`。
+   - **补测（R-019，只改测试）**：
+     - 封存之后、T2 之前的故障注入：`DestroyWorld` 使 T2 被拒，帧与其池内和 tmpfs 对象一并删除；此时崩溃，R3 回滚帧，tmpfs 对象留到 tmpfs 可用时由 R6 删除；
+     - 实机测试框架先等测试 cgroup 清空，再由深到浅删除。
    - **S3 未支持**：预取器（已移出 S3）；块 Frame 的 `ExportPatch` 与 Inspector（S4）；网络（S5）。
 
 ---
@@ -285,7 +293,7 @@ python3 -m venv ~/work/forkloom-vm/venv
 
 1. **`crates/aos-store` `BlockStore` 与 `Inspector VM` 块级补丁提取（`Forge` 负责）**：
    - 实现 `BlockStore`（`StoreObject<Block>` Btrfs `FICLONE` 块镜像克隆、零宿主挂载铁律）与只读无网 `Inspector VM`（`inspector.cpio.zst`）块级 Diff 提取并接入 `Untrusted<RawPatchBundle>` -> `PatchPathValidator`。
-   - 进度：`BlockStore` 已在 S1 完成（第二节第 9 项）；`Inspector VM` 块级 Diff 属 S4。
+   - 进度：`BlockStore` 已在 S1 完成（第二节第 9 项）；`Inspector VM` 块级 Diff 属 S4，设计评审中（R-020），实现批为 R-021。
 2. **`crates/aos-sandbox` `FirecrackerDriver` 热分叉与 `Volatile`/`Durable` 双档记忆帧（`Forge` 负责）**：
    - 严格按 `Guest FreezeAndSync -> VMM Paused -> Snapshot Create -> Disk FICLONE -> fsync -> VMM Resume -> PostForkReseed (VMGenID + 熵重种 + SOCK_DESTROY)` 顺序实现微虚拟机热快照与 O(1) `MAP_PRIVATE` 内存共享恢复；
    - 进度：S1 冷启动 World、S2 Durable 与 S3 Volatile 热快照及恢复已完成（第二节第 9、10、11 项）；预取器已移出 S3。
@@ -298,8 +306,8 @@ python3 -m venv ~/work/forkloom-vm/venv
    - `agentd` + `aos-gw`：Phase 3 启用强制加密审计时，在 `CreateWorld` 传播 `AuditStore::ensure_world` I/O 错误，并在启动恢复阶段自动清扫已 `Destroyed` 世界的残留 `.key` 槽位。
    - `sdk/typescript`：`live_e2e.test.ts` 在外部传入 `FORKLOOM_LIVE_SOCKET` 模式下使用独立临时目录初始化 `baseDir` 并显式关闭临时文件描述符；`sync-proto` 在仓库之外跳过同步，使 `sdk/typescript` 可单独打包。
    - `aos-sandbox`：启用 `CLONE_NEWCGROUP`；`aos-guest` 与工作负载分属不同 cgroup（`w-<id>/agent` 与 `workload`）。
-   - `agentd`：`CreateWorld` / `DestroyWorld` / `ExportPatch` 的同步 I/O 及并发拆除的等待移出 tokio 工作线程。
-   - `agentd`：`API_MINOR` 已在 S1 新增 `MaterializeBlock` 时提升为 2，`control_plane.rs` 断言握手返回 `(1, 2)`（R-011-C1 已关闭）。
+   - `agentd`：`CreateWorld` 的克隆与启动、`DestroyWorld` 的拆除（R-013-N3）以及 `Checkpoint`（R-014 D6）已移到阻塞线程；`ExportPatch` 的扫描与比较、`CreateWorld` 中其余的同步 I/O 仍在 tokio 工作线程上，待移出。
+   - `agentd`：`API_MINOR` 随各刀提升，当前为 4，`control_plane.rs` 断言握手返回 `(1, 4)`（R-011-C1 已关闭）。
    - `aos-meta` / `aos-store`：隔离宽限期跨重启保持单调计时；清理文件名非 UTF-8 或含 `\` 的隔离对象。
    - `aos-store` 测试：R6 满池实机测试的前半段没有真正走到"池满时释放压舱文件再重试"的分支，需要另行构造元数据空间耗尽的场景（R-006-N1）。
    - OCI 导入：
