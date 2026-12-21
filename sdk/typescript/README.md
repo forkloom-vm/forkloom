@@ -147,8 +147,16 @@ await client.destroyWorld({ worldId: world.worldId, owner: "alice", fencingToken
 `diskSizeMib` is the size of the sparse image; 0 lets agentd choose (8192).
 
 `createWorld` with a tree Frame and the Firecracker driver, or a block Frame and the namespace
-driver, fails with `FAILED_PRECONDITION`. Not available yet: Checkpoint of a Firecracker world
-and ExportPatch of a block Frame fail with `UNIMPLEMENTED` and error code `DRIVER_UNAVAILABLE`.
+driver, fails with `FAILED_PRECONDITION`.
+
+`exportPatch` compares two block Frames (a Firecracker Checkpoint against the image it was
+created from, for example) in a short-lived Inspector VM, and returns the same kind of
+validated patch as for tree Frames. Both Frames need one owner and `diskClean`
+(`checkpoint({ ..., performSyncfs: true })`); a tree Frame against a block Frame fails with
+`FAILED_PRECONDITION` and error code `INVALID_ARGUMENT`. agentd offers it only when started
+with `--fc-inspector-initrd` (and its `--fc-inspector-initrd-sha256`); otherwise it fails with
+`UNIMPLEMENTED` and `DRIVER_UNAVAILABLE`. At most `--max-concurrent-inspections` (2) run at
+once; more fail with `RESOURCE_EXHAUSTED`.
 
 Every Firecracker world gets the vCPUs and memory set by agentd's `--fc-vcpus` and
 `--fc-mem-mib`. agentd enables the driver only when it runs as root on x86_64 with cgroup v2

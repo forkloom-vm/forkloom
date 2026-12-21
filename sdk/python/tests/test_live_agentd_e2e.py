@@ -27,6 +27,7 @@ from forkloom_vm import (
     DriverKind,
     ForkloomClient,
     FrameDurability,
+    InvalidArgumentError,
     idempotency_key,
     pb,
 )
@@ -604,6 +605,75 @@ def test_live_firecracker_volatile_checkpoint_is_restored() -> None:
                 dw = client.destroy_world(w, owner, t, idempotency_key=idempotency_key(owner, key))
                 assert dw.world.state == pb.WORLD_STATE_DESTROYED
             assert list((harness.tmpfs_dir / "worlds").iterdir()) == []
+    except Exception:
+        harness.teardown(print_log_on_error=True)
+        raise
+    else:
+        harness.teardown(print_log_on_error=False)
+
+
+@pytest.mark.skipif(
+    os.environ.get("FORKLOOM_LIVE_E2E") != "1" or os.environ.get("FORKLOOM_FC_LIVE") != "1",
+    reason="Live Firecracker test requires FORKLOOM_LIVE_E2E=1 and FORKLOOM_FC_LIVE=1",
+)
+def test_live_firecracker_export_patch() -> None:
+    """R-020 design §九: ExportPatch of a Firecracker Checkpoint against its disk image runs in
+    an Inspector VM; a tree is not compared with a disk image."""
+    if sys.platform != "linux":
+        pytest.skip("Live agentd production test requires Linux/WSL2")
+    layout = Path(os.environ["FORKLOOM_OCI_ALPINE_DIR"])
+    initrd = Path(os.environ["FORKLOOM_GUEST_INITRD"])
+    args = firecracker_args() + [
+        "--fc-inspector-initrd", str(initrd),
+        "--fc-inspector-initrd-sha256", sha256_hex(initrd),
+    ]
+
+    workspace_root = Path(__file__).resolve().parent.parent.parent.parent
+    harness = LiveAgentdHarness(workspace_root, extra_args=args)
+    harness.setup()
+    try:
+        owner = "fc-patch"
+        with ForkloomClient.connect(target=f"unix://{harness.sock_path}") as client:
+            image = client.import_oci(owner, oci_layout_tar(layout), timeline_name="images")
+            block = client.materialize_block(
+                owner,
+                image.frame.frame_id,
+                disk_size_mib=128,
+                idempotency_key=idempotency_key(owner, "mb-1"),
+            )
+            cw = client.create_world(
+                owner,
+                block.frame.frame_id,
+                driver=DriverKind.DRIVER_KIND_FIRECRACKER,
+                lease_ttl_ms=300_000,
+                idempotency_key=idempotency_key(owner, "cw-1"),
+            )
+            wid, token = cw.world.world_id, cw.world.fencing_token
+            res = client.exec_collect(
+                wid, owner, token, ["/bin/sh", "-c", "echo patched > /root/new.txt && rm /etc/motd && sync"]
+            )
+            assert res.exit_code == 0, res.stderr.head
+            # ExportPatch needs a frame captured disk_clean (ARCHITECTURE_V2 §3.4 A6b).
+            cp = client.checkpoint(
+                wid, owner, token, perform_syncfs=True, idempotency_key=idempotency_key(owner, "cp-1")
+            )
+            assert cp.frame.disk_clean
+
+            # The base defaults to the lineage parent, the materialized image.
+            patch = client.export_patch(cp.frame.frame_id, owner)
+            assert patch.base_frame_id == block.frame.frame_id
+            paths = [e.path for e in patch.entries]
+            assert "root/new.txt" in paths and "etc/motd" in paths, paths
+            assert b"+patched" in patch.unified_diff
+            assert len(patch.blake3_hex) == 64
+
+            with pytest.raises(InvalidArgumentError):
+                client.export_patch(cp.frame.frame_id, owner, base_frame_id=image.frame.frame_id)
+
+            dw = client.destroy_world(wid, owner, token, idempotency_key=idempotency_key(owner, "dw-1"))
+            assert dw.world.state == pb.WORLD_STATE_DESTROYED
+            left = [p.name for p in (harness.pool_dir / "worlds").iterdir() if p.name.startswith("i-")]
+            assert left == [], left
     except Exception:
         harness.teardown(print_log_on_error=True)
         raise

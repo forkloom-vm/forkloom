@@ -28,6 +28,7 @@ import {
   DriverKind,
   ForkloomClient,
   FrameDurability,
+  InvalidArgumentError,
   idempotencyKey,
 } from "../src/index.js";
 
@@ -95,6 +96,9 @@ function firecrackerArgs(): string[] {
     "--fc-jail-size-mib", "256",
     "--fc-mem-mib", "256",
     "--fc-handshake-timeout-secs", "30",
+    // The Inspector VM of ExportPatch, on the World's initramfs.
+    "--fc-inspector-initrd", initrd,
+    "--fc-inspector-initrd-sha256", sha256Hex(initrd),
   ];
 }
 
@@ -147,7 +151,8 @@ describe("TypeScript SDK Live agentd E2E", { skip: !isLiveE2e || !isLinux }, () 
     mkdirSync(dirname(sockPath), { recursive: true, mode: 0o700 });
 
     const fd = openSync(imgPath, "w");
-    ftruncateSync(fd, 512 * 1024 * 1024);
+    // Sparse; room for two Durable Firecracker checkpoints (256 MiB of memory each).
+    ftruncateSync(fd, 1024 * 1024 * 1024);
     closeSync(fd);
     execFileSync("mkfs.btrfs", ["-f", "-q", imgPath]);
     execFileSync("mount", ["-o", "loop,noatime", imgPath, poolDir]);
@@ -564,6 +569,81 @@ describe("TypeScript SDK Live agentd E2E", { skip: !isLiveE2e || !isLinux }, () 
         assert.equal(dw.world.state, "WORLD_STATE_DESTROYED");
       }
       assert.deepEqual(readdirSync(join(tmpfsDir, "worlds")), []);
+    } finally {
+      client.close();
+    }
+  });
+
+  // R-020 design §九: ExportPatch of a Firecracker Checkpoint against its disk image runs in an
+  // Inspector VM; a tree is not compared with a disk image.
+  it("exports the patch of a FIRECRACKER checkpoint", { skip: !isFcLive }, async () => {
+    if (!sockPath || !existsSync(sockPath)) {
+      return;
+    }
+    const layout = requiredEnv("FORKLOOM_OCI_ALPINE_DIR");
+    const owner = "ts-fc-patch";
+    const client = await ForkloomClient.connect({ target: `unix://${sockPath}` });
+    try {
+      const tarPath = join(baseDir, "alpine-oci-patch.tar");
+      execFileSync("tar", ["--format=ustar", "-cf", tarPath, "-C", layout, "oci-layout", "index.json", "blobs"]);
+      const image = await client.importOci({
+        owner,
+        archive: readFileSync(tarPath),
+        timelineName: "patch-images",
+      });
+      const block = await client.materializeBlock({
+        owner,
+        frameId: image.frame.frameId,
+        diskSizeMib: 128,
+        idempotencyKey: idempotencyKey(owner, "mb-1"),
+      });
+      const { world } = await client.createWorld({
+        owner,
+        baseFrameId: block.frame.frameId,
+        driver: DriverKind.FIRECRACKER,
+        idempotencyKey: idempotencyKey(owner, "cw-1"),
+      });
+      const res = await client.execCollect({
+        worldId: world.worldId,
+        owner,
+        fencingToken: world.fencingToken,
+        argv: ["/bin/sh", "-c", "echo patched > /root/new.txt && rm /etc/motd && sync"],
+      });
+      assert.equal(res.exitCode, 0, Buffer.from(res.stderr.head).toString("utf8"));
+      // ExportPatch needs a frame captured disk_clean (ARCHITECTURE_V2 §3.4 A6b).
+      const { frame } = await client.checkpoint({
+        worldId: world.worldId,
+        owner,
+        fencingToken: world.fencingToken,
+        performSyncfs: true,
+        idempotencyKey: idempotencyKey(owner, "cp-1"),
+      });
+      assert.equal(frame.diskClean, true);
+
+      // The base defaults to the lineage parent, the materialized image.
+      const patch = await client.exportPatch({ targetFrameId: frame.frameId, owner });
+      assert.equal(patch.baseFrameId, block.frame.frameId);
+      const paths = patch.entries.map((e) => e.path);
+      assert.ok(paths.includes("root/new.txt") && paths.includes("etc/motd"), String(paths));
+      assert.ok(Buffer.from(patch.unifiedDiff).toString("utf8").includes("+patched"));
+      assert.equal(patch.blake3Hex.length, 64);
+
+      await assert.rejects(
+        client.exportPatch({ targetFrameId: frame.frameId, owner, baseFrameId: image.frame.frameId }),
+        InvalidArgumentError,
+      );
+
+      const dw = await client.destroyWorld({
+        worldId: world.worldId,
+        owner,
+        fencingToken: world.fencingToken,
+        idempotencyKey: idempotencyKey(owner, "dw-1"),
+      });
+      assert.equal(dw.world.state, "WORLD_STATE_DESTROYED");
+      assert.deepEqual(
+        readdirSync(join(poolDir, "worlds")).filter((n) => n.startsWith("i-")),
+        [],
+      );
     } finally {
       client.close();
     }
