@@ -535,16 +535,20 @@ impl BlockStore {
         let res = (|| {
             let mut copies = Vec::with_capacity(2);
             for (src, path) in [base, target].into_iter().zip(&paths) {
-                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default();
                 let ctx = |what: &str| format!("making scratch {}: {what}", path.display());
-                let dst = at::create_file_in_root(&root, &format!("{WORLDS_DIR}/{name}"))
-                    .map_err(|e| {
+                let dst = at::create_file_in_root(&root, &format!("{WORLDS_DIR}/{name}")).map_err(
+                    |e| {
                         if e.kind() == io::ErrorKind::AlreadyExists {
                             StoreError::AlreadyExists { path: path.clone() }
                         } else {
                             StoreError::io_or_enospc(ctx("create"), e)
                         }
-                    })?;
+                    },
+                )?;
                 made += 1;
                 check().map_err(|e| StoreError::io(ctx("copy"), e))?;
                 if self.store.is_btrfs_backed() {
@@ -570,7 +574,12 @@ impl BlockStore {
         match res {
             Ok((base_len, target_len)) => {
                 let [base, target] = paths;
-                Ok(InspectScratch { base, target, base_len, target_len })
+                Ok(InspectScratch {
+                    base,
+                    target,
+                    base_len,
+                    target_len,
+                })
             }
             Err(e) => {
                 for p in &paths[..made] {

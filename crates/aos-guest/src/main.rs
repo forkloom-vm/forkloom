@@ -94,8 +94,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         if std::process::id() != 1 {
             return Err("--inspect is only valid as PID 1".into());
         }
-        linux_sys::ensure_std_fds_open()?;
+        // As in the World flow: devtmpfs first, then fds 0..=2 filled from its `/dev/null`
+        // (mounting opens no fds that could land on them).
         linux_sys::mount_inspect_filesystems()?;
+        linux_sys::ensure_std_fds_open()?;
         let codec = aos_guest::FrameCodec::default();
         let mut env = aos_guest::inspect::VirtioEnv;
         let mut session = aos_guest::inspect::InspectSession::default();

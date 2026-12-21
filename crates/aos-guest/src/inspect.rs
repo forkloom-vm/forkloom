@@ -133,13 +133,21 @@ struct Tree {
 /// Why [`run_inspect`] stopped early.
 enum Stop {
     /// The inspection failed; reported to the host as `InspectError`.
-    Fail { stage: InspectStage, errno: Option<i32>, message: String },
+    Fail {
+        stage: InspectStage,
+        errno: Option<i32>,
+        message: String,
+    },
     /// Sending a frame failed; the connection is gone.
     Emit(io::Error),
 }
 
 fn fail(stage: InspectStage, message: impl Into<String>) -> Stop {
-    Stop::Fail { stage, errno: None, message: message.into() }
+    Stop::Fail {
+        stage,
+        errno: None,
+        message: message.into(),
+    }
 }
 
 fn fail_mount(stage: InspectStage, what: &str, e: &io::Error) -> Stop {
@@ -170,9 +178,15 @@ pub fn run_inspect(
     match inspect(env, limits, emit) {
         Ok(()) => Ok(()),
         Err(Stop::Emit(e)) => Err(e),
-        Err(Stop::Fail { stage, errno, message }) => {
-            emit(GuestResponse::InspectError { stage, errno, message })
-        }
+        Err(Stop::Fail {
+            stage,
+            errno,
+            message,
+        }) => emit(GuestResponse::InspectError {
+            stage,
+            errno,
+            message,
+        }),
     }
 }
 
@@ -185,7 +199,10 @@ fn inspect(
     let (base_bytes, target_bytes) = env
         .device_bytes()
         .map_err(|e| fail_mount(InspectStage::MountBase, "reading the device sizes", &e))?;
-    send(GuestResponse::InspectDevices { base_bytes, target_bytes })?;
+    send(GuestResponse::InspectDevices {
+        base_bytes,
+        target_bytes,
+    })?;
 
     let base_root = env
         .mount_base()
@@ -198,9 +215,13 @@ fn inspect(
             path: path.clone(),
             symlink: matches!(leaf, Leaf::Symlink { .. }),
         };
-        let n = serde_json::to_vec(&entry).map_or(usize::MAX, |v| v.len()).saturating_add(1);
+        let n = serde_json::to_vec(&entry)
+            .map_or(usize::MAX, |v| v.len())
+            .saturating_add(1);
         if !batch.is_empty() && batch_json + n > BASE_BATCH_JSON_BYTES {
-            send(GuestResponse::InspectBase { entries: std::mem::take(&mut batch) })?;
+            send(GuestResponse::InspectBase {
+                entries: std::mem::take(&mut batch),
+            })?;
             batch_json = 0;
         }
         batch_json += n;
@@ -220,19 +241,30 @@ fn inspect(
     let mut data_bytes = 0u64;
     let mut count = |path: &str, extra: u64| -> Result<(), Stop> {
         changes += 1;
-        charged = charged.saturating_add(path.len() as u64).saturating_add(extra);
+        charged = charged
+            .saturating_add(path.len() as u64)
+            .saturating_add(extra);
         if changes > limits.max_changes {
-            return Err(fail(InspectStage::Limit, format!("more than {} changes", limits.max_changes)));
+            return Err(fail(
+                InspectStage::Limit,
+                format!("more than {} changes", limits.max_changes),
+            ));
         }
         if charged > limits.max_bytes {
-            return Err(fail(InspectStage::Limit, format!("more than {} bytes", limits.max_bytes)));
+            return Err(fail(
+                InspectStage::Limit,
+                format!("more than {} bytes", limits.max_bytes),
+            ));
         }
         Ok(())
     };
     for path in base.leaves.keys() {
         if !target.leaves.contains_key(path) {
             count(path, 0)?;
-            send(GuestResponse::InspectChange { path: path.clone(), change: InspectChangeKind::Remove })?;
+            send(GuestResponse::InspectChange {
+                path: path.clone(),
+                change: InspectChangeKind::Remove,
+            })?;
         }
     }
     for (path, leaf) in &target.leaves {
@@ -246,7 +278,10 @@ fn inspect(
                 count(path, link.len() as u64)?;
                 send(GuestResponse::InspectChange {
                     path: path.clone(),
-                    change: InspectChangeKind::Symlink { target: link.clone(), modified },
+                    change: InspectChangeKind::Symlink {
+                        target: link.clone(),
+                        modified,
+                    },
                 })?;
             }
             Leaf::File { size, executable } => {
@@ -256,21 +291,32 @@ fn inspect(
                 count(path, *size)?;
                 send(GuestResponse::InspectChange {
                     path: path.clone(),
-                    change: InspectChangeKind::File { executable: *executable, size: *size, modified },
+                    change: InspectChangeKind::File {
+                        executable: *executable,
+                        size: *size,
+                        modified,
+                    },
                 })?;
                 send_contents(&target, path, *size, limits.chunk_bytes, &mut send)?;
                 data_bytes += size;
             }
         }
     }
-    send(GuestResponse::InspectDone { changes, bytes: data_bytes })
+    send(GuestResponse::InspectDone {
+        changes,
+        bytes: data_bytes,
+    })
 }
 
 /// Walk the tree under `root` without following symlinks: an explicit stack of relative
 /// directory paths, each directory opened from the root fd and closed once listed.
 fn walk(root: &Path, max_entries: u64) -> Result<Tree, Stop> {
-    let root_fd = linux_sys::open_dir_nofollow(root)
-        .map_err(|e| fail(InspectStage::Walk, format!("opening {}: {e}", root.display())))?;
+    let root_fd = linux_sys::open_dir_nofollow(root).map_err(|e| {
+        fail(
+            InspectStage::Walk,
+            format!("opening {}: {e}", root.display()),
+        )
+    })?;
     let mut leaves = BTreeMap::new();
     let mut stack = vec![String::new()];
     while let Some(rel) = stack.pop() {
@@ -285,7 +331,11 @@ fn walk(root: &Path, max_entries: u64) -> Result<Tree, Stop> {
                     format!("non-UTF-8 filename in {rel:?}: {}", raw.to_string_lossy()),
                 ));
             };
-            let child = if rel.is_empty() { name.to_owned() } else { format!("{rel}/{name}") };
+            let child = if rel.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{rel}/{name}")
+            };
             if child.len() >= PATH_LIMIT {
                 return Err(fail(
                     InspectStage::Limit,
@@ -308,11 +358,16 @@ fn walk(root: &Path, max_entries: u64) -> Result<Tree, Stop> {
                     if raw_target.len() > MAX_TARGET_BYTES {
                         return Err(fail(
                             InspectStage::Limit,
-                            format!("symlink target of {child:?} is longer than {MAX_TARGET_BYTES} bytes"),
+                            format!(
+                                "symlink target of {child:?} is longer than {MAX_TARGET_BYTES} bytes"
+                            ),
                         ));
                     }
                     let Ok(target) = String::from_utf8(raw_target) else {
-                        return Err(fail(InspectStage::Walk, format!("non-UTF-8 symlink target: {child:?}")));
+                        return Err(fail(
+                            InspectStage::Walk,
+                            format!("non-UTF-8 symlink target: {child:?}"),
+                        ));
                     };
                     leaves.insert(child, Leaf::Symlink { target });
                 }
@@ -324,11 +379,17 @@ fn walk(root: &Path, max_entries: u64) -> Result<Tree, Stop> {
                 }
             }
             if leaves.len() as u64 > max_entries {
-                return Err(fail(InspectStage::Limit, format!("more than {max_entries} leaves in a tree")));
+                return Err(fail(
+                    InspectStage::Limit,
+                    format!("more than {max_entries} leaves in a tree"),
+                ));
             }
         }
     }
-    Ok(Tree { root: root_fd, leaves })
+    Ok(Tree {
+        root: root_fd,
+        leaves,
+    })
 }
 
 fn open_leaf(tree: &Tree, path: &str) -> Result<File, Stop> {
@@ -354,13 +415,19 @@ fn read_full(f: &mut File, buf: &mut [u8], path: &str) -> Result<usize, Stop> {
 /// Exactly `size` bytes must be readable, then EOF.
 fn expect_eof(f: &mut File, path: &str, size: u64) -> Result<(), Stop> {
     if read_full(f, &mut [0u8; 1], path)? != 0 {
-        return Err(fail(InspectStage::Read, format!("{path:?} is longer than its size {size}")));
+        return Err(fail(
+            InspectStage::Read,
+            format!("{path:?} is longer than its size {size}"),
+        ));
     }
     Ok(())
 }
 
 fn short(path: &str, size: u64) -> Stop {
-    fail(InspectStage::Read, format!("{path:?} is shorter than its size {size}"))
+    fail(
+        InspectStage::Read,
+        format!("{path:?} is shorter than its size {size}"),
+    )
 }
 
 /// Whether the files at `path` (both `size` bytes) have the same contents.
@@ -370,7 +437,9 @@ fn same_contents(base: &Tree, target: &Tree, path: &str, size: u64) -> Result<bo
     let mut left = size;
     while left > 0 {
         let want = usize::try_from(left.min(COMPARE_CHUNK as u64)).unwrap_or(COMPARE_CHUNK);
-        if read_full(&mut a, &mut ba[..want], path)? != want || read_full(&mut b, &mut bb[..want], path)? != want {
+        if read_full(&mut a, &mut ba[..want], path)? != want
+            || read_full(&mut b, &mut bb[..want], path)? != want
+        {
             return Err(short(path, size));
         }
         if ba[..want] != bb[..want] {
@@ -400,7 +469,9 @@ fn send_contents(
         if read_full(&mut f, &mut buf[..want], path)? != want {
             return Err(short(path, size));
         }
-        send(GuestResponse::InspectData { data: buf[..want].to_vec().into() })?;
+        send(GuestResponse::InspectData {
+            data: buf[..want].to_vec().into(),
+        })?;
         left -= want as u64;
     }
     expect_eof(&mut f, path, size)
@@ -415,7 +486,10 @@ pub struct InspectSession {
 
 impl Default for InspectSession {
     fn default() -> Self {
-        Self { started_at: Instant::now(), inspected: false }
+        Self {
+            started_at: Instant::now(),
+            inspected: false,
+        }
     }
 }
 
@@ -430,12 +504,16 @@ pub fn serve_inspect_connection<R: Read, W: Write>(
 ) -> Result<(), CodecError> {
     while let Some(req) = codec.read_frame::<R, RequestEnvelope>(reader)? {
         let req_id = req.req_id;
-        let mut reply = |payload| codec.write_frame(writer, &ResponseEnvelope::new(req_id, payload));
+        let mut reply =
+            |payload| codec.write_frame(writer, &ResponseEnvelope::new(req_id, payload));
         let refuse = |code: ErrorCode, message: String| GuestResponse::Error { code, message };
         if req.protocol_version != PROTOCOL_VERSION {
             reply(refuse(
                 ErrorCode::UnsupportedProtocolVersion,
-                format!("unsupported protocol_version {}, expected {PROTOCOL_VERSION}", req.protocol_version),
+                format!(
+                    "unsupported protocol_version {}, expected {PROTOCOL_VERSION}",
+                    req.protocol_version
+                ),
             ))?;
             continue;
         }
@@ -443,13 +521,22 @@ pub fn serve_inspect_connection<R: Read, W: Write>(
             GuestRequest::Ping { nonce } => reply(GuestResponse::Pong {
                 nonce,
                 state: AgentState::Ready,
-                uptime_ms: u64::try_from(session.started_at.elapsed().as_millis()).unwrap_or(u64::MAX),
+                uptime_ms: u64::try_from(session.started_at.elapsed().as_millis())
+                    .unwrap_or(u64::MAX),
                 pid: std::process::id(),
                 epoch_generation: 0,
             })?,
-            GuestRequest::Inspect { max_changes, max_bytes, max_base_entries, chunk_bytes } => {
+            GuestRequest::Inspect {
+                max_changes,
+                max_bytes,
+                max_base_entries,
+                chunk_bytes,
+            } => {
                 if session.inspected {
-                    reply(refuse(ErrorCode::InvalidStateTransition, "this VM has already inspected".into()))?;
+                    reply(refuse(
+                        ErrorCode::InvalidStateTransition,
+                        "this VM has already inspected".into(),
+                    ))?;
                     continue;
                 }
                 if !(1..=MAX_INSPECT_CHUNK_BYTES).contains(&chunk_bytes) {
@@ -460,11 +547,18 @@ pub fn serve_inspect_connection<R: Read, W: Write>(
                     continue;
                 }
                 session.inspected = true;
-                let limits = InspectLimits { max_changes, max_bytes, max_base_entries, chunk_bytes };
-                let mut emit = |r| reply(r).map_err(|e| match e {
-                    CodecError::Io(e) => e,
-                    other => io::Error::other(other.to_string()),
-                });
+                let limits = InspectLimits {
+                    max_changes,
+                    max_bytes,
+                    max_base_entries,
+                    chunk_bytes,
+                };
+                let mut emit = |r| {
+                    reply(r).map_err(|e| match e {
+                        CodecError::Io(e) => e,
+                        other => io::Error::other(other.to_string()),
+                    })
+                };
                 run_inspect(env, limits, &mut emit)?;
             }
             _ => reply(refuse(

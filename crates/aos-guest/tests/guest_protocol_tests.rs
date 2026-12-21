@@ -1406,12 +1406,20 @@ fn a_world_agent_refuses_inspect() {
         &mut server,
         &[RequestEnvelope::new(
             9,
-            GuestRequest::Inspect { max_changes: 1, max_bytes: 1, max_base_entries: 1, chunk_bytes: 1 },
+            GuestRequest::Inspect {
+                max_changes: 1,
+                max_bytes: 1,
+                max_base_entries: 1,
+                chunk_bytes: 1,
+            },
         )],
     );
     assert_eq!(resp.len(), 1);
     assert!(matches!(
         &resp[0].payload,
-        GuestResponse::Error { code: ErrorCode::InvalidRequest, .. }
+        GuestResponse::Error {
+            code: ErrorCode::InvalidRequest,
+            ..
+        }
     ));
 }

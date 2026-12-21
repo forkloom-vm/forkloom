@@ -784,7 +784,13 @@ pub const INSPECT_TARGET_MOUNT: &str = "/inspect/target";
 /// `sysfs` and `devtmpfs` (no cgroup2), failing on the first error. `devtmpfs` already on
 /// `/dev` is fine.
 pub fn mount_inspect_filesystems() -> io::Result<()> {
-    for dir in ["/proc", "/sys", "/dev", INSPECT_BASE_MOUNT, INSPECT_TARGET_MOUNT] {
+    for dir in [
+        "/proc",
+        "/sys",
+        "/dev",
+        INSPECT_BASE_MOUNT,
+        INSPECT_TARGET_MOUNT,
+    ] {
         std::fs::create_dir_all(dir)?;
     }
     for (src, target, fstype, flags) in &PID1_MOUNTS[..3] {
@@ -872,22 +878,40 @@ pub fn openat2_beneath(dirfd: &OwnedFd, rel: &str, flags: libc::c_int) -> io::Re
 
 /// `fstatat(dirfd, name, AT_SYMLINK_NOFOLLOW)`.
 pub fn lstat_at(dirfd: &OwnedFd, name: &std::ffi::OsStr) -> io::Result<libc::stat> {
-    let c = CString::new(name.as_bytes()).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let c = CString::new(name.as_bytes())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     // SAFETY: a zeroed `stat` is a valid out-parameter.
     let mut st: libc::stat = unsafe { mem::zeroed() };
     // SAFETY: valid fd, NUL-terminated name, writable `st`.
-    let rc = unsafe { libc::fstatat(dirfd.as_raw_fd(), c.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
-    if rc == 0 { Ok(st) } else { Err(io::Error::last_os_error()) }
+    let rc = unsafe {
+        libc::fstatat(
+            dirfd.as_raw_fd(),
+            c.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc == 0 {
+        Ok(st)
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 /// `readlinkat(dirfd, name)` into a buffer of `cap` bytes; a result of exactly `cap` bytes
 /// means the target may be longer.
 pub fn readlink_at(dirfd: &OwnedFd, name: &std::ffi::OsStr, cap: usize) -> io::Result<Vec<u8>> {
-    let c = CString::new(name.as_bytes()).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let c = CString::new(name.as_bytes())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let mut buf = vec![0u8; cap];
     // SAFETY: valid fd, NUL-terminated name, `buf` writable for `cap` bytes.
     let n = unsafe {
-        libc::readlinkat(dirfd.as_raw_fd(), c.as_ptr(), buf.as_mut_ptr().cast(), buf.len())
+        libc::readlinkat(
+            dirfd.as_raw_fd(),
+            c.as_ptr(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+        )
     };
     if n < 0 {
         return Err(io::Error::last_os_error());

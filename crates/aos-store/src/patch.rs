@@ -286,7 +286,10 @@ pub fn export_patch_between_roots(
         }
     }
 
-    validate_raw_bundle(changes, patch_path_validator(opts).with_base_tree(base_tree))
+    validate_raw_bundle(
+        changes,
+        patch_path_validator(opts).with_base_tree(base_tree),
+    )
 }
 
 /// The [`PatchPathValidator`] for `opts` (policy and allowed gitlinks), without a base tree.

@@ -535,7 +535,10 @@ fn frame_disk(bs: &BlockStore, len: u64, tag: &[u8]) -> (FrameId, fs::File) {
     let f = bs.create_image_target(frame, len).unwrap();
     std::os::unix::fs::FileExt::write_all_at(&f, tag, 0).unwrap();
     drop(f);
-    (frame, bs.open_frame_object(frame, ObjectKind::DiskImage).unwrap())
+    (
+        frame,
+        bs.open_frame_object(frame, ObjectKind::DiskImage).unwrap(),
+    )
 }
 
 fn no_stop() -> std::io::Result<()> {
@@ -547,11 +550,19 @@ fn inspect_scratch_copies_are_root_0600_and_the_target_is_padded_when_sizes_matc
     let (_d, bs) = store();
     let (_, base) = frame_disk(&bs, SIZE, b"base");
     let (_, target) = frame_disk(&bs, SIZE, b"target");
-    let s = bs.create_inspect_scratch("i-1", base, target, &no_stop).unwrap();
+    let s = bs
+        .create_inspect_scratch("i-1", base, target, &no_stop)
+        .unwrap();
     assert_eq!(s.base, bs.inspect_scratch_paths("i-1").unwrap()[0]);
     assert!(s.base.ends_with("worlds/i-1.base.img") && s.target.ends_with("worlds/i-1.target.img"));
-    assert_eq!((s.base_len, s.target_len), (SIZE, SIZE + aos_store::INSPECT_TARGET_PAD));
-    for (p, tag, len) in [(&s.base, &b"base"[..], s.base_len), (&s.target, &b"target"[..], s.target_len)] {
+    assert_eq!(
+        (s.base_len, s.target_len),
+        (SIZE, SIZE + aos_store::INSPECT_TARGET_PAD)
+    );
+    for (p, tag, len) in [
+        (&s.base, &b"base"[..], s.base_len),
+        (&s.target, &b"target"[..], s.target_len),
+    ] {
         let md = fs::symlink_metadata(p).unwrap();
         assert!(md.is_file());
         assert_eq!(md.len(), len);
@@ -563,7 +574,9 @@ fn inspect_scratch_copies_are_root_0600_and_the_target_is_padded_when_sizes_matc
     // Different sizes: no padding.
     let (_, base) = frame_disk(&bs, SIZE, b"b");
     let (_, target) = frame_disk(&bs, 2 * SIZE, b"t");
-    let s = bs.create_inspect_scratch("i-2", base, target, &no_stop).unwrap();
+    let s = bs
+        .create_inspect_scratch("i-2", base, target, &no_stop)
+        .unwrap();
     assert_eq!((s.base_len, s.target_len), (SIZE, 2 * SIZE));
 
     bs.destroy_inspect_scratch("i-1").unwrap();
@@ -580,7 +593,9 @@ fn an_unlinked_frame_still_copies_its_committed_content() {
     let (frame, base) = frame_disk(&bs, SIZE, b"committed");
     let (_, target) = frame_disk(&bs, SIZE, b"t");
     bs.destroy_image(&bs.frame_image_path(frame)).unwrap();
-    let s = bs.create_inspect_scratch("i-u", base, target, &no_stop).unwrap();
+    let s = bs
+        .create_inspect_scratch("i-u", base, target, &no_stop)
+        .unwrap();
     assert!(fs::read(&s.base).unwrap().starts_with(b"committed"));
 }
 
@@ -605,11 +620,18 @@ fn inspect_scratch_failures_leave_nothing_of_their_own_behind() {
     let calls = std::cell::Cell::new(0);
     let stop = || {
         calls.set(calls.get() + 1);
-        if calls.get() > 3 { Err(std::io::Error::other("cancelled")) } else { Ok(()) }
+        if calls.get() > 3 {
+            Err(std::io::Error::other("cancelled"))
+        } else {
+            Ok(())
+        }
     };
     let (_, base) = frame_disk(&bs, SIZE, b"b");
     let (_, target) = frame_disk(&bs, SIZE, b"t");
-    assert!(bs.create_inspect_scratch("i-x", base, target, &stop).is_err());
+    assert!(
+        bs.create_inspect_scratch("i-x", base, target, &stop)
+            .is_err()
+    );
     assert!(calls.get() > 3);
     assert!(!base_p.exists() && !target_p.exists());
 
@@ -619,14 +641,20 @@ fn inspect_scratch_failures_leave_nothing_of_their_own_behind() {
     std::os::unix::fs::symlink(&victim, &base_p).unwrap();
     let (_, base) = frame_disk(&bs, SIZE, b"b");
     let (_, target) = frame_disk(&bs, SIZE, b"t");
-    assert!(bs.create_inspect_scratch("i-x", base, target, &no_stop).is_err());
+    assert!(
+        bs.create_inspect_scratch("i-x", base, target, &no_stop)
+            .is_err()
+    );
     assert_eq!(fs::read(&victim).unwrap(), b"keep");
     assert!(!target_p.exists());
 
     // Names must be single path components.
     let (_, base) = frame_disk(&bs, SIZE, b"b");
     let (_, target) = frame_disk(&bs, SIZE, b"t");
-    assert!(bs.create_inspect_scratch("../i", base, target, &no_stop).is_err());
+    assert!(
+        bs.create_inspect_scratch("../i", base, target, &no_stop)
+            .is_err()
+    );
 }
 
 fn nix_euid() -> u32 {

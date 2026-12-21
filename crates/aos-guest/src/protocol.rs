@@ -269,7 +269,11 @@ pub enum InspectChangeKind {
     /// Base leaf absent from the target.
     Remove,
     /// Regular file; exactly `size` bytes of [`GuestResponse::InspectData`] follow.
-    File { executable: bool, size: u64, modified: bool },
+    File {
+        executable: bool,
+        size: u64,
+        modified: bool,
+    },
     /// Symlink.
     Symlink { target: String, modified: bool },
 }
@@ -366,7 +370,10 @@ pub enum GuestResponse {
     InspectBase { entries: Vec<InspectBaseEntry> },
 
     /// One change; a `File` is followed by its `InspectData` frames.
-    InspectChange { path: String, change: InspectChangeKind },
+    InspectChange {
+        path: String,
+        change: InspectChangeKind,
+    },
 
     /// Contents of the current `File`: `chunk_bytes` each, the file's last chunk `1..=chunk_bytes`.
     InspectData { data: BytesPayload },
