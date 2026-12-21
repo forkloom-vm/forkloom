@@ -2621,3 +2621,344 @@ fn live_firecracker_volatile_faults_leave_nothing() {
     destroy(&h, &wid, &fence);
     assert_eq!(dir_entries(&vol_worlds), Vec::<String>::new());
 }
+
+// ---- ExportPatch of Firecracker frames through the Inspector VM (R-020 design §九) ----
+
+/// [`firecracker_flags`] plus the Inspector, on the World's initramfs, and the host agent for
+/// namespace worlds.
+fn inspector_flags(timeout_secs: u64, max_inspections: usize) -> Option<Vec<String>> {
+    let mut flags = firecracker_flags()?;
+    let at = flags.iter().position(|f| f == "--guest-initrd").unwrap() + 1;
+    let initrd = flags[at].clone();
+    let agent = Path::new(DEFAULT_ROOTFS_STAGE).join("sbin/init");
+    flags.extend([
+        "--fc-inspector-initrd".into(),
+        initrd.clone(),
+        "--fc-inspector-initrd-sha256".into(),
+        sha256_hex(Path::new(&initrd)),
+        "--fc-inspect-timeout-secs".into(),
+        timeout_secs.to_string(),
+        "--max-concurrent-inspections".into(),
+        max_inspections.to_string(),
+        "--guest-agent-host-bin".into(),
+        agent.to_str().unwrap().into(),
+    ]);
+    Some(flags)
+}
+
+fn spawn_patch(aos: &Path, h: &E2eHarness, target: &str, base: &str) -> Child {
+    Command::new(aos)
+        .arg("--socket")
+        .arg(&h.sock_path)
+        .args([
+            "--owner", "e2e", "--json", "frame", "patch", target, "--base", base,
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+/// The response of a [`spawn_patch`], or its error text.
+fn patch_result(child: Child) -> Result<serde_json::Value, String> {
+    let out = child.wait_with_output().unwrap();
+    if out.status.success() {
+        Ok(json_of(&String::from_utf8_lossy(&out.stdout)))
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).into_owned())
+    }
+}
+
+/// `aos --json frame patch <target> --base <base>`.
+fn patch(
+    aos: &Path,
+    h: &E2eHarness,
+    target: &str,
+    base: &str,
+) -> Result<serde_json::Value, String> {
+    patch_result(spawn_patch(aos, h, target, base))
+}
+
+/// Whatever an Inspector `i-<id>` has on the host: its scratch copies in `worlds/`, its jail,
+/// its network namespace and its cgroup.
+fn inspector_leftovers(h: &E2eHarness) -> Vec<String> {
+    let jail = h.base_dir.join("run/jail");
+    let mut dirs = vec![
+        h.pool_dir.join("worlds"),
+        jail.join("firecracker"),
+        jail.join("netns"),
+    ];
+    dirs.extend(
+        dir_entries(&h.cgroup_root)
+            .into_iter()
+            .map(|e| h.cgroup_root.join(e)),
+    );
+    dirs.iter()
+        .flat_map(|d| {
+            dir_entries(d)
+                .into_iter()
+                .filter(|n| n.starts_with("i-"))
+                .map(move |n| d.join(n).display().to_string())
+        })
+        .collect()
+}
+
+/// How many Inspectors hold scratch copies now.
+fn inspections_running(h: &E2eHarness) -> usize {
+    dir_entries(&h.pool_dir.join("worlds"))
+        .iter()
+        .filter(|n| n.starts_with("i-") && n.ends_with(".target.img"))
+        .count()
+}
+
+fn materialize_again(aos: &Path, h: &E2eHarness, tree: &str) -> String {
+    let (ok, out, err) = run_aos(
+        aos,
+        &h.sock_path,
+        &[
+            "--json",
+            "frame",
+            "materialize-block",
+            tree,
+            "--disk-size-mib",
+            "128",
+        ],
+    );
+    assert!(ok, "materialize-block: {err}");
+    json_of(&out)["frame_id"].as_str().unwrap().to_owned()
+}
+
+/// The same changes made in a Firecracker world and in a namespace world give the same patch,
+/// whether the Firecracker frame is Durable or Volatile; two frames with one disk give an empty
+/// patch; a tree is not compared with a disk image. Nothing of the Inspector is left.
+#[test]
+fn live_export_patch_of_firecracker_frames_matches_the_tree_path() {
+    let Some(flags) = inspector_flags(120, 2) else {
+        return;
+    };
+    let Some(mut h) = E2eHarness::new() else {
+        return;
+    };
+    h.mount_volatile(1280);
+    let (aos, tree, block) = start_with_block_frame(&mut h, &flags);
+    let script = "mkdir -p /root/d && echo hello > /root/d/new.txt && \
+                  printf '#!/bin/sh\\necho x\\n' > /root/d/run.sh && chmod +x /root/d/run.sh && \
+                  ln -s new.txt /root/d/link && rm /etc/motd && echo changed >> /etc/hostname && sync";
+
+    let (fw, ff) = create_fc_world(&aos, &h, &block, "600000");
+    let r = fc_exec(&aos, &h, &fw, &ff, &[], script);
+    assert_eq!(r["exit_code"], 0, "{r}");
+    let durable = checkpoint_as(&aos, &h, &fw, &ff, "durable");
+    let volatile = checkpoint_as(&aos, &h, &fw, &ff, "volatile");
+
+    let (nw, nf) = create_world(&aos, &h, &tree, "600000");
+    let r = fc_exec(&aos, &h, &nw, &nf, &[], script);
+    assert_eq!(r["exit_code"], 0, "{r}");
+    let ns = checkpoint_as(&aos, &h, &nw, &nf, "durable");
+
+    let tree_patch = patch(&aos, &h, &ns, &tree).unwrap();
+    // The base defaults to the lineage parent, the materialized frame.
+    let fc_patch = patch(&aos, &h, &durable, "").unwrap();
+    assert_eq!(fc_patch["base_frame_id"], block.as_str());
+    for key in ["entries", "unified_diff", "blake3_hex"] {
+        assert_eq!(fc_patch[key], tree_patch[key], "{key}");
+    }
+    let paths: Vec<&str> = fc_patch["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["path"].as_str().unwrap())
+        .collect();
+    for want in [
+        "root/d/new.txt",
+        "root/d/run.sh",
+        "root/d/link",
+        "etc/motd",
+        "etc/hostname",
+    ] {
+        assert!(paths.contains(&want), "{want} in {paths:?}");
+    }
+
+    let vol_patch = patch(&aos, &h, &volatile, &block).unwrap();
+    assert_eq!(vol_patch["blake3_hex"], fc_patch["blake3_hex"]);
+    let same = patch(&aos, &h, &volatile, &durable).unwrap();
+    assert_eq!(same["entries"], serde_json::json!([]), "{same}");
+
+    for (target, base) in [
+        (durable.as_str(), tree.as_str()),
+        (ns.as_str(), block.as_str()),
+    ] {
+        let err = patch(&aos, &h, target, base).unwrap_err();
+        assert!(
+            err.contains("INVALID_ARGUMENT"),
+            "{target} against {base}: {err}"
+        );
+    }
+
+    for (wid, fence) in [(&fw, &ff), (&nw, &nf)] {
+        let (ok, _, err) = run_aos(
+            &aos,
+            &h.sock_path,
+            &["world", "destroy", wid, "--fence", fence],
+        );
+        assert!(ok, "destroy {wid}: {err}");
+    }
+    assert_eq!(inspector_leftovers(&h), Vec::<String>::new());
+}
+
+/// A target that does not mount, the concurrency limit, a target deleted mid-export, a
+/// cancelled request, `kill -9` of agentd during an inspection and the deadline: each ends as
+/// the design says and leaves nothing of the Inspector.
+#[test]
+fn live_export_patch_faults_leave_nothing() {
+    let Some(flags) = inspector_flags(120, 2) else {
+        return;
+    };
+    let Some(mut h) = E2eHarness::new() else {
+        return;
+    };
+    let (aos, tree, block) = start_with_block_frame(&mut h, &flags);
+    let agentd_bin = PathBuf::from(env!("CARGO_BIN_EXE_agentd"));
+    let jail = h.base_dir.join("run/jail");
+    let (b2, b3, b4) = (
+        materialize_again(&aos, &h, &tree),
+        materialize_again(&aos, &h, &tree),
+        materialize_again(&aos, &h, &tree),
+    );
+
+    // A target whose ext4 superblock is gone (root writes through the sealed mode): the
+    // Inspector cannot mount it, and the error names that frame.
+    {
+        use std::os::unix::fs::FileExt;
+        let img = h.pool_dir.join("objects").join(format!("f-{b3}-disk.img"));
+        let f = fs::OpenOptions::new().write(true).open(&img).unwrap();
+        f.write_all_at(&[0u8; 1024], 1024).unwrap();
+    }
+    let err = patch(&aos, &h, &b3, &block).unwrap_err();
+    assert!(
+        err.contains("INVALID_ARGUMENT") && err.contains(&format!("resource={b3}")),
+        "{err}"
+    );
+    assert_eq!(inspector_leftovers(&h), Vec::<String>::new());
+
+    // Below, the epoch's cgroup is frozen first: each Inspector then stops at its first
+    // process, its guest never answers, and it stays in flight until thawed.
+    let in_flight = |n: usize| {
+        wait_until("the Inspectors run", 60, || {
+            inspections_running(&h) == n
+                && dir_entries(&jail.join("firecracker"))
+                    .iter()
+                    .filter(|e| e.starts_with("i-"))
+                    .count()
+                    == n
+        })
+    };
+
+    // Two at once; a third is refused while they run.
+    let frozen = freeze_epoch(&h, 1);
+    let running = [
+        spawn_patch(&aos, &h, &b2, &block),
+        spawn_patch(&aos, &h, &b2, &block),
+    ];
+    in_flight(2);
+    let err = patch(&aos, &h, &b2, &block).unwrap_err();
+    assert!(err.contains("RESOURCE_EXHAUSTED"), "{err}");
+    drop(frozen);
+    for child in running {
+        patch_result(child).unwrap();
+    }
+    assert_eq!(inspector_leftovers(&h), Vec::<String>::new());
+
+    // The target deleted during the export: the copies come from the objects opened under the
+    // lock (D6), so the export completes.
+    let frozen = freeze_epoch(&h, 1);
+    let child = spawn_patch(&aos, &h, &b2, &block);
+    in_flight(1);
+    let (ok, _, err) = run_aos(&aos, &h.sock_path, &["frame", "delete", &b2]);
+    assert!(ok, "delete: {err}");
+    drop(frozen);
+    patch_result(child).unwrap();
+    assert_eq!(inspector_leftovers(&h), Vec::<String>::new());
+
+    // The client goes away while the guest sends nothing: the VM and the copies go long
+    // before the deadline, and the permits come back.
+    let frozen = freeze_epoch(&h, 1);
+    let mut child = spawn_patch(&aos, &h, &b4, &block);
+    in_flight(1);
+    child.kill().unwrap();
+    let _ = child.wait();
+    wait_until("the cancelled Inspector is gone", 20, || {
+        inspector_leftovers(&h).is_empty()
+    });
+    drop(frozen);
+    let both = [
+        spawn_patch(&aos, &h, &b4, &block),
+        spawn_patch(&aos, &h, &b4, &block),
+    ];
+    for child in both {
+        patch_result(child).unwrap();
+    }
+
+    // kill -9 of agentd during an inspection: R2 removes the cgroup, the jail and the copies.
+    // Only the VM is frozen here, once Firecracker runs: a child frozen before its exec would
+    // still hold agentd's host lock.
+    let child = spawn_patch(&aos, &h, &b4, &block);
+    let _frozen = freeze_inspector_vm(&h);
+    let short = inspector_flags(1, 2).unwrap();
+    let args: Vec<&str> = short.iter().map(String::as_str).collect();
+    h.start_agentd_with(&agentd_bin, &args);
+    assert!(patch_result(child).is_err());
+    assert!(
+        !h.cgroup_root.join("epoch-1").exists(),
+        "R2 removed the old epoch's cgroups"
+    );
+    assert_eq!(inspector_leftovers(&h), Vec::<String>::new());
+    assert_eq!(jail_mount_count(&jail), 1);
+
+    // The deadline (1 s here) ends an Inspector whose guest never answers.
+    let frozen = freeze_epoch(&h, 2);
+    let err = patch(&aos, &h, &b4, &block).unwrap_err();
+    assert!(err.contains("--fc-inspect-timeout-secs"), "{err}");
+    assert_eq!(inspector_leftovers(&h), Vec::<String>::new());
+    drop(frozen);
+}
+
+/// Wait until an Inspector's Firecracker runs, then freeze its cgroup; thawed on drop.
+fn freeze_inspector_vm(h: &E2eHarness) -> Thaw {
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let epochs = dir_entries(&h.cgroup_root)
+            .into_iter()
+            .filter(|n| n.starts_with("epoch-"));
+        for epoch in epochs {
+            let dir = h.cgroup_root.join(epoch);
+            for vm in dir_entries(&dir)
+                .into_iter()
+                .filter(|n| n.starts_with("i-"))
+            {
+                let cg = dir.join(vm);
+                let procs = fs::read_to_string(cg.join("cgroup.procs")).unwrap_or_default();
+                let firecracker = procs.split_whitespace().any(|pid| {
+                    fs::read_to_string(format!("/proc/{pid}/comm"))
+                        .is_ok_and(|c| c.trim() == "firecracker")
+                });
+                if firecracker {
+                    fs::write(cg.join("cgroup.freeze"), "1").unwrap();
+                    return Thaw(cg.join("cgroup.freeze"));
+                }
+            }
+        }
+        assert!(std::time::Instant::now() < deadline, "no Inspector VM ran");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Freeze the cgroup of agentd's epoch `epoch`, made here if no VM or worker has made it yet,
+/// so every VM started under it stops at its first process; thawed on drop.
+fn freeze_epoch(h: &E2eHarness, epoch: u64) -> Thaw {
+    let dir = h.cgroup_root.join(format!("epoch-{epoch}"));
+    fs::create_dir_all(&dir).unwrap();
+    let flag = dir.join("cgroup.freeze");
+    fs::write(&flag, "1").unwrap();
+    Thaw(flag)
+}
