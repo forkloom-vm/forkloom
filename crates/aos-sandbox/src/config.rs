@@ -421,6 +421,17 @@ pub struct ReseedReply {
     pub epoch_generation: u64,
 }
 
+/// The limits the host sends with `Inspect` (R-020 design §五 4). The guest stops early at
+/// them; the host enforces its own limits on every frame regardless.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InspectRequest {
+    pub max_changes: u64,
+    pub max_bytes: u64,
+    pub max_base_entries: u64,
+    /// Raw bytes per `InspectData`, `1..=aos_guest::MAX_INSPECT_CHUNK_BYTES`.
+    pub chunk_bytes: u64,
+}
+
 /// Options for `FreezeAndSync`.
 #[derive(Debug, Clone, Default)]
 pub struct FreezeOptions {

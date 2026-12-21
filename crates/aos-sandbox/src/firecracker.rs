@@ -62,6 +62,24 @@ pub struct FirecrackerConfig {
     /// Deadline of `FreezeAndSync`, `snapshot/create` and `snapshot/load`
     /// (`--fc-snapshot-timeout-secs`, R-014 D5).
     pub snapshot_timeout: Duration,
+    /// The Inspector VM of `ExportPatch` on `DiskImage` frames (R-020 design §三 5); `None`
+    /// disables it.
+    pub inspector: Option<InspectorConfig>,
+}
+
+/// How the driver runs Inspector VMs (R-020 design §三 5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InspectorConfig {
+    /// Initramfs with `aos-guest` as `/init` (`--fc-inspector-initrd`); may be the World's.
+    pub initrd: PathBuf,
+    /// Expected SHA-256 (hex) of `initrd`.
+    pub initrd_sha256: Option<String>,
+    /// Guest memory in MiB (`--fc-inspector-mem-mib`).
+    pub mem_mib: u64,
+    /// vCPUs (`--fc-inspector-vcpus`).
+    pub vcpus: u32,
+    /// Whole-request limit: boot, handshake and the stream (`--fc-inspect-timeout-secs`).
+    pub timeout: Duration,
 }
 
 /// The files of one Firecracker World in the pool: its disk and the two staging files its
@@ -89,6 +107,16 @@ pub fn boot_args() -> String {
     format!(
         "console=ttyS0 reboot=k panic=1 pci=off rdinit=/init 8250.nr_uarts=0 -- \
          --root-device /dev/vda --vsock-port {GUEST_VSOCK_PORT}"
+    )
+}
+
+/// Kernel command line of every Inspector VM: `aos-guest --inspect` stays in the initramfs
+/// (R-020 design §五 1).
+#[must_use]
+pub fn inspect_boot_args() -> String {
+    format!(
+        "console=ttyS0 reboot=k panic=1 pci=off rdinit=/init 8250.nr_uarts=0 -- \
+         --inspect --vsock-port {GUEST_VSOCK_PORT}"
     )
 }
 
@@ -319,7 +347,9 @@ pub fn host_unavailable(cfg: &FirecrackerConfig) -> Option<String> {
 }
 
 #[cfg(target_os = "linux")]
-pub use linux_impl::{FirecrackerDriver, prepare_volatile_cgroup};
+pub use linux_impl::{
+    FirecrackerDriver, InspectStream, check_frame_object, prepare_volatile_cgroup,
+};
 
 /// The cgroup below `--cgroup-root` that `Volatile` checkpoint memory is charged to: the
 /// helper children run there (R-016 design §七). Outside every `epoch-<n>`.
@@ -339,7 +369,7 @@ mod linux_impl {
     use std::thread;
     use std::time::{Duration, Instant, SystemTime};
 
-    use aos_guest::{AgentState, CodecError, RESEED_ENTROPY_LEN};
+    use aos_guest::{AgentState, CodecError, GuestResponse, RESEED_ENTROPY_LEN};
     use aos_store::openat2::linux_impl::open_child_path_nofollow;
     use aos_store::{BlockStore, MAX_VMSTATE_BYTES, SnapshotSizes, SnapshotTargets, StoreError};
     use aos_types::WorldId;
@@ -348,8 +378,8 @@ mod linux_impl {
     use crate::cgroup_wait::{cgroup_populated, kill_cgroup_and_wait, remove_cgroup_tree};
     use crate::client::GuestRpcClient;
     use crate::config::{
-        ExecOutputChunk, ExecReply, ExecRequest, FreezeOptions, FreezeReply, PingReply,
-        ResourceLimits, VmCheckpoint, WorldInfo,
+        ExecOutputChunk, ExecReply, ExecRequest, FreezeOptions, FreezeReply, InspectRequest,
+        PingReply, ResourceLimits, VmCheckpoint, WorldInfo,
     };
     use crate::driver::{WorldBackend, WorldHandle};
     use crate::error::SandboxError;
@@ -418,7 +448,29 @@ mod linux_impl {
         if world_memory_max(cfg).is_none() {
             return Some("--fc-mem-mib plus --fc-vmm-overhead-mib is too large".into());
         }
+        if let Some(i) = &cfg.inspector {
+            if i.vcpus == 0 || i.mem_mib == 0 {
+                return Some(
+                    "--fc-inspector-vcpus and --fc-inspector-mem-mib must be at least 1".into(),
+                );
+            }
+            if inspector_memory_max(cfg, i).is_none() {
+                return Some(
+                    "--fc-inspector-mem-mib plus --fc-vmm-overhead-mib is too large".into(),
+                );
+            }
+            if i.timeout < Duration::from_secs(1) {
+                return Some("--fc-inspect-timeout-secs must be at least 1".into());
+            }
+        }
         None
+    }
+
+    /// `memory.max` of an Inspector cgroup in bytes; `None` on overflow.
+    fn inspector_memory_max(cfg: &FirecrackerConfig, i: &InspectorConfig) -> Option<u64> {
+        i.mem_mib
+            .checked_add(cfg.vmm_overhead_mib)?
+            .checked_mul(1 << 20)
     }
 
     /// `memory.max` of a World cgroup in bytes; `None` on overflow (R-013-N7).
@@ -454,7 +506,14 @@ mod linux_impl {
         /// What snapshots taken here depend on; an error if `/proc/cpuinfo` lacks a field, so
         /// no snapshot is taken or restored on such a host (S1 cold boots still work).
         fingerprint: Result<VmFingerprint, String>,
+        /// The file under `<jail>/boot` an Inspector binds as its initramfs; `None` without
+        /// an Inspector.
+        inspector_initrd: Option<&'static str>,
     }
+
+    /// Verified initramfs copies under `<jail>/boot`.
+    const INITRD: &str = "initrd";
+    const INSPECTOR_INITRD: &str = "inspector-initrd";
 
     impl FirecrackerDriver {
         /// Check the host and the pinned binaries, read and verify the kernel and initramfs,
@@ -489,12 +548,35 @@ mod linux_impl {
                     cpu_id_sha256,
                 });
 
+            // The Inspector's initramfs, verified like the World's; the World's copy serves
+            // both when the digests match (R-020 design §三 5).
+            let inspector_initrd = match &cfg.inspector {
+                None => None,
+                Some(i) => {
+                    let bytes = read_pinned(
+                        &i.initrd,
+                        i.initrd_sha256.as_deref(),
+                        "--fc-inspector-initrd-sha256",
+                    )?;
+                    if Sha256::digest(&bytes) == Sha256::digest(&initrd) {
+                        Some((INITRD, None))
+                    } else {
+                        Some((INSPECTOR_INITRD, Some(bytes)))
+                    }
+                }
+            };
+            let staged_inspector = inspector_initrd
+                .as_ref()
+                .and_then(|(_, b)| b.as_ref())
+                .map_or(0, |b| b.len() as u64);
+
             let world_jail_bytes = fs::metadata(&cfg.firecracker_bin)?.len() + JAIL_WORLD_MARGIN;
-            let need = kernel.len() as u64 + initrd.len() as u64 + world_jail_bytes;
+            let need =
+                kernel.len() as u64 + initrd.len() as u64 + staged_inspector + world_jail_bytes;
             if cfg.jail_size_mib.saturating_mul(1 << 20) < need {
                 return Err(unavailable(format!(
-                    "--fc-jail-size-mib {} cannot hold the kernel, the initramfs and one World \
-                     ({} MiB needed)",
+                    "--fc-jail-size-mib {} cannot hold the kernel, the initramfs files and one \
+                     World ({} MiB needed)",
                     cfg.jail_size_mib,
                     need.div_ceil(1 << 20)
                 )));
@@ -527,7 +609,13 @@ mod linux_impl {
                 for dir in ["boot", "firecracker", "netns"] {
                     fs::create_dir(jail.join(dir))?;
                 }
-                for (name, bytes) in [("vmlinux", &kernel), ("initrd", &initrd)] {
+                let staged = inspector_initrd
+                    .as_ref()
+                    .and_then(|(name, b)| b.as_ref().map(|b| (*name, b)));
+                for (name, bytes) in [("vmlinux", &kernel), (INITRD, &initrd)]
+                    .into_iter()
+                    .chain(staged)
+                {
                     let path = jail.join("boot").join(name);
                     let mut f = OpenOptions::new()
                         .write(true)
@@ -547,6 +635,7 @@ mod linux_impl {
                 cfg,
                 world_jail_bytes,
                 fingerprint,
+                inspector_initrd: inspector_initrd.map(|(name, _)| name),
             })
         }
 
@@ -598,6 +687,166 @@ mod linux_impl {
                     vmstate: frame_vmstate,
                 }),
             )
+        }
+
+        /// The whole-request limit of an Inspector; `None` when none is configured.
+        pub fn inspect_timeout(&self) -> Option<Duration> {
+            self.cfg.inspector.as_ref().map(|i| i.timeout)
+        }
+
+        /// Boot a one-shot Inspector VM over the scratch copies `base` and `target` (R-020
+        /// design §四 steps 4–6): `aos-guest --inspect` with `base` as `vda` and `target` as
+        /// `vdb`, no network. The copies are regular, singly linked files that root owns; they
+        /// are handed to the VM's host uid here and back to root by the teardown. `id` names
+        /// the VM `i-<id>` (ASCII letters, digits and `-`). Every wait ends at `deadline` or
+        /// once `cancel` is set, in slices of at most 250 ms (D16). After the handshake sends
+        /// `req`; the frames are read from the returned stream, which tears the VM down when
+        /// finished or dropped.
+        #[allow(clippy::too_many_arguments)]
+        pub fn inspect(
+            &self,
+            id: &str,
+            base: &Path,
+            target: &Path,
+            req: InspectRequest,
+            deadline: Instant,
+            cancel: Arc<AtomicBool>,
+        ) -> Result<InspectStream, SandboxError> {
+            let (Some(icfg), Some(initrd)) = (&self.cfg.inspector, self.inspector_initrd) else {
+                return Err(unavailable("no Inspector initramfs is configured"));
+            };
+            if id.is_empty()
+                || id.len() > 60
+                || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                return Err(unavailable(format!("bad Inspector id {id:?}")));
+            }
+            let abort = Abort {
+                deadline: Some(deadline),
+                cancel: Some(cancel),
+            };
+            abort.check()?;
+            let ids =
+                HostIdRange::claim().map_err(|e| SandboxError::ResourceExhausted(e.to_string()))?;
+            let h = ids.first_id();
+            let name = format!("i-{id}");
+            let cfg = &self.cfg;
+            let mut world = WorldPaths {
+                cgroup: cfg
+                    .cgroup_root
+                    .join(cfg.epoch.cgroup_dir_name())
+                    .join(&name),
+                dir: cfg.jail_root.join("firecracker").join(&name),
+                netns: cfg.jail_root.join("netns").join(&name),
+                disks: Vec::new(),
+                staging: Vec::new(),
+                vmem: None,
+                disk_size: 0,
+                jailer: None,
+            };
+            let booted = self
+                .boot_inspector(&mut world, &name, h, icfg, initrd, [base, target], &abort)
+                .and_then(|(mut conn, device_bytes)| {
+                    conn.deadline.set(Some(deadline));
+                    let req_id = conn.client.send_inspect(req)?;
+                    Ok((conn, req_id, device_bytes))
+                });
+            match booted {
+                Ok((conn, req_id, device_bytes)) => Ok(InspectStream {
+                    conn,
+                    req_id,
+                    device_bytes,
+                    vm: Some((world, ids)),
+                }),
+                Err(e) => {
+                    if world.teardown().is_err() {
+                        ids.keep_reserved();
+                    }
+                    Err(e)
+                }
+            }
+        }
+
+        /// [`Self::inspect`] up to the guest's `Ready`: the VM's connection and the byte
+        /// lengths of `[base, target]`, read while root still owned them.
+        #[allow(clippy::too_many_arguments)]
+        fn boot_inspector(
+            &self,
+            world: &mut WorldPaths,
+            name: &str,
+            h: u32,
+            icfg: &InspectorConfig,
+            initrd: &str,
+            disks: [&Path; 2],
+            abort: &Abort,
+        ) -> Result<(VsockConn, (u64, u64)), SandboxError> {
+            let cfg = &self.cfg;
+            let avail = linux_sys::statvfs_available(&cfg.jail_root)?;
+            if avail < self.world_jail_bytes {
+                return Err(SandboxError::ResourceExhausted(format!(
+                    "the Firecracker jail tmpfs {} has {avail} bytes free, an Inspector needs {} \
+                     (--fc-jail-size-mib)",
+                    cfg.jail_root.display(),
+                    self.world_jail_bytes
+                )));
+            }
+            // The copies: their sizes read while root owns them (once H does, a compromised
+            // Firecracker can resize them); they bound `fsize` and are checked against what
+            // the guest reports (D14).
+            let mut files = Vec::with_capacity(2);
+            let mut sizes = [0u64; 2];
+            for (size, path) in sizes.iter_mut().zip(disks) {
+                let f = open_singly_linked(path, true, "open_inspect_disk")?;
+                *size = f.metadata()?.len();
+                world.disks.push(path.to_path_buf());
+                std::os::unix::fs::fchown(&f, Some(h), Some(h))?;
+                f.set_permissions(fs::Permissions::from_mode(0o600))?;
+                files.push(f);
+            }
+            let boot_dir = cfg.jail_root.join("boot");
+            let kernel = open_singly_linked(&boot_dir.join("vmlinux"), false, "open_boot_file")?;
+            let initrd = open_singly_linked(&boot_dir.join(initrd), false, "open_boot_file")?;
+
+            let limits = ResourceLimits {
+                memory_max_bytes: Some(
+                    inspector_memory_max(cfg, icfg)
+                        .ok_or_else(|| unavailable("Inspector memory overflows"))?,
+                ),
+                pids_max: Some(WORLD_PIDS_MAX),
+                cpu_max_percent: Some(icfg.vcpus.saturating_mul(100)),
+            };
+            let binds = vec![
+                (Bind::Fd(&files[0], false), "base.img"),
+                (Bind::Fd(&files[1], false), "target.img"),
+                (Bind::Fd(&kernel, true), "vmlinux"),
+                (Bind::Fd(&initrd, true), "initrd"),
+            ];
+            abort.check()?;
+            self.make_cgroup_and_chroot(world, &limits, binds)?;
+            drop((files, kernel, initrd));
+            let fsize = sizes[0]
+                .max(sizes[1])
+                .max(icfg.mem_mib.saturating_mul(1 << 20));
+            let root_fd = self.start_jailer(world, name, h, &limits, fsize, abort)?;
+            configure_and_start(
+                &root_fd,
+                h,
+                (icfg.vcpus, icfg.mem_mib),
+                &inspect_boot_args(),
+                &[("base", "/base.img"), ("target", "/target.img")],
+                abort,
+            )?;
+
+            let handshake_by = abort.cap(Instant::now() + cfg.handshake_timeout);
+            let (conn, pong) =
+                connect_guest_with(world, &root_fd, h, handshake_by, abort.cancel.as_ref())?;
+            if pong.state != AgentState::Ready {
+                return Err(SandboxError::HandshakeFailed(format!(
+                    "expected the Inspector Ready, got {:?}",
+                    pong.state
+                )));
+            }
+            Ok((conn, (sizes[0], sizes[1])))
         }
 
         fn start(
@@ -1077,7 +1326,12 @@ mod linux_impl {
 
     /// Check a sealed frame object opened for a restore: a root-owned `0444` regular file
     /// with one link of `min..=max` bytes.
-    fn check_frame_object(f: &File, what: &str, min: u64, max: u64) -> Result<(), SandboxError> {
+    pub fn check_frame_object(
+        f: &File,
+        what: &str,
+        min: u64,
+        max: u64,
+    ) -> Result<(), SandboxError> {
         let md = f.metadata()?;
         let problem = if !md.is_file() || md.nlink() != 1 {
             Some("not a singly linked regular file".to_owned())
@@ -1625,6 +1879,88 @@ mod linux_impl {
         }
     }
 
+    /// The reply frames of one `Inspect` (R-020 design §四 step 6), read through a connection
+    /// whose every wait ends at the request's deadline or once its cancel flag is set. Owns the
+    /// Inspector VM: [`Self::finish`] or dropping it tears the VM down (step 7).
+    pub struct InspectStream {
+        conn: VsockConn,
+        req_id: u64,
+        device_bytes: (u64, u64),
+        /// `None` over a plain socket ([`Self::over_socket`]) or once torn down.
+        vm: Option<(WorldPaths, HostIdRange)>,
+    }
+
+    impl std::fmt::Debug for InspectStream {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("InspectStream")
+                .field("req_id", &self.req_id)
+                .field("device_bytes", &self.device_bytes)
+                .field("vm", &self.vm.is_some())
+                .finish()
+        }
+    }
+
+    impl InspectStream {
+        /// A stream over `sock`, already connected to a guest in inspect mode, with no VM
+        /// behind it (for tests against a fake guest): sends `req` and reads its replies the
+        /// way [`FirecrackerDriver::inspect`] does. `device_bytes` stands for the lengths of
+        /// the two copies.
+        pub fn over_socket(
+            sock: UnixStream,
+            req: InspectRequest,
+            device_bytes: (u64, u64),
+            deadline: Instant,
+            cancel: Arc<AtomicBool>,
+        ) -> Result<Self, SandboxError> {
+            let mut conn = VsockConn::with_cancel(sock, Some(&cancel))?;
+            conn.deadline.set(Some(deadline));
+            let req_id = conn.client.send_inspect(req)?;
+            Ok(Self {
+                conn,
+                req_id,
+                device_bytes,
+                vm: None,
+            })
+        }
+
+        /// Byte lengths of the `base` and `target` copies, read while root owned them; the
+        /// guest's `InspectDevices` must report the same (D14).
+        pub fn device_bytes(&self) -> (u64, u64) {
+            self.device_bytes
+        }
+
+        /// The next reply frame, unchecked: the caller enforces the order and every limit.
+        /// Past the deadline the error is `TimedOut`; once cancelled, `ConnectionAborted`
+        /// (the caller tells a cancel by its own flag, not by the error).
+        pub fn next_frame(&mut self) -> Result<GuestResponse, SandboxError> {
+            self.conn.client.read_inspect_frame(self.req_id)
+        }
+
+        /// Tear the VM down and return its host ids, or keep them reserved if the teardown
+        /// failed.
+        pub fn finish(mut self) -> Result<(), SandboxError> {
+            self.shut_down()
+        }
+
+        fn shut_down(&mut self) -> Result<(), SandboxError> {
+            let _ = self.conn.sock.shutdown(std::net::Shutdown::Both);
+            let Some((mut world, ids)) = self.vm.take() else {
+                return Ok(());
+            };
+            let r = world.teardown();
+            if r.is_err() {
+                ids.keep_reserved();
+            }
+            r
+        }
+    }
+
+    impl Drop for InspectStream {
+        fn drop(&mut self) {
+            let _ = self.shut_down();
+        }
+    }
+
     /// How far pausing the VM for a snapshot got.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum Pause {
@@ -2022,6 +2358,7 @@ mod linux_impl {
                 epoch: aos_types::EpochId::new(3).unwrap(),
                 handshake_timeout: Duration::from_secs(10),
                 snapshot_timeout: Duration::from_secs(120),
+                inspector: None,
             }
         }
 
@@ -2791,6 +3128,80 @@ mod linux_impl {
             drop(b);
         }
 
+        /// R-020 D16, N2: an `InspectStream` sends `Inspect` with the host's limits, passes the
+        /// guest's frames through, and a guest that then goes silent is ended by the cancel
+        /// flag far below the deadline, as `ConnectionAborted`.
+        #[test]
+        fn an_inspect_stream_passes_frames_and_a_silent_guest_ends_on_cancel() {
+            use aos_guest::{FrameCodec, GuestRequest, RequestEnvelope, ResponseEnvelope};
+            let (host, guest) = UnixStream::pair().unwrap();
+            let req = InspectRequest {
+                max_changes: 7,
+                max_bytes: 8,
+                max_base_entries: 9,
+                chunk_bytes: 10,
+            };
+            let fake = thread::spawn(move || {
+                let codec = FrameCodec::default();
+                let (mut r, mut w) = (guest.try_clone().unwrap(), guest);
+                let env: RequestEnvelope = codec.read_frame(&mut r).unwrap().unwrap();
+                let GuestRequest::Inspect {
+                    max_changes,
+                    max_bytes,
+                    max_base_entries,
+                    chunk_bytes,
+                } = env.payload
+                else {
+                    panic!("expected Inspect, got {:?}", env.payload);
+                };
+                assert_eq!(
+                    (max_changes, max_bytes, max_base_entries, chunk_bytes),
+                    (7, 8, 9, 10)
+                );
+                let devices = GuestResponse::InspectDevices {
+                    base_bytes: 4096,
+                    target_bytes: 8192,
+                };
+                codec
+                    .write_frame(&mut w, &ResponseEnvelope::new(env.req_id, devices))
+                    .unwrap();
+                // Silent until the host hangs up.
+                let mut buf = [0u8; 1];
+                let _ = r.read(&mut buf);
+            });
+            let cancel = Arc::new(AtomicBool::new(false));
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let mut s =
+                InspectStream::over_socket(host, req, (4096, 8192), deadline, Arc::clone(&cancel))
+                    .unwrap();
+            assert_eq!(s.device_bytes(), (4096, 8192));
+            match s.next_frame().unwrap() {
+                GuestResponse::InspectDevices {
+                    base_bytes: 4096,
+                    target_bytes: 8192,
+                } => {}
+                other => panic!("unexpected {other:?}"),
+            }
+            let flag = Arc::clone(&cancel);
+            thread::spawn(move || {
+                thread::sleep(CANCEL_SLICE * 2);
+                flag.store(true, Ordering::SeqCst);
+            });
+            let start = Instant::now();
+            let e = s.next_frame().expect_err("cancelled");
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "far below the deadline"
+            );
+            let kind = match &e {
+                SandboxError::Io(e) | SandboxError::Codec(CodecError::Io(e)) => e.kind(),
+                other => panic!("unexpected {other:?}"),
+            };
+            assert_eq!(kind, io::ErrorKind::ConnectionAborted);
+            s.finish().unwrap();
+            fake.join().unwrap();
+        }
+
         /// R-020 D16: with a cancel flag that stays clear, the overall deadline still ends the
         /// wait, as `TimedOut`.
         #[test]
@@ -3043,6 +3454,15 @@ mod tests {
         assert!(args.contains("rdinit=/init"));
         assert!(args.contains("8250.nr_uarts=0"));
         assert!(args.ends_with(" -- --root-device /dev/vda --vsock-port 5000"));
+    }
+
+    #[test]
+    fn inspect_boot_args_start_the_inspect_mode_without_a_root_device() {
+        assert_eq!(
+            inspect_boot_args(),
+            "console=ttyS0 reboot=k panic=1 pci=off rdinit=/init 8250.nr_uarts=0 -- \
+             --inspect --vsock-port 5000"
+        );
     }
     const CPUINFO: &str = "processor\t: 0\nvendor_id\t: GenuineIntel\ncpu family\t: 6\n\
         model\t\t: 85\nmodel name\t: Intel(R) Xeon(R)\nstepping\t: 7\n\

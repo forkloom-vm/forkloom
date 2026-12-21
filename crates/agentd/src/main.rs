@@ -374,6 +374,7 @@ async fn main() -> Result<()> {
                 epoch: meta.daemon_epoch(),
                 handshake_timeout: Duration::from_secs(cli.fc_handshake_timeout_secs),
                 snapshot_timeout: Duration::from_secs(cli.fc_snapshot_timeout_secs),
+                inspector: None,
             };
 
             let mut sbx_cfg = NamespaceSandboxConfig::new(meta.daemon_epoch());

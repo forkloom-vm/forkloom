@@ -13,11 +13,18 @@
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
+use aos_guest::{GuestResponse, InspectChangeKind, InspectStage};
 use aos_meta::ObjectKind;
-use aos_sandbox::firecracker::{FirecrackerConfig, FirecrackerDriver, WorldFiles};
-use aos_sandbox::{DEFAULT_CGROUP_SLICE_ROOT, ExecRequest, FreezeOptions, SandboxError};
+use aos_sandbox::firecracker::{
+    FirecrackerConfig, FirecrackerDriver, InspectStream, InspectorConfig, WorldFiles,
+};
+use aos_sandbox::{
+    DEFAULT_CGROUP_SLICE_ROOT, ExecRequest, FreezeOptions, InspectRequest, SandboxError,
+};
 use aos_types::{EpochId, FrameId, WorldId};
 use sha2::{Digest, Sha256};
 
@@ -72,6 +79,35 @@ impl Live {
     }
 
     fn with_mem(tag: &str, jail_size_mib: u64, jail_root: PathBuf, mem_mib: u64) -> Option<Self> {
+        Self::with_inspector(tag, jail_size_mib, jail_root, mem_mib, None)
+    }
+
+    /// A driver whose Inspector boots `inspector_initrd` (pinned to its digest).
+    fn inspecting(tag: &str, inspector_initrd: PathBuf) -> Option<Self> {
+        let pid = std::process::id();
+        let jail = PathBuf::from(format!("/run/forkloom-test/jail-{tag}-{pid}"));
+        Self::with_inspector(
+            tag,
+            256,
+            jail,
+            256,
+            Some(InspectorConfig {
+                initrd_sha256: Some(sha256(&inspector_initrd)),
+                initrd: inspector_initrd,
+                mem_mib: 256,
+                vcpus: 1,
+                timeout: Duration::from_secs(120),
+            }),
+        )
+    }
+
+    fn with_inspector(
+        tag: &str,
+        jail_size_mib: u64,
+        jail_root: PathBuf,
+        mem_mib: u64,
+        inspector: Option<InspectorConfig>,
+    ) -> Option<Self> {
         if !fc_live() {
             return None;
         }
@@ -98,6 +134,7 @@ impl Live {
             epoch: EpochId::new(7).unwrap(),
             handshake_timeout: Duration::from_secs(20),
             snapshot_timeout: Duration::from_secs(120),
+            inspector,
         };
         let driver = FirecrackerDriver::init(cfg.clone()).expect("driver init");
         Some(Self { driver, cfg, dir })
@@ -359,6 +396,7 @@ fn live_init_refuses_a_wrong_kernel_digest_and_mounts_nothing() {
         epoch: EpochId::new(1).unwrap(),
         handshake_timeout: Duration::from_secs(5),
         snapshot_timeout: Duration::from_secs(120),
+        inspector: None,
     };
     let err = FirecrackerDriver::init(cfg.clone())
         .unwrap_err()
@@ -660,4 +698,270 @@ fn live_a_4_gib_guest_checkpoints_and_restores() {
         (Some(0), sum)
     );
     clone.destroy().unwrap();
+}
+
+// ---- Inspector VM (R-020 design §四, §五) ----
+
+const INSPECT_REQ: InspectRequest = InspectRequest {
+    max_changes: 100_000,
+    max_bytes: 256 << 20,
+    max_base_entries: 1_000_000,
+    chunk_bytes: 1 << 20,
+};
+
+/// A root-owned `0600` copy of `src` at `dst`, `pad` bytes longer, as agentd's scratch
+/// copies are made.
+fn scratch_copy(src: &Path, dst: &Path, pad: u64) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::copy(src, dst).unwrap();
+    let f = fs::OpenOptions::new().write(true).open(dst).unwrap();
+    f.set_len(f.metadata().unwrap().len() + pad).unwrap();
+    fs::set_permissions(dst, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+fn start_inspect(
+    live: &Live,
+    id: &str,
+    base: &Path,
+    target: &Path,
+) -> Result<InspectStream, SandboxError> {
+    live.driver.inspect(
+        id,
+        base,
+        target,
+        INSPECT_REQ,
+        Instant::now() + Duration::from_secs(120),
+        Arc::new(AtomicBool::new(false)),
+    )
+}
+
+/// Every frame up to and including the terminal one; then the teardown.
+fn drain(mut s: InspectStream) -> Vec<GuestResponse> {
+    let mut out = Vec::new();
+    loop {
+        let f = s.next_frame().expect("frame");
+        let end = matches!(
+            f,
+            GuestResponse::InspectDone { .. } | GuestResponse::InspectError { .. }
+        );
+        out.push(f);
+        if end {
+            break;
+        }
+    }
+    s.finish().expect("teardown");
+    out
+}
+
+/// No cgroup, chroot, mount or netns file of Inspector `i-<id>` is left, and the copies are
+/// root's again.
+fn assert_inspector_gone(live: &Live, id: &str, disks: &[&Path]) {
+    let name = format!("i-{id}");
+    let jail = &live.cfg.jail_root;
+    let chroot = jail.join("firecracker").join(&name);
+    assert!(mounts_at_or_below(&chroot).is_empty(), "mounts left");
+    assert!(!chroot.exists(), "chroot left");
+    assert!(!jail.join("netns").join(&name).exists(), "netns left");
+    assert!(!live.epoch_cgroup().join(&name).exists(), "cgroup left");
+    for d in disks {
+        assert_eq!(fs::metadata(d).unwrap().uid(), 0, "{}", d.display());
+    }
+}
+
+/// G18 (production initramfs, inspect mode): a World changes its disk; an Inspector over a
+/// fresh base copy and the World's disk (padded 1 MiB, D14) reports the device sizes, the
+/// base leaves, then exactly those changes with their data, and leaves nothing behind. The
+/// Inspector initramfs differs from the World's here, so it is staged on its own.
+#[test]
+fn live_inspector_streams_the_changes_between_two_disks_and_leaves_nothing() {
+    if !fc_live() {
+        return;
+    }
+    let pid = std::process::id();
+    // The World's initramfs plus zero padding the kernel skips: same contents, own digest.
+    let initrd = PathBuf::from(format!(
+        "/var/lib/forkloom/fc-test/inspector-{pid}.cpio.zst"
+    ));
+    let mut bytes = fs::read(env_path("FORKLOOM_GUEST_INITRD")).unwrap();
+    bytes.extend_from_slice(&[0u8; 512]);
+    fs::write(&initrd, bytes).unwrap();
+    let live = Live::inspecting("insp", initrd.clone()).unwrap();
+    fs::remove_file(&initrd).unwrap();
+    let staged = live.cfg.jail_root.join("boot").join("inspector-initrd");
+    let md = fs::metadata(&staged).expect("inspector initramfs staged");
+    assert_eq!((md.mode() & 0o7777, md.uid()), (0o444, 0));
+
+    let files = live.world_disk("w.disk.img");
+    let mut world = live.driver.spawn(WorldId::random(), &files).expect("spawn");
+    let (rc, out) = sh(
+        &mut world,
+        "printf 'hi\\n' > /root/r21.txt && ln -s /etc/os-release /root/r21.link \
+         && rm /etc/alpine-release && sync",
+    );
+    assert_eq!(rc, Some(0), "{out}");
+    world.destroy().expect("destroy");
+
+    let base = live.dir.join("i.base.img");
+    let target = live.dir.join("i.target.img");
+    scratch_copy(&env_path("FORKLOOM_FC_TEST_DISK"), &base, 0);
+    scratch_copy(&files.disk, &target, 1 << 20);
+    let lens = (
+        fs::metadata(&base).unwrap().len(),
+        fs::metadata(&target).unwrap().len(),
+    );
+    let id = format!("t{pid}a");
+    let s = start_inspect(&live, &id, &base, &target).expect("inspect");
+    assert_eq!(s.device_bytes(), lens);
+    let frames = drain(s);
+    assert_inspector_gone(&live, &id, &[&base, &target]);
+
+    match &frames[0] {
+        GuestResponse::InspectDevices {
+            base_bytes,
+            target_bytes,
+        } => assert_eq!((*base_bytes, *target_bytes), lens, "D14: vda is base"),
+        other => panic!("first frame {other:?}"),
+    }
+    let mut base_leaves = Vec::new();
+    let mut changes = Vec::new();
+    let mut data = Vec::new();
+    for f in &frames[1..frames.len() - 1] {
+        match f {
+            GuestResponse::InspectBase { entries } => {
+                assert!(changes.is_empty(), "base after a change");
+                base_leaves.extend(entries.iter().map(|e| e.path.clone()));
+            }
+            GuestResponse::InspectChange { path, change } => {
+                changes.push((path.clone(), change.clone()))
+            }
+            GuestResponse::InspectData { data: d } => data.extend_from_slice(&d.0),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert!(base_leaves.iter().any(|p| p == "etc/alpine-release"));
+    assert!(base_leaves.iter().any(|p| p == "bin/sh"));
+    changes.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        changes,
+        vec![
+            ("etc/alpine-release".to_owned(), InspectChangeKind::Remove),
+            (
+                "root/r21.link".to_owned(),
+                InspectChangeKind::Symlink {
+                    target: "/etc/os-release".into(),
+                    modified: false
+                }
+            ),
+            (
+                "root/r21.txt".to_owned(),
+                InspectChangeKind::File {
+                    executable: false,
+                    size: 3,
+                    modified: false
+                }
+            ),
+        ]
+    );
+    assert_eq!(data, b"hi\n");
+    match frames.last().unwrap() {
+        GuestResponse::InspectDone { changes, bytes } => assert_eq!((*changes, *bytes), (3, 3)),
+        other => panic!("last frame {other:?}"),
+    }
+}
+
+/// G17 in inspect mode: a target that is not ext4 ends with `InspectError` at
+/// `mount_target` carrying the mount errno, after the whole base was sent; nothing is left.
+/// The Inspector reuses the World's initramfs here (same digest), so nothing more is staged.
+#[test]
+fn live_inspector_reports_a_target_that_does_not_mount_and_leaves_nothing() {
+    if !fc_live() {
+        return;
+    }
+    let live = Live::inspecting("insp-bad", env_path("FORKLOOM_GUEST_INITRD")).unwrap();
+    assert!(
+        !live
+            .cfg
+            .jail_root
+            .join("boot")
+            .join("inspector-initrd")
+            .exists(),
+        "the World's initramfs is reused"
+    );
+    let base = live.dir.join("i.base.img");
+    let target = live.dir.join("i.target.img");
+    scratch_copy(&env_path("FORKLOOM_FC_TEST_DISK"), &base, 0);
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(&target, vec![0u8; 8 << 20]).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let id = format!("t{}b", std::process::id());
+    let frames = drain(start_inspect(&live, &id, &base, &target).expect("inspect"));
+    assert_inspector_gone(&live, &id, &[&base, &target]);
+    assert!(
+        frames
+            .iter()
+            .any(|f| matches!(f, GuestResponse::InspectBase { .. })),
+        "the base was sent before the target was mounted"
+    );
+    match frames.last().unwrap() {
+        GuestResponse::InspectError {
+            stage: InspectStage::MountTarget,
+            errno: Some(e),
+            ..
+        } => assert!(*e > 0),
+        other => panic!("last frame {other:?}"),
+    }
+}
+
+/// D16: an Inspector cancelled while it boots, or whose deadline passes then, fails long
+/// before the far deadline and leaves nothing behind. (Which step saw it decides the error
+/// variant; callers tell a cancel by their flag and a timeout by their deadline.)
+#[test]
+fn live_inspector_cancel_and_deadline_during_boot_leave_nothing() {
+    if !fc_live() {
+        return;
+    }
+    let live = Live::inspecting("insp-cancel", env_path("FORKLOOM_GUEST_INITRD")).unwrap();
+    let base = live.dir.join("i.base.img");
+    let target = live.dir.join("i.target.img");
+    scratch_copy(&env_path("FORKLOOM_FC_TEST_DISK"), &base, 0);
+    scratch_copy(&env_path("FORKLOOM_FC_TEST_DISK"), &target, 1 << 20);
+    let pid = std::process::id();
+
+    let id = format!("t{pid}c");
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&cancel);
+    let setter = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        flag.store(true, Ordering::SeqCst);
+    });
+    let far = Instant::now() + Duration::from_secs(120);
+    live.driver
+        .inspect(&id, &base, &target, INSPECT_REQ, far, cancel)
+        .expect_err("cancelled");
+    setter.join().unwrap();
+    assert!(
+        Instant::now() < far - Duration::from_secs(60),
+        "far below the deadline"
+    );
+    assert_inspector_gone(&live, &id, &[&base, &target]);
+
+    let id = format!("t{pid}d");
+    let soon = Instant::now() + Duration::from_millis(100);
+    live.driver
+        .inspect(
+            &id,
+            &base,
+            &target,
+            INSPECT_REQ,
+            soon,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect_err("timed out");
+    assert!(
+        Instant::now() < far - Duration::from_secs(60),
+        "far below the deadline"
+    );
+    assert_inspector_gone(&live, &id, &[&base, &target]);
 }

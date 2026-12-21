@@ -14,7 +14,8 @@ use aos_guest::{
 };
 
 use crate::config::{
-    ExecOutputChunk, ExecReply, ExecRequest, FreezeOptions, FreezeReply, PingReply, ReseedReply,
+    ExecOutputChunk, ExecReply, ExecRequest, FreezeOptions, FreezeReply, InspectRequest, PingReply,
+    ReseedReply,
 };
 use crate::error::SandboxError;
 
@@ -109,6 +110,34 @@ impl<R: Read, W: Write> GuestRpcClient<R, W> {
             other => Err(SandboxError::ProtocolViolation(format!(
                 "expected Pong, got {other:?}"
             ))),
+        }
+    }
+
+    /// Send `Inspect` (R-020 design §五 4) and return its `req_id`; read its replies with
+    /// [`Self::read_inspect_frame`].
+    pub fn send_inspect(&mut self, req: InspectRequest) -> Result<u64, SandboxError> {
+        let req_id = self.alloc_req_id();
+        self.send_request(
+            req_id,
+            GuestRequest::Inspect {
+                max_changes: req.max_changes,
+                max_bytes: req.max_bytes,
+                max_base_entries: req.max_base_entries,
+                chunk_bytes: req.chunk_bytes,
+            },
+        )?;
+        Ok(req_id)
+    }
+
+    /// Read the next reply to the `Inspect` sent as `req_id`, unchecked beyond its envelope:
+    /// the caller enforces the frame order and every limit (R-020 design §六 2). A guest
+    /// `Error` is returned as [`SandboxError::GuestError`].
+    pub fn read_inspect_frame(&mut self, req_id: u64) -> Result<GuestResponse, SandboxError> {
+        match self.read_response(req_id)? {
+            GuestResponse::Error { code, message } => {
+                Err(SandboxError::GuestError { code, message })
+            }
+            other => Ok(other),
         }
     }
 
