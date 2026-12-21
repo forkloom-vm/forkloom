@@ -1397,3 +1397,21 @@ fn linux_bring_up_loopback_ensures_lo_is_up() {
         .expect("parse lo flags hex");
     assert_ne!(flags & 0x1, 0, "lo IFF_UP bit must be set (flags=0x{flags:x})");
 }
+
+/// R-020 design §八 4: a World's agent refuses `Inspect`.
+#[test]
+fn a_world_agent_refuses_inspect() {
+    let mut server = AgentServer::new(MockBackend::new());
+    let resp = run_batch(
+        &mut server,
+        &[RequestEnvelope::new(
+            9,
+            GuestRequest::Inspect { max_changes: 1, max_bytes: 1, max_base_entries: 1, chunk_bytes: 1 },
+        )],
+    );
+    assert_eq!(resp.len(), 1);
+    assert!(matches!(
+        &resp[0].payload,
+        GuestResponse::Error { code: ErrorCode::InvalidRequest, .. }
+    ));
+}

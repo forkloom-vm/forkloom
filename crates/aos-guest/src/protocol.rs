@@ -239,6 +239,50 @@ pub enum GuestRequest {
         #[serde(default)]
         world_id: Option<String>,
     },
+
+    /// Inspector VMs only (`--inspect`): compare the ext4 trees on `vda` (base) and `vdb`
+    /// (target) and stream the changes (R-020 design §五 4). Limits come from the host.
+    Inspect {
+        max_changes: u64,
+        max_bytes: u64,
+        max_base_entries: u64,
+        /// Raw bytes per [`GuestResponse::InspectData`], `1..=`[`MAX_INSPECT_CHUNK_BYTES`].
+        chunk_bytes: u64,
+    },
+}
+
+/// Largest `chunk_bytes` of [`GuestRequest::Inspect`] (2 MiB; ~2.7 MiB once base64-encoded).
+pub const MAX_INSPECT_CHUNK_BYTES: u64 = 2 << 20;
+
+/// One leaf of the base tree in [`GuestResponse::InspectBase`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InspectBaseEntry {
+    pub path: String,
+    /// `true` for a symlink, `false` for a regular file.
+    pub symlink: bool,
+}
+
+/// One change in [`GuestResponse::InspectChange`]. `modified`: the base has a leaf at the path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum InspectChangeKind {
+    /// Base leaf absent from the target.
+    Remove,
+    /// Regular file; exactly `size` bytes of [`GuestResponse::InspectData`] follow.
+    File { executable: bool, size: u64, modified: bool },
+    /// Symlink.
+    Symlink { target: String, modified: bool },
+}
+
+/// Where an inspection failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InspectStage {
+    MountBase,
+    MountTarget,
+    Walk,
+    Limit,
+    Read,
 }
 
 /// Structured machine-readable error codes returned by `aos-guest`.
@@ -314,4 +358,26 @@ pub enum GuestResponse {
 
     /// Structured error response (terminal for the associated `req_id`).
     Error { code: ErrorCode, message: String },
+
+    /// First `Inspect` frame, sent before any mount: the two block devices' sizes in bytes.
+    InspectDevices { base_bytes: u64, target_bytes: u64 },
+
+    /// A batch (non-empty) of base leaves; all of them precede the first `InspectChange`.
+    InspectBase { entries: Vec<InspectBaseEntry> },
+
+    /// One change; a `File` is followed by its `InspectData` frames.
+    InspectChange { path: String, change: InspectChangeKind },
+
+    /// Contents of the current `File`: `chunk_bytes` each, the file's last chunk `1..=chunk_bytes`.
+    InspectData { data: BytesPayload },
+
+    /// Terminal: the totals of the changes and of the data bytes sent.
+    InspectDone { changes: u64, bytes: u64 },
+
+    /// Terminal: the inspection failed. `errno` is set exactly for the mount stages.
+    InspectError {
+        stage: InspectStage,
+        errno: Option<i32>,
+        message: String,
+    },
 }

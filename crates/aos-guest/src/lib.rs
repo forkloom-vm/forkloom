@@ -25,6 +25,8 @@ pub mod state;
 pub mod truncation;
 
 #[cfg(target_os = "linux")]
+pub mod inspect;
+#[cfg(target_os = "linux")]
 pub mod linux_backend;
 #[cfg(target_os = "linux")]
 pub mod linux_sys;
@@ -36,7 +38,8 @@ pub use netlink_tcp::{
     SocketAction, classify_tcp_socket, is_loopback_ip, parse_netlink_frames,
 };
 pub use protocol::{
-    AgentState, BoundedOutput, BytesPayload, ErrorCode, GuestRequest, GuestResponse, OutputStream,
+    AgentState, BoundedOutput, BytesPayload, ErrorCode, GuestRequest, GuestResponse,
+    InspectBaseEntry, InspectChangeKind, InspectStage, MAX_INSPECT_CHUNK_BYTES, OutputStream,
     PROTOCOL_VERSION, RESEED_ENTROPY_LEN, RequestEnvelope, ResponseEnvelope,
 };
 pub use server::{

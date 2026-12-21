@@ -771,6 +771,172 @@ pub fn attach_child_to_cgroup(cmd: &mut Command, cgroup_procs_path: PathBuf) -> 
     Ok(())
 }
 
+// ---------------------------------------------------------------------------------------------
+// Inspector mode (`--inspect`, R-020 design §五)
+// ---------------------------------------------------------------------------------------------
+
+/// Mount points of the base and target disks in an Inspector VM.
+pub const INSPECT_BASE_MOUNT: &str = "/inspect/base";
+/// See [`INSPECT_BASE_MOUNT`].
+pub const INSPECT_TARGET_MOUNT: &str = "/inspect/target";
+
+/// Inspector PID-1 setup: create `/proc`, `/sys` and the two mount points, then mount `proc`,
+/// `sysfs` and `devtmpfs` (no cgroup2), failing on the first error. `devtmpfs` already on
+/// `/dev` is fine.
+pub fn mount_inspect_filesystems() -> io::Result<()> {
+    for dir in ["/proc", "/sys", "/dev", INSPECT_BASE_MOUNT, INSPECT_TARGET_MOUNT] {
+        std::fs::create_dir_all(dir)?;
+    }
+    for (src, target, fstype, flags) in &PID1_MOUNTS[..3] {
+        match mount_raw(src, target, Some(fstype), *flags) {
+            Err(e) if *fstype == "devtmpfs" && e.raw_os_error() == Some(libc::EBUSY) => {}
+            r => r?,
+        }
+    }
+    Ok(())
+}
+
+/// Mount the ext4 filesystem on block device `dev` at `target` read-only, `nosuid`, `nodev`,
+/// `noexec`. The device itself is writable, so the kernel replays the journal. Retries briefly
+/// while the device node is missing. The error keeps the `mount(2)` errno.
+pub fn mount_ext4_readonly(dev: &str, target: &str) -> io::Result<()> {
+    let flags = libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
+    let mut tries = 0;
+    loop {
+        match mount_raw(dev, target, Some("ext4"), flags) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound && tries < 100 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            r => return r,
+        }
+    }
+}
+
+const SYS_OPENAT2: libc::c_long = 437;
+const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
+const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+const RESOLVE_BENEATH: u64 = 0x08;
+
+/// Linux `struct open_how`.
+#[repr(C)]
+struct OpenHow {
+    flags: u64,
+    mode: u64,
+    resolve: u64,
+}
+
+/// Open a directory itself (`O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`).
+pub fn open_dir_nofollow(path: &std::path::Path) -> io::Result<OwnedFd> {
+    let c = CString::new(path.as_os_str().as_bytes())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    // SAFETY: `c` is NUL-terminated; returns a new fd or -1.
+    let fd = unsafe {
+        libc::open(
+            c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the kernel just returned this new fd.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// `openat2(dirfd, rel, flags | O_NOFOLLOW | O_CLOEXEC, RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS |
+/// RESOLVE_NO_MAGICLINKS)`: no component of `rel` may be a symlink or leave `dirfd`.
+pub fn openat2_beneath(dirfd: &OwnedFd, rel: &str, flags: libc::c_int) -> io::Result<OwnedFd> {
+    let c = CString::new(rel).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let how = OpenHow {
+        flags: (flags | libc::O_NOFOLLOW | libc::O_CLOEXEC) as u64,
+        mode: 0,
+        resolve: RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS,
+    };
+    // SAFETY: `c` is NUL-terminated and `how` is a valid `struct open_how` of the given size.
+    let fd = unsafe {
+        libc::syscall(
+            SYS_OPENAT2,
+            dirfd.as_raw_fd(),
+            c.as_ptr(),
+            ptr::from_ref(&how),
+            mem::size_of::<OpenHow>(),
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the kernel just returned this new fd.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) })
+}
+
+/// `fstatat(dirfd, name, AT_SYMLINK_NOFOLLOW)`.
+pub fn lstat_at(dirfd: &OwnedFd, name: &std::ffi::OsStr) -> io::Result<libc::stat> {
+    let c = CString::new(name.as_bytes()).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    // SAFETY: a zeroed `stat` is a valid out-parameter.
+    let mut st: libc::stat = unsafe { mem::zeroed() };
+    // SAFETY: valid fd, NUL-terminated name, writable `st`.
+    let rc = unsafe { libc::fstatat(dirfd.as_raw_fd(), c.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
+    if rc == 0 { Ok(st) } else { Err(io::Error::last_os_error()) }
+}
+
+/// `readlinkat(dirfd, name)` into a buffer of `cap` bytes; a result of exactly `cap` bytes
+/// means the target may be longer.
+pub fn readlink_at(dirfd: &OwnedFd, name: &std::ffi::OsStr, cap: usize) -> io::Result<Vec<u8>> {
+    let c = CString::new(name.as_bytes()).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let mut buf = vec![0u8; cap];
+    // SAFETY: valid fd, NUL-terminated name, `buf` writable for `cap` bytes.
+    let n = unsafe {
+        libc::readlinkat(dirfd.as_raw_fd(), c.as_ptr(), buf.as_mut_ptr().cast(), buf.len())
+    };
+    if n < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    buf.truncate(n as usize);
+    Ok(buf)
+}
+
+/// Names in directory `dirfd` (without `.` and `..`), read through a duplicate of the fd.
+pub fn read_dir_names(dirfd: &OwnedFd) -> io::Result<Vec<std::ffi::OsString>> {
+    use std::os::unix::ffi::OsStringExt;
+    let dup = dirfd.try_clone()?;
+    // SAFETY: `fdopendir` takes ownership of the duplicated fd.
+    let dirp = unsafe { libc::fdopendir(std::os::fd::IntoRawFd::into_raw_fd(dup)) };
+    if dirp.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    struct DirGuard(*mut libc::DIR);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            // SAFETY: returned by `fdopendir`, closed exactly once.
+            unsafe { libc::closedir(self.0) };
+        }
+    }
+    let guard = DirGuard(dirp);
+    // SAFETY: valid `DIR*`; the duplicate shares the offset, so start from the beginning.
+    unsafe { libc::rewinddir(guard.0) };
+    let mut names = Vec::new();
+    loop {
+        // SAFETY: the thread's errno location is always valid.
+        unsafe { *libc::__errno_location() = 0 };
+        // SAFETY: valid `DIR*`.
+        let ent = unsafe { libc::readdir(guard.0) };
+        if ent.is_null() {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error().unwrap_or(0) != 0 {
+                return Err(err);
+            }
+            return Ok(names);
+        }
+        // SAFETY: `d_name` of a returned entry is a NUL-terminated string.
+        let name = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) };
+        let bytes = name.to_bytes();
+        if bytes != b"." && bytes != b".." {
+            names.push(std::ffi::OsString::from_vec(bytes.to_vec()));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -22,6 +22,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut exec_cgroup_fds: Option<[i32; 3]> = None;
     let mut pid1_mode = std::process::id() == 1;
     let mut root_device: Option<String> = None;
+    let mut inspect = false;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -69,14 +70,53 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     .ok_or("missing value for --root-device")?;
                 root_device = Some(val);
             }
+            "--inspect" => {
+                inspect = true;
+            }
             "--help" | "-h" => {
                 eprintln!(
-                    "aos-guest [--vsock-port PORT | --socketpair-fd FD] [--workload-cgroup PATH] [--no-cgroup] [--exec-cgroup-fds PROCS_FD,KILL_FD,DETACHED_FD] [--pid1] [--root-device DEV]"
+                    "aos-guest [--vsock-port PORT | --socketpair-fd FD] [--workload-cgroup PATH] [--no-cgroup] [--exec-cgroup-fds PROCS_FD,KILL_FD,DETACHED_FD] [--pid1] [--root-device DEV | --inspect]"
                 );
                 return Ok(());
             }
             other => {
                 return Err(format!("unknown argument: {other}").into());
+            }
+        }
+    }
+
+    if inspect {
+        // Inspector VM (R-020 design §五 1): stay in the initramfs, mount only proc, sysfs and
+        // devtmpfs, no cgroups, no loopback, no reaper. Any setup failure exits PID 1.
+        if root_device.is_some() || socketpair_fd.is_some() {
+            return Err("--inspect excludes --root-device and --socketpair-fd".into());
+        }
+        if std::process::id() != 1 {
+            return Err("--inspect is only valid as PID 1".into());
+        }
+        linux_sys::ensure_std_fds_open()?;
+        linux_sys::mount_inspect_filesystems()?;
+        let codec = aos_guest::FrameCodec::default();
+        let mut env = aos_guest::inspect::VirtioEnv;
+        let mut session = aos_guest::inspect::InspectSession::default();
+        let listener = linux_sys::VsockListener::bind(vsock_port)?;
+        loop {
+            match listener.accept() {
+                Ok((mut reader, mut writer)) => {
+                    if let Err(err) = aos_guest::inspect::serve_inspect_connection(
+                        &codec,
+                        &mut reader,
+                        &mut writer,
+                        &mut env,
+                        &mut session,
+                    ) {
+                        eprintln!("aos-guest: inspect connection closed with error: {err}");
+                    }
+                }
+                Err(err) => {
+                    eprintln!("aos-guest: vsock accept error: {err}");
+                    thread::sleep(Duration::from_millis(20));
+                }
             }
         }
     }

@@ -534,6 +534,13 @@ impl<B: GuestBackend> AgentServer<B> {
                 self.codec
                     .write_frame(writer, &ResponseEnvelope::new(req_id, resp))
             }
+
+            GuestRequest::Inspect { .. } => self.write_error(
+                writer,
+                req_id,
+                ErrorCode::InvalidRequest,
+                "Inspect is served only by an Inspector VM (--inspect)".to_owned(),
+            ),
         }
     }
 
