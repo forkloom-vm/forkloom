@@ -1431,69 +1431,75 @@ impl TreeBackend for TreeStoreBackend {
             .store
             .export_patch(&base, &target, &self.patch_opts)
             .map_err(map_store_error)?;
+        Ok(render_patch(&bundle))
+    }
+}
 
-        let mut entries = Vec::with_capacity(bundle.len());
-        let mut diff = String::new();
-        for change in bundle.changes() {
-            match change {
-                PatchFileChange::PutFile {
-                    path,
-                    contents,
-                    modified,
-                    ..
-                } => {
-                    let kind = if *modified { "modify" } else { "add" };
-                    entries.push(ValidatedPatchEntry {
-                        path: path.clone(),
-                        kind,
-                        size_bytes: contents.len() as u64,
-                    });
-                    if *modified {
-                        diff.push_str(&format!("--- a/{path}\n+++ b/{path}\n"));
-                    } else {
-                        diff.push_str(&format!("--- /dev/null\n+++ b/{path}\n"));
-                    }
-                    for line in String::from_utf8_lossy(contents).lines() {
-                        diff.push('+');
-                        diff.push_str(line);
-                        diff.push('\n');
-                    }
+/// The `ExportPatch` reply of a validated bundle: one entry per change, the unified diff and
+/// its BLAKE3. Shared by the tree path and the Inspector path (R-020 design D9).
+#[must_use]
+pub fn render_patch(bundle: &aos_store::PatchBundle) -> ValidatedPatchBundle {
+    let mut entries = Vec::with_capacity(bundle.len());
+    let mut diff = String::new();
+    for change in bundle.changes() {
+        match change {
+            PatchFileChange::PutFile {
+                path,
+                contents,
+                modified,
+                ..
+            } => {
+                let kind = if *modified { "modify" } else { "add" };
+                entries.push(ValidatedPatchEntry {
+                    path: path.clone(),
+                    kind,
+                    size_bytes: contents.len() as u64,
+                });
+                if *modified {
+                    diff.push_str(&format!("--- a/{path}\n+++ b/{path}\n"));
+                } else {
+                    diff.push_str(&format!("--- /dev/null\n+++ b/{path}\n"));
                 }
-                PatchFileChange::PutSymlink {
-                    path,
-                    target,
-                    modified,
-                } => {
-                    let kind = if *modified { "modify" } else { "add" };
-                    entries.push(ValidatedPatchEntry {
-                        path: path.clone(),
-                        kind,
-                        size_bytes: target.len() as u64,
-                    });
-                    if *modified {
-                        diff.push_str(&format!("--- a/{path}\n+++ b/{path}\n+{target}\n"));
-                    } else {
-                        diff.push_str(&format!("--- /dev/null\n+++ b/{path}\n+{target}\n"));
-                    }
-                }
-                PatchFileChange::Remove { path } => {
-                    entries.push(ValidatedPatchEntry {
-                        path: path.clone(),
-                        kind: "delete",
-                        size_bytes: 0,
-                    });
-                    diff.push_str(&format!("--- a/{path}\n+++ /dev/null\n"));
+                for line in String::from_utf8_lossy(contents).lines() {
+                    diff.push('+');
+                    diff.push_str(line);
+                    diff.push('\n');
                 }
             }
+            PatchFileChange::PutSymlink {
+                path,
+                target,
+                modified,
+            } => {
+                let kind = if *modified { "modify" } else { "add" };
+                entries.push(ValidatedPatchEntry {
+                    path: path.clone(),
+                    kind,
+                    size_bytes: target.len() as u64,
+                });
+                if *modified {
+                    diff.push_str(&format!("--- a/{path}\n+++ b/{path}\n+{target}\n"));
+                } else {
+                    diff.push_str(&format!("--- /dev/null\n+++ b/{path}\n+{target}\n"));
+                }
+            }
+            PatchFileChange::Remove { path } => {
+                entries.push(ValidatedPatchEntry {
+                    path: path.clone(),
+                    kind: "delete",
+                    size_bytes: 0,
+                });
+                diff.push_str(&format!("--- a/{path}\n+++ /dev/null\n"));
+            }
         }
+    }
 
-        let unified_diff = diff.into_bytes();
-        let blake3_hex = blake3::hash(&unified_diff).to_hex().to_string();
-        Ok(ValidatedPatchBundle {
-            unified_diff,
-            entries,
-            blake3_hex,
-        })
+    let unified_diff = diff.into_bytes();
+    let blake3_hex = blake3::hash(&unified_diff).to_hex().to_string();
+    ValidatedPatchBundle {
+        unified_diff,
+        entries,
+        blake3_hex,
     }
 }
 
