@@ -98,8 +98,10 @@ impl AgentdService {
                 "this tree backend keeps no disk images".to_owned(),
             ))
         })?;
-        // Only for its randomness: names `worlds/i-<id>.*`, the cgroup, jail and netns.
+        // Only for its randomness: the VM's cgroup, jail and netns are `i-<id>`, and so are
+        // the copies, `worlds/i-<id>.{base,target}.img` (D5).
         let id = aos_types::WorldId::random().to_string();
+        let scratch_id = format!("i-{id}");
         let check = || -> std::io::Result<()> {
             if cancel.load(Ordering::SeqCst) {
                 return Err(std::io::Error::new(
@@ -114,7 +116,7 @@ impl AgentdService {
         };
         // The source fds are closed once copied (R-020 design §四 step 3).
         let scratch = store
-            .create_inspect_scratch(&id, pair.base, pair.target, &check)
+            .create_inspect_scratch(&scratch_id, pair.base, pair.target, &check)
             .map_err(Failure::Scratch)?;
         let opts = self.inner.tree.patch_options();
         let limits = InspectLimits::new(&opts);
@@ -139,8 +141,8 @@ impl AgentdService {
                 r
             }
         };
-        if let Err(e) = store.destroy_inspect_scratch(&id) {
-            eprintln!("agentd: removing the scratch copies of Inspector i-{id} failed: {e}");
+        if let Err(e) = store.destroy_inspect_scratch(&scratch_id) {
+            eprintln!("agentd: removing the scratch copies of Inspector {scratch_id} failed: {e}");
         }
         received?.validate().map_err(Failure::Stream)
     }
