@@ -2669,6 +2669,30 @@ fn patch_result(child: Child) -> Result<serde_json::Value, String> {
     }
 }
 
+/// A [`spawn_patch`] that agentd has admitted, with the epoch frozen so that admitted
+/// Inspectors stay: it returns once `running` of them hold a permit. A refusal for want of a
+/// permit is retried for a while.
+fn admitted_patch(aos: &Path, h: &E2eHarness, target: &str, base: &str, running: usize) -> Child {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let mut child = spawn_patch(aos, h, target, base);
+        let err = loop {
+            if inspections_running(h) == running {
+                return child;
+            }
+            if child.try_wait().unwrap().is_some() {
+                break patch_result(child).unwrap_err();
+            }
+            assert!(std::time::Instant::now() < deadline, "not admitted");
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert!(
+            err.contains("RESOURCE_EXHAUSTED") && std::time::Instant::now() < deadline,
+            "{err}"
+        );
+    }
+}
+
 /// `aos --json frame patch <target> --base <base>`.
 fn patch(
     aos: &Path,
@@ -2890,11 +2914,14 @@ fn live_export_patch_faults_leave_nothing() {
     wait_until("the cancelled Inspector is gone", 20, || {
         inspector_leftovers(&h).is_empty()
     });
-    drop(frozen);
+    // Both permits are back: two Inspectors run at once. Its permit goes back just after
+    // the cancelled Inspector's last file, so a refusal in between is retried.
     let both = [
-        spawn_patch(&aos, &h, &b4, &block),
-        spawn_patch(&aos, &h, &b4, &block),
+        admitted_patch(&aos, &h, &b4, &block, 1),
+        admitted_patch(&aos, &h, &b4, &block, 2),
     ];
+    in_flight(2);
+    drop(frozen);
     for child in both {
         patch_result(child).unwrap();
     }
