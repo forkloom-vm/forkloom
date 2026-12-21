@@ -334,6 +334,7 @@ mod linux_impl {
     use std::os::unix::net::UnixStream;
     use std::path::{Path, PathBuf};
     use std::process::Command;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, PoisonError};
     use std::thread;
     use std::time::{Duration, Instant, SystemTime};
@@ -616,7 +617,7 @@ mod linux_impl {
                     .join(&name),
                 dir: cfg.jail_root.join("firecracker").join(&name),
                 netns: cfg.jail_root.join("netns").join(&name),
-                disk: None,
+                disks: Vec::new(),
                 staging: Vec::new(),
                 vmem: None,
                 disk_size: 0,
@@ -695,7 +696,7 @@ mod linux_impl {
             // Read while root still owns it: once H does, a compromised Firecracker can resize
             // it, and this size bounds `fsize` and every later snapshot of the World.
             let disk_size = md.len();
-            world.disk = Some(disk.to_path_buf());
+            world.disks.push(disk.to_path_buf());
             world.disk_size = disk_size;
             std::os::unix::fs::fchown(&disk_file, Some(h), Some(h))?;
             disk_file.set_permissions(fs::Permissions::from_mode(0o600))?;
@@ -726,8 +727,6 @@ mod linux_impl {
                 f.set_permissions(fs::Permissions::from_mode(0o600))?;
             }
 
-            // The World cgroup, limits in place before the jailer is born in it.
-            let epoch_dir = world.cgroup.parent().expect("world cgroup has a parent");
             let limits = ResourceLimits {
                 // Checked by `init`; never run a World without the limit.
                 memory_max_bytes: Some(
@@ -736,17 +735,9 @@ mod linux_impl {
                 pids_max: Some(WORLD_PIDS_MAX),
                 cpu_max_percent: Some(cfg.vcpus.saturating_mul(100)),
             };
-            fs::create_dir_all(epoch_dir).map_err(|e| SandboxError::cgroup(epoch_dir, e))?;
-            enable_cgroup_controllers(epoch_dir, &limits)?;
-            fs::create_dir(&world.cgroup).map_err(|e| SandboxError::cgroup(&world.cgroup, e))?;
-            write_cgroup_limits(&world.cgroup, &limits)?;
 
-            // The chroot with its bind mounts, and the netns file. A cold boot binds the
-            // verified kernel and initramfs; a restore binds the frame's memory and `vmstate`
-            // read-only instead.
-            let root = world.dir.join("root");
-            fs::create_dir(&world.dir)?;
-            fs::create_dir(&root)?;
+            // A cold boot binds the verified kernel and initramfs; a restore binds the frame's
+            // memory and `vmstate` read-only instead.
             let boot_dir = cfg.jail_root.join("boot");
             let mut binds = vec![
                 (Bind::Fd(&disk_file, false), "disk.img"),
@@ -766,93 +757,10 @@ mod linux_impl {
                     (Bind::Fd(r.vmstate, true), &RESTORE_VMSTATE[1..]),
                 ]),
             }
-            for (src, target) in binds {
-                let target = root.join(target);
-                File::create_new(&target)?;
-                match src {
-                    Bind::Fd(f, readonly) => {
-                        linux_sys::clone_detached_mount_fd(f.as_raw_fd(), readonly)
-                    }
-                    Bind::Path(src) => linux_sys::clone_detached_mount(&src, true),
-                }
-                .and_then(|m| linux_sys::lock_down_mount(m.as_raw_fd()).map(|()| m))
-                .and_then(|m| linux_sys::attach_detached_mount(m.as_raw_fd(), &target))
-                .map_err(|e| {
-                    SandboxError::spawn("bind_into_chroot", format!("{}: {e}", target.display()))
-                })?;
-            }
+            self.make_cgroup_and_chroot(world, &limits, binds)?;
             drop((disk_file, staging));
-            OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&world.netns)?;
-            linux_sys::bind_new_netns(&world.netns)
-                .map_err(|e| SandboxError::spawn("create_netns", e))?;
-            let root_fd = linux_sys::open_dir_nofollow_cloexec(&root)?;
-
-            // The jailer, born in the World cgroup.
-            let parent_cgroup = epoch_dir
-                .strip_prefix(CGROUP2_MOUNT)
-                .expect("checked by host_unavailable")
-                .to_string_lossy()
-                .into_owned();
-            // Without swap accounting the file is absent and the jailer must not write it.
-            let swap = world.cgroup.join("memory.swap.max").exists();
             let fsize = disk_size.max(cfg.mem_mib.saturating_mul(1 << 20));
-            let args = jailer_args(
-                cfg,
-                name,
-                h,
-                &parent_cgroup,
-                &limits,
-                swap,
-                &world.netns,
-                fsize,
-            );
-            let plan = ExecPlan::new(&cfg.jailer_bin, &args)?;
-            let cg_fd = linux_sys::open_dir_nofollow_cloexec(&world.cgroup)
-                .map_err(|e| SandboxError::cgroup(&world.cgroup, e))?;
-            let null = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open("/dev/null")?;
-            let (err_rd, err_wr) = linux_sys::create_cloexec_pipe()?;
-            let pid = linux_sys::spawn_exec_in_cgroup(
-                &plan,
-                cg_fd.as_raw_fd(),
-                null.as_raw_fd(),
-                err_wr.as_raw_fd(),
-            )
-            .map_err(|e| SandboxError::spawn("clone3_jailer", e))?;
-            world.jailer = Some(pid);
-            drop((err_wr, cg_fd, null));
-            let err_buf = linux_sys::read_to_end_within(err_rd, JAILER_START_TIMEOUT)
-                .map_err(|e| SandboxError::spawn("jailer_err_pipe", e))?;
-            if err_buf.len() >= 8 {
-                let stage = u32::from_ne_bytes(err_buf[0..4].try_into().expect("4 bytes"));
-                let errno = i32::from_ne_bytes(err_buf[4..8].try_into().expect("4 bytes"));
-                return Err(SandboxError::SpawnFailed {
-                    stage: ChildStage::from_u32(stage),
-                    message: format!("{} (jailer)", io::Error::from_raw_os_error(errno)),
-                });
-            }
-
-            // `api.sock`, reaping the jailer once it has started Firecracker.
-            let deadline = Instant::now() + JAILER_START_TIMEOUT;
-            loop {
-                world.reap_jailer()?;
-                if open_socket(&root_fd, "api.sock", h).is_ok() {
-                    break;
-                }
-                if Instant::now() >= deadline {
-                    return Err(SandboxError::spawn(
-                        "jailer",
-                        format!("no api.sock within {JAILER_START_TIMEOUT:?}"),
-                    ));
-                }
-                thread::sleep(POLL);
-            }
+            let root_fd = self.start_jailer(world, name, h, &limits, fsize, &Abort::default())?;
 
             if restore.is_some() {
                 api_call(
@@ -875,46 +783,13 @@ mod linux_impl {
                 );
             }
 
-            let api =
-                |method: &str, path: &str, body: serde_json::Value| -> Result<(), SandboxError> {
-                    api_call(&root_fd, h, method, path, &body.to_string(), API_TIMEOUT).map_err(
-                        |e| SandboxError::spawn("firecracker_api", format!("{method} {path}: {e}")),
-                    )
-                };
-            api(
-                "PUT",
-                "/machine-config",
-                serde_json::json!({"vcpu_count": cfg.vcpus, "mem_size_mib": cfg.mem_mib}),
-            )?;
-            api(
-                "PUT",
-                "/boot-source",
-                serde_json::json!({
-                    "kernel_image_path": "/vmlinux",
-                    "initrd_path": "/initrd",
-                    "boot_args": boot_args(),
-                }),
-            )?;
-            api(
-                "PUT",
-                "/drives/disk",
-                serde_json::json!({
-                    "drive_id": "disk",
-                    "path_on_host": "/disk.img",
-                    "is_root_device": false,
-                    "is_read_only": false,
-                }),
-            )?;
-            api(
-                "PUT",
-                "/vsock",
-                serde_json::json!({"guest_cid": GUEST_CID, "uds_path": "/v.sock"}),
-            )?;
-            api("PUT", "/entropy", serde_json::json!({}))?;
-            api(
-                "PUT",
-                "/actions",
-                serde_json::json!({"action_type": "InstanceStart"}),
+            configure_and_start(
+                &root_fd,
+                h,
+                (cfg.vcpus, cfg.mem_mib),
+                &boot_args(),
+                &[("disk", "/disk.img")],
+                &Abort::default(),
             )?;
 
             let deadline = Instant::now() + cfg.handshake_timeout;
@@ -927,6 +802,198 @@ mod linux_impl {
             }
             Ok(conn)
         }
+
+        /// The VM's cgroup, its limits in place before the jailer is born in it, and the
+        /// chroot with `binds` mounted into it.
+        fn make_cgroup_and_chroot(
+            &self,
+            world: &WorldPaths,
+            limits: &ResourceLimits,
+            binds: Vec<(Bind<'_>, &str)>,
+        ) -> Result<(), SandboxError> {
+            let epoch_dir = world.cgroup.parent().expect("world cgroup has a parent");
+            fs::create_dir_all(epoch_dir).map_err(|e| SandboxError::cgroup(epoch_dir, e))?;
+            enable_cgroup_controllers(epoch_dir, limits)?;
+            fs::create_dir(&world.cgroup).map_err(|e| SandboxError::cgroup(&world.cgroup, e))?;
+            write_cgroup_limits(&world.cgroup, limits)?;
+
+            let root = world.dir.join("root");
+            fs::create_dir(&world.dir)?;
+            fs::create_dir(&root)?;
+            for (src, target) in binds {
+                let target = root.join(target);
+                File::create_new(&target)?;
+                match src {
+                    Bind::Fd(f, readonly) => {
+                        linux_sys::clone_detached_mount_fd(f.as_raw_fd(), readonly)
+                    }
+                    Bind::Path(src) => linux_sys::clone_detached_mount(&src, true),
+                }
+                .and_then(|m| linux_sys::lock_down_mount(m.as_raw_fd()).map(|()| m))
+                .and_then(|m| linux_sys::attach_detached_mount(m.as_raw_fd(), &target))
+                .map_err(|e| {
+                    SandboxError::spawn("bind_into_chroot", format!("{}: {e}", target.display()))
+                })?;
+            }
+            Ok(())
+        }
+
+        /// The netns file, then the jailer born in the VM's cgroup, then its `api.sock`.
+        /// Returns the chroot's directory fd. Every wait also ends at `abort`.
+        fn start_jailer(
+            &self,
+            world: &mut WorldPaths,
+            name: &str,
+            h: u32,
+            limits: &ResourceLimits,
+            fsize: u64,
+            abort: &Abort,
+        ) -> Result<OwnedFd, SandboxError> {
+            let cfg = &self.cfg;
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&world.netns)?;
+            linux_sys::bind_new_netns(&world.netns)
+                .map_err(|e| SandboxError::spawn("create_netns", e))?;
+            let root_fd = linux_sys::open_dir_nofollow_cloexec(&world.dir.join("root"))?;
+
+            let epoch_dir = world.cgroup.parent().expect("world cgroup has a parent");
+            let parent_cgroup = epoch_dir
+                .strip_prefix(CGROUP2_MOUNT)
+                .expect("checked by host_unavailable")
+                .to_string_lossy()
+                .into_owned();
+            // Without swap accounting the file is absent and the jailer must not write it.
+            let swap = world.cgroup.join("memory.swap.max").exists();
+            let args = jailer_args(
+                cfg,
+                name,
+                h,
+                &parent_cgroup,
+                limits,
+                swap,
+                &world.netns,
+                fsize,
+            );
+            let plan = ExecPlan::new(&cfg.jailer_bin, &args)?;
+            let cg_fd = linux_sys::open_dir_nofollow_cloexec(&world.cgroup)
+                .map_err(|e| SandboxError::cgroup(&world.cgroup, e))?;
+            let null = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/null")?;
+            let (err_rd, err_wr) = linux_sys::create_cloexec_pipe()?;
+            abort.check()?;
+            let pid = linux_sys::spawn_exec_in_cgroup(
+                &plan,
+                cg_fd.as_raw_fd(),
+                null.as_raw_fd(),
+                err_wr.as_raw_fd(),
+            )
+            .map_err(|e| SandboxError::spawn("clone3_jailer", e))?;
+            world.jailer = Some(pid);
+            drop((err_wr, cg_fd, null));
+            let start_by = abort.cap(Instant::now() + JAILER_START_TIMEOUT);
+            let wait = start_by.saturating_duration_since(Instant::now());
+            let check = || abort.check();
+            let sliced = abort
+                .cancel
+                .is_some()
+                .then_some((CANCEL_SLICE, &check as &dyn Fn() -> io::Result<()>));
+            let err_buf = linux_sys::read_to_end_checked(err_rd, wait, sliced)
+                .map_err(|e| SandboxError::spawn("jailer_err_pipe", e))?;
+            if err_buf.len() >= 8 {
+                let stage = u32::from_ne_bytes(err_buf[0..4].try_into().expect("4 bytes"));
+                let errno = i32::from_ne_bytes(err_buf[4..8].try_into().expect("4 bytes"));
+                return Err(SandboxError::SpawnFailed {
+                    stage: ChildStage::from_u32(stage),
+                    message: format!("{} (jailer)", io::Error::from_raw_os_error(errno)),
+                });
+            }
+
+            // `api.sock`, reaping the jailer once it has started Firecracker.
+            let deadline = abort.cap(Instant::now() + JAILER_START_TIMEOUT);
+            loop {
+                world.reap_jailer()?;
+                if open_socket(&root_fd, "api.sock", h).is_ok() {
+                    break;
+                }
+                abort.check()?;
+                if Instant::now() >= deadline {
+                    return Err(SandboxError::spawn(
+                        "jailer",
+                        format!("no api.sock within {JAILER_START_TIMEOUT:?}"),
+                    ));
+                }
+                thread::sleep(POLL);
+            }
+            Ok(root_fd)
+        }
+    }
+
+    /// Configure a cold boot through the API and start the VM: `(vcpus, mem_mib)`, the
+    /// kernel and initramfs bound at `/vmlinux` and `/initrd`, `drives` as `(id, path in the
+    /// chroot)` in guest order (`vda`, `vdb`, ...), all writable (ext4 replays its journal even
+    /// on a read-only mount), the vsock and the entropy device.
+    fn configure_and_start(
+        root_fd: &OwnedFd,
+        h: u32,
+        (vcpus, mem_mib): (u32, u64),
+        boot_args: &str,
+        drives: &[(&str, &str)],
+        abort: &Abort,
+    ) -> Result<(), SandboxError> {
+        let api = |method: &str, path: &str, body: serde_json::Value| -> Result<(), SandboxError> {
+            api_call_with(
+                root_fd,
+                h,
+                method,
+                path,
+                &body.to_string(),
+                API_TIMEOUT,
+                abort,
+            )
+            .map_err(|e| SandboxError::spawn("firecracker_api", format!("{method} {path}: {e}")))
+        };
+        api(
+            "PUT",
+            "/machine-config",
+            serde_json::json!({"vcpu_count": vcpus, "mem_size_mib": mem_mib}),
+        )?;
+        api(
+            "PUT",
+            "/boot-source",
+            serde_json::json!({
+                "kernel_image_path": "/vmlinux",
+                "initrd_path": "/initrd",
+                "boot_args": boot_args,
+            }),
+        )?;
+        for (id, path) in drives {
+            api(
+                "PUT",
+                &format!("/drives/{id}"),
+                serde_json::json!({
+                    "drive_id": id,
+                    "path_on_host": path,
+                    "is_root_device": false,
+                    "is_read_only": false,
+                }),
+            )?;
+        }
+        api(
+            "PUT",
+            "/vsock",
+            serde_json::json!({"guest_cid": GUEST_CID, "uds_path": "/v.sock"}),
+        )?;
+        api("PUT", "/entropy", serde_json::json!({}))?;
+        api(
+            "PUT",
+            "/actions",
+            serde_json::json!({"action_type": "InstanceStart"}),
+        )
     }
 
     /// What a restore binds into the chroot besides the disk and staging files.
@@ -1079,8 +1146,24 @@ mod linux_impl {
         h: u32,
         deadline: Instant,
     ) -> Result<(VsockConn, PingReply), SandboxError> {
+        connect_guest_with(world, root_fd, h, deadline, None)
+    }
+
+    /// [`connect_guest`], also ending once `cancel` is set: checked before every attempt and
+    /// before every retry, and by every wait in between (R-020-N8).
+    fn connect_guest_with(
+        world: &mut WorldPaths,
+        root_fd: &OwnedFd,
+        h: u32,
+        deadline: Instant,
+        cancel: Option<&Arc<AtomicBool>>,
+    ) -> Result<(VsockConn, PingReply), SandboxError> {
+        let cancelled = || cancel.is_some_and(|c| c.load(Ordering::SeqCst));
         let mut last = String::from("no attempt");
         loop {
+            if cancelled() {
+                return Err(SandboxError::Io(self::cancelled()));
+            }
             world.reap_jailer()?;
             if !cgroup_populated(&world.cgroup)
                 .map_err(|e| SandboxError::cgroup(&world.cgroup, e))?
@@ -1096,9 +1179,9 @@ mod linux_impl {
                 )));
             }
             let attempt = Instant::now() + left.min(VSOCK_ATTEMPT_TIMEOUT);
-            match vsock_connect(root_fd, h, attempt) {
+            match vsock_connect(root_fd, h, attempt, cancel) {
                 Ok(sock) => {
-                    let mut conn = VsockConn::new(sock)?;
+                    let mut conn = VsockConn::with_cancel(sock, cancel)?;
                     // The first Ping gets what is left of the handshake (R-013-C6).
                     match conn.until(Some(deadline), |c| c.ping(HANDSHAKE_NONCE)) {
                         Ok(pong) => return Ok((conn, pong)),
@@ -1113,6 +1196,9 @@ mod linux_impl {
                     }
                 }
                 Err(e) => last = e.to_string(),
+            }
+            if cancelled() {
+                return Err(SandboxError::Io(self::cancelled()));
             }
             thread::sleep(Duration::from_millis(50));
         }
@@ -1201,8 +1287,23 @@ mod linux_impl {
         body: &str,
         timeout: Duration,
     ) -> io::Result<()> {
+        api_call_with(root_fd, h, method, path, body, timeout, &Abort::default())
+    }
+
+    /// [`api_call`], also ending at `abort`'s deadline or cancel flag.
+    fn api_call_with(
+        root_fd: &OwnedFd,
+        h: u32,
+        method: &str,
+        path: &str,
+        body: &str,
+        timeout: Duration,
+        abort: &Abort,
+    ) -> io::Result<()> {
+        abort.check()?;
         let s = open_socket(root_fd, "api.sock", h)?;
-        let (status, resp) = api_exchange(s, &api_request(method, path, body), timeout)?;
+        let (status, resp) =
+            api_exchange_with(s, &api_request(method, path, body), timeout, abort)?;
         if (200..300).contains(&status) {
             Ok(())
         } else {
@@ -1214,21 +1315,37 @@ mod linux_impl {
     }
 
     /// Send one API request on `s` and read its response, all within `timeout`.
-    fn api_exchange(s: UnixStream, req: &[u8], timeout: Duration) -> io::Result<(u16, Vec<u8>)> {
+    /// It also ends at `abort`'s deadline or cancel flag.
+    fn api_exchange_with(
+        s: UnixStream,
+        req: &[u8],
+        timeout: Duration,
+        abort: &Abort,
+    ) -> io::Result<(u16, Vec<u8>)> {
         let deadline = Deadline::default();
-        deadline.set(Some(Instant::now() + timeout));
-        let mut s = DeadlineStream { sock: s, deadline };
+        deadline.set(Some(abort.cap(Instant::now() + timeout)));
+        let mut s = DeadlineStream {
+            sock: s,
+            deadline,
+            cancel: abort.cancel.clone(),
+        };
         s.write_all(req)?;
         read_api_response(&mut s)
     }
 
-    /// `CONNECT` through `v.sock`, the reply read by `at`.
-    fn vsock_connect(root_fd: &OwnedFd, h: u32, at: Instant) -> io::Result<UnixStream> {
+    /// `CONNECT` through `v.sock`, the reply read by `at` (and before `cancel` is set).
+    fn vsock_connect(
+        root_fd: &OwnedFd,
+        h: u32,
+        at: Instant,
+        cancel: Option<&Arc<AtomicBool>>,
+    ) -> io::Result<UnixStream> {
         let deadline = Deadline::default();
         deadline.set(Some(at));
         let mut s = DeadlineStream {
             sock: open_socket(root_fd, "v.sock", h)?,
             deadline,
+            cancel: cancel.cloned(),
         };
         s.write_all(format!("CONNECT {GUEST_VSOCK_PORT}\n").as_bytes())?;
         read_vsock_reply(&mut s)?;
@@ -1243,8 +1360,8 @@ mod linux_impl {
         /// `<jail>/firecracker/w-<id>`, the chroot's parent.
         dir: PathBuf,
         netns: PathBuf,
-        /// The World disk once it was handed to H.
-        disk: Option<PathBuf>,
+        /// The disks handed to H so far: the World's, or an Inspector's two scratch copies.
+        disks: Vec<PathBuf>,
         /// The staging files handed to H so far.
         staging: Vec<PathBuf>,
         /// The tmpfs staging file bound to [`SNAPSHOT_STAGING_VMEM`], once handed to H.
@@ -1308,7 +1425,7 @@ mod linux_impl {
             {
                 first.get_or_insert(e);
             }
-            for path in self.disk.iter().chain(&self.staging) {
+            for path in self.disks.iter().chain(&self.staging) {
                 let res = OpenOptions::new()
                     .read(true)
                     .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -1344,12 +1461,61 @@ mod linux_impl {
         }
     }
 
+    /// Longest single wait of a cancellable operation before it checks its cancel flag and
+    /// overall deadline again (R-020 design D16).
+    const CANCEL_SLICE: Duration = Duration::from_millis(250);
+
+    /// The error a cancelled operation returns. Not `Interrupted`, which `read_exact`,
+    /// `io::copy` and [`DeadlineStream::io`] retry.
+    fn cancelled() -> io::Error {
+        io::Error::new(io::ErrorKind::ConnectionAborted, "cancelled")
+    }
+
+    /// The overall deadline and cancel flag of an Inspector (R-020 design D16). World
+    /// operations use [`Abort::default`]: no deadline, no flag.
+    #[derive(Debug, Clone, Default)]
+    struct Abort {
+        deadline: Option<Instant>,
+        cancel: Option<Arc<AtomicBool>>,
+    }
+
+    impl Abort {
+        fn is_cancelled(&self) -> bool {
+            self.cancel
+                .as_ref()
+                .is_some_and(|c| c.load(Ordering::SeqCst))
+        }
+
+        /// `Err` once cancelled ([`cancelled`]) or past the deadline (`TimedOut`).
+        fn check(&self) -> io::Result<()> {
+            if self.is_cancelled() {
+                return Err(cancelled());
+            }
+            if self.deadline.is_some_and(|d| Instant::now() >= d) {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the deadline passed",
+                ));
+            }
+            Ok(())
+        }
+
+        /// The earlier of `at` and the overall deadline.
+        fn cap(&self, at: Instant) -> Instant {
+            self.deadline.map_or(at, |d| d.min(at))
+        }
+    }
+
     /// A `UnixStream` whose reads and writes all end at its [`Deadline`] (R-013-N2): before
     /// each one the socket timeout is set to the time left, so a peer that dribbles bytes
-    /// cannot stretch the wait. An expired deadline is `TimedOut`; `EINTR` is retried.
+    /// cannot stretch the wait. An expired deadline is `TimedOut`; `EINTR` is retried. With a
+    /// cancel flag, each wait lasts at most [`CANCEL_SLICE`]; a slice that ends without data is
+    /// retried here (never returned) after checking the flag, and a set flag ends the operation
+    /// with [`cancelled`].
     struct DeadlineStream {
         sock: UnixStream,
         deadline: Deadline,
+        cancel: Option<Arc<AtomicBool>>,
     }
 
     impl DeadlineStream {
@@ -1360,6 +1526,13 @@ mod linux_impl {
         ) -> io::Result<T> {
             let timed_out = || io::Error::new(io::ErrorKind::TimedOut, "the deadline passed");
             loop {
+                if self
+                    .cancel
+                    .as_ref()
+                    .is_some_and(|c| c.load(Ordering::SeqCst))
+                {
+                    return Err(cancelled());
+                }
                 let left = match self.deadline.get() {
                     None => None,
                     Some(at) => {
@@ -1370,14 +1543,29 @@ mod linux_impl {
                         Some(left)
                     }
                 };
+                let wait = match (&self.cancel, left) {
+                    (None, left) => left,
+                    (Some(_), left) => Some(left.map_or(CANCEL_SLICE, |l| l.min(CANCEL_SLICE))),
+                };
                 if read {
-                    self.sock.set_read_timeout(left)?;
+                    self.sock.set_read_timeout(wait)?;
                 } else {
-                    self.sock.set_write_timeout(left)?;
+                    self.sock.set_write_timeout(wait)?;
                 }
                 match op(&mut self.sock) {
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Err(timed_out()),
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        // Nothing was transferred: a slice ended (check again) or, without a
+                        // flag, the deadline passed.
+                        if self.cancel.is_none() {
+                            return Err(timed_out());
+                        }
+                    }
                     r => return r,
                 }
             }
@@ -1408,11 +1596,13 @@ mod linux_impl {
     }
 
     impl VsockConn {
-        fn new(sock: UnixStream) -> io::Result<Self> {
+        /// A connection whose every wait also ends once `cancel` is set.
+        fn with_cancel(sock: UnixStream, cancel: Option<&Arc<AtomicBool>>) -> io::Result<Self> {
             let deadline = Deadline::default();
             let stream = |s: UnixStream| DeadlineStream {
                 sock: s,
                 deadline: deadline.clone(),
+                cancel: cancel.cloned(),
             };
             let client = GuestRpcClient::new(stream(sock.try_clone()?), stream(sock.try_clone()?));
             Ok(Self {
@@ -1975,7 +2165,7 @@ mod linux_impl {
                 cgroup: "/nonexistent/cgroup".into(),
                 dir: "/nonexistent/dir".into(),
                 netns: "/nonexistent/netns".into(),
-                disk: None,
+                disks: Vec::new(),
                 staging: Vec::new(),
                 vmem: None,
                 disk_size: 0,
@@ -1983,7 +2173,7 @@ mod linux_impl {
             };
             FirecrackerWorldBackend::new(
                 info,
-                VsockConn::new(sock).unwrap(),
+                VsockConn::with_cancel(sock, None).unwrap(),
                 world,
                 None,
                 300_000,
@@ -2498,7 +2688,7 @@ mod linux_impl {
                 cgroup: dir.join("cg"),
                 dir: dir.to_path_buf(),
                 netns: "/nonexistent/netns".into(),
-                disk: None,
+                disks: Vec::new(),
                 staging: Vec::new(),
                 vmem: None,
                 disk_size: 0,
@@ -2559,10 +2749,66 @@ mod linux_impl {
                 }
             });
             let start = Instant::now();
-            let r = api_exchange(a, b"PUT /x HTTP/1.1\r\n\r\n", Duration::from_secs(1));
+            let r = api_exchange_with(
+                a,
+                b"PUT /x HTTP/1.1\r\n\r\n",
+                Duration::from_secs(1),
+                &Abort::default(),
+            );
             let took = start.elapsed();
             assert!(r.is_err(), "the dribble outlasts the deadline: {r:?}");
             assert!(took < Duration::from_secs(2), "ended after {took:?}");
+        }
+
+        /// R-020 D16: a set cancel flag ends a wait on a silent peer long before the overall
+        /// deadline, as `ConnectionAborted` (never `Interrupted`, which callers retry); a
+        /// silent slice alone is not an error.
+        #[test]
+        fn a_cancel_flag_ends_a_silent_api_exchange_as_aborted() {
+            let (a, b) = UnixStream::pair().unwrap();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let flag = Arc::clone(&cancel);
+            thread::spawn(move || {
+                // Silent for several slices, then cancel.
+                thread::sleep(CANCEL_SLICE * 3);
+                flag.store(true, Ordering::SeqCst);
+            });
+            let abort = Abort {
+                deadline: Some(Instant::now() + Duration::from_secs(60)),
+                cancel: Some(cancel),
+            };
+            let start = Instant::now();
+            let r = api_exchange_with(
+                a,
+                b"PUT /x HTTP/1.1\r\n\r\n",
+                Duration::from_secs(60),
+                &abort,
+            );
+            let took = start.elapsed();
+            let e = r.expect_err("cancelled");
+            assert_eq!(e.kind(), io::ErrorKind::ConnectionAborted, "{e}");
+            assert!(took < Duration::from_secs(30), "far below the deadline");
+            drop(b);
+        }
+
+        /// R-020 D16: with a cancel flag that stays clear, the overall deadline still ends the
+        /// wait, as `TimedOut`.
+        #[test]
+        fn an_abort_deadline_ends_a_silent_api_exchange_as_timed_out() {
+            let (a, b) = UnixStream::pair().unwrap();
+            let abort = Abort {
+                deadline: Some(Instant::now() + CANCEL_SLICE * 2),
+                cancel: Some(Arc::new(AtomicBool::new(false))),
+            };
+            let r = api_exchange_with(
+                a,
+                b"PUT /x HTTP/1.1\r\n\r\n",
+                Duration::from_secs(60),
+                &abort,
+            );
+            let e = r.expect_err("timed out");
+            assert_eq!(e.kind(), io::ErrorKind::TimedOut, "{e}");
+            drop(b);
         }
 
         /// R-013-N2/C6: a guest that never answers `Ping` must not hang the caller.

@@ -252,15 +252,31 @@ pub fn create_cloexec_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
 
 /// Read `fd` to EOF, failing with `TimedOut` once `timeout` has passed.
 pub fn read_to_end_within(fd: OwnedFd, timeout: Duration) -> io::Result<Vec<u8>> {
+    read_to_end_checked(fd, timeout, None)
+}
+
+/// [`read_to_end_within`], and with `check` each wait lasts at most `slice`, after which
+/// `check` runs: its error ends the read.
+pub fn read_to_end_checked(
+    fd: OwnedFd,
+    timeout: Duration,
+    check: Option<(Duration, &dyn Fn() -> io::Result<()>)>,
+) -> io::Result<Vec<u8>> {
     use std::io::Read;
     let deadline = Instant::now() + timeout;
     let mut file = File::from(fd);
     let mut out = Vec::new();
     let mut buf = [0u8; 64];
     loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        if let Some((_, check)) = check {
+            check()?;
+        }
+        let mut remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(io::ErrorKind::TimedOut.into());
+        }
+        if let Some((slice, _)) = check {
+            remaining = remaining.min(slice);
         }
         let mut pfd = libc::pollfd {
             fd: file.as_raw_fd(),
@@ -2332,5 +2348,28 @@ mod tests {
         let (rd, wr) = create_cloexec_pipe().unwrap();
         File::from(wr).write_all(b"stage").unwrap();
         assert_eq!(read_to_end_within(rd, Duration::from_secs(5)).unwrap(), b"stage");
+    }
+
+    #[test]
+    fn read_to_end_checked_ends_with_the_check_error_between_slices() {
+        let (rd, wr) = create_cloexec_pipe().unwrap();
+        let calls = std::cell::Cell::new(0u32);
+        let check = || {
+            calls.set(calls.get() + 1);
+            if calls.get() > 3 {
+                Err(io::Error::from(io::ErrorKind::ConnectionAborted))
+            } else {
+                Ok(())
+            }
+        };
+        let err = read_to_end_checked(
+            rd,
+            Duration::from_secs(60),
+            Some((Duration::from_millis(20), &check)),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+        assert_eq!(calls.get(), 4, "checked once per slice");
+        drop(wr);
     }
 }
