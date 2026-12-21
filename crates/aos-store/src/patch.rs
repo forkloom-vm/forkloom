@@ -286,19 +286,29 @@ pub fn export_patch_between_roots(
         }
     }
 
-    // Sort deterministically by path.
-    changes.sort_by(|a, b| a.path().cmp(b.path()));
+    validate_raw_bundle(changes, patch_path_validator(opts).with_base_tree(base_tree))
+}
 
-    let untrusted = Untrusted::new(RawPatchBundle { changes });
+/// The [`PatchPathValidator`] for `opts` (policy and allowed gitlinks), without a base tree.
+#[must_use]
+pub fn patch_path_validator(opts: &ExportPatchOptions) -> PatchPathValidator {
     let mut path_validator = PatchPathValidator::new(opts.policy);
     for gl in &opts.allowed_gitlinks {
         path_validator = path_validator.allow_gitlink(gl.clone());
     }
-    path_validator = path_validator.with_base_tree(base_tree);
-    let bundle_validator = PatchBundleValidator::new(path_validator);
+    path_validator
+}
 
-    let validated = untrusted.validate(&bundle_validator)?;
-    Ok(validated)
+/// Sort `changes` by path, wrap them in [`Untrusted<RawPatchBundle>`] and validate them through
+/// `path_validator` (configured with the base tree). Shared by the tree path and the
+/// Firecracker Inspector path (R-020 design §六 1).
+pub fn validate_raw_bundle(
+    mut changes: Vec<PatchFileChange>,
+    path_validator: PatchPathValidator,
+) -> Result<PatchBundle> {
+    changes.sort_by(|a, b| a.path().cmp(b.path()));
+    let untrusted = Untrusted::new(RawPatchBundle { changes });
+    Ok(untrusted.validate(&PatchBundleValidator::new(path_validator))?)
 }
 
 fn hash_file_reader<R: Read>(reader: &mut R, path: &str) -> Result<(u64, [u8; 32])> {

@@ -38,6 +38,31 @@ use crate::{WORLD_DISK_SUFFIX, WORLD_MEM_STAGING_SUFFIX, WORLD_VMSTATE_STAGING_S
 /// Largest `vmstate` a snapshot frame may hold (R-014 design §四 step 3.5).
 pub const MAX_VMSTATE_BYTES: u64 = 16 << 20;
 
+/// Suffix of an Inspector's scratch copy of the base frame disk (`worlds/i-<id>.base.img`).
+pub const INSPECT_BASE_SUFFIX: &str = ".base.img";
+/// Suffix of an Inspector's scratch copy of the target frame disk (`worlds/i-<id>.target.img`).
+pub const INSPECT_TARGET_SUFFIX: &str = ".target.img";
+/// How much longer the target copy is made when both disks have the same size, so the host
+/// can tell the two guest devices apart by size (R-020 design D14).
+pub const INSPECT_TARGET_PAD: u64 = 1 << 20;
+
+/// Chunk of the non-Btrfs fallback copy; the caller's check runs between chunks.
+const SCRATCH_COPY_CHUNK: usize = 1 << 20;
+
+/// The two scratch disks of one Inspector VM (R-020 design §四 step 3), root-owned `0600`
+/// files under `worlds/`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InspectScratch {
+    /// Copy of the base frame disk.
+    pub base: PathBuf,
+    /// Copy of the target frame disk.
+    pub target: PathBuf,
+    /// Bytes of `base`.
+    pub base_len: u64,
+    /// Bytes of `target` (after padding; never equal to `base_len`).
+    pub target_len: u64,
+}
+
 /// The object kinds of a snapshot frame, in the order the store handles them.
 const SNAPSHOT_KINDS: [ObjectKind; 3] = [
     ObjectKind::DiskImage,
@@ -481,6 +506,93 @@ impl BlockStore {
         first.map_or(Ok(()), Err)
     }
 
+    /// `worlds/<id>.base.img` and `worlds/<id>.target.img`.
+    pub fn inspect_scratch_paths(&self, id: &str) -> Result<[PathBuf; 2]> {
+        let dir = self.store.worlds_dir();
+        Ok([
+            dir.join(world_file_name(id, INSPECT_BASE_SUFFIX)?),
+            dir.join(world_file_name(id, INSPECT_TARGET_SUFFIX)?),
+        ])
+    }
+
+    /// Make the scratch copies an Inspector mounts (R-020 design §四 step 3): create
+    /// `worlds/<id>.{base,target}.img` (`O_CREAT | O_EXCL`, `0600`, root-owned) and `FICLONE`
+    /// each frame disk into its copy (on a non-Btrfs test pool, copy in chunks and call `check`
+    /// before each; its error aborts). `base` and `target` are fds of the sealed frame disks,
+    /// opened separately; each is closed as soon as its copy is made. If both copies have the
+    /// same size the target is extended by [`INSPECT_TARGET_PAD`]. On failure the copies this
+    /// call created are deleted again.
+    pub fn create_inspect_scratch(
+        &self,
+        id: &str,
+        base: File,
+        target: File,
+        check: &dyn Fn() -> io::Result<()>,
+    ) -> Result<InspectScratch> {
+        let root = self.root()?;
+        let paths = self.inspect_scratch_paths(id)?;
+        let mut made = 0;
+        let res = (|| {
+            let mut copies = Vec::with_capacity(2);
+            for (src, path) in [base, target].into_iter().zip(&paths) {
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+                let ctx = |what: &str| format!("making scratch {}: {what}", path.display());
+                let dst = at::create_file_in_root(&root, &format!("{WORLDS_DIR}/{name}"))
+                    .map_err(|e| {
+                        if e.kind() == io::ErrorKind::AlreadyExists {
+                            StoreError::AlreadyExists { path: path.clone() }
+                        } else {
+                            StoreError::io_or_enospc(ctx("create"), e)
+                        }
+                    })?;
+                made += 1;
+                check().map_err(|e| StoreError::io(ctx("copy"), e))?;
+                if self.store.is_btrfs_backed() {
+                    crate::btrfs::linux_impl::ficlone(&dst, &src)
+                        .map_err(|e| StoreError::io_or_enospc(ctx("FICLONE"), e))?;
+                } else {
+                    copy_checked(&src, &dst, check)
+                        .map_err(|e| StoreError::io_or_enospc(ctx("copy"), e))?;
+                }
+                drop(src);
+                let st = at::fstat_fd(&dst).map_err(|e| StoreError::io(ctx("fstat"), e))?;
+                copies.push((dst, u64::try_from(st.st_size).unwrap_or(u64::MAX)));
+            }
+            let (base_len, mut target_len) = (copies[0].1, copies[1].1);
+            if base_len == target_len {
+                target_len += INSPECT_TARGET_PAD;
+                copies[1].0.set_len(target_len).map_err(|e| {
+                    StoreError::io_or_enospc(format!("padding {}", paths[1].display()), e)
+                })?;
+            }
+            Ok((base_len, target_len))
+        })();
+        match res {
+            Ok((base_len, target_len)) => {
+                let [base, target] = paths;
+                Ok(InspectScratch { base, target, base_len, target_len })
+            }
+            Err(e) => {
+                for p in &paths[..made] {
+                    let _ = self.destroy_image(p);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Delete an Inspector's scratch copies. Tries both and returns the first error; a missing
+    /// file is success.
+    pub fn destroy_inspect_scratch(&self, id: &str) -> Result<()> {
+        let mut first = None;
+        for path in self.inspect_scratch_paths(id)? {
+            if let Err(e) = self.destroy_image(&path) {
+                first.get_or_insert(e);
+            }
+        }
+        first.map_or(Ok(()), Err)
+    }
+
     /// Delete a frame or world disk image: [`TreeStore::destroy_file_object`] (ballast retry on
     /// `ENOSPC`, parent `fsync`; `NotFound` is success).
     pub fn destroy_image(&self, path: &Path) -> Result<()> {
@@ -545,6 +657,21 @@ impl BlockStore {
         at::open_root_dir(self.store.pool_root()).map_err(|e| {
             StoreError::io(format!("opening pool root {}", self.store.pool_root().display()), e)
         })
+    }
+}
+
+/// Copy `src` into `dst` from their current offsets in [`SCRATCH_COPY_CHUNK`] chunks, calling
+/// `check` before each chunk.
+fn copy_checked(src: &File, dst: &File, check: &dyn Fn() -> io::Result<()>) -> io::Result<()> {
+    use std::io::Write;
+    let mut buf = vec![0u8; SCRATCH_COPY_CHUNK];
+    loop {
+        check()?;
+        let n = (&*src).read(&mut buf)?;
+        if n == 0 {
+            return Ok(());
+        }
+        (&*dst).write_all(&buf[..n])?;
     }
 }
 

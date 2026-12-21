@@ -528,3 +528,107 @@ fn nix_mkfifo(path: &std::path::Path) {
     // SAFETY: `c` is a valid NUL-terminated path.
     assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
 }
+
+/// A frame disk of `len` bytes whose first bytes are `tag`, opened as the Inspector does.
+fn frame_disk(bs: &BlockStore, len: u64, tag: &[u8]) -> (FrameId, fs::File) {
+    let frame = FrameId::random();
+    let f = bs.create_image_target(frame, len).unwrap();
+    std::os::unix::fs::FileExt::write_all_at(&f, tag, 0).unwrap();
+    drop(f);
+    (frame, bs.open_frame_object(frame, ObjectKind::DiskImage).unwrap())
+}
+
+fn no_stop() -> std::io::Result<()> {
+    Ok(())
+}
+
+#[test]
+fn inspect_scratch_copies_are_root_0600_and_the_target_is_padded_when_sizes_match() {
+    let (_d, bs) = store();
+    let (_, base) = frame_disk(&bs, SIZE, b"base");
+    let (_, target) = frame_disk(&bs, SIZE, b"target");
+    let s = bs.create_inspect_scratch("i-1", base, target, &no_stop).unwrap();
+    assert_eq!(s.base, bs.inspect_scratch_paths("i-1").unwrap()[0]);
+    assert!(s.base.ends_with("worlds/i-1.base.img") && s.target.ends_with("worlds/i-1.target.img"));
+    assert_eq!((s.base_len, s.target_len), (SIZE, SIZE + aos_store::INSPECT_TARGET_PAD));
+    for (p, tag, len) in [(&s.base, &b"base"[..], s.base_len), (&s.target, &b"target"[..], s.target_len)] {
+        let md = fs::symlink_metadata(p).unwrap();
+        assert!(md.is_file());
+        assert_eq!(md.len(), len);
+        assert_eq!(md.permissions().mode() & 0o7777, 0o600);
+        assert_eq!(md.uid(), nix_euid());
+        assert!(fs::read(p).unwrap().starts_with(tag));
+    }
+
+    // Different sizes: no padding.
+    let (_, base) = frame_disk(&bs, SIZE, b"b");
+    let (_, target) = frame_disk(&bs, 2 * SIZE, b"t");
+    let s = bs.create_inspect_scratch("i-2", base, target, &no_stop).unwrap();
+    assert_eq!((s.base_len, s.target_len), (SIZE, 2 * SIZE));
+
+    bs.destroy_inspect_scratch("i-1").unwrap();
+    assert!(!s.base.with_file_name("i-1.base.img").exists());
+    assert!(!s.base.with_file_name("i-1.target.img").exists());
+    bs.destroy_inspect_scratch("i-1").unwrap(); // missing is success
+}
+
+/// R-020 design §四 step 1: a frame deleted after its fd was opened still yields the committed
+/// content.
+#[test]
+fn an_unlinked_frame_still_copies_its_committed_content() {
+    let (_d, bs) = store();
+    let (frame, base) = frame_disk(&bs, SIZE, b"committed");
+    let (_, target) = frame_disk(&bs, SIZE, b"t");
+    bs.destroy_image(&bs.frame_image_path(frame)).unwrap();
+    let s = bs.create_inspect_scratch("i-u", base, target, &no_stop).unwrap();
+    assert!(fs::read(&s.base).unwrap().starts_with(b"committed"));
+}
+
+#[test]
+fn inspect_scratch_failures_leave_nothing_of_their_own_behind() {
+    let (_d, bs) = store();
+    let [base_p, target_p] = bs.inspect_scratch_paths("i-x").unwrap();
+
+    // The target name exists: the base copy goes again; the existing file is left alone.
+    fs::write(&target_p, b"keep").unwrap();
+    let (_, base) = frame_disk(&bs, SIZE, b"b");
+    let (_, target) = frame_disk(&bs, SIZE, b"t");
+    assert!(matches!(
+        bs.create_inspect_scratch("i-x", base, target, &no_stop),
+        Err(StoreError::AlreadyExists { .. })
+    ));
+    assert!(!base_p.exists());
+    assert_eq!(fs::read(&target_p).unwrap(), b"keep");
+    fs::remove_file(&target_p).unwrap();
+
+    // The check fails (cancel or deadline) during the second copy: both copies go.
+    let calls = std::cell::Cell::new(0);
+    let stop = || {
+        calls.set(calls.get() + 1);
+        if calls.get() > 3 { Err(std::io::Error::other("cancelled")) } else { Ok(()) }
+    };
+    let (_, base) = frame_disk(&bs, SIZE, b"b");
+    let (_, target) = frame_disk(&bs, SIZE, b"t");
+    assert!(bs.create_inspect_scratch("i-x", base, target, &stop).is_err());
+    assert!(calls.get() > 3);
+    assert!(!base_p.exists() && !target_p.exists());
+
+    // A symlink planted at a scratch name is not followed.
+    let victim = target_p.with_file_name("victim");
+    fs::write(&victim, b"keep").unwrap();
+    std::os::unix::fs::symlink(&victim, &base_p).unwrap();
+    let (_, base) = frame_disk(&bs, SIZE, b"b");
+    let (_, target) = frame_disk(&bs, SIZE, b"t");
+    assert!(bs.create_inspect_scratch("i-x", base, target, &no_stop).is_err());
+    assert_eq!(fs::read(&victim).unwrap(), b"keep");
+    assert!(!target_p.exists());
+
+    // Names must be single path components.
+    let (_, base) = frame_disk(&bs, SIZE, b"b");
+    let (_, target) = frame_disk(&bs, SIZE, b"t");
+    assert!(bs.create_inspect_scratch("../i", base, target, &no_stop).is_err());
+}
+
+fn nix_euid() -> u32 {
+    fs::metadata("/proc/self").unwrap().uid()
+}

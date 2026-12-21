@@ -808,3 +808,43 @@ fn block_store_captures_a_snapshot_with_ficlone() {
 
     bs.destroy_world_files("w-src").unwrap();
 }
+
+/// R-020 design §四 step 3 on a real Btrfs pool: the Inspector's scratch copies are `FICLONE`s
+/// of the frame disks, made from fds opened before the frame was deleted (`nlink == 0`), and
+/// the equal-size target is padded without touching the frame.
+#[test]
+#[ignore = "requires root + real Btrfs loop device (run inside WSL Forkloom-Dev)"]
+fn block_store_inspect_scratch_clones_unlinked_frames_with_ficlone() {
+    let pool = TempBtrfsPool::create("inspscratch", 512, "noatime");
+    let bs = aos_store::BlockStore::new(
+        TreeStore::open(TreeStoreConfig::new(pool.mnt()).with_ballast_bytes(0)).unwrap(),
+    );
+    let size = 16 * MIB;
+    let mut fds = Vec::new();
+    let mut frames = Vec::new();
+    for byte in [0x11u8, 0x22] {
+        let frame = FrameId::random();
+        let f = bs.create_image_target(frame, size).unwrap();
+        std::os::unix::fs::FileExt::write_all_at(&f, &vec![byte; 8 * MIB as usize], 0).unwrap();
+        f.sync_all().unwrap();
+        drop(f);
+        drop(bs.seal_image(frame, size).unwrap());
+        fds.push(bs.open_frame_object(frame, ObjectKind::DiskImage).unwrap());
+        frames.push(frame);
+    }
+    for frame in &frames {
+        bs.destroy_image(&bs.frame_image_path(*frame)).unwrap();
+    }
+    assert_eq!(fds[0].metadata().unwrap().nlink(), 0);
+    let target = fds.pop().unwrap();
+    let base = fds.pop().unwrap();
+    let s = bs.create_inspect_scratch("i-live", base, target, &|| Ok(())).unwrap();
+    assert_eq!((s.base_len, s.target_len), (size, size + aos_store::INSPECT_TARGET_PAD));
+    let b = fs::read(&s.base).unwrap();
+    let t = fs::read(&s.target).unwrap();
+    assert!(b[..8 * MIB as usize].iter().all(|&x| x == 0x11));
+    assert!(t[..8 * MIB as usize].iter().all(|&x| x == 0x22));
+    assert!(t[size as usize..].iter().all(|&x| x == 0));
+    bs.destroy_inspect_scratch("i-live").unwrap();
+    assert!(!s.base.exists() && !s.target.exists());
+}

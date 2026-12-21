@@ -34,7 +34,8 @@ pub mod volatile_store;
 
 #[cfg(target_os = "linux")]
 pub use block_store::{
-    BlockStore, MAX_VMSTATE_BYTES, SealedSnapshot, SnapshotSizes, SnapshotTargets,
+    BlockStore, INSPECT_BASE_SUFFIX, INSPECT_TARGET_PAD, INSPECT_TARGET_SUFFIX, InspectScratch,
+    MAX_VMSTATE_BYTES, SealedSnapshot, SnapshotSizes, SnapshotTargets,
 };
 pub use error::{Result, StoreError, is_enospc};
 
@@ -64,7 +65,8 @@ pub use oci::write_plan_into;
 pub use safe_tar::unpack_tar_into;
 pub use patch::{
     DEFAULT_MAX_PATCH_BYTES, DEFAULT_MAX_PATCH_ENTRIES, ExportPatchOptions, PatchBundle,
-    PatchBundleValidator, PatchFileChange, RawPatchBundle,
+    PatchBundleValidator, PatchFileChange, RawPatchBundle, patch_path_validator,
+    validate_raw_bundle,
 };
 pub use safe_tar::{
     DEFAULT_MAX_IMPORT_BYTES, DEFAULT_MAX_IMPORT_ENTRIES, DEFAULT_MAX_IMPORT_FILE_BYTES,
