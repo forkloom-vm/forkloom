@@ -10,6 +10,7 @@
 pub mod backend;
 pub mod error;
 pub mod host_lock;
+pub mod inspect;
 pub mod materialize;
 pub mod service;
 pub mod snapshot;
