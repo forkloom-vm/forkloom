@@ -557,6 +557,12 @@ pub fn mount_pid1_filesystems() {
 }
 
 fn mount_raw(src: &str, target: &str, fstype: Option<&str>, flags: libc::c_ulong) -> io::Result<()> {
+    mount_os(src, target, fstype, flags)
+        .map_err(|e| io::Error::new(e.kind(), format!("mount {src} on {target}: {e}")))
+}
+
+/// `mount(2)`; the error is its errno, with no context.
+fn mount_os(src: &str, target: &str, fstype: Option<&str>, flags: libc::c_ulong) -> io::Result<()> {
     let cstr = |s: &str| CString::new(s).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e));
     let (c_src, c_target) = (cstr(src)?, cstr(target)?);
     let c_fstype = fstype.map(cstr).transpose()?;
@@ -573,8 +579,7 @@ fn mount_raw(src: &str, target: &str, fstype: Option<&str>, flags: libc::c_ulong
     if rc == 0 {
         Ok(())
     } else {
-        let e = io::Error::last_os_error();
-        Err(io::Error::new(e.kind(), format!("mount {src} on {target}: {e}")))
+        Err(io::Error::last_os_error())
     }
 }
 
@@ -809,7 +814,7 @@ pub fn mount_ext4_readonly(dev: &str, target: &str) -> io::Result<()> {
     let flags = libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
     let mut tries = 0;
     loop {
-        match mount_raw(dev, target, Some("ext4"), flags) {
+        match mount_os(dev, target, Some("ext4"), flags) {
             Err(e) if e.kind() == io::ErrorKind::NotFound && tries < 100 => {
                 tries += 1;
                 std::thread::sleep(std::time::Duration::from_millis(10));
@@ -964,6 +969,23 @@ pub fn read_dir_names(dirfd: &OwnedFd) -> io::Result<Vec<std::ffi::OsString>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_ext4_mount_keeps_its_errno() {
+        // The Inspector reports it to the host, which tells a bad image from its own
+        // failures by it (R-020 design §三 4). A regular file is no block device: ENOTBLK as
+        // root, EPERM otherwise.
+        let dir = std::env::temp_dir().join(format!("aos-guest-mount-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("image");
+        std::fs::write(&file, b"").unwrap();
+        let e = mount_ext4_readonly(file.to_str().unwrap(), dir.to_str().unwrap()).unwrap_err();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            matches!(e.raw_os_error(), Some(libc::ENOTBLK | libc::EPERM)),
+            "{e:?}"
+        );
+    }
 
     /// Gives the child an `oom_score_adj` floor of 600, the way a privileged ancestor such as
     /// systemd's `OOMScoreAdjust=600` does, then drops `CAP_SYS_RESOURCE` (a new user namespace

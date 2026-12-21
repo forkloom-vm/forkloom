@@ -909,7 +909,8 @@ fn live_inspector_reports_a_target_that_does_not_mount_and_leaves_nothing() {
             stage: InspectStage::MountTarget,
             errno: Some(e),
             ..
-        } => assert!(*e > 0),
+        // mount(2)'s own errno: an all-zero device has no ext4 superblock.
+        } => assert_eq!(*e, libc::EINVAL),
         other => panic!("last frame {other:?}"),
     }
 }
