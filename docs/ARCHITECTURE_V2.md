@@ -1,7 +1,7 @@
 # Forkloom (`agentd`) 核心运行时架构与研发规划书（v2.1 · Gate 1 修订定稿）
 
 > **文档状态**：Architecture & Roadmap Specification **v2.1**（已闭环首轮三大结构性硬伤，并合入红队 `fsck` Gate 1 复审全部强制修订项 A1~A7）  
-> **v2.3 补充（2026-12-17）**：新增第九节，记录 Phase 2 已实现部分（S1–S3）的设计取舍；正文中与实现不一致之处已就地加注并指向第九节。  
+> **v2.3 补充（2026-12-17）**：新增第九节，记录 Phase 2 已实现部分（S1–S3）的设计取舍；正文中与实现不一致之处已就地加注并指向第九节。2026-12-21 补入 S4（第 9.6 节）。  
 > **所属仓库**：`forkloom-vm/forkloom`（核心主仓）  
 > **系统定位**：运行在 Linux 内核之上的单机高密度有状态沙箱与整机运行态分叉运行时（Stateful Sandbox & VM Forking Runtime）
 
@@ -225,15 +225,15 @@ pub struct Ephemeral<T> { inner: T, boot_id: u128 }
 - **Phase 1（第 2 ~ 6 个月）：冷分叉闭环与 MVP v0.1 开源发布**  
   交付 `aos-meta`、`TreeStore`（OCI 与本地 tar 导入 + Btrfs 子卷冷分叉 + 安全补丁导出）、`NamespaceDriver`、基础白名单网关、`agentd`、`aos` CLI 及 Python/TS 瘦 SDK；跑通真实 **SWE-bench** 并发评测基准并激活 `forkloom-mcp` / `forkloom-recipes` 卫星仓。
 - **Phase 2（第 7 ~ 13 个月）：Firecracker 整机热分叉引擎 v0.5**  
-  交付 `BlockStore`、网络槽位池、`FirecrackerDriver`、`aos-guest` 重播种握手、Working-set 预取器、`Volatile/Durable` 分级帧与 `Inspector VM` 安全补丁提取器；通过万次分叉销毁无泄漏与随机 `kill -9` 故障注入烤机。**进度（2026-12-17）**：按 S1–S5 分刀推进，S1–S3 已实现，S4 设计评审中；预取器移出 S2/S3 单独成批；万次烤机作为手动脚本在 v0.5 发版前运行一次。见第 9.1 节。
+  交付 `BlockStore`、网络槽位池、`FirecrackerDriver`、`aos-guest` 重播种握手、Working-set 预取器、`Volatile/Durable` 分级帧与 `Inspector VM` 安全补丁提取器；通过万次分叉销毁无泄漏与随机 `kill -9` 故障注入烤机。**进度（2026-12-17）**：按 S1–S5 分刀推进，S1–S4 已实现（S4 于 2026-12-21）；预取器移出 S2/S3 单独成批；万次烤机作为手动脚本在 v0.5 发版前运行一次。见第 9.1 节。
 - **Phase 3（第 14 ~ 18 个月）：完整三层凭证网关 `aos-gw`、加密审计与 v1.0 生产定型**  
   交付完整 L1/L2/L3 `aos-gw`（含 SigV4 重签与流式防反射）、分段加密审计与回归按序回放，冻结 gRPC `v1` 协议，发布生产级单机商业可交付版本。
 
 ---
 
-## 九、Phase 2 落地记录（v2.3 补充：S1–S3 已实现部分）
+## 九、Phase 2 落地记录（v2.3 补充：S1–S4 已实现部分）
 
-本节记录 Phase 2 已实现部分相对前文规划的具体取舍与理由。用户可见的接口、参数与实机验证见 `HANDOFF.md` 第二节第 9–11 项，本节不重复。
+本节记录 Phase 2 已实现部分相对前文规划的具体取舍与理由。用户可见的接口、参数与实机验证见 `HANDOFF.md` 第二节第 9–12 项，本节不重复。
 
 ### 9.1 分刀与进度
 
@@ -242,7 +242,7 @@ pub struct Ephemeral<T> { inner: T, boot_id: u128 }
 | S1 | 树帧物化为块镜像（`MaterializeBlock`）、`BlockStore`、经 `jailer` 隔离的 `FirecrackerDriver` 冷启动、经 `vsock` 的 Exec | 已实现 |
 | S2 | Firecracker World 的 `Durable` Checkpoint 与从快照帧恢复，快照指纹强校验 | 已实现 |
 | S3 | `Volatile` Checkpoint（内存镜像在配额 tmpfs 中）、晋升、跨开机作废 | 已实现 |
-| S4 | Inspector VM 与 Firecracker 帧的 `ExportPatch`（第 3.4 节） | 设计评审中 |
+| S4 | Inspector VM 与 Firecracker 帧的 `ExportPatch`（第 3.4 节） | 已实现 |
 | S5 | 网络槽位（tap + `nftables`）与 `aos-gw` 的 `vsock` L1 身份绑定 | 未开始 |
 | — | Working-set 预取器 | 移出 S2/S3，单独成批（需要裸金属实测数据） |
 
@@ -275,3 +275,17 @@ pub struct Ephemeral<T> { inner: T, boot_id: u128 }
 - **晋升**：只经由对恢复出的 World 做 `Durable` Checkpoint，内存随之进池；没有独立的晋升接口、后台异步晋升或 tmpfs 水位监控。晋升出的 Durable 帧的盘、内存与 `vmstate` 都是池内的新对象，不依赖 Volatile 父帧的任何产物，父帧 id 只记录血统，因此满足第 2.1 节与 I2；父帧删除后这个 id 悬空，不影响查询、pin 与恢复。
 - **崩溃恢复**：R1 把其他开机的 Volatile 帧移入 `Deleting`；紧接 R1，tmpfs 可用时，内存对象已缺失的本次开机 Volatile 帧也移入 `Deleting`；R2 杀掉残留的辅助子进程并清空 tmpfs 中的暂存文件；R6 删除 tmpfs 中未被引用的对象，不计入池的孤儿熔断阈值（否则 Volatile 被禁用期间删除帧会误触发熔断）。
 - **宿主内存预算**：每个 Volatile Checkpoint 峰值占两份客体内存，完成后占一份直到帧被删除；运维须保证 tmpfs `size`、所有 World 的 `memory.max`、`agentd` 自身与余量之和不超过宿主内存。
+
+### 9.6 Inspector VM 与盘帧的 `ExportPatch`（S4）
+- **一次性 VM，不池化**：每个请求冷启动一台 Inspector，用完即拆。代价是每次都要启动；换来请求之间、属主之间零共享，状态清理简单。Inspector 与 World 共用 jail、cgroup、jailer 与 API 的启动代码，不配网卡，netns 为空。
+- **只比较同种帧**：树帧对树帧、盘帧对盘帧；混合比较（例如 OCI 树帧与它物化后 Checkpoint 的盘帧）明确拒绝，等有需求再做。
+- **两帧都要求 `DiskClean`，并且始终回放日志**：两帧都以可写的临时副本交给客体，客体以只读方式挂载，由内核回放 ext4 日志，不用 `noload`。回放只能补回已经落盘的事务；没做 `syncfs` 的帧，客体页缓存里的数据根本不在镜像中，所以 base 也必须 `DiskClean`（修正 A6b 扩展到 base）。
+- **副本有名字**：`O_TMPFILE` 的无名副本无法 bind 进 chroot，副本放在 `pool/worlds/i-<id>.*`，崩溃后由现有 R2 回收，不新增恢复步骤。
+- **锁内打开、之后不再检查**：两帧的盘对象在 `meta` 锁内打开并核对，之后删帧只会 unlink，已打开的 fd 仍指向提交时的内容。这与 tree 路径"事后检查两帧仍在"不同。
+- **盘序可核对**：没有找到 Firecracker 对盘序的书面保证，而盘序一旦颠倒补丁就整个反过来。所以宿主让两份副本长度必然不同（等长时 target 加长 1 MiB，ext4 以超级块的块数为准），客体先报告两块设备的大小，宿主逐一核对。
+- **客体自带遍历器，宿主共用校验与渲染**：客体不依赖 `aos-store`，遍历语义与 tree 路径的扫描一致，靠等价性测试保证；客体输出一律按 `Untrusted` 处理，经与 tree 路径同一个校验器和渲染代码。
+- **信任边界**：宿主从不挂载、也不解析帧中的 ext4。base 的叶子表来自客体，宿主无法独立核实，被恶意镜像攻破的 Inspector 可以操纵补丁内容；对宿主的影响由预算封顶：base 树与改动的条目数、路径字节、折叠键、分量数、前缀工作量，以及符号链接展开工作量。"从 `TreeSubvol` 父帧取可信 base 树"的加固未做。
+- **同一属主无条件检查**：盘帧对无论请求是否带 `owner` 都要求同一属主；tree 路径的行为不变。
+- **Inspector 的 initramfs 单独配置**：World 的 initramfs 一换，快照指纹就变，现有快照帧都不能再恢复；单独配置后可以只给 Inspector 换，两者也可以是同一个文件。
+- **所有等待都可取消**：时间片不超过 250 ms，每片检查取消标志与总时限；结果按调用方自己的取消标志与时钟判断，不按出错步骤返回的错误类型。
+- **错误码与 tree 路径一致**：特殊文件、超限等为 `INTERNAL`；Inspector 路径多出的几项限额也归 `INTERNAL`。客体挂载失败归咎于帧，但 `ENOENT`、`ENODEV`、`ENOMEM` 是 Inspector 自身的问题，归 `INTERNAL`。

@@ -1,6 +1,6 @@
 # 跨设备研发交接与进度基线（Handoff & Progress State）
 
-> **最新同步状态**：当前版本 **`v0.1.2`**（Rust crate `0.1.2-alpha.0`，Python `forkloom-vm` `0.1.2a0`，TypeScript `@forkloom-vm/sdk` `0.1.2-alpha.0`）。`v0.1.2` 新增 OCI 镜像导入，并把 `ImportTar` / `ImportOci` 的解包移入隔离进程 `aos-unpack`（见第二节第 8 项）。**升级注意**：生产后端的两种导入现在需要 root、x86_64、cgroup v2，以及与 `agentd` 同目录的 `aos-unpack`（或 `--unpack-worker-bin`），否则返回 `FailedPrecondition`；非 root 部署的 `ImportTar` 不再可用。`v0.1.0` 发布后的加固评审查出了沙箱隔离与控制面的问题，其中包括 P0，`v0.1.1` 起已全部修复（见第二节第 7 项），**请勿再使用 `v0.1.0`**。各批修复均经红队 `fsck` 外部评审通过后合入，并在原生 Linux / WSL2（`wsl -d Forkloom-Dev`，Ubuntu 24.04，Linux `6.18.58.1-WSL2`）完成实机验证。下一里程碑：**Phase 2 — Firecracker Live Hot-Fork Engine（`v0.5`）**，按 S1–S5 分五刀推进（R-012 设计）；第一刀 **S1：Firecracker 冷启动 World**（R-013）已实现，见第二节第 9 项；第二刀 **S2：Firecracker World 的 Durable 快照与恢复**（R-015）已实现，见第二节第 10 项；第三刀 **S3：Firecracker World 的 Volatile 快照与恢复**（R-017，其后 R-018、R-019 修正与补测）已实现，见第二节第 11 项；三者均尚未发版，`main` 的接口版本为 `api_minor = 4`。第四刀 **S4：Inspector VM 与 Firecracker 帧的 `ExportPatch`**（R-020）设计评审中；第五刀 S5（网络）未开始。Phase 2 的设计取舍见 `ARCHITECTURE_V2.md` 第九节。
+> **最新同步状态**：当前版本 **`v0.1.2`**（Rust crate `0.1.2-alpha.0`，Python `forkloom-vm` `0.1.2a0`，TypeScript `@forkloom-vm/sdk` `0.1.2-alpha.0`）。`v0.1.2` 新增 OCI 镜像导入，并把 `ImportTar` / `ImportOci` 的解包移入隔离进程 `aos-unpack`（见第二节第 8 项）。**升级注意**：生产后端的两种导入现在需要 root、x86_64、cgroup v2，以及与 `agentd` 同目录的 `aos-unpack`（或 `--unpack-worker-bin`），否则返回 `FailedPrecondition`；非 root 部署的 `ImportTar` 不再可用。`v0.1.0` 发布后的加固评审查出了沙箱隔离与控制面的问题，其中包括 P0，`v0.1.1` 起已全部修复（见第二节第 7 项），**请勿再使用 `v0.1.0`**。各批修复均经红队 `fsck` 外部评审通过后合入，并在原生 Linux / WSL2（`wsl -d Forkloom-Dev`，Ubuntu 24.04，Linux `6.18.58.1-WSL2`）完成实机验证。下一里程碑：**Phase 2 — Firecracker Live Hot-Fork Engine（`v0.5`）**，按 S1–S5 分五刀推进（R-012 设计）；第一刀 **S1：Firecracker 冷启动 World**（R-013）已实现，见第二节第 9 项；第二刀 **S2：Firecracker World 的 Durable 快照与恢复**（R-015）已实现，见第二节第 10 项；第三刀 **S3：Firecracker World 的 Volatile 快照与恢复**（R-017，其后 R-018、R-019 修正与补测）已实现，见第二节第 11 项；第四刀 **S4：Inspector VM 与 Firecracker 帧的 `ExportPatch`**（R-020 设计，R-021 实现）已实现，见第二节第 12 项；四者均尚未发版，接口版本为 `api_minor = 5`。第五刀 S5（网络）未开始。Phase 2 的设计取舍见 `ARCHITECTURE_V2.md` 第九节。
 
 ---
 
@@ -286,6 +286,44 @@ python3 -m venv ~/work/forkloom-vm/venv
      - 封存之后、T2 之前的故障注入：`DestroyWorld` 使 T2 被拒，帧与其池内和 tmpfs 对象一并删除；此时崩溃，R3 回滚帧，tmpfs 对象留到 tmpfs 可用时由 R6 删除；
      - 实机测试框架先等测试 cgroup 清空，再由深到浅删除。
    - **S3 未支持**：预取器（已移出 S3）；块 Frame 的 `ExportPatch` 与 Inspector（S4）；网络（S5）。
+12. **Phase 2 S4：Inspector VM 与 Firecracker 帧的 `ExportPatch`（R-020 设计，R-021 实现）**：
+   - **接口**（`api_minor = 5`，proto 无字段变化）：
+     - `ExportPatch` 的 base 与 target 都是 `DiskImage` 帧（`MaterializeBlock` 的产物、Firecracker World 的 Durable 或 Volatile Checkpoint）时，由一次性 Inspector VM 比较两块盘，返回与树帧格式相同、经同一校验器与渲染代码产生的补丁；SDK `export_patch` / `exportPatch` 不变；
+     - 树帧与盘帧混合比较返回 `FAILED_PRECONDITION` + `INVALID_ARGUMENT`；
+     - 两帧必须同一属主，请求不带 `owner` 也检查（`PERMISSION_DENIED` + `OWNER_MISMATCH`，`resource_id` 为 base）；两帧都须 `disk_clean`（`DISK_NOT_CLEAN`），即 Checkpoint 时做了 `syncfs`（SDK 的 `perform_syncfs` / `performSyncfs`，CLI 默认做）；
+     - 未配置 Inspector 时返回 `UNIMPLEMENTED` + `DRIVER_UNAVAILABLE`；同时运行的 Inspector 达到上限时返回 `RESOURCE_EXHAUSTED`；超过时限返回 `DEADLINE_EXCEEDED`；客户端断开即取消；
+     - 客体挂载某块盘失败、errno 不是 `ENOENT` / `ENODEV` / `ENOMEM` 时，返回 `FAILED_PRECONDITION` + `INVALID_ARGUMENT`，`resource_id` 为该帧；其余客体失败、协议违规与超限为 `INTERNAL`（与 tree 路径一致）；校验失败为 `UNSAFE_PATCH`；
+     - 客体发来的文字只写入日志（截断到 512 字节、去掉控制字符），不进入返回状态。
+   - **新参数**：
+
+     | 参数 | 默认 | 说明 |
+     |---|---|---|
+     | `--fc-inspector-initrd` / `--fc-inspector-initrd-sha256` | 无 | Inspector 的 initramfs 与摘要；不给则不提供盘帧的 `ExportPatch`。可以与 `--guest-initrd` 是同一个文件 |
+     | `--fc-inspector-mem-mib` | 256 | Inspector 的客体内存 |
+     | `--fc-inspector-vcpus` | 1 | Inspector 的 vCPU 数 |
+     | `--fc-inspect-timeout-secs` | 600 | 一次 `ExportPatch` 的总时限，含启动 |
+     | `--max-concurrent-inspections` | 2 | 同时运行的 Inspector 上限，至少为 1 |
+
+   - **流程**：
+     - `meta` 锁内：检查帧种类、属主与 `disk_clean`，经池根分别打开两帧的盘对象，并核对 root 所有、`0444`、单链接、512 字节整数倍；之后删帧只会 unlink，不影响已打开的对象；
+     - 锁外取许可，在阻塞线程中：把两份对象 `FICLONE` 成 `pool/worlds/i-<id>.{base,target}.img`（root `0600`；等长时 target 加长 1 MiB）→ 启动 Inspector（不配网卡，空 netns；先配 base 盘、后配 target 盘）→ 客体先报告两块设备的大小，宿主与副本长度逐一核对，防止盘序颠倒 → 客体先挂 base 并发完 base 的叶子，再挂 target，发改动与文件内容 → 宿主逐帧检查顺序与各项限额 → 拆除 VM、删除副本 → 最后校验并渲染；
+     - 所有等待按不超过 250 ms 切片，每片检查取消标志与总时限；结果先按取消标志与时钟判断，再看出错的步骤。
+   - **Inspector 的 initramfs**：`aos-guest --inspect` 是现有 `guest-image/build-guest-initramfs.sh` 产物的一种运行模式，可与 World 共用同一文件。单独配置的意义在于更换 Inspector 时不改变 World 的快照指纹（R-020 D11）。**本批之前构建的 initramfs 不含 inspect 模式，须用本批的 `aos-guest` 重新构建。** `guest-image/build-inspector-initramfs.sh` 是更早的原型，与 R-020 设计（D4、D11）不符，生产不使用，待清理。
+   - **信任边界**：
+     - 宿主从不挂载、也不解析帧中的 ext4，解析发生在 Inspector 的客体内核里；
+     - base 的叶子表来自客体，宿主无法独立核实：被恶意镜像攻破的 Inspector 可以操纵补丁内容，但仍受校验器与全部限额约束。"从 `TreeSubvol` 父帧取可信 base 树"的加固本批不做（R-020 评审裁定）；
+     - 宿主为 base 树与改动花费的内存和 CPU 都有预算：条目数、路径字节、折叠键、分量数、前缀工作量与符号链接展开工作量。
+   - **符号链接目标展开（R-020-N7）**：校验器对每次展开设单次工作量上限；Inspector 路径另把所有展开计入整包的前缀工作量预算（256 Mi）。tree 路径同一校验器，只受单次上限约束。
+   - **内存默认值的适用范围**：客体内存要同时容纳 base 与 target 两张叶子表。256 MiB 面向一万到十万个文件的镜像；更大的镜像需要调高 `--fc-inspector-mem-mib`。内存不够时客体被 OOM，宿主看到连接断开，返回 `INTERNAL`。
+   - **更换客体内核时须核对**：Inspector 依赖客体内核以只读方式挂载可写副本时回放 ext4 日志、忽略 target 副本尾部多出的 1 MiB，并支持帧镜像用到的全部 ext4 特性。更换客体内核（或物化所用的 `mke2fs`）后须重跑下面的 aos-sandbox 实机测试（G18）。
+   - **崩溃恢复**：不新增步骤。Inspector 的 cgroup 在 epoch 目录下，由 R2 删除；jail 随 jail 根由 R2 删除；副本在 `pool/worlds/` 下，由 R2 回收（实机测试验证）。
+   - **实机验证**（真实启动 VM）：
+     - aos-sandbox（G18，生产 initramfs 的 inspect 模式，客体内没有根盘与 busybox）：启动、双盘挂载与日志回放、加长 1 MiB 的 target、设备大小核对、改动与内容逐项比对；Inspector 的 initramfs 单独暂存与复用 World 的两种配置；target 不是 ext4 时在 `mount_target` 阶段报告 `EINVAL`；启动中取消与到时都远早于时限返回；每项之后不留 cgroup、chroot、挂载、netns 与副本；
+     - agentd：Firecracker World 与 namespace World 做同样的改动，两条路径的补丁（条目、diff、BLAKE3）相同，Durable 与 Volatile 帧都如此；同一块盘的两帧补丁为空；混合比较被拒；superblock 被清零的 target 返回 `FAILED_PRECONDITION` 并指名该帧；两个 Inspector 运行时第三个被拒；导出过程中删除 target 帧，导出照常完成；客体不应答时客户端断开，VM 与副本随即清除、许可归还；导出中 `kill -9 agentd`，重启后无残留；客体不应答时到时返回 `DEADLINE_EXCEEDED`；每项之后 `worlds/`、jail、netns 与 cgroup 中都没有 `i-*`；
+     - aos-store（实机 Btrfs）：源对象已 `unlinkat`（`nlink` 为 0）后 `FICLONE` 出的副本内容正确；
+     - 盘序颠倒（客体报告的设备大小与宿主不符）由假客体的单元测试覆盖；
+     - 两个 SDK 各有一条"Firecracker Checkpoint → `ExportPatch`"的实机用例。
+   - **S4 未做**：各上限默认值、256 MiB 客体内存与 600 s 时限在真实大镜像上的余量（待裸金属实测）；tree 路径 `ExportPatch` 仍在 tokio 工作线程上做阻塞 I/O、`validate_entries` 的平方级 CPU、tree 路径是否也要求同一属主，三项留给后续小批；网络（S5）。
 
 ---
 
@@ -293,7 +331,7 @@ python3 -m venv ~/work/forkloom-vm/venv
 
 1. **`crates/aos-store` `BlockStore` 与 `Inspector VM` 块级补丁提取（`Forge` 负责）**：
    - 实现 `BlockStore`（`StoreObject<Block>` Btrfs `FICLONE` 块镜像克隆、零宿主挂载铁律）与只读无网 `Inspector VM`（`inspector.cpio.zst`）块级 Diff 提取并接入 `Untrusted<RawPatchBundle>` -> `PatchPathValidator`。
-   - 进度：`BlockStore` 已在 S1 完成（第二节第 9 项）；`Inspector VM` 块级 Diff 属 S4，设计评审中（R-020），实现批为 R-021。
+   - 进度：`BlockStore` 已在 S1 完成（第二节第 9 项）；`Inspector VM` 块级 Diff 已在 S4 完成（R-020 设计，R-021 实现，第二节第 12 项）。
 2. **`crates/aos-sandbox` `FirecrackerDriver` 热分叉与 `Volatile`/`Durable` 双档记忆帧（`Forge` 负责）**：
    - 严格按 `Guest FreezeAndSync -> VMM Paused -> Snapshot Create -> Disk FICLONE -> fsync -> VMM Resume -> PostForkReseed (VMGenID + 熵重种 + SOCK_DESTROY)` 顺序实现微虚拟机热快照与 O(1) `MAP_PRIVATE` 内存共享恢复；
    - 进度：S1 冷启动 World、S2 Durable 与 S3 Volatile 热快照及恢复已完成（第二节第 9、10、11 项）；预取器已移出 S3。
@@ -307,7 +345,9 @@ python3 -m venv ~/work/forkloom-vm/venv
    - `sdk/typescript`：`live_e2e.test.ts` 在外部传入 `FORKLOOM_LIVE_SOCKET` 模式下使用独立临时目录初始化 `baseDir` 并显式关闭临时文件描述符；`sync-proto` 在仓库之外跳过同步，使 `sdk/typescript` 可单独打包。
    - `aos-sandbox`：启用 `CLONE_NEWCGROUP`；`aos-guest` 与工作负载分属不同 cgroup（`w-<id>/agent` 与 `workload`）。
    - `agentd`：`CreateWorld` 的克隆与启动、`DestroyWorld` 的拆除（R-013-N3）以及 `Checkpoint`（R-014 D6）已移到阻塞线程；`ExportPatch` 的扫描与比较、`CreateWorld` 中其余的同步 I/O 仍在 tokio 工作线程上，待移出。
-   - `agentd`：`API_MINOR` 随各刀提升，当前为 4，`control_plane.rs` 断言握手返回 `(1, 4)`（R-011-C1 已关闭）。
+   - `agentd`：`API_MINOR` 随各刀提升，当前为 5，`control_plane.rs` 断言握手返回 `(1, 5)`（R-011-C1 已关闭）。
+   - `agentd` tree 路径 `ExportPatch`（R-020 第十二节第 4、6、7 条，留给同一个后续小批）：扫描与比较移出 tokio 工作线程；`validate_entries` 的平方级 CPU；是否像盘帧一样无条件要求同一属主（先排查有没有调用方依赖不带 `owner` 的跨属主比较）。
+   - Inspector：各上限默认值、256 MiB 客体内存与 600 s 时限在真实大镜像上的余量待裸金属实测；删除过时的原型脚本 `guest-image/build-inspector-initramfs.sh`。
    - `aos-meta` / `aos-store`：隔离宽限期跨重启保持单调计时；清理文件名非 UTF-8 或含 `\` 的隔离对象。
    - `aos-store` 测试：R6 满池实机测试的前半段没有真正走到"池满时释放压舱文件再重试"的分支，需要另行构造元数据空间耗尽的场景（R-006-N1）。
    - OCI 导入：
