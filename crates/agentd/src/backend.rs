@@ -177,6 +177,12 @@ pub trait TreeBackend: Send + Sync {
         target_path: &Path,
     ) -> Result<ValidatedPatchBundle, BackendError>;
 
+    /// The path policy and patch limits of [`Self::export_patch`], which the Inspector path
+    /// applies too (R-020 design D9).
+    fn patch_options(&self) -> ExportPatchOptions {
+        ExportPatchOptions::default()
+    }
+
     /// Whether `ImportOci` is available. Only the production `TreeStore` backend has the
     /// `O_TMPFILE` spool and the `openat2` unpacker it needs.
     fn supports_oci(&self) -> bool {
@@ -431,6 +437,30 @@ pub trait SandboxBackend: Send + Sync {
     fn vm_world_status(&self, world_id: WorldId) -> Option<VmWorldStatus> {
         let _ = world_id;
         None
+    }
+
+    /// The whole-request limit of an Inspector VM (`--fc-inspect-timeout-secs`); `None` when
+    /// this backend runs none, so `ExportPatch` of `DiskImage` frames is unavailable.
+    fn inspect_timeout(&self) -> Option<std::time::Duration> {
+        None
+    }
+
+    /// Boot an Inspector VM over the scratch copies `base` and `target` and send it `req`
+    /// (`FirecrackerDriver::inspect`, R-020 design §四 steps 4–6).
+    #[cfg(target_os = "linux")]
+    fn inspect(
+        &self,
+        id: &str,
+        base: &Path,
+        target: &Path,
+        req: aos_sandbox::InspectRequest,
+        deadline: std::time::Instant,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<aos_sandbox::firecracker::InspectStream, SandboxError> {
+        let _ = (id, base, target, req, deadline, cancel);
+        Err(SandboxError::InvalidConfig(
+            "this sandbox backend runs no Inspector".to_owned(),
+        ))
     }
 }
 
@@ -1433,6 +1463,10 @@ impl TreeBackend for TreeStoreBackend {
             .map_err(map_store_error)?;
         Ok(render_patch(&bundle))
     }
+
+    fn patch_options(&self) -> ExportPatchOptions {
+        self.patch_opts.clone()
+    }
 }
 
 /// The `ExportPatch` reply of a validated bundle: one entry per change, the unified diff and
@@ -2007,6 +2041,30 @@ impl SandboxBackend for NamespaceSandboxBackend {
             poisoned: handle.is_poisoned(),
             host_uid,
         })
+    }
+
+    fn inspect_timeout(&self) -> Option<Duration> {
+        #[cfg(target_os = "linux")]
+        if let Some(driver) = &self.firecracker {
+            return driver.inspect_timeout();
+        }
+        None
+    }
+
+    #[cfg(target_os = "linux")]
+    fn inspect(
+        &self,
+        id: &str,
+        base: &Path,
+        target: &Path,
+        req: aos_sandbox::InspectRequest,
+        deadline: std::time::Instant,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<aos_sandbox::firecracker::InspectStream, SandboxError> {
+        let driver = self.firecracker.as_ref().ok_or_else(|| {
+            SandboxError::InvalidConfig("the firecracker driver is not enabled".to_owned())
+        })?;
+        driver.inspect(id, base, target, req, deadline, cancel)
     }
 
     fn unfreeze(&self, world_id: WorldId) -> Result<(), BackendError> {

@@ -28,12 +28,14 @@ use agentd::materialize::{
     default_mkfs_bin, MaterializeSettings, DEFAULT_MATERIALIZE_TIMEOUT, DEFAULT_MAX_DISK_SIZE_MIB,
 };
 use aos_sandbox::firecracker::{
-    DEFAULT_FC_HANDSHAKE_TIMEOUT, DEFAULT_FC_SNAPSHOT_TIMEOUT, FirecrackerConfig,
+    DEFAULT_FC_HANDSHAKE_TIMEOUT, DEFAULT_FC_SNAPSHOT_TIMEOUT, FirecrackerConfig, InspectorConfig,
 };
 use aos_sandbox::materialize_worker::MaterializeConfig;
 #[cfg(target_os = "linux")]
 use agentd::service::VolatileResources;
-use agentd::service::{AgentdService, DEFAULT_MAX_CONCURRENT_TAR_IMPORTS};
+use agentd::service::{
+    AgentdService, DEFAULT_MAX_CONCURRENT_INSPECTIONS, DEFAULT_MAX_CONCURRENT_TAR_IMPORTS,
+};
 use agentd::unpack::UnpackSettings;
 use aos_sandbox::unpack_worker::UnpackWorkerConfig;
 use agentd::transport::{serve_uds, DEFAULT_SOCKET_PATH};
@@ -205,11 +207,33 @@ struct Cli {
     /// may take.
     #[arg(long, default_value_t = DEFAULT_FC_SNAPSHOT_TIMEOUT.as_secs())]
     fc_snapshot_timeout_secs: u64,
+    /// Initramfs of the Inspector VM that `ExportPatch` boots for `DiskImage` frames (may be
+    /// the `--guest-initrd` file); `ExportPatch` of disk images is off without it.
+    #[arg(long)]
+    fc_inspector_initrd: Option<PathBuf>,
+    /// SHA-256 (hex) that `--fc-inspector-initrd` must have.
+    #[arg(long)]
+    fc_inspector_initrd_sha256: Option<String>,
+    /// Guest memory in MiB of the Inspector VM.
+    #[arg(long, default_value_t = 256)]
+    fc_inspector_mem_mib: u64,
+    /// vCPUs of the Inspector VM.
+    #[arg(long, default_value_t = 1)]
+    fc_inspector_vcpus: u32,
+    /// How long, in seconds, one `ExportPatch` of disk images may take, boot included.
+    #[arg(long, default_value_t = 600)]
+    fc_inspect_timeout_secs: u64,
+    /// How many Inspector VMs may run at once; more `ExportPatch` requests are refused.
+    #[arg(long, default_value_t = DEFAULT_MAX_CONCURRENT_INSPECTIONS)]
+    max_concurrent_inspections: usize,
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    if cli.max_concurrent_inspections == 0 {
+        return Err(anyhow!("--max-concurrent-inspections must be at least 1"));
+    }
     // Production mode: the host lock comes before anything touches the pool or the metadata
     // (lock order host, then pool; R0 and R2 run inside `open_and_recover`). Held (open) for
     // the life of the process.
@@ -374,7 +398,13 @@ async fn main() -> Result<()> {
                 epoch: meta.daemon_epoch(),
                 handshake_timeout: Duration::from_secs(cli.fc_handshake_timeout_secs),
                 snapshot_timeout: Duration::from_secs(cli.fc_snapshot_timeout_secs),
-                inspector: None,
+                inspector: cli.fc_inspector_initrd.map(|initrd| InspectorConfig {
+                    initrd,
+                    initrd_sha256: cli.fc_inspector_initrd_sha256,
+                    mem_mib: cli.fc_inspector_mem_mib,
+                    vcpus: cli.fc_inspector_vcpus,
+                    timeout: Duration::from_secs(cli.fc_inspect_timeout_secs),
+                }),
             };
 
             let mut sbx_cfg = NamespaceSandboxConfig::new(meta.daemon_epoch());
@@ -435,6 +465,7 @@ async fn main() -> Result<()> {
         cli.max_oci_unpacked_mib.saturating_mul(1024 * 1024),
     )
     .with_max_concurrent_tar_imports(cli.max_concurrent_tar_imports)
+    .with_max_concurrent_inspections(cli.max_concurrent_inspections)
     .with_max_disk_size_mib(cli.max_disk_size_mib);
     #[cfg(target_os = "linux")]
     let service = service.with_volatile(volatile);

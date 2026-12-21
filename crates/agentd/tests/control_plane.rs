@@ -2193,7 +2193,7 @@ async fn materialize_block_rejects_a_size_whose_byte_count_overflows() {
 /// `MaterializeBlock` (and covers `ImportOci`, which was added under 1); 4 is `Volatile`
 /// checkpoints of Firecracker worlds (R-016 design §十).
 #[tokio::test]
-async fn negotiate_version_reports_api_1_4() {
+async fn negotiate_version_reports_api_1_5() {
     let env = TestEnv::new("api-minor");
     let svc = env.boot_service();
     let resp = svc
@@ -2201,7 +2201,7 @@ async fn negotiate_version_reports_api_1_4() {
         .await
         .unwrap()
         .into_inner();
-    assert_eq!((resp.api_major, resp.api_minor), (1, 4));
+    assert_eq!((resp.api_major, resp.api_minor), (1, 5));
 }
 
 // ---- Firecracker worlds on the dev backend (R-012 §4.1, §4.5, C9) ----
@@ -2440,23 +2440,55 @@ async fn a_firecracker_checkpoint_that_cannot_run_leaves_nothing() {
 }
 
 #[tokio::test]
-async fn export_patch_of_a_disk_image_frame_is_unimplemented() {
+async fn export_patch_pairs_trees_with_trees_and_disk_images_with_disk_images() {
     let env = TestEnv::new("fc-patch");
     let svc = env.boot_service();
     let tree = import_base(&svc, "bob").await;
     let disk = materialized(&svc, &tree).await;
-    let export = |base: &str, target: &str| {
+    let disk2 = materialized(&svc, &tree).await;
+    let export = |owner: &str, base: &str, target: &str| {
         svc.export_patch(Request::new(ExportPatchRequest {
-            owner: "bob".into(),
+            owner: owner.into(),
             base_frame_id: base.into(),
             target_frame_id: target.into(),
         }))
     };
+    // R-020 design D3: a tree against a disk image, either way round, is refused.
     for (base, target) in [("", disk.as_str()), (disk.as_str(), tree.as_str())] {
-        let err = export(base, target).await.unwrap_err();
-        assert_eq!(err.code(), tonic::Code::Unimplemented, "{base} -> {target}");
-        assert_eq!(error_code(&err), ErrorCode::DriverUnavailable as i32);
+        let err = export("bob", base, target).await.unwrap_err();
+        assert_eq!(
+            err.code(),
+            tonic::Code::FailedPrecondition,
+            "{base} -> {target}"
+        );
+        assert_eq!(error_code(&err), ErrorCode::InvalidArgument as i32);
+        assert_eq!(decode_error_detail(&err).unwrap().resource_id, target);
     }
+    // Two disk images need the Inspector, which the dev backends do not have.
+    let err = export("bob", &disk, &disk2).await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::Unimplemented);
+    assert_eq!(error_code(&err), ErrorCode::DriverUnavailable as i32);
+
+    // D13: the two disk images must have one owner, even when the request names none.
+    let other_tree = import_base(&svc, "alice").await;
+    let other_disk = svc
+        .materialize_block(Request::new(proto::MaterializeBlockRequest {
+            owner: "alice".into(),
+            ..materialize_req(&other_tree, 4, None)
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .frame
+        .unwrap()
+        .frame_id;
+    for owner in ["", "bob"] {
+        let err = export(owner, &other_disk, &disk).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied, "owner {owner:?}");
+        assert_eq!(error_code(&err), ErrorCode::OwnerMismatch as i32);
+        assert_eq!(decode_error_detail(&err).unwrap().resource_id, other_disk);
+    }
+
     // The owner check still comes first.
     let err = svc
         .export_patch(Request::new(ExportPatchRequest {

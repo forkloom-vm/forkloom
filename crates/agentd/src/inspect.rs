@@ -12,7 +12,7 @@ use aos_guest::{GuestResponse, InspectChangeKind, InspectStage};
 use aos_sandbox::{InspectRequest, SandboxError};
 use aos_store::patch::{patch_path_validator, validate_raw_bundle};
 use aos_store::{ExportPatchOptions, PatchBundle, PatchFileChange, StoreError};
-use aos_types::patch_path::{BaseBudget, BaseKind, BaseTree, MAX_PATH_BYTES};
+use aos_types::patch_path::{BaseBudget, BaseKind, BaseTree, MAX_PATH_BYTES, PatchPathValidator};
 
 /// Default most base leaves plus the directories they add (R-020 design §六 2).
 pub const DEFAULT_MAX_BASE_ENTRIES: u64 = 1_000_000;
@@ -139,15 +139,15 @@ struct Totals {
     data_bytes: u64,
 }
 
-/// Read one Inspector stream through `next` and return the validated patch (R-020 design
-/// §六). `device_bytes` are the lengths of the base and target copies as the host read
-/// them; the guest's `InspectDevices` must report the same, in that order (D14).
-pub fn receive_patch(
+/// Read one Inspector stream through `next`, checking every frame as it arrives (R-020
+/// design §六 2). `device_bytes` are the lengths of the base and target copies as the host
+/// read them; the guest's `InspectDevices` must report the same, in that order (D14).
+pub fn receive_changes(
     next: &mut dyn FnMut() -> Result<GuestResponse, SandboxError>,
     device_bytes: (u64, u64),
     limits: &InspectLimits,
     opts: &ExportPatchOptions,
-) -> Result<PatchBundle, InspectFailure> {
+) -> Result<Received, InspectFailure> {
     let mut frame = || next().map_err(InspectFailure::Transport);
 
     match frame()? {
@@ -317,11 +317,47 @@ pub fn receive_patch(
     if changes.windows(2).any(|w| w[0].path() == w[1].path()) {
         return Err(violation("a path changed twice"));
     }
-    let validator = fold
-        .try_with_base_tree(tree, limits.max_base_path_bytes)
-        .map_err(|e| violation(format!("base index: {e}")))?
-        .with_symlink_work_budget(limits.max_change_prefix_work - totals.prefix_work);
-    validate_raw_bundle(changes, validator).map_err(InspectFailure::Store)
+    Ok(Received {
+        tree,
+        changes,
+        validator: fold,
+        max_fold_bytes: limits.max_base_path_bytes,
+        symlink_work_budget: limits.max_change_prefix_work - totals.prefix_work,
+    })
+}
+
+/// [`receive_changes`] then [`Received::validate`].
+pub fn receive_patch(
+    next: &mut dyn FnMut() -> Result<GuestResponse, SandboxError>,
+    device_bytes: (u64, u64),
+    limits: &InspectLimits,
+    opts: &ExportPatchOptions,
+) -> Result<PatchBundle, InspectFailure> {
+    receive_changes(next, device_bytes, limits, opts)?.validate()
+}
+
+/// A complete stream: the base tree and the changes, sorted by path, not yet validated.
+pub struct Received {
+    tree: BaseTree,
+    changes: Vec<PatchFileChange>,
+    validator: PatchPathValidator,
+    max_fold_bytes: u64,
+    /// What is left of `max_change_prefix_work` for symlink expansion (R-020-N7).
+    symlink_work_budget: u64,
+}
+
+impl Received {
+    /// Validate the changes against the base tree through the shared validator (R-020
+    /// design §六 1, D9). Its work is bounded by the budgets the stream was received under,
+    /// so it runs after the VM is gone.
+    pub fn validate(self) -> Result<PatchBundle, InspectFailure> {
+        let validator = self
+            .validator
+            .try_with_base_tree(self.tree, self.max_fold_bytes)
+            .map_err(|e| violation(format!("base index: {e}")))?
+            .with_symlink_work_budget(self.symlink_work_budget);
+        validate_raw_bundle(self.changes, validator).map_err(InspectFailure::Store)
+    }
 }
 
 impl PendingFile {

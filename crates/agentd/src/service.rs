@@ -50,9 +50,14 @@ use crate::proto::{
 };
 use crate::{API_MAJOR, API_MINOR};
 
+#[cfg(target_os = "linux")]
+mod inspect;
 mod materialize;
 mod oci;
 mod tar;
+
+/// Default most Inspector VMs at once (`--max-concurrent-inspections`, R-020 design §七 1).
+pub const DEFAULT_MAX_CONCURRENT_INSPECTIONS: usize = 2;
 pub use oci::{DEFAULT_MAX_OCI_SPOOL_BYTES, LABEL_CONFIG_DIGEST, LABEL_MANIFEST_DIGEST};
 pub use tar::DEFAULT_MAX_CONCURRENT_TAR_IMPORTS;
 
@@ -124,6 +129,8 @@ struct AgentdInner {
     oci_permits: Arc<tokio::sync::Semaphore>,
     /// Concurrent `ImportTar`s.
     tar_permits: Arc<tokio::sync::Semaphore>,
+    /// Concurrent Inspector VMs (`ExportPatch` of `DiskImage` frames).
+    inspect_permits: Arc<tokio::sync::Semaphore>,
     max_oci_spool_bytes: u64,
     oci_opts: aos_store::OciImportOptions,
     /// Upper bound on `MaterializeBlock.disk_size_mib`.
@@ -215,6 +222,9 @@ impl AgentdService {
                 max_import_bytes,
                 oci_permits: Arc::new(tokio::sync::Semaphore::new(1)),
                 tar_permits: Arc::new(tokio::sync::Semaphore::new(DEFAULT_MAX_CONCURRENT_TAR_IMPORTS)),
+                inspect_permits: Arc::new(tokio::sync::Semaphore::new(
+                    DEFAULT_MAX_CONCURRENT_INSPECTIONS,
+                )),
                 max_oci_spool_bytes: DEFAULT_MAX_OCI_SPOOL_BYTES,
                 oci_opts: aos_store::OciImportOptions::default(),
                 max_disk_size_mib: crate::materialize::DEFAULT_MAX_DISK_SIZE_MIB,
@@ -280,6 +290,16 @@ impl AgentdService {
         let inner = Arc::get_mut(&mut self.inner)
             .expect("AgentdService::with_max_concurrent_tar_imports must be called before cloning the service");
         inner.tar_permits = Arc::new(tokio::sync::Semaphore::new(n));
+        self
+    }
+
+    /// Set how many Inspector VMs may run at once; more are refused with `ResourceExhausted`.
+    #[must_use]
+    pub fn with_max_concurrent_inspections(mut self, n: usize) -> Self {
+        let inner = Arc::get_mut(&mut self.inner).expect(
+            "AgentdService::with_max_concurrent_inspections must be called before cloning the service",
+        );
+        inner.inspect_permits = Arc::new(tokio::sync::Semaphore::new(n));
         self
     }
 
@@ -849,17 +869,93 @@ fn parse_labels(m: HashMap<String, String>) -> Labels {
     m.into_iter().collect()
 }
 
-/// C9: S1 cannot diff or capture block frames, and the host never mounts an image instead.
-fn reject_block_frame(op: &str, id: FrameId, objects: &[ManagedObject]) -> Result<(), Status> {
-    if objects.iter().any(|o| o.kind == ObjectKind::DiskImage) {
-        return Err(simple_status(
+/// What a committed frame holds, for `ExportPatch` (R-020 design D3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FrameKind {
+    Tree,
+    Disk,
+    Other,
+}
+
+fn frame_kind(objects: &[ManagedObject]) -> FrameKind {
+    if objects.iter().any(|o| o.kind == ObjectKind::TreeSubvol) {
+        FrameKind::Tree
+    } else if objects.iter().any(|o| o.kind == ObjectKind::DiskImage) {
+        FrameKind::Disk
+    } else {
+        FrameKind::Other
+    }
+}
+
+/// What `ExportPatch` compares.
+enum PatchSource {
+    /// Two sealed subvolumes.
+    Trees(PathBuf, PathBuf),
+    /// Two `DiskImage` objects, and the Inspector's time limit.
+    #[cfg(target_os = "linux")]
+    Disks(Duration, inspect::DiskPair),
+}
+
+impl AgentdService {
+    /// Under the `meta` lock: the Inspector must be available, then both frames' `DiskImage`
+    /// objects are opened through the pool root, each on its own (a shared offset would end
+    /// the second copy at EOF), and checked: root-owned `0444`, one link, a non-zero multiple
+    /// of 512 bytes (R-020 design §四 step 1). Later deletion only unlinks them.
+    #[cfg(target_os = "linux")]
+    fn disk_source(&self, base_id: FrameId, target_id: FrameId) -> Result<PatchSource, Status> {
+        let unavailable = || {
+            simple_status(
+                Code::Unimplemented,
+                ErrorCode::DriverUnavailable,
+                "ExportPatch of DiskImage frames needs the Firecracker driver with \
+                 --fc-inspector-initrd",
+                "",
+            )
+        };
+        let timeout = self
+            .inner
+            .sandbox
+            .inspect_timeout()
+            .ok_or_else(unavailable)?;
+        let store = self.inner.tree.block_store().ok_or_else(unavailable)?;
+        let open = |id: FrameId| -> Result<std::fs::File, Status> {
+            let f = store
+                .open_frame_object(id, ObjectKind::DiskImage)
+                .map_err(|e| Status::from(crate::backend::map_store_error(e)))?;
+            let bad = |why: String| {
+                simple_status(
+                    Code::Internal,
+                    ErrorCode::Internal,
+                    format!("the disk image of frame {id}: {why}"),
+                    id.to_string(),
+                )
+            };
+            aos_sandbox::firecracker::check_frame_object(&f, "disk image", 512, u64::MAX)
+                .map_err(|e| bad(e.to_string()))?;
+            let len = f.metadata().map_err(|e| bad(e.to_string()))?.len();
+            if len % 512 != 0 {
+                return Err(bad(format!("{len} bytes is not a multiple of 512")));
+            }
+            Ok(f)
+        };
+        let pair = inspect::DiskPair {
+            base_id,
+            target_id,
+            base: open(base_id)?,
+            target: open(target_id)?,
+        };
+        Ok(PatchSource::Disks(timeout, pair))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn disk_source(&self, _base_id: FrameId, _target_id: FrameId) -> Result<PatchSource, Status> {
+        Err(simple_status(
             Code::Unimplemented,
             ErrorCode::DriverUnavailable,
-            format!("{op} of DiskImage frame {id} is not available until S4"),
-            id.to_string(),
-        ));
+            "ExportPatch of DiskImage frames needs the Firecracker driver on Linux",
+            "",
+        ))
     }
-    Ok(())
 }
 
 fn hash_str(h: &mut blake3::Hasher, s: &str) {
@@ -1215,7 +1311,7 @@ impl FrameService for AgentdService {
         let target_id = parse_frame_id(&req.target_frame_id, "target_frame_id")?;
         let explicit_base = parse_opt_frame_id(&req.base_frame_id, "base_frame_id")?;
 
-        let (base_id, base_path, target_path) = {
+        let (base_id, source) = {
             let meta = self.inner.meta.lock().unwrap();
             let target_rec = meta
                 .frame(target_id)
@@ -1246,7 +1342,6 @@ impl FrameService for AgentdService {
                     target_id.to_string(),
                 ));
             }
-            reject_block_frame("ExportPatch", target_id, target_objs)?;
             // ARCHITECTURE_V2 §3.4 A6b: refuse patch extraction on frames not captured DiskClean.
             if !disk_clean {
                 return Err(simple_status(
@@ -1269,8 +1364,13 @@ impl FrameService for AgentdService {
                 .frame(base_id)
                 .map_err(map_meta_error)?
                 .ok_or_else(|| map_meta_error(aos_meta::MetaError::FrameNotFound(base_id)))?;
-            let (base_owner, base_objs) = match &base_rec.state {
-                FrameState::Committed { owner, objects, .. } => (owner.as_str(), objects.as_slice()),
+            let (base_owner, base_objs, base_clean) = match &base_rec.state {
+                FrameState::Committed {
+                    owner,
+                    objects,
+                    disk_clean,
+                    ..
+                } => (owner.as_str(), objects.as_slice(), *disk_clean),
                 other => {
                     return Err(simple_status(
                         Code::FailedPrecondition,
@@ -1288,50 +1388,99 @@ impl FrameService for AgentdService {
                     base_id.to_string(),
                 ));
             }
-            reject_block_frame("ExportPatch", base_id, base_objs)?;
 
-            let base_subvol = base_objs
-                .iter()
-                .find(|o| o.kind == ObjectKind::TreeSubvol)
-                .ok_or_else(|| {
-                    simple_status(
+            // R-020 design D3: trees with trees, disk images with disk images.
+            let source = match (frame_kind(base_objs), frame_kind(target_objs)) {
+                (FrameKind::Disk, FrameKind::Disk) => {
+                    // D13: one owner, whether or not the request names it.
+                    if base_owner != target_owner {
+                        return Err(simple_status(
+                            Code::PermissionDenied,
+                            ErrorCode::OwnerMismatch,
+                            format!(
+                                "base frame {base_id} and target frame {target_id} have \
+                                 different owners"
+                            ),
+                            base_id.to_string(),
+                        ));
+                    }
+                    // D4: the base's journal must hold everything too.
+                    if !base_clean {
+                        return Err(simple_status(
+                            Code::FailedPrecondition,
+                            ErrorCode::DiskNotClean,
+                            format!("frame {base_id} was not captured with disk_clean=true"),
+                            base_id.to_string(),
+                        ));
+                    }
+                    self.disk_source(base_id, target_id)?
+                }
+                (FrameKind::Disk, _) | (_, FrameKind::Disk) => {
+                    return Err(simple_status(
                         Code::FailedPrecondition,
-                        ErrorCode::DriverUnavailable,
-                        "base frame has no TreeSubvol (Inspector VM block diff lands in Phase 2)",
-                        base_id.to_string(),
-                    )
-                })?;
-            let target_subvol = target_objs
-                .iter()
-                .find(|o| o.kind == ObjectKind::TreeSubvol)
-                .ok_or_else(|| {
-                    simple_status(
-                        Code::FailedPrecondition,
-                        ErrorCode::DriverUnavailable,
-                        "target frame has no TreeSubvol (Inspector VM block diff lands in Phase 2)",
+                        ErrorCode::InvalidArgument,
+                        format!(
+                            "ExportPatch compares trees with trees and disk images with disk \
+                             images; {base_id} and {target_id} differ"
+                        ),
                         target_id.to_string(),
-                    )
-                })?;
-            let dir = meta.config().objects_dir();
-            (base_id, dir.join(base_subvol.name()), dir.join(target_subvol.name()))
+                    ));
+                }
+                _ => {
+                    let base_subvol = base_objs
+                        .iter()
+                        .find(|o| o.kind == ObjectKind::TreeSubvol)
+                        .ok_or_else(|| {
+                            simple_status(
+                                Code::FailedPrecondition,
+                                ErrorCode::DriverUnavailable,
+                                "base frame has no TreeSubvol",
+                                base_id.to_string(),
+                            )
+                        })?;
+                    let target_subvol = target_objs
+                        .iter()
+                        .find(|o| o.kind == ObjectKind::TreeSubvol)
+                        .ok_or_else(|| {
+                            simple_status(
+                                Code::FailedPrecondition,
+                                ErrorCode::DriverUnavailable,
+                                "target frame has no TreeSubvol",
+                                target_id.to_string(),
+                            )
+                        })?;
+                    let dir = meta.config().objects_dir();
+                    PatchSource::Trees(dir.join(base_subvol.name()), dir.join(target_subvol.name()))
+                }
+            };
+            (base_id, source)
         };
 
-        let bundle = self.inner.tree.export_patch(&base_path, &target_path);
-        // The trees were read without a hold. Deletion is recorded before it starts, so if both
-        // frames are still committed neither was touched while the diff was computed.
-        {
-            let meta = self.inner.meta.lock().unwrap();
-            for id in [base_id, target_id] {
-                let intact = meta
-                    .frame(id)
-                    .map_err(map_meta_error)?
-                    .is_some_and(|f| matches!(f.state, FrameState::Committed { .. }));
-                if !intact {
-                    return Err(map_meta_error(aos_meta::MetaError::FrameNotFound(id)));
+        let bundle = match source {
+            PatchSource::Trees(base_path, target_path) => {
+                let bundle = self.inner.tree.export_patch(&base_path, &target_path);
+                // The trees were read without a hold. Deletion is recorded before it starts, so
+                // if both frames are still committed neither was touched while the diff was
+                // computed.
+                {
+                    let meta = self.inner.meta.lock().unwrap();
+                    for id in [base_id, target_id] {
+                        let intact = meta
+                            .frame(id)
+                            .map_err(map_meta_error)?
+                            .is_some_and(|f| matches!(f.state, FrameState::Committed { .. }));
+                        if !intact {
+                            return Err(map_meta_error(aos_meta::MetaError::FrameNotFound(id)));
+                        }
+                    }
                 }
+                bundle.map_err(Status::from)?
             }
-        }
-        let bundle = bundle.map_err(Status::from)?;
+            // The objects were opened under the lock; a later deletion only unlinks them, so
+            // the copies are of the committed images (D6).
+            #[cfg(target_os = "linux")]
+            PatchSource::Disks(timeout, pair) => self.export_disk_patch(pair, timeout).await?,
+        };
         let entries = bundle
             .entries
             .into_iter()
