@@ -150,13 +150,65 @@ impl BaseTree {
     /// Insert a leaf (parent directories are created implicitly).
     pub fn insert(&mut self, path: impl Into<String>, kind: BaseKind) {
         let path = path.into();
-        let mut idx = 0;
-        while let Some(pos) = path[idx..].find('/') {
-            idx += pos;
-            self.dirs.insert(path[..idx].to_owned());
-            idx += 1;
+        // Bottom-up: `dirs` is prefix-closed, so the first existing parent ends the walk.
+        let mut end = path.len();
+        while let Some(pos) = path[..end].rfind('/') {
+            if !self.dirs.insert(path[..pos].to_owned()) {
+                break;
+            }
+            end = pos;
         }
         self.leaves.insert(path, kind);
+    }
+
+    /// Insert a leaf reported by an untrusted source, charging it and every directory prefix it
+    /// newly creates to `budget`. `path` must be a canonical relative path; it must not already
+    /// be a leaf, and no leaf may be a directory of another. Nothing is inserted on error.
+    pub fn try_insert(
+        &mut self,
+        path: impl Into<String>,
+        kind: BaseKind,
+        budget: &mut BaseBudget,
+    ) -> Result<(), BaseTreeError> {
+        let path = path.into();
+        check_canonical_base_path(&path)?;
+        if self.leaves.contains_key(&path) {
+            return Err(BaseTreeError::Duplicate);
+        }
+        if self.dirs.contains(&path) {
+            return Err(BaseTreeError::LeafDirConflict);
+        }
+        let over = |entries: u64, bytes: u64| entries > budget.entries || bytes > budget.bytes;
+        let mut entries = 1u64;
+        let mut bytes = path.len() as u64;
+        if over(entries, bytes) {
+            return Err(BaseTreeError::BudgetExceeded);
+        }
+        let mut new_dirs: Vec<usize> = Vec::new();
+        let mut end = path.len();
+        while let Some(pos) = path[..end].rfind('/') {
+            let prefix = &path[..pos];
+            if self.dirs.contains(prefix) {
+                break;
+            }
+            if self.leaves.contains_key(prefix) {
+                return Err(BaseTreeError::LeafDirConflict);
+            }
+            entries += 1;
+            bytes += pos as u64;
+            if over(entries, bytes) {
+                return Err(BaseTreeError::BudgetExceeded);
+            }
+            new_dirs.push(pos);
+            end = pos;
+        }
+        budget.entries -= entries;
+        budget.bytes -= bytes;
+        for pos in new_dirs {
+            self.dirs.insert(path[..pos].to_owned());
+        }
+        self.leaves.insert(path, kind);
+        Ok(())
     }
 
     /// Build from `(path, kind)` pairs.
@@ -187,6 +239,58 @@ impl BaseTree {
             .collect::<Vec<_>>()
             .into_iter()
     }
+}
+
+/// Remaining allowance for [`BaseTree::try_insert`]. Leaves and the directory prefixes they
+/// newly create share one entry count and one byte count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BaseBudget {
+    /// Entries (leaves plus new directories) still allowed.
+    pub entries: u64,
+    /// Path bytes (leaves plus new directories) still allowed.
+    pub bytes: u64,
+}
+
+/// Why [`BaseTree::try_insert`] or [`PatchPathValidator::try_with_base_tree`] refused.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum BaseTreeError {
+    /// Not a canonical relative path.
+    #[error("non-canonical base path: {0}")]
+    NonCanonical(&'static str),
+    /// The leaf is already present.
+    #[error("duplicate base path")]
+    Duplicate,
+    /// The path would be both a leaf and a directory.
+    #[error("base path is both a leaf and a directory")]
+    LeafDirConflict,
+    /// Entry, byte or fold-key budget exhausted.
+    #[error("base tree budget exceeded")]
+    BudgetExceeded,
+}
+
+/// Canonical relative path: non-empty, at most [`MAX_PATH_BYTES`], no NUL, no empty, `.` or `..`
+/// component (so no leading, trailing or doubled `/`), components at most
+/// [`MAX_COMPONENT_BYTES`]. No cross-platform naming rules: base trees may contain `.git`.
+fn check_canonical_base_path(path: &str) -> Result<(), BaseTreeError> {
+    let bad = |r| Err(BaseTreeError::NonCanonical(r));
+    if path.is_empty() {
+        return bad("empty");
+    }
+    if path.len() > MAX_PATH_BYTES {
+        return bad("too long");
+    }
+    if path.contains('\0') {
+        return bad("NUL byte");
+    }
+    for c in path.split('/') {
+        if c.is_empty() || c == "." || c == ".." {
+            return bad("empty, '.' or '..' component");
+        }
+        if c.len() > MAX_COMPONENT_BYTES {
+            return bad("component too long");
+        }
+    }
+    Ok(())
 }
 
 /// Why a path/entry was rejected.
@@ -356,7 +460,15 @@ fn is_windows_reserved_name(component: &str) -> bool {
     false
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Number of `fold_component` calls on this thread (CPU-cost observable for tests).
+    static FOLD_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 fn fold_component(component: &str) -> String {
+    #[cfg(test)]
+    FOLD_CALLS.with(|c| c.set(c.get() + 1));
     let no_ignorable: String = component
         .chars()
         .filter(|c| !is_hfs_ignorable(*c))
@@ -380,6 +492,64 @@ pub struct PatchPathValidator {
     policy: PathPolicy,
     allowed_gitlinks: BTreeSet<String>,
     base: Option<BaseIndex>,
+    symlink_work_budget: Option<u64>,
+}
+
+/// Upper bound on the work of expanding one symlink target across all its hops. Work is
+/// charged per pushed component as the byte length of the resolved path that is then built and
+/// looked up. The largest legal hop-free expansion (a 4 KiB target of 1-byte components under a
+/// 4 KiB directory) costs about 13 Mi, below this bound.
+pub const MAX_SYMLINK_EXPANSION_WORK: u64 = 32 << 20;
+
+/// A partially resolved symlink target as the `/`-joined folded key, maintained incrementally.
+struct FoldedStack {
+    key: String,
+    /// Length of `key` before each component was pushed.
+    marks: Vec<usize>,
+}
+
+impl FoldedStack {
+    fn joined_len_with(&self, comp: &str) -> usize {
+        self.key.len() + usize::from(!self.marks.is_empty()) + comp.len()
+    }
+
+    fn push(&mut self, comp: &str) {
+        self.marks.push(self.key.len());
+        if self.marks.len() > 1 {
+            self.key.push('/');
+        }
+        self.key.push_str(comp);
+    }
+
+    fn pop(&mut self) -> Option<()> {
+        self.key.truncate(self.marks.pop()?);
+        Some(())
+    }
+}
+
+/// Remaining symlink-expansion work: per expansion, and (optionally) for the whole patch.
+struct ExpansionWork<'a> {
+    left: u64,
+    total_left: &'a mut Option<u64>,
+}
+
+impl ExpansionWork<'_> {
+    /// Charge `n`; `false` once either budget is exhausted.
+    fn charge(&mut self, n: usize) -> bool {
+        let n = n as u64;
+        let Some(left) = self.left.checked_sub(n) else { return false };
+        self.left = left;
+        match self.total_left {
+            Some(total) => match total.checked_sub(n) {
+                Some(t) => {
+                    *total = t;
+                    true
+                }
+                None => false,
+            },
+            None => true,
+        }
+    }
 }
 
 impl Default for PatchPathValidator {
@@ -392,7 +562,7 @@ impl PatchPathValidator {
     /// New validator with the given policy, no allowed gitlinks and no base tree.
     #[must_use]
     pub fn new(policy: PathPolicy) -> Self {
-        Self { policy, allowed_gitlinks: BTreeSet::new(), base: None }
+        Self { policy, allowed_gitlinks: BTreeSet::new(), base: None, symlink_work_budget: None }
     }
 
     /// Explicitly allow a gitlink at exactly `path`.
@@ -404,15 +574,51 @@ impl PatchPathValidator {
 
     /// Check collisions against this base tree as well (policy must already be final).
     #[must_use]
-    pub fn with_base_tree(mut self, tree: BaseTree) -> Self {
+    pub fn with_base_tree(self, tree: BaseTree) -> Self {
+        self.build_base_index(tree, None).expect("no fold budget")
+    }
+
+    /// Like [`Self::with_base_tree`], but refuses once the fold keys of the base index exceed
+    /// `max_fold_bytes` in total (folding can grow a path under [`PathPolicy::CrossPlatform`]).
+    pub fn try_with_base_tree(
+        self,
+        tree: BaseTree,
+        max_fold_bytes: u64,
+    ) -> Result<Self, BaseTreeError> {
+        self.build_base_index(tree, Some(max_fold_bytes))
+    }
+
+    fn build_base_index(
+        mut self,
+        tree: BaseTree,
+        max_fold_bytes: Option<u64>,
+    ) -> Result<Self, BaseTreeError> {
         let mut fold: HashMap<String, Vec<(String, bool)>> = HashMap::new();
-        for p in tree.leaves.keys() {
-            fold.entry(self.fold_path(p)).or_default().push((p.clone(), false));
-        }
-        for d in &tree.dirs {
-            fold.entry(self.fold_path(d)).or_default().push((d.clone(), true));
+        let mut left = max_fold_bytes;
+        let entries = tree.leaves.keys().map(|p| (p, false)).chain(tree.dirs.iter().map(|d| (d, true)));
+        for (p, is_dir) in entries {
+            let key = self.fold_path(p);
+            if let Some(l) = left.as_mut() {
+                *l = l.checked_sub(key.len() as u64).ok_or(BaseTreeError::BudgetExceeded)?;
+            }
+            fold.entry(key).or_default().push((p.clone(), is_dir));
         }
         self.base = Some(BaseIndex { tree, fold });
+        Ok(self)
+    }
+
+    /// Byte length of `path` folded under the active policy (what the validator keys on).
+    #[must_use]
+    pub fn fold_len(&self, path: &str) -> usize {
+        self.fold_path(path).len()
+    }
+
+    /// Cap the total symlink-expansion work of one [`Self::validate_entries`] call, summed over
+    /// all `Put(Symlink)` entries (same unit as [`MAX_SYMLINK_EXPANSION_WORK`]). Exceeding it
+    /// rejects the entry being expanded with [`PatchPathViolation::PathThroughSymlink`].
+    #[must_use]
+    pub fn with_symlink_work_budget(mut self, budget: u64) -> Self {
+        self.symlink_work_budget = Some(budget);
         self
     }
 
@@ -432,6 +638,12 @@ impl PatchPathValidator {
         } else {
             path.to_owned()
         }
+    }
+
+    /// One component of [`Self::fold_path`]; folding never produces `/`, so
+    /// `fold_path(a/b) == fold_one(a) + "/" + fold_one(b)`.
+    fn fold_one(&self, component: &str) -> String {
+        if self.cross() { fold_component(component) } else { component.to_owned() }
     }
 
     fn is_dotgit(&self, component: &str) -> bool {
@@ -617,12 +829,17 @@ impl PatchPathValidator {
         origin_target: &str,
         patch_symlinks: &HashMap<String, (&str, &str)>,
         ops: &HashMap<&str, &PatchOp>,
+        total_work_left: &mut Option<u64>,
     ) -> Result<(), PatchPathError> {
-        let mut stack: Vec<String> = start_dir.iter().map(|s| (*s).to_owned()).collect();
+        let mut stack = FoldedStack { key: String::new(), marks: Vec::with_capacity(start_dir.len()) };
+        for c in start_dir {
+            stack.push(&self.fold_one(c));
+        }
         let mut active: HashSet<String> = HashSet::new();
         active.insert(self.fold_path(origin_path));
         let mut first_traversed: Option<String> = None;
         let mut hops = 0usize;
+        let mut work = ExpansionWork { left: MAX_SYMLINK_EXPANSION_WORK, total_left: total_work_left };
         self.expand_symlink_target(
             origin_path,
             origin_target,
@@ -633,6 +850,7 @@ impl PatchPathValidator {
             &mut active,
             &mut first_traversed,
             &mut hops,
+            &mut work,
         )?;
         if let Some(symlink) = first_traversed {
             return Err(err(
@@ -649,12 +867,13 @@ impl PatchPathValidator {
         origin_path: &str,
         origin_target: &str,
         current_target: &str,
-        stack: &mut Vec<String>,
+        stack: &mut FoldedStack,
         patch_symlinks: &HashMap<String, (&str, &str)>,
         ops: &HashMap<&str, &PatchOp>,
         active: &mut HashSet<String>,
         first_traversed: &mut Option<String>,
         hops: &mut usize,
+        work: &mut ExpansionWork<'_>,
     ) -> Result<(), PatchPathError> {
         const MAX_SYMLINK_HOPS: usize = 64;
         let escape = || {
@@ -685,10 +904,21 @@ impl PatchPathValidator {
                     }
                 }
                 other => {
-                    stack.push(other.to_owned());
-                    let resolved = stack.join("/");
-                    let key = self.fold_path(&resolved);
-                    if let Some((link_path, link_target)) = patch_symlinks.get(&key) {
+                    let folded = self.fold_one(other);
+                    // Charge before building and looking up the resolved path (`R-020-N7`).
+                    if !work.charge(stack.joined_len_with(&folded)) {
+                        return Err(err(
+                            origin_path,
+                            PatchPathViolation::PathThroughSymlink {
+                                symlink: first_traversed
+                                    .clone()
+                                    .unwrap_or_else(|| origin_path.to_owned()),
+                            },
+                        ));
+                    }
+                    stack.push(&folded);
+                    if let Some((link_path, link_target)) = patch_symlinks.get(&stack.key) {
+                        let key = stack.key.clone();
                         if first_traversed.is_none() {
                             *first_traversed = Some((*link_path).to_owned());
                         }
@@ -714,9 +944,10 @@ impl PatchPathValidator {
                             active,
                             first_traversed,
                             hops,
+                            work,
                         )?;
                         active.remove(&key);
-                    } else if let Some(base_link) = self.active_base_symlink(&key, ops) {
+                    } else if let Some(base_link) = self.active_base_symlink(&stack.key, ops) {
                         return Err(err(
                             origin_path,
                             PatchPathViolation::PathThroughSymlink { symlink: base_link },
@@ -783,6 +1014,7 @@ impl PatchPathValidator {
                 }
             }
         }
+        let mut total_work_left = self.symlink_work_budget;
         for (e, comps) in &parsed {
             if let PatchOp::Put(EntryKind::Symlink { target }) = &e.op {
                 self.check_symlink_chain(
@@ -791,6 +1023,7 @@ impl PatchPathValidator {
                     target,
                     &patch_symlinks,
                     &ops,
+                    &mut total_work_left,
                 )?;
             }
         }
@@ -1481,5 +1714,210 @@ mod tests {
             kind_of(&v, &[PatchEntry::symlink("GI7EBA~1", "target")]),
             Some(V::SymlinkedGitmodules)
         );
+    }
+
+    fn fold_calls() -> u64 {
+        FOLD_CALLS.with(std::cell::Cell::get)
+    }
+
+    /// `R-020-N7` construction A: `l{i} -> "l{i+1}/a/a/…/a"`. Every hop leaves its tail of `a`s
+    /// on the shared stack, so it grows to `links × tail` components.
+    fn chained_links(links: usize, tail: usize) -> Vec<PatchEntry> {
+        let a_tail = "/a".repeat(tail);
+        let mut v: Vec<PatchEntry> = (0..links)
+            .map(|i| PatchEntry::symlink(format!("l{i}"), format!("l{}{a_tail}", i + 1)))
+            .collect();
+        v.push(PatchEntry::symlink(format!("l{links}"), format!("a{a_tail}")));
+        v
+    }
+
+    #[test]
+    fn t21_symlink_expansion_folds_each_pushed_component_once() {
+        // Scaled-down construction A: 9 links, stack grows to ~900 components.
+        let entries = chained_links(8, 100);
+        let before = fold_calls();
+        assert!(matches!(
+            kind_of(&cross(), &entries),
+            Some(V::PathThroughSymlink { symlink }) if symlink == "l1"
+        ));
+        let folds = fold_calls() - before;
+        // Linear: each pushed component is folded once (plus per-entry path folds).
+        assert!(folds < 5_000, "{folds} fold_component calls");
+    }
+
+    /// `R-020-N7` construction B: `n` one-component symlinks, each with a deep target that
+    /// traverses nothing.
+    fn deep_targets(n: usize, comps: usize) -> Vec<PatchEntry> {
+        let target = vec!["a"; comps].join("/");
+        (0..n).map(|i| PatchEntry::symlink(format!("s{i:05}"), target.clone())).collect()
+    }
+
+    #[test]
+    fn t22_total_symlink_work_budget_rejects_many_deep_targets() {
+        let entries = deep_targets(300, 100);
+        // No budget (tree path): accepted as before.
+        assert!(cross().validate_entries(&entries).is_ok());
+        // ~10 KB of work per target; 300 targets far exceed 100 KB.
+        assert!(matches!(
+            kind_of(&cross().with_symlink_work_budget(100_000), &entries),
+            Some(V::PathThroughSymlink { .. })
+        ));
+        // A budget that covers the whole patch accepts it.
+        assert!(cross().with_symlink_work_budget(10_000_000).validate_entries(&entries).is_ok());
+    }
+
+    #[test]
+    fn t23_full_scale_n7_constructions_are_rejected_cheaply() {
+        // Construction A as reported: 65 links, 4,095-byte targets (stack would reach ~133k
+        // components). The per-expansion cap stops it after a few thousand pushes.
+        let entries = chained_links(64, 2046);
+        assert_eq!(entries[0].path, "l0");
+        let before = fold_calls();
+        assert!(matches!(
+            kind_of(&cross(), &entries),
+            Some(V::PathThroughSymlink { symlink }) if symlink == "l1"
+        ));
+        let folds = fold_calls() - before;
+        assert!(folds < 20_000, "{folds} fold_component calls");
+
+        // Construction B with the Inspector's budget (256 Mi): each 4,095-byte target costs ~4 Mi,
+        // so 200 of them exceed it (the full 60,000 would too).
+        let entries = deep_targets(200, 2048);
+        let before = fold_calls();
+        assert!(matches!(
+            kind_of(&cross().with_symlink_work_budget(256 << 20), &entries),
+            Some(V::PathThroughSymlink { .. })
+        ));
+        let folds = fold_calls() - before;
+        assert!(folds < 200 * 2100, "{folds} fold_component calls");
+    }
+
+    #[test]
+    fn t24_largest_legal_hop_free_symlink_passes_the_expansion_cap() {
+        // A 3,841-byte path (15 components of 255 bytes) with a 4,095-byte target of 1-byte
+        // components: the worst hop-free expansion stays under MAX_SYMLINK_EXPANSION_WORK.
+        let dir = vec!["x".repeat(255); 15].join("/");
+        let target = vec!["a"; 2048].join("/");
+        assert_eq!(target.len(), 4095);
+        let e = [PatchEntry::symlink(format!("{dir}/s"), target)];
+        assert!(cross().validate_entries(&e).is_ok());
+        assert!(posix().validate_entries(&e).is_ok());
+    }
+
+    /// The pre-R-021 top-down `BaseTree::insert`, kept as a reference.
+    fn insert_top_down(t: &mut BaseTree, path: &str, kind: BaseKind) {
+        let mut idx = 0;
+        while let Some(pos) = path[idx..].find('/') {
+            idx += pos;
+            t.dirs.insert(path[..idx].to_owned());
+            idx += 1;
+        }
+        t.leaves.insert(path.to_owned(), kind);
+    }
+
+    #[test]
+    fn t25_bottom_up_insert_matches_top_down() {
+        let paths = [
+            "f", "a/b/c/d", "a/b/x", "a/y", "a/b/c/e", "z/z/z", "a", "q/r", "q/r/s", "a/b/c/d",
+            ".git/HEAD", "d/ſ/É",
+        ];
+        for order in [paths.to_vec(), paths.iter().rev().copied().collect()] {
+            let mut new = BaseTree::new();
+            let mut old = BaseTree::new();
+            for (i, p) in order.iter().enumerate() {
+                let k = if i % 2 == 0 { BaseKind::File } else { BaseKind::Symlink };
+                new.insert(*p, k);
+                insert_top_down(&mut old, p, k);
+                assert_eq!(new.leaves, old.leaves);
+                assert_eq!(new.dirs, old.dirs);
+            }
+        }
+    }
+
+    fn big() -> BaseBudget {
+        BaseBudget { entries: 1_000_000, bytes: 64 << 20 }
+    }
+
+    #[test]
+    fn t26_try_insert_rules_and_atomicity() {
+        use BaseTreeError as E;
+        let mut t = BaseTree::new();
+        let mut b = big();
+        for p in ["", "/a", "a/", "a//b", "./a", "a/../b", "a/.", "a\0b"] {
+            assert!(matches!(t.try_insert(p, BaseKind::File, &mut b), Err(E::NonCanonical(_))), "{p:?}");
+        }
+        let long_comp = "c".repeat(MAX_COMPONENT_BYTES + 1);
+        assert!(matches!(t.try_insert(long_comp, BaseKind::File, &mut b), Err(E::NonCanonical(_))));
+        let long_path = vec!["d"; MAX_PATH_BYTES / 2 + 1].join("/");
+        assert!(matches!(t.try_insert(long_path, BaseKind::File, &mut b), Err(E::NonCanonical(_))));
+        assert_eq!(b, big());
+
+        // No cross-platform rules: `.git`, `:` and reserved names are ordinary base leaves.
+        for p in [".git/HEAD", "a:b", "CON", "x/aux.txt"] {
+            t.try_insert(p, BaseKind::File, &mut b).unwrap();
+        }
+        assert!(matches!(t.try_insert(".git/HEAD", BaseKind::File, &mut b), Err(E::Duplicate)));
+
+        // Leaf/directory conflicts, both arrival orders.
+        t.try_insert("leaf", BaseKind::File, &mut b).unwrap();
+        assert!(matches!(t.try_insert("leaf/child", BaseKind::File, &mut b), Err(E::LeafDirConflict)));
+        t.try_insert("dir/child", BaseKind::File, &mut b).unwrap();
+        assert!(matches!(t.try_insert("dir", BaseKind::Symlink, &mut b), Err(E::LeafDirConflict)));
+
+        // Atomic: a conflict found deep in the walk leaves no new prefixes behind.
+        let (dirs, budget) = (t.dirs.clone(), b);
+        assert!(matches!(t.try_insert("leaf/b/c/d", BaseKind::File, &mut b), Err(E::LeafDirConflict)));
+        assert_eq!((&t.dirs, b), (&dirs, budget));
+
+        // Budget: leaf + new prefixes; existing prefixes are free; failure charges nothing.
+        let mut t = BaseTree::new();
+        let mut b = BaseBudget { entries: 4, bytes: 100 };
+        t.try_insert("p/q/f1", BaseKind::File, &mut b).unwrap(); // f1, p/q, p
+        assert_eq!(b, BaseBudget { entries: 1, bytes: 100 - 6 - 3 - 1 });
+        let snapshot = (t.leaves.clone(), t.dirs.clone(), b);
+        assert!(matches!(t.try_insert("p/r/f", BaseKind::File, &mut b), Err(E::BudgetExceeded)));
+        assert_eq!((t.leaves.clone(), t.dirs.clone(), b), snapshot);
+        t.try_insert("p/q/f2", BaseKind::File, &mut b).unwrap(); // existing prefixes
+        assert_eq!(b, BaseBudget { entries: 0, bytes: 84 });
+    }
+
+    #[test]
+    fn t27_deep_prefix_bomb_hits_the_budget_within_a_few_paths() {
+        // `R-020-C1`/`R-020-N1`: 16,384 non-sharing 4,095-byte deep paths. Each brings ~2,046
+        // new prefixes (~4 MiB of prefix bytes), so 64 MiB is gone after a handful.
+        let mut t = BaseTree::new();
+        let mut b = big();
+        let mut accepted = 0usize;
+        for i in 0..16_384usize {
+            let head = format!("{i:05}");
+            let path = format!("{head}{}", "/a".repeat((4095 - head.len()) / 2));
+            match t.try_insert(path, BaseKind::File, &mut b) {
+                Ok(()) => accepted += 1,
+                Err(BaseTreeError::BudgetExceeded) => break,
+                Err(e) => panic!("{e}"),
+            }
+        }
+        assert!(accepted < 20, "accepted {accepted}");
+        let stored: usize = t.leaves.keys().chain(t.dirs.iter()).map(String::len).sum();
+        assert!(stored as u64 <= 64 << 20);
+    }
+
+    #[test]
+    fn t28_fold_key_budget_and_fold_len() {
+        let tree = BaseTree::from_entries([("Docs/Readme.md", BaseKind::File), ("É", BaseKind::File)]);
+        // Keys: "docs/readme.md" (14), "e\u{301}" (3), "docs" (4).
+        assert!(matches!(
+            cross().try_with_base_tree(tree.clone(), 20),
+            Err(BaseTreeError::BudgetExceeded)
+        ));
+        let v = cross().try_with_base_tree(tree.clone(), 21).unwrap();
+        // Same behaviour as `with_base_tree`.
+        let entries = [PatchEntry::file("docs/README.md")];
+        assert_eq!(kind_of(&v, &entries), kind_of(&cross().with_base_tree(tree), &entries));
+        assert!(kind_of(&v, &entries).is_some());
+
+        assert_eq!(cross().fold_len("É"), 3);
+        assert_eq!(posix().fold_len("É"), 2);
+        assert_eq!(cross().fold_len("A/ſ"), 3);
     }
 }

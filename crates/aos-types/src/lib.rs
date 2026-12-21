@@ -21,8 +21,9 @@ pub mod untrusted;
 pub use boot::{BootId, BootIdError};
 pub use id::{EpochId, FrameId, IdGenError, IdParseError, WorldId};
 pub use patch_path::{
-    BaseKind, BaseTree, EntryKind, PatchEntry, PatchOp, PatchPathError, PatchPathValidator,
-    PatchPathViolation, PatchSet, PathPolicy, ValidatedPatch,
+    BaseBudget, BaseKind, BaseTree, BaseTreeError, EntryKind, MAX_SYMLINK_EXPANSION_WORK,
+    PatchEntry, PatchOp, PatchPathError, PatchPathValidator, PatchPathViolation, PatchSet,
+    PathPolicy, ValidatedPatch,
 };
 pub use proof::{Ephemeral, PersistProof, Persisted, ProofError, ProofKind};
 pub use untrusted::{Untrusted, Validator};
