@@ -11,6 +11,8 @@
 
 #![forbid(unsafe_code)]
 
+mod common;
+
 use std::fs;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -19,9 +21,10 @@ use std::time::{Duration, Instant};
 
 use aos_gw::{
     AllowedMethod, AuditOutcome, AuditStore, BindingKey, CapabilityPolicy, CredentialInjection,
-    DnsDecision, DnsDenyReason, DnsRcode, DomainAllowlist, EgressDecision, EgressDenyReason,
-    EpochFenceRegistry, GatewayListener, GwError, L1ProxyServer, ProxyLimits, ReflectionAction,
-    RouteRule, SecretValue, SlotId, SsrfPolicy, TransportProtocol, build_nxdomain_wire_response,
+    DirectConnector, DnsDecision, DnsDenyReason, DnsRcode, DomainAllowlist, EgressDecision,
+    EgressDenyReason, EpochFenceRegistry, GatewayListener, GwError, L1ProxyHandle, L1ProxyServer,
+    ProxyLimits, ProxyServices, ReflectionAction, RouteRule, SecretValue, SlotId, SsrfPolicy,
+    TransportProtocol, build_nxdomain_wire_response, client_tls_config,
 };
 use aos_types::{EpochId, WorldId};
 use base64::Engine;
@@ -77,11 +80,16 @@ where
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let handler = Arc::new(handler);
+    let tls = common::acceptor(common::GOOD);
 
     let handle = tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             let h = Arc::clone(&handler);
+            let tls = tls.clone();
             tokio::spawn(async move {
+                let Ok(stream) = tls.accept(stream).await else {
+                    return;
+                };
                 let svc = service_fn(move |req: Request<Incoming>| {
                     let h2 = Arc::clone(&h);
                     async move { Ok::<_, std::convert::Infallible>(h2(req).await) }
@@ -94,6 +102,51 @@ where
     });
 
     (addr, handle)
+}
+
+/// A gateway whose audit events go to an `AuditStore`, as `agentd` does with them.
+struct Gateway {
+    proxy: L1ProxyHandle,
+    writer: tokio::task::JoinHandle<()>,
+}
+
+impl Gateway {
+    fn spawn(
+        listener: GatewayListener,
+        key: BindingKey,
+        registry: &EpochFenceRegistry,
+        audit: Option<Arc<AuditStore>>,
+    ) -> Self {
+        let binding = registry.lookup(&key).unwrap();
+        let (tx, mut rx) = mpsc::channel(64);
+        let services = ProxyServices {
+            connector: Arc::new(DirectConnector {
+                ssrf: binding.policy().ssrf,
+            }),
+            tls: client_tls_config(Some(common::CA)).unwrap(),
+            audit: tx,
+        };
+        let proxy = L1ProxyServer::spawn(listener, &key, registry, services).unwrap();
+        let writer = tokio::spawn(async move {
+            while let Some(ev) = rx.recv().await {
+                let rec = ev.into_record(&key, &binding.policy().routes).unwrap();
+                if let Some(store) = &audit {
+                    store.append_record(rec).unwrap();
+                }
+            }
+        });
+        Self { proxy, writer }
+    }
+
+    fn addr(&self) -> SocketAddr {
+        self.proxy.local_tcp_addr().unwrap()
+    }
+
+    /// Stop the proxy and wait until every event is stored.
+    async fn shutdown(self) {
+        self.proxy.shutdown().await;
+        self.writer.await.unwrap();
+    }
 }
 
 fn chunked_response(status: StatusCode, headers: HeaderMap, chunks: Vec<Bytes>) -> Response<ChunkStreamBody> {
@@ -210,15 +263,16 @@ async fn l1_proxy_injects_secrets_enforces_routes_limits_and_audits_encrypted_ch
             max_response_body_bytes: 64 * 1024,
             upstream_connect_timeout: Duration::from_secs(5),
             upstream_response_timeout: Duration::from_secs(5),
+            ..ProxyLimits::default()
         })
         .with_route(
-            RouteRule::new("api.example.com", upstream_addr.port(), "/v1/chat", vec![AllowedMethod::Post])
+            RouteRule::new("api.test", 443, "/v1/chat", vec![AllowedMethod::Post])
                 .unwrap()
                 .with_upstream_addr(upstream_addr)
                 .with_credential(CredentialInjection::bearer("openai", bearer_secret.clone()).unwrap()),
         )
         .with_route(
-            RouteRule::new("api.example.com", upstream_addr.port(), "/v1/items", vec![AllowedMethod::Get])
+            RouteRule::new("api.test", 443, "/v1/items", vec![AllowedMethod::Get])
                 .unwrap()
                 .with_upstream_addr(upstream_addr)
                 .with_credential(
@@ -236,16 +290,14 @@ async fn l1_proxy_injects_secrets_enforces_routes_limits_and_audits_encrypted_ch
     let listener = GatewayListener::bind_tcp("127.0.0.1:0".parse().unwrap())
         .await
         .unwrap();
-    let gw_handle =
-        L1ProxyServer::spawn(listener, key, Arc::clone(&registry), Some(Arc::clone(&audit)))
-            .unwrap();
-    let gw_addr = gw_handle.local_tcp_addr().unwrap();
+    let gw = Gateway::spawn(listener, key, &registry, Some(Arc::clone(&audit)));
+    let gw_addr = gw.addr();
 
     // 1. Authorized POST /v1/chat/completions -> host injects real Bearer, strips hop-by-hop & spoofed auth.
     let req = Request::builder()
         .method(Method::POST)
-        .uri("/v1/chat/completions?stream=false")
-        .header("host", "api.example.com")
+        .uri("/api.test/v1/chat/completions?stream=false")
+        .header("host", "gateway")
         .header("authorization", "Bearer sandbox-spoofed-value")
         .header("connection", "keep-alive, x-hop-drop")
         .header("x-hop-drop", "must-be-stripped")
@@ -282,8 +334,8 @@ async fn l1_proxy_injects_secrets_enforces_routes_limits_and_audits_encrypted_ch
     // 2. Placeholder-protected route: missing or wrong placeholder -> 403; exact placeholder -> 200.
     let bad_ph = Request::builder()
         .method(Method::GET)
-        .uri("/v1/items/42")
-        .header("host", "api.example.com")
+        .uri("/api.test/v1/items/42")
+        .header("host", "gateway")
         .header("x-api-key", "WRONG_PLACEHOLDER")
         .body(Full::new(Bytes::new()))
         .unwrap();
@@ -291,8 +343,8 @@ async fn l1_proxy_injects_secrets_enforces_routes_limits_and_audits_encrypted_ch
 
     let good_ph = Request::builder()
         .method(Method::GET)
-        .uri("/v1/items/42")
-        .header("host", "api.example.com")
+        .uri("/api.test/v1/items/42")
+        .header("host", "gateway")
         .header("x-api-key", "SANDBOX_PLACEHOLDER")
         .body(Full::new(Bytes::new()))
         .unwrap();
@@ -310,8 +362,8 @@ async fn l1_proxy_injects_secrets_enforces_routes_limits_and_audits_encrypted_ch
     for denied_path in ["/v1/admin", "/v1/chat2", "/secret"] {
         let r = Request::builder()
             .method(Method::POST)
-            .uri(denied_path)
-            .header("host", "api.example.com")
+            .uri(format!("/api.test{denied_path}"))
+            .header("host", "gateway")
             .body(Full::new(Bytes::new()))
             .unwrap();
         assert_eq!(
@@ -324,8 +376,8 @@ async fn l1_proxy_injects_secrets_enforces_routes_limits_and_audits_encrypted_ch
     // 4. Unauthorized HTTP method -> 405 Method Not Allowed.
     let wrong_method = Request::builder()
         .method(Method::DELETE)
-        .uri("/v1/chat/completions")
-        .header("host", "api.example.com")
+        .uri("/api.test/v1/chat/completions")
+        .header("host", "gateway")
         .body(Full::new(Bytes::new()))
         .unwrap();
     assert_eq!(
@@ -337,8 +389,8 @@ async fn l1_proxy_injects_secrets_enforces_routes_limits_and_audits_encrypted_ch
     for bad_path in ["/v1/chat/../admin", "/v1/chat/%2e%2e/admin"] {
         let r = Request::builder()
             .method(Method::POST)
-            .uri(bad_path)
-            .header("host", "api.example.com")
+            .uri(format!("/api.test{bad_path}"))
+            .header("host", "gateway")
             .body(Full::new(Bytes::new()))
             .unwrap();
         assert_eq!(
@@ -351,8 +403,8 @@ async fn l1_proxy_injects_secrets_enforces_routes_limits_and_audits_encrypted_ch
     // 6. Oversized request body (> 128 bytes) -> 413 Payload Too Large.
     let big_body = Request::builder()
         .method(Method::POST)
-        .uri("/v1/chat")
-        .header("host", "api.example.com")
+        .uri("/api.test/v1/chat")
+        .header("host", "gateway")
         .body(Full::new(Bytes::from(vec![b'x'; 256])))
         .unwrap();
     assert_eq!(
@@ -363,8 +415,8 @@ async fn l1_proxy_injects_secrets_enforces_routes_limits_and_audits_encrypted_ch
     // 7. Oversized headers (> 2048 bytes) -> 431 Request Header Fields Too Large.
     let big_hdr = Request::builder()
         .method(Method::POST)
-        .uri("/v1/chat")
-        .header("host", "api.example.com")
+        .uri("/api.test/v1/chat")
+        .header("host", "gateway")
         .header("x-huge", "a".repeat(2500))
         .body(Full::new(Bytes::new()))
         .unwrap();
@@ -374,8 +426,10 @@ async fn l1_proxy_injects_secrets_enforces_routes_limits_and_audits_encrypted_ch
     );
 
     // 8. Verify encrypted audit hash chain & confirm ZERO secrets appear anywhere on disk!
+    gw.shutdown().await;
     let report = audit.verify_chain(world_id).unwrap();
-    assert!(report.segment_count >= 8);
+    // One event per request, whatever its outcome.
+    assert_eq!(report.total_records, 11);
     let records = audit.read_records(world_id).unwrap();
     assert!(records.iter().any(|r| r.outcome == AuditOutcome::Allowed));
     assert!(records.iter().any(|r| r.outcome == AuditOutcome::Denied));
@@ -385,7 +439,6 @@ async fn l1_proxy_injects_secrets_enforces_routes_limits_and_audits_encrypted_ch
         assert!(!raw.windows(custom_secret.as_bytes().len()).any(|w| w == custom_secret.as_bytes()));
     }
 
-    gw_handle.shutdown().await;
     upstream_task.abort();
     let _ = fs::remove_dir_all(&tmp);
 }
@@ -402,27 +455,26 @@ async fn l1_proxy_enforces_ssrf_blocklist_strict_and_metadata_override() {
 
     // Strict SSRF policy blocks loopback 127.0.0.1!
     let strict_policy = CapabilityPolicy::deny_all().with_route(
-        RouteRule::new("internal.local", upstream_addr.port(), "/", vec![AllowedMethod::Get])
+        RouteRule::new("internal.local", 443, "/", vec![AllowedMethod::Get])
             .unwrap()
             .with_upstream_addr(upstream_addr),
     );
     let k1 = BindingKey::new(SlotId::new("slot-strict").unwrap(), world_id, EpochId::FIRST);
     registry.register(k1.clone(), strict_policy).unwrap();
-    let gw1 = L1ProxyServer::spawn(
+    let gw1 = Gateway::spawn(
         GatewayListener::bind_tcp("127.0.0.1:0".parse().unwrap()).await.unwrap(),
         k1,
-        Arc::clone(&registry),
+        &registry,
         None,
-    )
-    .unwrap();
+    );
     let req = Request::builder()
         .method(Method::GET)
-        .uri("/latest/meta-data/")
-        .header("host", "internal.local")
+        .uri("/internal.local/latest/meta-data/")
+        .header("host", "gateway")
         .body(Full::new(Bytes::new()))
         .unwrap();
     assert_eq!(
-        send_http1(gw1.local_tcp_addr().unwrap(), req).await.unwrap().0,
+        send_http1(gw1.addr(), req).await.unwrap().0,
         StatusCode::FORBIDDEN
     );
 
@@ -430,27 +482,26 @@ async fn l1_proxy_enforces_ssrf_blocklist_strict_and_metadata_override() {
     let meta_policy = CapabilityPolicy::deny_all()
         .with_ssrf(SsrfPolicy::allow_loopback_for_tests())
         .with_route(
-            RouteRule::new("meta.aws", 80, "/", vec![AllowedMethod::Get])
+            RouteRule::new("meta.aws", 443, "/", vec![AllowedMethod::Get])
                 .unwrap()
                 .with_upstream_addr("169.254.169.254:80".parse().unwrap()),
         );
     let k2 = BindingKey::new(SlotId::new("slot-meta").unwrap(), world_id, EpochId::FIRST);
     registry.register(k2.clone(), meta_policy).unwrap();
-    let gw2 = L1ProxyServer::spawn(
+    let gw2 = Gateway::spawn(
         GatewayListener::bind_tcp("127.0.0.1:0".parse().unwrap()).await.unwrap(),
         k2,
-        Arc::clone(&registry),
+        &registry,
         None,
-    )
-    .unwrap();
+    );
     let req_meta = Request::builder()
         .method(Method::GET)
-        .uri("/latest/meta-data/")
-        .header("host", "meta.aws")
+        .uri("/meta.aws/latest/meta-data/")
+        .header("host", "gateway")
         .body(Full::new(Bytes::new()))
         .unwrap();
     assert_eq!(
-        send_http1(gw2.local_tcp_addr().unwrap(), req_meta).await.unwrap().0,
+        send_http1(gw2.addr(), req_meta).await.unwrap().0,
         StatusCode::FORBIDDEN
     );
 
@@ -549,21 +600,20 @@ async fn l1_proxy_blocks_and_redacts_cross_chunk_secret_reflection() {
         .with_ssrf(SsrfPolicy::allow_loopback_for_tests())
         .with_reflection_action(ReflectionAction::Abort)
         .with_route(
-            RouteRule::new("echo.test", upstream_addr.port(), "/echo", vec![AllowedMethod::Get])
+            RouteRule::new("api.test", 443, "/echo", vec![AllowedMethod::Get])
                 .unwrap()
                 .with_upstream_addr(upstream_addr)
                 .with_credential(CredentialInjection::bearer("reflect-tok", secret.clone()).unwrap()),
         );
     let k_abort = BindingKey::new(SlotId::new("slot-abort").unwrap(), world_id, EpochId::FIRST);
     registry.register(k_abort.clone(), abort_policy).unwrap();
-    let gw_abort = L1ProxyServer::spawn(
+    let gw_abort = Gateway::spawn(
         GatewayListener::bind_tcp("127.0.0.1:0".parse().unwrap()).await.unwrap(),
         k_abort,
-        Arc::clone(&registry),
+        &registry,
         Some(Arc::clone(&audit)),
-    )
-    .unwrap();
-    let abort_addr = gw_abort.local_tcp_addr().unwrap();
+    );
+    let abort_addr = gw_abort.addr();
 
     for path in [
         "/echo/raw-chunks",
@@ -575,8 +625,8 @@ async fn l1_proxy_blocks_and_redacts_cross_chunk_secret_reflection() {
     ] {
         let req = Request::builder()
             .method(Method::GET)
-            .uri(path)
-            .header("host", "echo.test")
+            .uri(format!("/api.test{path}"))
+            .header("host", "gateway")
             .body(Full::new(Bytes::new()))
             .unwrap();
         let (status, _hdrs, body) = send_http1(abort_addr, req).await.unwrap();
@@ -603,8 +653,8 @@ async fn l1_proxy_blocks_and_redacts_cross_chunk_secret_reflection() {
         });
         let req_large = Request::builder()
             .method(Method::GET)
-            .uri("/echo/large-stream-mid-abort")
-            .header("host", "echo.test")
+            .uri("/api.test/echo/large-stream-mid-abort")
+            .header("host", "gateway")
             .body(Full::new(Bytes::new()))
             .unwrap();
         let resp = sender.send_request(req_large).await.unwrap();
@@ -644,26 +694,25 @@ async fn l1_proxy_blocks_and_redacts_cross_chunk_secret_reflection() {
         .with_ssrf(SsrfPolicy::allow_loopback_for_tests())
         .with_reflection_action(ReflectionAction::Redact)
         .with_route(
-            RouteRule::new("echo.test", upstream_addr.port(), "/echo", vec![AllowedMethod::Get])
+            RouteRule::new("api.test", 443, "/echo", vec![AllowedMethod::Get])
                 .unwrap()
                 .with_upstream_addr(upstream_addr)
                 .with_credential(CredentialInjection::bearer("reflect-tok", secret.clone()).unwrap()),
         );
     let k_redact = BindingKey::new(SlotId::new("slot-redact").unwrap(), world_id, EpochId::FIRST);
     registry.register(k_redact.clone(), redact_policy).unwrap();
-    let gw_redact = L1ProxyServer::spawn(
+    let gw_redact = Gateway::spawn(
         GatewayListener::bind_tcp("127.0.0.1:0".parse().unwrap()).await.unwrap(),
         k_redact,
-        Arc::clone(&registry),
+        &registry,
         Some(Arc::clone(&audit)),
-    )
-    .unwrap();
-    let redact_addr = gw_redact.local_tcp_addr().unwrap();
+    );
+    let redact_addr = gw_redact.addr();
 
     let req_redact = Request::builder()
         .method(Method::GET)
-        .uri("/echo/raw-chunks")
-        .header("host", "echo.test")
+        .uri("/api.test/echo/raw-chunks")
+        .header("host", "gateway")
         .body(Full::new(Bytes::new()))
         .unwrap();
     let (status, _hdrs, body) = send_http1(redact_addr, req_redact).await.unwrap();
@@ -675,8 +724,8 @@ async fn l1_proxy_blocks_and_redacts_cross_chunk_secret_reflection() {
 
     let req_hdr_redact = Request::builder()
         .method(Method::GET)
-        .uri("/echo/header")
-        .header("host", "echo.test")
+        .uri("/api.test/echo/header")
+        .header("host", "gateway")
         .body(Full::new(Bytes::new()))
         .unwrap();
     let (status, hdrs, _body) = send_http1(redact_addr, req_hdr_redact).await.unwrap();
@@ -687,13 +736,14 @@ async fn l1_proxy_blocks_and_redacts_cross_chunk_secret_reflection() {
     );
 
     // Verify audit chain captured ReflectionBlocked, CompressedResponseBlocked, and ReflectionRedacted!
+    gw_abort.shutdown().await;
+    gw_redact.shutdown().await;
     let records = audit.read_records(world_id).unwrap();
+    assert_eq!(records.len(), 9);
     assert!(records.iter().any(|r| r.outcome == AuditOutcome::ReflectionBlocked));
     assert!(records.iter().any(|r| r.outcome == AuditOutcome::CompressedResponseBlocked));
     assert!(records.iter().any(|r| r.outcome == AuditOutcome::ReflectionRedacted));
 
-    gw_abort.shutdown().await;
-    gw_redact.shutdown().await;
     upstream_task.abort();
     let _ = fs::remove_dir_all(&tmp);
 }
@@ -729,28 +779,27 @@ async fn l1_proxy_immediately_terminates_inflight_connection_on_advance_epoch() 
     let policy = CapabilityPolicy::deny_all()
         .with_ssrf(SsrfPolicy::allow_loopback_for_tests())
         .with_route(
-            RouteRule::new("slow.example", upstream_addr.port(), "/stream", vec![AllowedMethod::Get])
+            RouteRule::new("api.test", 443, "/stream", vec![AllowedMethod::Get])
                 .unwrap()
                 .with_upstream_addr(upstream_addr),
         );
     let key = BindingKey::new(SlotId::new("slot-epoch").unwrap(), world_id, e1);
     let binding = registry.register(key.clone(), policy).unwrap();
 
-    let gw = L1ProxyServer::spawn(
+    let gw = Gateway::spawn(
         GatewayListener::bind_tcp("127.0.0.1:0".parse().unwrap()).await.unwrap(),
         key.clone(),
-        Arc::clone(&registry),
+        &registry,
         None,
-    )
-    .unwrap();
-    let gw_addr = gw.local_tcp_addr().unwrap();
+    );
+    let gw_addr = gw.addr();
 
     // Launch an in-flight streaming request.
     let client_task = tokio::spawn(async move {
         let req = Request::builder()
             .method(Method::GET)
-            .uri("/stream")
-            .header("host", "slow.example")
+            .uri("/api.test/stream")
+            .header("host", "gateway")
             .body(Full::new(Bytes::new()))
             .unwrap();
         send_http1(gw_addr, req).await
@@ -782,7 +831,7 @@ async fn l1_proxy_immediately_terminates_inflight_connection_on_advance_epoch() 
     );
 
     // Server accept loop must exit cleanly once its binding is revoked.
-    tokio::time::timeout(Duration::from_secs(2), gw.join())
+    tokio::time::timeout(Duration::from_secs(2), gw.proxy.join())
         .await
         .expect("L1ProxyServer did not exit after epoch fence");
 
@@ -811,7 +860,7 @@ async fn l1_proxy_prebound_std_tcp_and_unix_uds_handoff() {
     let policy = CapabilityPolicy::deny_all()
         .with_ssrf(SsrfPolicy::allow_loopback_for_tests())
         .with_route(
-            RouteRule::new("handoff.test", upstream_addr.port(), "/", vec![AllowedMethod::Get])
+            RouteRule::new("api.test", 443, "/", vec![AllowedMethod::Get])
                 .unwrap()
                 .with_upstream_addr(upstream_addr),
         );
@@ -822,12 +871,12 @@ async fn l1_proxy_prebound_std_tcp_and_unix_uds_handoff() {
     let gw_listener = GatewayListener::from_std_tcp(std_listener).unwrap();
     let key_tcp = BindingKey::new(SlotId::new("slot-handoff-tcp").unwrap(), world_id, EpochId::FIRST);
     registry.register(key_tcp.clone(), policy.clone()).unwrap();
-    let gw_tcp = L1ProxyServer::spawn(gw_listener, key_tcp, Arc::clone(&registry), None).unwrap();
+    let gw_tcp = Gateway::spawn(gw_listener, key_tcp, &registry, None);
 
     let req = Request::builder()
         .method(Method::GET)
-        .uri("/ping")
-        .header("host", "handoff.test")
+        .uri("/api.test/ping")
+        .header("host", "gateway")
         .body(Full::new(Bytes::new()))
         .unwrap();
     let (status, _hdrs, body) = send_http1(handoff_addr, req).await.unwrap();
@@ -849,14 +898,13 @@ async fn l1_proxy_prebound_std_tcp_and_unix_uds_handoff() {
 
         let key_uds = BindingKey::new(SlotId::new("slot-uds").unwrap(), world_id, EpochId::FIRST);
         registry.register(key_uds.clone(), policy.clone()).unwrap();
-        let gw_uds =
-            L1ProxyServer::spawn(uds_listener, key_uds, Arc::clone(&registry), None).unwrap();
+        let gw_uds = Gateway::spawn(uds_listener, key_uds, &registry, None);
 
         let uds_stream = tokio::net::UnixStream::connect(&uds_path).await.unwrap();
         let req_uds = Request::builder()
             .method(Method::GET)
-            .uri("/ping-uds")
-            .header("host", "handoff.test")
+            .uri("/api.test/ping-uds")
+            .header("host", "gateway")
             .body(Full::new(Bytes::new()))
             .unwrap();
         let (status, _hdrs, body) = send_http1_over(uds_stream, req_uds).await.unwrap();
@@ -871,12 +919,12 @@ async fn l1_proxy_prebound_std_tcp_and_unix_uds_handoff() {
         let fd_listener = GatewayListener::from_owned_tcp_fd(owned_fd).unwrap();
         let key_fd = BindingKey::new(SlotId::new("slot-fd").unwrap(), world_id, EpochId::FIRST);
         registry.register(key_fd.clone(), policy).unwrap();
-        let gw_fd = L1ProxyServer::spawn(fd_listener, key_fd, Arc::clone(&registry), None).unwrap();
+        let gw_fd = Gateway::spawn(fd_listener, key_fd, &registry, None);
 
         let req_fd = Request::builder()
             .method(Method::GET)
-            .uri("/ping-fd")
-            .header("host", "handoff.test")
+            .uri("/api.test/ping-fd")
+            .header("host", "gateway")
             .body(Full::new(Bytes::new()))
             .unwrap();
         let (status, _hdrs, body) = send_http1(fd_addr, req_fd).await.unwrap();

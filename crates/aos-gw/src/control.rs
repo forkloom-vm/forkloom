@@ -1,0 +1,297 @@
+//! Control channel between `agentd` and one World's `aos-gw-worker` (R-023 design, section 4).
+//!
+//! Frames are a 4-byte big-endian length followed by that many bytes of JSON, on an `AF_UNIX`
+//! `SOCK_STREAM` socketpair. `Config` carries the listener and each `Connected` carries the
+//! upstream socket, as one `SCM_RIGHTS` fd on the frame's first byte. A stream socket never
+//! merges two messages that both carry fds into one read, and it keeps their order, so a
+//! receiver may queue fds as they arrive and take one per such frame.
+//!
+//! `agentd` treats everything the gateway sends as untrusted.
+
+use std::fmt;
+use std::io;
+
+use aos_types::{EpochId, WorldId};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+use crate::audit::GatewayEvent;
+use crate::error::{GwError, Result};
+use crate::policy::{AllowedMethod, CapabilityPolicy, CredentialInjection, RouteRule, SecretValue};
+use crate::upstream::ConnectFailure;
+
+/// Largest frame `agentd` sends (`Config`).
+pub const MAX_TO_GATEWAY_FRAME: usize = 2 * 1024 * 1024;
+/// Largest frame the gateway may send.
+pub const MAX_FROM_GATEWAY_FRAME: usize = 64 * 1024;
+/// Most events in one `Audit` frame, and the length of the gateway's event queue.
+pub const MAX_EVENTS: usize = 256;
+/// Most `Connect` requests without an answer plus upstream connections still open.
+pub const MAX_CONNECTS: usize = 64;
+/// Most routes of one World.
+pub const MAX_ROUTES: usize = 64;
+/// Most bytes of distinct secrets of one World. The reflection scanner needs many times that
+/// much memory, and the gateway has 256 MiB in total.
+pub const MAX_TOTAL_SECRET_BYTES: usize = 64 * 1024;
+
+/// `agentd` to gateway.
+#[derive(Serialize, Deserialize)]
+pub enum ToGateway {
+    /// First message, with the listener fd.
+    Config(Box<GatewayConfig>),
+    /// Answer to `Connect`, with the connected, non-blocking socket.
+    Connected { req_id: u32 },
+    /// Answer to `Connect` when there is no connection.
+    Failed { req_id: u32, kind: ConnectFailure },
+    /// Finish the requests in flight, accept no others, then exit.
+    Drain,
+}
+
+/// Gateway to `agentd`.
+#[derive(Debug, Serialize, Deserialize)]
+pub enum FromGateway {
+    /// The configuration is valid and connections are being accepted.
+    Ready,
+    /// Connect to the upstream of the route at this index.
+    Connect { req_id: u32, route: u32 },
+    /// Audit events, oldest first.
+    Audit { events: Vec<GatewayEvent> },
+    /// Answer to a worker started with `--self-test`.
+    Probes(Vec<(String, String)>),
+}
+
+/// Everything a gateway needs to know. No `Debug`: it holds secrets.
+#[derive(Serialize, Deserialize)]
+pub struct GatewayConfig {
+    pub world_id: WorldId,
+    pub epoch: EpochId,
+    pub routes: Vec<RouteConfig>,
+    /// PEM certificates trusted in addition to the built-in roots.
+    pub extra_ca_pem: Option<String>,
+}
+
+/// One approved route.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RouteConfig {
+    pub host: String,
+    pub port: u16,
+    pub path_prefix: String,
+    pub methods: Vec<AllowedMethod>,
+    pub credential: Option<CredentialConfig>,
+}
+
+/// The credential a route injects.
+#[derive(Serialize, Deserialize)]
+pub struct CredentialConfig {
+    pub label: String,
+    /// Header that carries the value as is; `None` means `Authorization: Bearer <value>`.
+    pub header: Option<String>,
+    pub value: Zeroizing<String>,
+}
+
+impl fmt::Debug for CredentialConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CredentialConfig")
+            .field("label", &self.label)
+            .field("header", &self.header)
+            .finish_non_exhaustive()
+    }
+}
+
+impl GatewayConfig {
+    /// Validate the routes and build the policy the proxy enforces. Route indexes are kept.
+    pub fn policy(&self) -> Result<CapabilityPolicy> {
+        let bad = |m: String| Err(GwError::InvalidPolicy(m));
+        if self.routes.is_empty() || self.routes.len() > MAX_ROUTES {
+            return bad(format!("a gateway needs 1..={MAX_ROUTES} routes"));
+        }
+        let mut secrets: Vec<&str> = self
+            .routes
+            .iter()
+            .filter_map(|r| r.credential.as_ref().map(|c| c.value.as_str()))
+            .collect();
+        secrets.sort_unstable();
+        secrets.dedup();
+        if secrets.iter().map(|s| s.len()).sum::<usize>() > MAX_TOTAL_SECRET_BYTES {
+            return bad(format!(
+                "the secrets of one world exceed {MAX_TOTAL_SECRET_BYTES} bytes in total"
+            ));
+        }
+        let mut policy = CapabilityPolicy::deny_all();
+        for r in &self.routes {
+            let mut rule = RouteRule::new(&r.host, r.port, &r.path_prefix, r.methods.clone())?;
+            if let Some(c) = &r.credential {
+                let value = SecretValue::new(c.value.as_str())?;
+                rule = rule.with_credential(match &c.header {
+                    None => CredentialInjection::bearer(&c.label, value)?,
+                    Some(h) => CredentialInjection::custom_header(&c.label, h, value)?,
+                });
+            }
+            policy = policy.with_route(rule);
+        }
+        Ok(policy)
+    }
+}
+
+/// Encode one frame. Zeroized on drop, because `Config` holds secrets.
+pub fn encode<T: Serialize>(msg: &T) -> io::Result<Zeroizing<Vec<u8>>> {
+    let body = Zeroizing::new(serde_json::to_vec(msg).map_err(io::Error::other)?);
+    let len = u32::try_from(body.len()).map_err(|_| io::Error::other("frame too large"))?;
+    let mut out = Zeroizing::new(Vec::with_capacity(4 + body.len()));
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+
+/// Encode events as `Audit` frames within [`MAX_FROM_GATEWAY_FRAME`] and [`MAX_EVENTS`].
+pub fn encode_events(events: Vec<GatewayEvent>) -> io::Result<Vec<Zeroizing<Vec<u8>>>> {
+    // `{"Audit":{"events":[]}}` and the length prefix, with room to spare.
+    const ENVELOPE: usize = 64;
+    let mut frames = Vec::new();
+    let mut batch = Vec::new();
+    let mut size = ENVELOPE;
+    for ev in events {
+        let len = serde_json::to_vec(&ev).map_err(io::Error::other)?.len() + 1;
+        if !batch.is_empty() && (batch.len() == MAX_EVENTS || size + len > MAX_FROM_GATEWAY_FRAME) {
+            frames.push(encode(&FromGateway::Audit {
+                events: std::mem::take(&mut batch),
+            })?);
+            size = ENVELOPE;
+        }
+        size += len;
+        batch.push(ev);
+    }
+    if !batch.is_empty() {
+        frames.push(encode(&FromGateway::Audit { events: batch })?);
+    }
+    Ok(frames)
+}
+
+/// Reassembles frames from reads of any size. The length is checked before the body is kept.
+#[derive(Default)]
+pub struct FrameBuf {
+    buf: Zeroizing<Vec<u8>>,
+}
+
+impl FrameBuf {
+    /// Append bytes as they were read.
+    pub fn push(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+    }
+
+    /// Take the next complete frame. An oversized or malformed one is an error.
+    pub fn next<T: DeserializeOwned>(&mut self, max: usize) -> io::Result<Option<T>> {
+        let Some(len) = self.buf.first_chunk::<4>() else {
+            return Ok(None);
+        };
+        let len = u32::from_be_bytes(*len) as usize;
+        if len > max {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("frame of {len} bytes exceeds {max}"),
+            ));
+        }
+        let Some(body) = self.buf.get(4..4 + len) else {
+            return Ok(None);
+        };
+        let msg = serde_json::from_slice(body)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        self.buf.drain(..4 + len);
+        Ok(Some(msg))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audit::{AuditOutcome, MAX_EVENT_PATH};
+
+    fn config(secrets: &[&str]) -> GatewayConfig {
+        GatewayConfig {
+            world_id: WorldId::random(),
+            epoch: EpochId::FIRST,
+            routes: secrets
+                .iter()
+                .enumerate()
+                .map(|(i, s)| RouteConfig {
+                    host: format!("h{i}.test"),
+                    port: 443,
+                    path_prefix: "/".into(),
+                    methods: vec![AllowedMethod::Get],
+                    credential: Some(CredentialConfig {
+                        label: format!("c{i}"),
+                        header: None,
+                        value: Zeroizing::new((*s).to_owned()),
+                    }),
+                })
+                .collect(),
+            extra_ca_pem: None,
+        }
+    }
+
+    #[test]
+    fn frames_survive_any_split_and_oversized_ones_are_refused_from_the_length_alone() {
+        let mut wire = encode(&FromGateway::Ready).unwrap().to_vec();
+        wire.extend_from_slice(
+            &encode(&FromGateway::Connect {
+                req_id: 7,
+                route: 1,
+            })
+            .unwrap(),
+        );
+        let mut buf = FrameBuf::default();
+        let mut seen = Vec::new();
+        for b in wire {
+            buf.push(&[b]);
+            while let Some(m) = buf.next::<FromGateway>(MAX_FROM_GATEWAY_FRAME).unwrap() {
+                seen.push(format!("{m:?}"));
+            }
+        }
+        assert_eq!(seen, ["Ready", "Connect { req_id: 7, route: 1 }"]);
+
+        let mut buf = FrameBuf::default();
+        buf.push(&(MAX_FROM_GATEWAY_FRAME as u32 + 1).to_be_bytes());
+        assert!(buf.next::<FromGateway>(MAX_FROM_GATEWAY_FRAME).is_err());
+    }
+
+    #[test]
+    fn a_full_queue_of_the_largest_events_is_split_into_legal_frames() {
+        // `"` is legal in a request path and doubles in JSON.
+        let mut ev = GatewayEvent::new(None, &"h".repeat(253), &format!("/{}", "\"".repeat(4096)));
+        ev.outcome = AuditOutcome::Denied;
+        assert!(ev.path_truncated && ev.path.len() == MAX_EVENT_PATH);
+        let frames = encode_events(vec![ev; MAX_EVENTS]).unwrap();
+        assert!(frames.len() > 1);
+        let mut total = 0;
+        for f in frames {
+            assert!(f.len() - 4 <= MAX_FROM_GATEWAY_FRAME, "{}", f.len());
+            let mut buf = FrameBuf::default();
+            buf.push(&f);
+            let Some(FromGateway::Audit { events }) = buf.next(MAX_FROM_GATEWAY_FRAME).unwrap()
+            else {
+                panic!("not an audit frame");
+            };
+            total += events.len();
+        }
+        assert_eq!(total, MAX_EVENTS);
+    }
+
+    #[test]
+    fn config_limits_routes_and_total_secret_bytes_and_never_prints_a_secret() {
+        assert!(config(&[]).policy().is_err());
+        assert!(
+            config(&["0123456789abcdef"; MAX_ROUTES + 1])
+                .policy()
+                .is_err()
+        );
+        let long: Vec<String> = (0..17).map(|i| format!("{i:04096}")).collect();
+        let long: Vec<&str> = long.iter().map(String::as_str).collect();
+        assert!(config(&long).policy().is_err());
+        assert!(config(&long[..16]).policy().is_ok());
+        // The same secret on every route counts once.
+        assert!(config(&[long[0]; MAX_ROUTES]).policy().is_ok());
+        let c = config(&["0123456789abcdef"]);
+        assert!(!format!("{:?}", c.routes[0]).contains("0123456789abcdef"));
+    }
+}

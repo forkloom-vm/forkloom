@@ -28,7 +28,10 @@ use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use crate::epoch::BindingKey;
 use crate::error::{GwError, Result};
+use crate::policy::{AllowedMethod, RouteRule};
+use crate::reflection::EncodingVariant;
 
 const KEY_SLOT_MAGIC: &[u8; 8] = b"FLKS0001";
 const KEY_SLOT_LEN: usize = 8 + 16 + 32 + 32; // magic + world_id + master_key + blake3 checksum
@@ -81,6 +84,180 @@ pub enum AuditOutcome {
     EpochRevoked,
     /// Upstream I/O, timeout, or protocol error.
     UpstreamError,
+    /// The client went away before the response was complete. The upstream may have acted on
+    /// the request.
+    ClientAborted,
+    /// Refused because a limit of the gateway was reached.
+    LimitExceeded,
+}
+
+/// Longest `host` in a [`GatewayEvent`].
+pub const MAX_EVENT_HOST: usize = 253;
+/// Longest `path` in a [`GatewayEvent`]; longer ones are cut and flagged.
+pub const MAX_EVENT_PATH: usize = 512;
+
+/// Fixed notes on an event. The gateway cannot put text of its own into the audit log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EventDetail {
+    HttpVersion,
+    MethodForbidden,
+    HeadersTooLarge,
+    AmbiguousLength,
+    BadHostHeader,
+    AbsoluteForm,
+    BadPath,
+    BadTarget,
+    RouteMethod,
+    NoRoute,
+    Placeholder,
+    BodyTooLarge,
+    BodyTimeout,
+    BodyRead,
+    BodyBudget,
+    /// No upstream connection was free; in a summary, no place for another client connection.
+    Connections,
+    DnsFailed,
+    ForbiddenAddress,
+    ConnectFailed,
+    ConnectTimeout,
+    TlsFailed,
+    TlsTimeout,
+    UpstreamRequest,
+    UpstreamTimeout,
+    UpstreamUpgrade,
+    ResponseHeaders,
+    ResponseTooLarge,
+    ResponseRead,
+    ResponseIdle,
+    Compressed,
+    HeaderReflection(EncodingVariant),
+    BodyReflection(EncodingVariant),
+    /// Summary: requests over the rate limit.
+    RateLimited,
+    /// Summary: requests refused because the event queue was full.
+    QueueFull,
+    /// Summary: requests refused because `agentd` cannot store audit records.
+    AuditUnavailable,
+    /// Summary: input that is not HTTP/1.1.
+    Malformed,
+    /// Summary: requests that arrived while the gateway was draining.
+    Draining,
+}
+
+/// One request (or a summary of refused ones), as the gateway reports it to `agentd`.
+///
+/// It names no world: `agentd` knows which gateway it is talking to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayEvent {
+    pub timestamp_ms: u64,
+    /// `None` for a method the gateway never forwards.
+    pub method: Option<AllowedMethod>,
+    pub host: String,
+    /// Without the query string.
+    pub path: String,
+    pub path_truncated: bool,
+    /// Index of the matched route.
+    pub route: Option<u32>,
+    pub status_code: Option<u16>,
+    pub outcome: AuditOutcome,
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+    pub detail: Option<EventDetail>,
+    /// Requests this event stands for: 1, or more in a summary.
+    pub count: u64,
+}
+
+impl GatewayEvent {
+    /// An event for one request, with nothing decided yet.
+    #[must_use]
+    pub fn new(method: Option<AllowedMethod>, host: &str, path: &str) -> Self {
+        let mut ev = Self {
+            timestamp_ms: AuditRecord::now_ms(),
+            method,
+            host: cut(host, MAX_EVENT_HOST).to_owned(),
+            path: String::new(),
+            path_truncated: false,
+            route: None,
+            status_code: None,
+            outcome: AuditOutcome::ClientAborted,
+            bytes_in: 0,
+            bytes_out: 0,
+            detail: None,
+            count: 1,
+        };
+        ev.set_path(path);
+        ev
+    }
+
+    /// A summary of `count` requests refused for the same reason.
+    #[must_use]
+    pub fn summary(detail: EventDetail, count: u64) -> Self {
+        Self {
+            outcome: AuditOutcome::LimitExceeded,
+            detail: Some(detail),
+            count,
+            ..Self::new(None, "", "")
+        }
+    }
+
+    pub(crate) fn set_path(&mut self, path: &str) {
+        let kept = cut(path, MAX_EVENT_PATH);
+        self.path_truncated = kept.len() < path.len();
+        self.path = kept.to_owned();
+    }
+
+    /// Check the limits a well-behaved gateway keeps, and turn the event into a record of the
+    /// world that owns the gateway. `routes` is the table the gateway was given.
+    pub fn into_record(self, key: &BindingKey, routes: &[RouteRule]) -> Result<AuditRecord> {
+        let bad = |m: &str| GwError::InvalidPolicy(format!("gateway event: {m}"));
+        if self.host.len() > MAX_EVENT_HOST || self.path.len() > MAX_EVENT_PATH {
+            return Err(bad("field too long"));
+        }
+        let label = match self.route {
+            None => None,
+            Some(i) => {
+                let rule = usize::try_from(i).ok().and_then(|i| routes.get(i));
+                rule.ok_or_else(|| bad("no such route"))?
+                    .credential
+                    .as_ref()
+                    .map(|c| c.label.as_str())
+            }
+        };
+        let detail = match (self.detail, label) {
+            (None, None) => None,
+            (Some(d), None) => Some(format!("{d:?}")),
+            (None, Some(l)) => Some(format!("credential {l}")),
+            (Some(d), Some(l)) => Some(format!("{d:?}; credential {l}")),
+        };
+        Ok(AuditRecord {
+            timestamp_ms: self.timestamp_ms,
+            world_id: key.world_id,
+            epoch: key.epoch,
+            slot_id: key.slot_id.to_string(),
+            method: self
+                .method
+                .map_or("OTHER", AllowedMethod::as_str)
+                .to_owned(),
+            host: self.host,
+            path: self.path,
+            path_truncated: self.path_truncated,
+            status_code: self.status_code,
+            outcome: self.outcome,
+            bytes_in: self.bytes_in,
+            bytes_out: self.bytes_out,
+            detail,
+            count: self.count,
+        })
+    }
+}
+
+/// The longest prefix of `s` within `max` bytes that ends on a character boundary.
+fn cut(s: &str, max: usize) -> &str {
+    let mut end = s.len().min(max);
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 /// Sanitized, secret-free audit record persisted inside encrypted `.aseg` segments.
@@ -102,6 +279,9 @@ pub struct AuditRecord {
     pub host: String,
     /// Sanitized request path (no query secrets).
     pub path: String,
+    /// `path` was cut to [`MAX_EVENT_PATH`] bytes.
+    #[serde(default)]
+    pub path_truncated: bool,
     /// HTTP status code returned to the sandbox (if a response was produced).
     pub status_code: Option<u16>,
     /// Policy / security outcome.
@@ -112,6 +292,13 @@ pub struct AuditRecord {
     pub bytes_out: u64,
     /// Optional non-secret detail note (e.g. matched credential label or denial reason).
     pub detail: Option<String>,
+    /// Requests this record stands for: 1, or more in a summary of refused requests.
+    #[serde(default = "one")]
+    pub count: u64,
+}
+
+const fn one() -> u64 {
+    1
 }
 
 impl AuditRecord {
@@ -974,11 +1161,13 @@ mod tests {
             method: "POST".into(),
             host: "api.example.com".into(),
             path: format!("/v1/chat/{idx}"),
+            path_truncated: false,
             status_code: Some(200),
             outcome: AuditOutcome::Allowed,
             bytes_in: 128,
             bytes_out: 256,
             detail: None,
+            count: 1,
         }
     }
 
@@ -989,6 +1178,58 @@ mod tests {
         let p = std::env::temp_dir().join(format!("aos-gw-audit-{tag}-{hex}"));
         fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    #[test]
+    fn an_event_becomes_a_record_only_within_its_limits() {
+        use crate::epoch::SlotId;
+        use crate::policy::{CredentialInjection, SecretValue};
+        let key = BindingKey::new(SlotId::new("s").unwrap(), WorldId::random(), EpochId::FIRST);
+        let secret = SecretValue::new("0123456789abcdef").unwrap();
+        let routes = [RouteRule::new("a.test", 443, "/", vec![AllowedMethod::Get])
+            .unwrap()
+            .with_credential(CredentialInjection::bearer("openai", secret).unwrap())];
+
+        let mut ev = GatewayEvent::new(
+            Some(AllowedMethod::Get),
+            "a.test",
+            &format!("/{}", "é".repeat(400)),
+        );
+        assert!(ev.path_truncated && ev.path.len() <= MAX_EVENT_PATH && ev.path.ends_with('é'));
+        ev.route = Some(0);
+        ev.detail = Some(EventDetail::ConnectFailed);
+        let rec = ev.clone().into_record(&key, &routes).unwrap();
+        assert_eq!(rec.world_id, key.world_id);
+        assert_eq!(
+            rec.detail.as_deref(),
+            Some("ConnectFailed; credential openai")
+        );
+
+        let bad_route = GatewayEvent {
+            route: Some(1),
+            ..ev.clone()
+        };
+        assert!(bad_route.into_record(&key, &routes).is_err());
+        let long_path = GatewayEvent {
+            path: "x".repeat(MAX_EVENT_PATH + 1),
+            ..ev.clone()
+        };
+        assert!(long_path.into_record(&key, &routes).is_err());
+        let long_host = GatewayEvent {
+            host: "x".repeat(MAX_EVENT_HOST + 1),
+            ..ev
+        };
+        assert!(long_host.into_record(&key, &routes).is_err());
+    }
+
+    #[test]
+    fn records_written_before_the_count_field_still_read() {
+        let mut v = serde_json::to_value(sample_record(WorldId::random(), 1)).unwrap();
+        let o = v.as_object_mut().unwrap();
+        o.remove("count");
+        o.remove("path_truncated");
+        let rec: AuditRecord = serde_json::from_value(v).unwrap();
+        assert_eq!((rec.count, rec.path_truncated), (1, false));
     }
 
     #[test]

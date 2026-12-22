@@ -11,6 +11,9 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "../../aos-gw/tests/common/mod.rs"]
+mod tls;
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -30,7 +33,8 @@ use agentd::proto::{
 use agentd::service::AgentdService;
 use aos_gw::{
     AllowedMethod, AuditOutcome, AuditRecord, AuditStore, BindingKey, CapabilityPolicy,
-    EpochFenceRegistry, GatewayListener, GwError, L1ProxyServer, RouteRule, SlotId, SsrfPolicy,
+    DirectConnector, EpochFenceRegistry, GatewayListener, GwError, L1ProxyServer, ProxyServices,
+    RouteRule, SlotId, SsrfPolicy, client_tls_config,
 };
 use aos_meta::{ManualClock, MetaConfig, MetaEngine};
 use aos_store::{TreeStore, TreeStoreConfig};
@@ -153,7 +157,8 @@ async fn r2_recovery_fences_and_cancels_inflight_gateway_stream() {
     let (_hold_tx, hold_rx) = oneshot::channel::<()>();
 
     let upstream_task = tokio::spawn(async move {
-        let (mut sock, _) = upstream_listener.accept().await.unwrap();
+        let (sock, _) = upstream_listener.accept().await.unwrap();
+        let mut sock = tls::acceptor(tls::GOOD).accept(sock).await.unwrap();
         let mut req_buf = [0u8; 1024];
         let _ = sock.read(&mut req_buf).await;
         sock.write_all(
@@ -171,8 +176,8 @@ async fn r2_recovery_fences_and_cancels_inflight_gateway_stream() {
     let slot_id = SlotId::new("slot-epoch1").unwrap();
     let key1 = BindingKey::new(slot_id.clone(), world_id, EpochId::FIRST);
     let rule = RouteRule::new(
-        "api.example.com",
-        upstream_addr.port(),
+        "api.test",
+        443,
         "/v1/stream",
         vec![AllowedMethod::Get],
     )
@@ -186,14 +191,22 @@ async fn r2_recovery_fences_and_cancels_inflight_gateway_stream() {
     let gw_listener = GatewayListener::bind_tcp("127.0.0.1:0".parse().unwrap())
         .await
         .unwrap();
-    let proxy_handle = L1ProxyServer::spawn(gw_listener, key1.clone(), fence.clone(), None).unwrap();
+    let (events_tx, _events_rx) = tokio::sync::mpsc::channel(4);
+    let services = ProxyServices {
+        connector: Arc::new(DirectConnector {
+            ssrf: SsrfPolicy::allow_loopback_for_tests(),
+        }),
+        tls: client_tls_config(Some(tls::CA)).unwrap(),
+        audit: events_tx,
+    };
+    let proxy_handle = L1ProxyServer::spawn(gw_listener, &key1, &fence, services).unwrap();
     let proxy_addr = proxy_handle.local_tcp_addr().unwrap();
 
     // 4. Connect a client to the L1 proxy and read the first streamed chunk ("hello") so the
     //    stream is actively in-flight at epoch 1.
     let mut client_sock = TcpStream::connect(proxy_addr).await.unwrap();
     client_sock
-        .write_all(b"GET /v1/stream HTTP/1.1\r\nHost: api.example.com\r\n\r\n")
+        .write_all(b"GET /api.test/v1/stream HTTP/1.1\r\nHost: gateway\r\n\r\n")
         .await
         .unwrap();
     first_chunk_rx.await.unwrap();
@@ -328,11 +341,13 @@ async fn destroy_world_unbinds_gateway_and_crypto_shreds_audit() {
             method: "POST".into(),
             host: "api.openai.com".into(),
             path: "/v1/responses".into(),
+            path_truncated: false,
             status_code: Some(200),
             outcome: AuditOutcome::Allowed,
             bytes_in: 128,
             bytes_out: 512,
             detail: Some("openai-key".into()),
+            count: 1,
         })
         .unwrap();
     assert_eq!(receipt.seq, 1);

@@ -30,6 +30,16 @@ pub const HOP_BY_HOP_HEADERS: &[&str] = &[
     "proxy-connection",
 ];
 
+/// Headers that carry a caller's own credentials. On a route with an injected credential they
+/// are removed from the request, so the sandbox cannot use its own account on an approved host.
+pub const CLIENT_CREDENTIAL_HEADERS: &[&str] = &[
+    "authorization",
+    "x-api-key",
+    "api-key",
+    "x-goog-api-key",
+    "cookie",
+];
+
 /// Additional headers forbidden as custom credential targets.
 const FORBIDDEN_INJECTION_HEADERS: &[&str] = &[
     "host",
@@ -279,9 +289,9 @@ impl AllowedMethod {
 /// Fine-grained L1 capability rule scoped to **host + path_prefix + allowed HTTP methods**.
 #[derive(Debug, Clone)]
 pub struct RouteRule {
-    /// Canonical lowercase target host matched against incoming `Host` header.
+    /// Canonical lowercase target host, matched against the first segment of the request path.
     pub host: String,
-    /// Upstream TCP port (default 80 for HTTP/1.1 reverse proxy).
+    /// Upstream TCP port. A route matches only requests for exactly this port.
     pub upstream_port: u16,
     /// Optional explicit upstream socket address (e.g. for loopback test servers).
     /// Still validated against [`SsrfPolicy`] before connecting.
@@ -331,18 +341,19 @@ impl RouteRule {
         self
     }
 
-    /// Set an explicit upstream socket address override (still subject to [`SsrfPolicy`]).
+    /// Set an explicit upstream socket address override (still subject to [`SsrfPolicy`]). The
+    /// route keeps matching and naming its own `upstream_port`.
     #[must_use]
     pub fn with_upstream_addr(mut self, addr: SocketAddr) -> Self {
         self.upstream_connect_addr = Some(addr);
-        self.upstream_port = addr.port();
         self
     }
 
-    /// Check whether `(canonical_host, validated_path)` matches this rule's host and path prefix.
+    /// Check whether `(canonical_host, port, validated_path)` matches this rule's host, port and
+    /// path prefix.
     #[must_use]
-    pub fn matches_host_and_path(&self, canonical_host: &str, path: &str) -> bool {
-        if self.host != canonical_host {
+    pub fn matches_host_and_path(&self, canonical_host: &str, port: u16, path: &str) -> bool {
+        if self.host != canonical_host || self.upstream_port != port {
             return false;
         }
         path_matches_prefix(path, &self.path_prefix)
@@ -357,12 +368,15 @@ impl RouteRule {
     /// Formatted `Host` header value sent to upstream.
     #[must_use]
     pub fn upstream_host_header(&self) -> String {
-        if self.upstream_port == 80 {
-            self.host.clone()
-        } else if self.host.contains(':') {
-            format!("[{}]:{}", self.host, self.upstream_port)
+        let host = if self.host.contains(':') {
+            format!("[{}]", self.host)
         } else {
-            format!("{}:{}", self.host, self.upstream_port)
+            self.host.clone()
+        };
+        if self.upstream_port == 443 {
+            host
+        } else {
+            format!("{host}:{}", self.upstream_port)
         }
     }
 }
@@ -494,6 +508,25 @@ pub fn validate_path_prefix(prefix: &str) -> Result<String> {
     } else {
         Ok(trimmed.to_owned())
     }
+}
+
+/// Split a validated gateway path `/<host>[:<port>][/<rest>]` into the canonical host, the port
+/// (443 when absent) and the path to send upstream (`/` when `<rest>` is empty).
+pub fn split_target(path: &str) -> Result<(String, u16, &str)> {
+    let tail = path.strip_prefix('/').unwrap_or(path);
+    let (authority, rest) = match tail.find('/') {
+        Some(i) => (&tail[..i], &tail[i..]),
+        None => (tail, "/"),
+    };
+    if let Some((_, port)) = authority.rsplit_once(':')
+        && !port.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(GwError::InvalidPolicy(
+            "invalid port in request target".into(),
+        ));
+    }
+    let (host, port) = parse_http_host_header(authority)?;
+    Ok((host, port.unwrap_or(443), rest))
 }
 
 /// Strictly validate an incoming HTTP request path against traversal and smuggling bypasses.
@@ -807,10 +840,33 @@ pub struct ProxyLimits {
     pub max_request_body_bytes: usize,
     /// Maximum upstream response body size in bytes.
     pub max_response_body_bytes: usize,
-    /// Timeout when connecting to upstream TCP socket.
+    /// Timeout for name resolution plus the TCP connection.
     pub upstream_connect_timeout: Duration,
     /// Timeout waiting for upstream response headers.
     pub upstream_response_timeout: Duration,
+    /// Timeout for the upstream TLS handshake.
+    pub tls_handshake_timeout: Duration,
+    /// Longest silence of the upstream inside a response body.
+    pub response_idle_timeout: Duration,
+    /// Longest time a client may leave response bytes unread.
+    pub client_write_timeout: Duration,
+    /// Time for a complete request header, counted from when the gateway starts waiting for it;
+    /// it therefore also bounds how long a keep-alive connection may stay idle.
+    pub header_read_timeout: Duration,
+    /// Longest silence of the client inside a request body.
+    pub body_read_timeout: Duration,
+    /// Time for a complete request body.
+    pub body_total_timeout: Duration,
+    /// Client connections at a time. Further ones are accepted and closed at once.
+    pub max_connections: usize,
+    /// Memory for the request bodies of all connections together.
+    pub request_body_budget: usize,
+    /// Requests per second, on average.
+    pub requests_per_second: u32,
+    /// Requests that may arrive at once.
+    pub request_burst: u32,
+    /// How often refused requests are summed up in one audit event.
+    pub summary_interval: Duration,
 }
 
 impl Default for ProxyLimits {
@@ -821,7 +877,19 @@ impl Default for ProxyLimits {
             max_request_body_bytes: 4 * 1024 * 1024,
             max_response_body_bytes: 16 * 1024 * 1024,
             upstream_connect_timeout: Duration::from_secs(10),
-            upstream_response_timeout: Duration::from_secs(30),
+            // Non-streaming answers of language models often take minutes.
+            upstream_response_timeout: Duration::from_secs(600),
+            tls_handshake_timeout: Duration::from_secs(10),
+            response_idle_timeout: Duration::from_secs(300),
+            client_write_timeout: Duration::from_secs(300),
+            header_read_timeout: Duration::from_secs(10),
+            body_read_timeout: Duration::from_secs(30),
+            body_total_timeout: Duration::from_secs(120),
+            max_connections: 64,
+            request_body_budget: 32 * 1024 * 1024,
+            requests_per_second: 100,
+            request_burst: 200,
+            summary_interval: Duration::from_secs(5),
         }
     }
 }
@@ -856,9 +924,9 @@ impl Default for CapabilityPolicy {
 /// Result of matching an incoming `(host, path, method)` against a [`CapabilityPolicy`].
 #[derive(Debug)]
 pub enum RouteMatch<'a> {
-    /// Request matched an authorized route rule.
-    Allowed(&'a RouteRule),
-    /// Host + path matched at least one route, but the HTTP method is forbidden.
+    /// Request matched the authorized route rule at this index.
+    Allowed(usize, &'a RouteRule),
+    /// Host, port and path matched at least one route, but the HTTP method is forbidden.
     MethodNotAllowed,
     /// No route matched the requested host and path prefix.
     Denied,
@@ -909,20 +977,26 @@ impl CapabilityPolicy {
     /// Match an incoming request against all configured L1 routes.
     ///
     /// Prefers the most specific (longest `path_prefix`) matching route when multiple rules
-    /// match `(host, path, method)`.
+    /// match `(host, port, path, method)`.
     #[must_use]
-    pub fn match_route(&self, canonical_host: &str, path: &str, method: AllowedMethod) -> RouteMatch<'_> {
-        let mut best_allowed: Option<&RouteRule> = None;
+    pub fn match_route(
+        &self,
+        canonical_host: &str,
+        port: u16,
+        path: &str,
+        method: AllowedMethod,
+    ) -> RouteMatch<'_> {
+        let mut best_allowed: Option<(usize, &RouteRule)> = None;
         let mut saw_host_path_match = false;
 
-        for rule in &self.routes {
-            if rule.matches_host_and_path(canonical_host, path) {
+        for (i, rule) in self.routes.iter().enumerate() {
+            if rule.matches_host_and_path(canonical_host, port, path) {
                 saw_host_path_match = true;
                 if rule.allows_method(method) {
                     match best_allowed {
-                        None => best_allowed = Some(rule),
-                        Some(prev) if rule.path_prefix.len() > prev.path_prefix.len() => {
-                            best_allowed = Some(rule);
+                        None => best_allowed = Some((i, rule)),
+                        Some((_, prev)) if rule.path_prefix.len() > prev.path_prefix.len() => {
+                            best_allowed = Some((i, rule));
                         }
                         _ => {}
                     }
@@ -930,8 +1004,8 @@ impl CapabilityPolicy {
             }
         }
 
-        if let Some(rule) = best_allowed {
-            RouteMatch::Allowed(rule)
+        if let Some((i, rule)) = best_allowed {
+            RouteMatch::Allowed(i, rule)
         } else if saw_host_path_match {
             RouteMatch::MethodNotAllowed
         } else {
@@ -988,6 +1062,65 @@ mod tests {
                 "path should have been rejected: {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn target_is_the_first_path_segment() {
+        for (path, want) in [
+            ("/api.test/v1/x", ("api.test", 443, "/v1/x")),
+            ("/API.Test:8443/v1/", ("api.test", 8443, "/v1/")),
+            ("/api.test", ("api.test", 443, "/")),
+            ("/api.test/", ("api.test", 443, "/")),
+            ("/api.test./v1", ("api.test", 443, "/v1")),
+        ] {
+            let (h, p, r) = split_target(path).unwrap();
+            assert_eq!((h.as_str(), p, r), want, "{path}");
+        }
+        for bad in [
+            "/",
+            "/api.test:/x",
+            "/api.test:0/x",
+            "/api.test:+443/x",
+            "/api.test:65536/x",
+            "/a%2eb/x",
+            "/user@api.test/x",
+            "/api_test/x",
+            "/*",
+            "/::1/x",
+        ] {
+            assert!(split_target(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_route_matches_only_its_own_port_and_keeps_its_own_credential() {
+        use AllowedMethod::{Get, Post};
+        let cred = |l: &str| {
+            CredentialInjection::bearer(l, SecretValue::new(format!("secret-{l}-0123")).unwrap())
+                .unwrap()
+        };
+        let p = CapabilityPolicy::deny_all()
+            .with_route(
+                RouteRule::new("api.test", 443, "/", vec![Get])
+                    .unwrap()
+                    .with_credential(cred("a")),
+            )
+            .with_route(
+                RouteRule::new("api.test", 8443, "/v1", vec![Get, Post])
+                    .unwrap()
+                    .with_credential(cred("b")),
+            );
+        let label = |port, path, m| match p.match_route("api.test", port, path, m) {
+            RouteMatch::Allowed(i, r) => format!("{i} {}", r.credential.as_ref().unwrap().label),
+            other => format!("{other:?}"),
+        };
+        assert_eq!(label(443, "/v1/x", Get), "0 a");
+        assert_eq!(label(8443, "/v1/x", Get), "1 b");
+        assert_eq!(label(443, "/v1/x", Post), "MethodNotAllowed");
+        assert_eq!(label(8443, "/other", Get), "Denied");
+        assert_eq!(label(9999, "/v1/x", Get), "Denied");
+        assert_eq!(p.routes[0].upstream_host_header(), "api.test");
+        assert_eq!(p.routes[1].upstream_host_header(), "api.test:8443");
     }
 
     #[test]

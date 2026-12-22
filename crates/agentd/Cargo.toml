@@ -42,5 +42,8 @@ tonic-build = "0.12"
 [dev-dependencies]
 flate2.workspace = true
 hyper-util = { version = "0.1", features = ["tokio"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = { version = "1", features = ["std"] }
 tempfile = "3"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tower = "0.4"

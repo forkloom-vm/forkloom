@@ -4,50 +4,69 @@
 //! listener (TCP loopback for isolated tests, UDS, or pre-bound `netns` listener fd via
 //! [`GatewayListener::from_std_tcp`] / [`GatewayListener::from_owned_tcp_fd`]).
 //!
+//! A request names its upstream in the path, `/<host>[:<port>]/<path>`, and always travels to it
+//! over TLS.
+//!
 //! Security properties:
-//! - Every connection and request verifies the epoch fence via [`EpochFenceRegistry`].
-//! - Advancing the epoch or revoking the slot immediately aborts both the accept loop and all
-//!   in-flight client/upstream connections.
-//! - Fine-grained route authorization: `host + path_prefix + allowed_methods` with strict
+//! - Everything a request uses belongs to the future that serves its client connection. No task
+//!   is ever detached, so when the client leaves, the slot is revoked or the epoch advances, the
+//!   upstream connection closes and the audit event is sent before the connection's place is free
+//!   again.
+//! - No request goes upstream without a reserved place for its audit event, and each such request
+//!   yields exactly one event. Requests refused before that are summed up.
+//! - Fine-grained route authorization: `host + port + path_prefix + allowed_methods` with strict
 //!   traversal/smuggling validation (`..`, `%2e`, `%2f`, `CONNECT`, `CL+TE`, duplicate `Host`).
 //! - Hop-by-hop headers (including all headers listed in `Connection`) are stripped on both
 //!   request and response paths.
 //! - Host-side credential injection (Bearer or custom header) occurs strictly on the host side;
-//!   real secrets never enter sandbox memory.
-//! - Every upstream target IP (explicit or DNS-resolved) is validated against [`SsrfPolicy`]
-//!   BEFORE connecting, and the socket connects directly to the validated `SocketAddr` (no DNS
-//!   rebinding TOCTOU).
-//! - Upstream response headers and body streams pass through [`ReflectionScanner`] so reflected
-//!   secrets (raw, Base64, URL-encoded, hex-encoded) across arbitrary chunk boundaries are
-//!   immediately aborted (zero secret bytes leaked) or redacted.
+//!   real secrets never enter sandbox memory. The sandbox's own credentials are removed there.
+//! - Upstream response header names, header values and body streams pass through
+//!   [`ReflectionScanner`] so reflected secrets (raw, Base64, URL-encoded, hex-encoded) across
+//!   arbitrary chunk boundaries are immediately aborted (zero secret bytes leaked) or redacted.
 
 use std::collections::HashSet;
+use std::future::poll_fn;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll, ready};
+use std::time::Duration;
 
 use bytes::Bytes;
 use http::header::{self, HeaderName, HeaderValue};
-use http::{HeaderMap, Request, Response, StatusCode, Uri};
-use http_body_util::BodyExt;
+use http::{HeaderMap, Request, Response, StatusCode, Uri, Version};
+use http_body_util::{BodyExt, Full};
 use hyper::body::{Body, Frame, Incoming};
+use hyper::client::conn::http1;
 use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
-use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
+use hyper_util::rt::{TokioIo, TokioTimer};
+use rustls::ClientConfig;
+use rustls_pki_types::ServerName;
+use tokio::net::TcpListener;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::task::{JoinHandle, JoinSet};
+use tokio::time::{Instant, Sleep};
+use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
 use tokio_util::sync::CancellationToken;
 
-use crate::audit::{AuditOutcome, AuditRecord, AuditStore};
+use crate::audit::{AuditOutcome, EventDetail, GatewayEvent, MAX_EVENT_HOST};
 use crate::epoch::{BindingKey, EpochFenceRegistry, SlotBinding};
 use crate::error::{GwError, Result};
+use crate::guard::{BudgetedBuf, StallGuard, TokenBucket};
 use crate::policy::{
-    AllowedMethod, HOP_BY_HOP_HEADERS, ProxyLimits, RouteMatch, RouteRule,
-    parse_http_host_header, validate_request_path,
+    AllowedMethod, CLIENT_CREDENTIAL_HEADERS, CredentialInjection, HOP_BY_HOP_HEADERS, ProxyLimits,
+    RouteMatch, RouteRule, parse_http_host_header, split_target, validate_request_path,
 };
+use crate::reflection::{EncodingVariant, OwnedReflectionStream, ReflectionScanner};
+use crate::upstream::{ConnectFailure, Connector, Io};
+
+/// Pause after a failed `accept`, which is usually a lack of file descriptors.
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
+/// Read buffer of one upstream connection.
+const UPSTREAM_BUFFER: usize = 64 * 1024;
 
 /// Transport listener bound to a single `(slot_id, world_id, daemon_epoch)` gateway identity.
 ///
@@ -121,6 +140,29 @@ impl GatewayListener {
             Self::Uds(_) => None,
         }
     }
+
+    async fn accept(&self) -> io::Result<Box<dyn Io>> {
+        Ok(match self {
+            Self::Tcp(l) => {
+                let (stream, _) = l.accept().await?;
+                let _ = stream.set_nodelay(true);
+                Box::new(stream)
+            }
+            #[cfg(unix)]
+            Self::Uds(l) => Box::new(l.accept().await?.0),
+        })
+    }
+}
+
+/// What a proxy needs besides its policy.
+#[derive(Clone)]
+pub struct ProxyServices {
+    /// Opens upstream connections.
+    pub connector: Arc<dyn Connector>,
+    /// TLS settings for every upstream ([`crate::client_tls_config`]).
+    pub tls: Arc<ClientConfig>,
+    /// Where audit events go. A request is served only after it has reserved a place here.
+    pub audit: mpsc::Sender<GatewayEvent>,
 }
 
 /// Running handle for an [`L1ProxyServer`] bound to a single `(slot_id, world_id, epoch)`.
@@ -128,6 +170,7 @@ impl GatewayListener {
 pub struct L1ProxyHandle {
     local_tcp_addr: Option<SocketAddr>,
     shutdown: CancellationToken,
+    drain: CancellationToken,
     join: JoinHandle<()>,
 }
 
@@ -138,10 +181,16 @@ impl L1ProxyHandle {
         self.local_tcp_addr
     }
 
-    /// Trigger graceful shutdown and wait for the accept loop to exit.
+    /// Cut every connection and wait for the server to end.
     pub async fn shutdown(self) {
         self.shutdown.cancel();
         let _ = self.join.await;
+    }
+
+    /// Stop accepting connections and requests, on open keep-alive connections as well, and let
+    /// the requests in flight finish. [`Self::join`] returns once they have.
+    pub fn drain(&self) {
+        self.drain.cancel();
     }
 
     /// Await completion of the server task (e.g. after `advance_epoch` revokes its binding).
@@ -149,7 +198,7 @@ impl L1ProxyHandle {
         let _ = self.join.await;
     }
 
-    /// Returns `true` if the server accept loop has terminated.
+    /// Returns `true` if the server has ended.
     #[must_use]
     pub fn is_finished(&self) -> bool {
         self.join.is_finished()
@@ -165,168 +214,252 @@ impl L1ProxyServer {
     /// Fails immediately if `binding_key` is not currently active in `registry`.
     pub fn spawn(
         listener: GatewayListener,
-        binding_key: BindingKey,
-        registry: Arc<EpochFenceRegistry>,
-        audit: Option<Arc<AuditStore>>,
+        binding_key: &BindingKey,
+        registry: &EpochFenceRegistry,
+        services: ProxyServices,
     ) -> Result<L1ProxyHandle> {
-        let binding = registry.lookup(&binding_key)?;
-        let binding_cancel = binding.cancel_token().clone();
+        let binding = registry.lookup(binding_key)?;
+        let limits = binding.policy().limits;
+        let shared = Arc::new(Shared {
+            binding,
+            services,
+            limits,
+            connections: Arc::new(Semaphore::new(limits.max_connections)),
+            body_budget: Arc::new(Semaphore::new(limits.request_body_budget)),
+            bucket: Mutex::new(TokenBucket::new(
+                limits.requests_per_second,
+                limits.request_burst,
+            )),
+            refused: Default::default(),
+            drain: CancellationToken::new(),
+        });
         let local_tcp_addr = listener.local_tcp_addr();
         let shutdown = CancellationToken::new();
-        let shutdown_child = shutdown.clone();
-
-        let join = tokio::spawn(async move {
-            run_accept_loop(
-                listener,
-                binding_key,
-                registry,
-                audit,
-                binding_cancel,
-                shutdown_child,
-            )
-            .await;
-        });
-
+        let drain = shared.drain.clone();
+        let join = tokio::spawn(run(listener, shared, shutdown.clone()));
         Ok(L1ProxyHandle {
             local_tcp_addr,
             shutdown,
+            drain,
             join,
         })
     }
 }
 
-async fn run_accept_loop(
+/// Reasons for refusing a request that are counted instead of recorded one by one.
+const SUMMED_UP: [EventDetail; 6] = [
+    EventDetail::Connections,
+    EventDetail::RateLimited,
+    EventDetail::QueueFull,
+    EventDetail::AuditUnavailable,
+    EventDetail::Malformed,
+    EventDetail::Draining,
+];
+
+struct Shared {
+    binding: Arc<SlotBinding>,
+    services: ProxyServices,
+    limits: ProxyLimits,
+    connections: Arc<Semaphore>,
+    body_budget: Arc<Semaphore>,
+    bucket: Mutex<TokenBucket>,
+    /// Refused requests since the last summary, by index in [`SUMMED_UP`].
+    refused: [AtomicU64; SUMMED_UP.len()],
+    drain: CancellationToken,
+}
+
+impl Shared {
+    fn count_refused(&self, why: EventDetail) {
+        if let Some(i) = SUMMED_UP.iter().position(|d| *d == why) {
+            self.refused[i].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    async fn send_summaries(&self) {
+        for (why, n) in SUMMED_UP.iter().zip(&self.refused) {
+            if n.load(Ordering::Relaxed) == 0 {
+                continue;
+            }
+            let Ok(slot) = self.services.audit.reserve().await else {
+                return;
+            };
+            slot.send(GatewayEvent::summary(*why, n.swap(0, Ordering::Relaxed)));
+        }
+    }
+}
+
+/// Accept until revoked, shut down or drained. Returning drops `conns`, which aborts every
+/// connection still open.
+async fn run(listener: GatewayListener, shared: Arc<Shared>, shutdown: CancellationToken) {
+    let mut conns = JoinSet::new();
+    let revoked = shared.binding.cancel_token().clone();
+    let serve = async {
+        accept_until_drained(listener, &shared, &mut conns).await;
+        while conns.join_next().await.is_some() {}
+        shared.send_summaries().await;
+    };
+    let summaries = async {
+        loop {
+            tokio::time::sleep(shared.limits.summary_interval).await;
+            shared.send_summaries().await;
+        }
+    };
+    tokio::select! {
+        biased;
+        () = revoked.cancelled() => {}
+        () = shutdown.cancelled() => {}
+        () = serve => {}
+        () = summaries => {}
+    }
+    conns.shutdown().await;
+}
+
+async fn accept_until_drained(
     listener: GatewayListener,
-    binding_key: BindingKey,
-    registry: Arc<EpochFenceRegistry>,
-    audit: Option<Arc<AuditStore>>,
-    binding_cancel: CancellationToken,
-    shutdown: CancellationToken,
+    shared: &Arc<Shared>,
+    conns: &mut JoinSet<()>,
 ) {
     loop {
-        match &listener {
-            GatewayListener::Tcp(tcp) => {
-                tokio::select! {
-                    biased;
-                    () = binding_cancel.cancelled() => break,
-                    () = shutdown.cancelled() => break,
-                    accepted = tcp.accept() => {
-                        match accepted {
-                            Ok((stream, _peer)) => {
-                                let _ = stream.set_nodelay(true);
-                                spawn_conn_task(
-                                    stream,
-                                    binding_key.clone(),
-                                    Arc::clone(&registry),
-                                    audit.clone(),
-                                    shutdown.clone(),
-                                );
-                            }
-                            Err(e) => {
-                                tracing::warn!(error = %e, "L1 TCP accept error");
-                            }
-                        }
-                    }
+        let accepted = tokio::select! {
+            biased;
+            () = shared.drain.cancelled() => return,
+            Some(_) = conns.join_next() => continue,
+            a = listener.accept() => a,
+        };
+        match accepted {
+            Ok(stream) => {
+                // Over the limit, close at once. Leaving connections in the backlog would keep
+                // Firecracker's descriptors busy instead.
+                if let Ok(permit) = Arc::clone(&shared.connections).try_acquire_owned() {
+                    conns.spawn(serve_connection(stream, Arc::clone(shared), permit));
+                } else {
+                    shared.count_refused(EventDetail::Connections);
                 }
             }
-            #[cfg(unix)]
-            GatewayListener::Uds(uds) => {
-                tokio::select! {
-                    biased;
-                    () = binding_cancel.cancelled() => break,
-                    () = shutdown.cancelled() => break,
-                    accepted = uds.accept() => {
-                        match accepted {
-                            Ok((stream, _peer)) => {
-                                spawn_conn_task(
-                                    stream,
-                                    binding_key.clone(),
-                                    Arc::clone(&registry),
-                                    audit.clone(),
-                                    shutdown.clone(),
-                                );
-                            }
-                            Err(e) => {
-                                tracing::warn!(error = %e, "L1 UDS accept error");
-                            }
-                        }
-                    }
-                }
+            Err(e) => {
+                tracing::warn!(error = %e, "L1 accept error");
+                tokio::time::sleep(ACCEPT_BACKOFF).await;
             }
         }
     }
 }
 
-fn spawn_conn_task<S>(
-    stream: S,
-    binding_key: BindingKey,
-    registry: Arc<EpochFenceRegistry>,
-    audit: Option<Arc<AuditStore>>,
-    shutdown: CancellationToken,
-) where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    tokio::spawn(async move {
-        let Ok(binding) = registry.lookup(&binding_key) else {
-            return;
-        };
-        let _conn_guard = binding.track_connection();
-        let cancel = binding.cancel_token().clone();
-        let limits = binding.policy().limits;
-
-        let io = TokioIo::new(stream);
-        let svc_key = binding_key.clone();
-        let svc_reg = Arc::clone(&registry);
-        let svc_audit = audit.clone();
-
-        let service = service_fn(move |req: Request<Incoming>| {
-            let key = svc_key.clone();
-            let reg = Arc::clone(&svc_reg);
-            let aud = svc_audit.clone();
-            async move {
-                Ok::<Response<ProxyBody>, std::convert::Infallible>(
-                    handle_request(req, &key, &reg, aud).await,
-                )
-            }
-        });
-
-        let mut builder = hyper::server::conn::http1::Builder::new();
-        builder
-            .max_buf_size(limits.max_header_bytes.max(8192))
-            .keep_alive(true);
-
-        let conn = builder.serve_connection(io, service);
-
+/// Serve one client connection. Everything a request uses (its upstream connection, buffers and
+/// pending audit event) is owned by this future, and nothing is spawned: when the client leaves
+/// or the binding is revoked, dropping the future ends it all before `_permit` is returned.
+async fn serve_connection(stream: Box<dyn Io>, shared: Arc<Shared>, _permit: OwnedSemaphorePermit) {
+    let _active = shared.binding.track_connection();
+    let limits = shared.limits;
+    let svc_shared = Arc::clone(&shared);
+    let service = service_fn(move |req: Request<Incoming>| {
+        let shared = Arc::clone(&svc_shared);
+        async move { Ok::<_, std::convert::Infallible>(handle_request(req, &shared).await) }
+    });
+    let conn = hyper::server::conn::http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(limits.header_read_timeout)
+        .max_buf_size(limits.max_header_bytes.max(8192))
+        .serve_connection(
+            TokioIo::new(StallGuard::new(stream, limits.client_write_timeout)),
+            service,
+        );
+    tokio::pin!(conn);
+    let mut draining = false;
+    let res = loop {
         tokio::select! {
             biased;
-            () = cancel.cancelled() => {
-                tracing::debug!(slot = %binding_key.slot_id, "aborted in-flight L1 connection on epoch fence");
+            () = shared.drain.cancelled(), if !draining => {
+                draining = true;
+                // Closes an idle connection now, a busy one after its current response.
+                conn.as_mut().graceful_shutdown();
             }
-            () = shutdown.cancelled() => {}
-            res = conn => {
-                if let Err(e) = res {
-                    tracing::debug!(error = %e, "L1 HTTP/1.1 connection closed");
-                }
-            }
+            res = conn.as_mut() => break res,
         }
-    });
+    };
+    if let Err(e) = res {
+        if e.is_parse() {
+            shared.count_refused(EventDetail::Malformed);
+        }
+        tracing::debug!(error = %e, "L1 HTTP/1.1 connection closed");
+    }
 }
 
-/// Custom `http_body::Body` supporting both buffered error/small responses and live streaming
-/// responses with mid-stream abort capability.
+/// The audit event of one request and its reserved place in the queue. Exactly one event comes
+/// out: the one given to [`Self::finish`], or `ClientAborted` when the request is dropped first.
+struct RequestAudit {
+    slot: Option<mpsc::OwnedPermit<GatewayEvent>>,
+    event: GatewayEvent,
+    revoked: CancellationToken,
+}
+
+impl RequestAudit {
+    fn finish(&mut self, outcome: AuditOutcome, detail: Option<EventDetail>) {
+        if let Some(slot) = self.slot.take() {
+            self.event.outcome = outcome;
+            self.event.detail = detail;
+            slot.send(self.event.clone());
+        }
+    }
+}
+
+impl Drop for RequestAudit {
+    fn drop(&mut self) {
+        if let Some(slot) = self.slot.take() {
+            if self.revoked.is_cancelled() {
+                self.event.outcome = AuditOutcome::EpochRevoked;
+            }
+            slot.send(self.event.clone());
+        }
+    }
+}
+
+/// A request that gets an error response instead of an upstream one.
+struct Reject {
+    status: StatusCode,
+    msg: &'static str,
+    outcome: AuditOutcome,
+    detail: EventDetail,
+}
+
+impl Reject {
+    const fn new(
+        status: StatusCode,
+        msg: &'static str,
+        outcome: AuditOutcome,
+        detail: EventDetail,
+    ) -> Self {
+        Self {
+            status,
+            msg,
+            outcome,
+            detail,
+        }
+    }
+
+    const fn denied(status: StatusCode, msg: &'static str, detail: EventDetail) -> Self {
+        Self::new(status, msg, AuditOutcome::Denied, detail)
+    }
+
+    const fn upstream(status: StatusCode, msg: &'static str, detail: EventDetail) -> Self {
+        Self::new(status, msg, AuditOutcome::UpstreamError, detail)
+    }
+
+    const fn limit(msg: &'static str, detail: EventDetail) -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            msg,
+            AuditOutcome::LimitExceeded,
+            detail,
+        )
+    }
+}
+
+/// Response body: an error text or a response that fits the scan window, nothing (the headers
+/// speak for themselves), or a live upstream stream.
 enum ProxyBody {
     Buffered(Option<Bytes>),
-    Stream(mpsc::Receiver<std::result::Result<Bytes, io::Error>>),
-}
-
-impl ProxyBody {
-    fn from_text(text: &'static str) -> Self {
-        Self::Buffered(Some(Bytes::from_static(text.as_bytes())))
-    }
-
-    fn from_bytes(bytes: Bytes) -> Self {
-        Self::Buffered(Some(bytes))
-    }
+    Empty,
+    Stream(Option<Bytes>, Box<UpstreamBody>, RequestAudit),
 }
 
 impl Body for ProxyBody {
@@ -338,16 +471,34 @@ impl Body for ProxyBody {
         cx: &mut Context<'_>,
     ) -> Poll<Option<std::result::Result<Frame<Self::Data>, Self::Error>>> {
         match &mut *self {
-            Self::Buffered(opt) => match opt.take() {
-                Some(b) if !b.is_empty() => Poll::Ready(Some(Ok(Frame::data(b)))),
-                _ => Poll::Ready(None),
-            },
-            Self::Stream(rx) => match rx.poll_recv(cx) {
-                Poll::Ready(Some(Ok(b))) => Poll::Ready(Some(Ok(Frame::data(b)))),
-                Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(e))),
-                Poll::Ready(None) => Poll::Ready(None),
-                Poll::Pending => Poll::Pending,
-            },
+            Self::Buffered(b) => Poll::Ready(
+                b.take()
+                    .filter(|b| !b.is_empty())
+                    .map(|b| Ok(Frame::data(b))),
+            ),
+            Self::Empty => Poll::Ready(None),
+            Self::Stream(first, body, audit) => {
+                let next = match first.take() {
+                    Some(b) => Some(Ok(b)),
+                    None => ready!(body.poll_safe(cx)),
+                };
+                Poll::Ready(match next {
+                    Some(Ok(b)) => {
+                        audit.event.bytes_out += b.len() as u64;
+                        Some(Ok(Frame::data(b)))
+                    }
+                    // An error here makes hyper cut the connection, so the client can never take
+                    // a truncated response for a complete one.
+                    Some(Err(rej)) => {
+                        audit.finish(rej.outcome, Some(rej.detail));
+                        Some(Err(io::Error::other(rej.msg)))
+                    }
+                    None => {
+                        audit.finish(allowed(body.redacted), None);
+                        None
+                    }
+                })
+            }
         }
     }
 }
@@ -356,874 +507,623 @@ fn plain_response(status: StatusCode, msg: &'static str) -> Response<ProxyBody> 
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-        .header(header::CONTENT_LENGTH, msg.len().to_string())
-        .body(ProxyBody::from_text(msg))
+        .header(header::CONTENT_LENGTH, msg.len())
+        .body(ProxyBody::Buffered(Some(Bytes::from_static(
+            msg.as_bytes(),
+        ))))
         .expect("valid plain response")
 }
 
-#[allow(clippy::too_many_arguments)]
-fn record_audit(
-    audit: Option<&AuditStore>,
-    key: &BindingKey,
-    method: &str,
-    host: &str,
-    path: &str,
-    status: Option<u16>,
-    outcome: AuditOutcome,
-    bytes_in: u64,
-    bytes_out: u64,
-    detail: Option<String>,
-) {
-    let Some(store) = audit else {
-        return;
+/// Admit the request (or count it as refused), then serve it with an audit event reserved.
+async fn handle_request(req: Request<Incoming>, shared: &Shared) -> Response<ProxyBody> {
+    let refuse = |status, msg, why| {
+        shared.count_refused(why);
+        plain_response(status, msg)
     };
-    let rec = AuditRecord {
-        timestamp_ms: AuditRecord::now_ms(),
-        world_id: key.world_id,
-        epoch: key.epoch,
-        slot_id: key.slot_id.to_string(),
-        method: method.to_owned(),
-        host: host.to_owned(),
-        path: path.to_owned(),
-        status_code: status,
-        outcome,
-        bytes_in,
-        bytes_out,
-        detail,
+    // `graceful_shutdown` does not stop a connection that had sent part of a request header.
+    if shared.drain.is_cancelled() {
+        return refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "gateway is shutting down",
+            EventDetail::Draining,
+        );
+    }
+    if !shared
+        .bucket
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take()
+    {
+        return refuse(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many requests",
+            EventDetail::RateLimited,
+        );
+    }
+    let Ok(slot) = shared.services.audit.clone().try_reserve_owned() else {
+        return refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "audit queue is full",
+            EventDetail::QueueFull,
+        );
     };
-    if let Err(e) = store.append_record(rec) {
-        tracing::warn!(error = %e, world = %key.world_id, "failed to append audit record");
+    let mut audit = RequestAudit {
+        slot: Some(slot),
+        event: GatewayEvent::new(AllowedMethod::from_http(req.method()), "", req.uri().path()),
+        revoked: shared.binding.cancel_token().clone(),
+    };
+    let rej = match proxy_request(req, shared, &mut audit.event).await {
+        Ok(up) => {
+            audit.event.status_code = Some(up.status.as_u16());
+            let body = match up.body {
+                UpstreamAnswer::Complete(bytes) => {
+                    audit.event.bytes_out = bytes.as_ref().map_or(0, |b| b.len() as u64);
+                    audit.finish(allowed(up.redacted), None);
+                    bytes.map_or(ProxyBody::Empty, |b| ProxyBody::Buffered(Some(b)))
+                }
+                UpstreamAnswer::Stream(first, body) => ProxyBody::Stream(Some(first), body, audit),
+            };
+            let mut resp = Response::new(body);
+            *resp.status_mut() = up.status;
+            *resp.headers_mut() = up.headers;
+            return resp;
+        }
+        Err(rej) => rej,
+    };
+    if rej.detail == EventDetail::AuditUnavailable {
+        audit.slot = None;
+        return refuse(rej.status, rej.msg, rej.detail);
+    }
+    audit.event.status_code = Some(rej.status.as_u16());
+    audit.finish(rej.outcome, Some(rej.detail));
+    plain_response(rej.status, rej.msg)
+}
+
+const fn allowed(redacted: bool) -> AuditOutcome {
+    if redacted {
+        AuditOutcome::ReflectionRedacted
+    } else {
+        AuditOutcome::Allowed
     }
 }
 
-async fn handle_request(
+/// An upstream response that has passed every check so far.
+struct UpstreamResponse {
+    status: StatusCode,
+    headers: HeaderMap,
+    redacted: bool,
+    body: UpstreamAnswer,
+}
+
+enum UpstreamAnswer {
+    /// The whole body, or `None` if this response never has one.
+    Complete(Option<Bytes>),
+    /// The first bytes that are safe to send, and the rest.
+    Stream(Bytes, Box<UpstreamBody>),
+}
+
+/// Check the request against the policy, send it upstream and wait for the response to start.
+async fn proxy_request(
     req: Request<Incoming>,
-    binding_key: &BindingKey,
-    registry: &EpochFenceRegistry,
-    audit_arc: Option<Arc<AuditStore>>,
-) -> Response<ProxyBody> {
-    let audit = audit_arc.as_deref();
-    let method_str = req.method().as_str().to_owned();
-    let raw_path = req.uri().path().to_owned();
+    shared: &Shared,
+    event: &mut GatewayEvent,
+) -> std::result::Result<UpstreamResponse, Reject> {
+    let limits = &shared.limits;
+    let policy = shared.binding.policy();
+    let scanner = shared.binding.scanner();
 
-    // 1. Verify active epoch fence binding on every request.
-    let binding = match registry.lookup(binding_key) {
-        Ok(b) => b,
-        Err(_) => {
-            record_audit(
-                audit,
-                binding_key,
-                &method_str,
-                "",
-                &raw_path,
-                Some(StatusCode::FORBIDDEN.as_u16()),
-                AuditOutcome::EpochRevoked,
-                0,
-                0,
-                Some("binding revoked or epoch stale".into()),
-            );
-            return plain_response(StatusCode::FORBIDDEN, "gateway binding revoked or stale");
-        }
-    };
-
-    let policy = binding.policy();
-    let limits = policy.limits;
-    let cancel = binding.cancel_token().clone();
-
-    // 2. Reject CONNECT / TRACE and disallowed methods early.
-    let Some(allowed_method) = AllowedMethod::from_http(req.method()) else {
-        record_audit(
-            audit,
-            binding_key,
-            &method_str,
-            "",
-            &raw_path,
-            Some(StatusCode::METHOD_NOT_ALLOWED.as_u16()),
-            AuditOutcome::Denied,
-            0,
-            0,
-            Some("method forbidden on L1 reverse proxy".into()),
-        );
-        return plain_response(
+    // An HTTP/1.0 client can only tell the end of a stream by the connection closing, so it would
+    // take a response that was cut off for a complete one.
+    if req.version() != Version::HTTP_11 {
+        return Err(Reject::denied(
+            StatusCode::HTTP_VERSION_NOT_SUPPORTED,
+            "the gateway speaks HTTP/1.1 only",
+            EventDetail::HttpVersion,
+        ));
+    }
+    let Some(method) = AllowedMethod::from_http(req.method()) else {
+        return Err(Reject::denied(
             StatusCode::METHOD_NOT_ALLOWED,
             "HTTP method forbidden on L1 reverse proxy",
-        );
+            EventDetail::MethodForbidden,
+        ));
     };
-
-    // 3. Enforce header count & total header byte caps.
-    if let Err(msg) = check_header_limits(req.headers(), limits) {
-        record_audit(
-            audit,
-            binding_key,
-            &method_str,
-            "",
-            &raw_path,
-            Some(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE.as_u16()),
-            AuditOutcome::Denied,
-            0,
-            0,
-            Some(msg.into()),
-        );
-        return plain_response(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE, msg);
-    }
-
-    // 4. Anti-smuggling: reject Transfer-Encoding + Content-Length or duplicate Content-Length.
-    if req.headers().contains_key(header::TRANSFER_ENCODING)
-        && req.headers().contains_key(header::CONTENT_LENGTH)
-    {
-        return plain_response(
+    check_header_limits(req.headers(), limits).map_err(|msg| {
+        Reject::denied(
+            StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+            msg,
+            EventDetail::HeadersTooLarge,
+        )
+    })?;
+    let content_length = check_framing(req.headers())?;
+    check_host_header(req.headers())?;
+    if req.uri().authority().is_some() {
+        return Err(Reject::denied(
             StatusCode::BAD_REQUEST,
-            "ambiguous Content-Length and Transfer-Encoding",
-        );
-    }
-    if req.headers().get_all(header::CONTENT_LENGTH).iter().count() > 1 {
-        return plain_response(StatusCode::BAD_REQUEST, "duplicate Content-Length header");
+            "absolute-form request target is not supported",
+            EventDetail::AbsoluteForm,
+        ));
     }
 
-    // 5. Extract & validate Host header (mandatory, unique, consistent with absolute-form URI).
-    let canonical_host = match extract_validated_host(&req) {
-        Ok(h) => h,
-        Err(msg) => {
-            record_audit(
-                audit,
-                binding_key,
-                &method_str,
-                "",
-                &raw_path,
-                Some(StatusCode::BAD_REQUEST.as_u16()),
-                AuditOutcome::Denied,
-                0,
-                0,
-                Some(msg.into()),
-            );
-            return plain_response(StatusCode::BAD_REQUEST, msg);
-        }
+    let path = req.uri().path();
+    validate_request_path(path).map_err(|_| {
+        Reject::denied(
+            StatusCode::BAD_REQUEST,
+            "invalid or unsafe request path",
+            EventDetail::BadPath,
+        )
+    })?;
+    let (host, port, rest) = split_target(path).map_err(|_| {
+        Reject::denied(
+            StatusCode::BAD_REQUEST,
+            "the request path must start with /<host>[:<port>]/",
+            EventDetail::BadTarget,
+        )
+    })?;
+    event.set_path(rest);
+    event.host = if port == 443 {
+        host.clone()
+    } else {
+        format!("{host}:{port}")
     };
-
-    // 6. Validate request path against traversal / encoded smuggling.
-    if validate_request_path(&raw_path).is_err() {
-        record_audit(
-            audit,
-            binding_key,
-            &method_str,
-            &canonical_host,
-            &raw_path,
-            Some(StatusCode::BAD_REQUEST.as_u16()),
-            AuditOutcome::Denied,
-            0,
-            0,
-            Some("invalid request path".into()),
-        );
-        return plain_response(StatusCode::BAD_REQUEST, "invalid or unsafe request path");
-    }
-
-    // 7. Capability policy authorization: host + path_prefix + method.
-    let rule: RouteRule = match policy.match_route(&canonical_host, &raw_path, allowed_method) {
-        RouteMatch::Allowed(r) => r.clone(),
+    event.host.truncate(MAX_EVENT_HOST);
+    let (index, rule) = match policy.match_route(&host, port, rest, method) {
+        RouteMatch::Allowed(i, r) => (i, r),
         RouteMatch::MethodNotAllowed => {
-            record_audit(
-                audit,
-                binding_key,
-                &method_str,
-                &canonical_host,
-                &raw_path,
-                Some(StatusCode::METHOD_NOT_ALLOWED.as_u16()),
-                AuditOutcome::Denied,
-                0,
-                0,
-                Some("HTTP method not permitted for route".into()),
-            );
-            return plain_response(
+            return Err(Reject::denied(
                 StatusCode::METHOD_NOT_ALLOWED,
                 "HTTP method not permitted by capability policy",
-            );
+                EventDetail::RouteMethod,
+            ));
         }
         RouteMatch::Denied => {
-            record_audit(
-                audit,
-                binding_key,
-                &method_str,
-                &canonical_host,
-                &raw_path,
-                Some(StatusCode::FORBIDDEN.as_u16()),
-                AuditOutcome::Denied,
-                0,
-                0,
-                Some("host or path not permitted by capability policy".into()),
-            );
-            return plain_response(
+            return Err(Reject::denied(
                 StatusCode::FORBIDDEN,
-                "host or path denied by capability policy",
-            );
+                "host, port or path denied by capability policy",
+                EventDetail::NoRoute,
+            ));
         }
     };
+    event.route = u32::try_from(index).ok();
 
-    // 8. Check declared Content-Length against request body cap before reading body.
-    if let Some(cl_val) = req.headers().get(header::CONTENT_LENGTH) {
-        let Ok(cl_str) = cl_val.to_str() else {
-            return plain_response(StatusCode::BAD_REQUEST, "invalid Content-Length header");
-        };
-        let Ok(cl) = cl_str.trim().parse::<usize>() else {
-            return plain_response(StatusCode::BAD_REQUEST, "malformed Content-Length header");
-        };
-        if cl > limits.max_request_body_bytes {
-            record_audit(
-                audit,
-                binding_key,
-                &method_str,
-                &canonical_host,
-                &raw_path,
-                Some(StatusCode::PAYLOAD_TOO_LARGE.as_u16()),
-                AuditOutcome::Denied,
-                cl as u64,
-                0,
-                Some("request body exceeds policy cap".into()),
-            );
-            return plain_response(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "request body exceeds gateway limit",
-            );
-        }
+    let too_large = || {
+        Reject::denied(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "request body exceeds gateway limit",
+            EventDetail::BodyTooLarge,
+        )
+    };
+    if content_length.is_some_and(|n| n > limits.max_request_body_bytes as u64) {
+        return Err(too_large());
     }
-
-    // 9. Build upstream request headers (strip hop-by-hop + host-side credential injection).
-    let (parts, incoming_body) = req.into_parts();
-    let upstream_headers = match build_upstream_headers(&parts.headers, &rule, &binding) {
-        Ok(h) => h,
-        Err((status, msg)) => {
-            record_audit(
-                audit,
-                binding_key,
-                &method_str,
-                &canonical_host,
-                &raw_path,
-                Some(status.as_u16()),
-                AuditOutcome::Denied,
-                0,
-                0,
-                Some(msg.into()),
-            );
-            return plain_response(status, msg);
-        }
+    let headers = build_upstream_headers(req.headers(), rule, scanner.has_secrets())?;
+    let target = match req.uri().query() {
+        Some(q) => format!("{rest}?{q}"),
+        None => rest.to_owned(),
     };
+    let target = Uri::try_from(target).map_err(|_| {
+        Reject::denied(
+            StatusCode::BAD_REQUEST,
+            "invalid request target",
+            EventDetail::BadPath,
+        )
+    })?;
 
-    // 10. Collect incoming request body with strict byte cap, raced against epoch cancellation.
-    let req_body_bytes = match collect_limited_body(
-        incoming_body,
-        limits.max_request_body_bytes,
-        &cancel,
+    let (parts, body) = req.into_parts();
+    let body = tokio::time::timeout(
+        limits.body_total_timeout,
+        collect_body(body, shared, too_large),
     )
     .await
-    {
-        Ok(b) => b,
-        Err(BodyReadError::TooLarge) => {
-            record_audit(
-                audit,
-                binding_key,
-                &method_str,
-                &canonical_host,
-                &raw_path,
-                Some(StatusCode::PAYLOAD_TOO_LARGE.as_u16()),
-                AuditOutcome::Denied,
-                limits.max_request_body_bytes as u64,
-                0,
-                Some("streamed request body exceeded limit".into()),
-            );
-            return plain_response(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "request body exceeds gateway limit",
-            );
-        }
-        Err(BodyReadError::Cancelled) => {
-            record_audit(
-                audit,
-                binding_key,
-                &method_str,
-                &canonical_host,
-                &raw_path,
-                Some(StatusCode::FORBIDDEN.as_u16()),
-                AuditOutcome::EpochRevoked,
-                0,
-                0,
-                Some("request cancelled by epoch fence".into()),
-            );
-            return plain_response(StatusCode::FORBIDDEN, "gateway binding revoked");
-        }
-        Err(BodyReadError::Io) => {
-            return plain_response(StatusCode::BAD_REQUEST, "failed reading request body");
-        }
-    };
-    let bytes_in = req_body_bytes.len() as u64;
+    .unwrap_or_else(|_| Err(body_timeout()))?;
+    event.bytes_in = body.len() as u64;
 
-    // 11. Resolve & SSRF-validate upstream SocketAddr BEFORE connecting (eliminates DNS rebinding TOCTOU).
-    let target_addr = match resolve_and_validate_upstream(&rule, &policy.ssrf, &cancel).await {
-        Ok(addr) => addr,
-        Err(UpstreamResolveError::Ssrf(reason)) => {
-            record_audit(
-                audit,
-                binding_key,
-                &method_str,
-                &canonical_host,
-                &raw_path,
-                Some(StatusCode::FORBIDDEN.as_u16()),
-                AuditOutcome::SsrfBlocked,
-                bytes_in,
-                0,
-                Some(reason),
-            );
-            return plain_response(StatusCode::FORBIDDEN, "upstream IP blocked by SSRF policy");
-        }
-        Err(UpstreamResolveError::Cancelled) => {
-            return plain_response(StatusCode::FORBIDDEN, "gateway binding revoked");
-        }
-        Err(UpstreamResolveError::DnsFailed) => {
-            record_audit(
-                audit,
-                binding_key,
-                &method_str,
-                &canonical_host,
-                &raw_path,
-                Some(StatusCode::BAD_GATEWAY.as_u16()),
-                AuditOutcome::UpstreamError,
-                bytes_in,
-                0,
-                Some("upstream DNS resolution failed".into()),
-            );
-            return plain_response(StatusCode::BAD_GATEWAY, "upstream DNS resolution failed");
-        }
-    };
+    let mut upstream_req = Request::new(Full::new(body));
+    *upstream_req.method_mut() = parts.method;
+    *upstream_req.uri_mut() = target;
+    *upstream_req.headers_mut() = headers;
 
-    // 12. Connect to validated upstream SocketAddr with connect timeout + epoch cancellation.
-    let upstream_stream = match connect_upstream(target_addr, limits, &cancel).await {
-        Ok(s) => s,
-        Err(ConnectError::Cancelled) => {
-            return plain_response(StatusCode::FORBIDDEN, "gateway binding revoked");
-        }
-        Err(ConnectError::Timeout) => {
-            record_audit(
-                audit,
-                binding_key,
-                &method_str,
-                &canonical_host,
-                &raw_path,
-                Some(StatusCode::GATEWAY_TIMEOUT.as_u16()),
-                AuditOutcome::UpstreamError,
-                bytes_in,
-                0,
-                Some("upstream connect timeout".into()),
-            );
-            return plain_response(StatusCode::GATEWAY_TIMEOUT, "upstream connect timeout");
-        }
-        Err(ConnectError::Io) => {
-            record_audit(
-                audit,
-                binding_key,
-                &method_str,
-                &canonical_host,
-                &raw_path,
-                Some(StatusCode::BAD_GATEWAY.as_u16()),
-                AuditOutcome::UpstreamError,
-                bytes_in,
-                0,
-                Some("upstream TCP connect failed".into()),
-            );
-            return plain_response(StatusCode::BAD_GATEWAY, "upstream connect failed");
-        }
-    };
+    let stream = connect_tls(index, rule, shared).await?;
+    let (conn, resp) = exchange(upstream_req, stream, limits).await?;
+    let (resp, body) = resp.into_parts();
 
-    // 13. Perform HTTP/1.1 upstream handshake and send request.
-    let (mut sender, conn) = match hyper::client::conn::http1::handshake(TokioIo::new(upstream_stream)).await {
-        Ok(pair) => pair,
-        Err(_) => {
-            return plain_response(StatusCode::BAD_GATEWAY, "upstream HTTP handshake failed");
-        }
-    };
-
-    let conn_cancel = cancel.clone();
-    tokio::spawn(async move {
-        tokio::select! {
-            biased;
-            () = conn_cancel.cancelled() => {}
-            res = conn => {
-                if let Err(e) = res {
-                    tracing::debug!(error = %e, "upstream HTTP/1.1 connection closed");
-                }
-            }
-        }
-    });
-
-    // Preserve exact origin-form path + optional query string.
-    let path_and_query = parts
-        .uri
-        .path_and_query()
-        .map_or("/", http::uri::PathAndQuery::as_str);
-    let Ok(upstream_uri) = Uri::try_from(path_and_query) else {
-        return plain_response(StatusCode::BAD_REQUEST, "invalid request target URI");
-    };
-
-    let mut upstream_req = Request::builder()
-        .method(parts.method)
-        .uri(upstream_uri)
-        .body(http_body_util::Full::new(req_body_bytes))
-        .expect("valid upstream request");
-    *upstream_req.headers_mut() = upstream_headers;
-
-    let upstream_resp = tokio::select! {
-        biased;
-        () = cancel.cancelled() => {
-            return plain_response(StatusCode::FORBIDDEN, "gateway binding revoked");
-        }
-        res = tokio::time::timeout(limits.upstream_response_timeout, sender.send_request(upstream_req)) => {
-            match res {
-                Ok(Ok(r)) => r,
-                Ok(Err(_)) => {
-                    record_audit(
-                        audit,
-                        binding_key,
-                        &method_str,
-                        &canonical_host,
-                        &raw_path,
-                        Some(StatusCode::BAD_GATEWAY.as_u16()),
-                        AuditOutcome::UpstreamError,
-                        bytes_in,
-                        0,
-                        Some("upstream request failed".into()),
-                    );
-                    return plain_response(StatusCode::BAD_GATEWAY, "upstream request failed");
-                }
-                Err(_) => {
-                    record_audit(
-                        audit,
-                        binding_key,
-                        &method_str,
-                        &canonical_host,
-                        &raw_path,
-                        Some(StatusCode::GATEWAY_TIMEOUT.as_u16()),
-                        AuditOutcome::UpstreamError,
-                        bytes_in,
-                        0,
-                        Some("upstream response timeout".into()),
-                    );
-                    return plain_response(StatusCode::GATEWAY_TIMEOUT, "upstream response timeout");
-                }
-            }
-        }
-    };
-
-    // 14. Validate upstream response headers, check declared response Content-Length cap,
-    //     fail closed on compressed responses when secrets are active, strip hop-by-hop headers,
-    //     and scan response header values for secret reflection.
-    let (resp_parts, upstream_body) = upstream_resp.into_parts();
-    if check_header_limits(&resp_parts.headers, limits).is_err() {
-        return plain_response(
+    if resp.status == StatusCode::SWITCHING_PROTOCOLS {
+        return Err(Reject::upstream(
+            StatusCode::BAD_GATEWAY,
+            "upstream switched protocols",
+            EventDetail::UpstreamUpgrade,
+        ));
+    }
+    check_header_limits(&resp.headers, limits).map_err(|_| {
+        Reject::upstream(
             StatusCode::BAD_GATEWAY,
             "upstream response headers exceed gateway limit",
-        );
+            EventDetail::ResponseHeaders,
+        )
+    })?;
+    let (mut headers, redacted) = sanitize_response_headers(&resp.headers, scanner)?;
+    if resp.status == StatusCode::NO_CONTENT {
+        headers.remove(header::CONTENT_LENGTH);
     }
-    if let Some(cl_val) = resp_parts.headers.get(header::CONTENT_LENGTH)
-        && let Ok(cl_str) = cl_val.to_str()
-        && let Ok(cl) = cl_str.trim().parse::<usize>()
-        && cl > limits.max_response_body_bytes
+    // These never have a body; a `Content-Length` describes what a GET would have returned.
+    if method == AllowedMethod::Head
+        || matches!(
+            resp.status,
+            StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED
+        )
     {
-        record_audit(
-            audit,
-            binding_key,
-            &method_str,
-            &canonical_host,
-            &raw_path,
-            Some(StatusCode::BAD_GATEWAY.as_u16()),
-            AuditOutcome::UpstreamError,
-            bytes_in,
-            0,
-            Some("upstream response Content-Length exceeds cap".into()),
-        );
-        return plain_response(
-            StatusCode::BAD_GATEWAY,
-            "upstream response body exceeds gateway limit",
-        );
+        return Ok(UpstreamResponse {
+            status: resp.status,
+            headers,
+            redacted,
+            body: UpstreamAnswer::Complete(None),
+        });
     }
-
-    let scanner = binding.scanner();
-    if scanner.has_secrets() && has_non_identity_content_encoding(&resp_parts.headers) {
-        record_audit(
-            audit,
-            binding_key,
-            &method_str,
-            &canonical_host,
-            &raw_path,
-            Some(StatusCode::BAD_GATEWAY.as_u16()),
-            AuditOutcome::CompressedResponseBlocked,
-            bytes_in,
-            0,
-            Some("compressed upstream response blocked while secrets active".into()),
-        );
-        return plain_response(
+    if scanner.has_secrets() && has_non_identity_content_encoding(&resp.headers) {
+        return Err(Reject::new(
             StatusCode::BAD_GATEWAY,
             "compressed upstream response blocked while secrets are active",
-        );
+            AuditOutcome::CompressedResponseBlocked,
+            EventDetail::Compressed,
+        ));
     }
-
-    let (clean_resp_headers, header_redacted) =
-        match sanitize_response_headers(&resp_parts.headers, scanner) {
-            Ok(pair) => pair,
-            Err(GwError::SecretReflected { label, variant }) => {
-                record_audit(
-                    audit,
-                    binding_key,
-                    &method_str,
-                    &canonical_host,
-                    &raw_path,
-                    Some(StatusCode::BAD_GATEWAY.as_u16()),
-                    AuditOutcome::ReflectionBlocked,
-                    bytes_in,
-                    0,
-                    Some(format!("header reflection blocked ({label}, {variant:?})")),
-                );
-                return plain_response(
-                    StatusCode::BAD_GATEWAY,
-                    "upstream response blocked: secret reflection detected in headers",
-                );
-            }
-            Err(_) => {
-                return plain_response(
-                    StatusCode::BAD_GATEWAY,
-                    "failed scanning upstream response headers",
-                );
-            }
-        };
-
-    // 15. Stream upstream response body through the sliding-window anti-reflection scanner.
-    //
-    // Pull frames until either:
-    // - the first safe output chunk is ready to flush (streaming mode for large bodies), OR
-    // - the entire body finishes cleanly (buffered exact Content-Length response), OR
-    // - a reflection / limit / cancellation triggers BEFORE any byte is emitted (clean 502/403).
-    match stream_and_scan_response(
-        resp_parts.status,
-        clean_resp_headers,
-        header_redacted,
-        upstream_body,
-        Arc::clone(&binding),
-        binding_key.clone(),
-        method_str.clone(),
-        canonical_host.clone(),
-        raw_path.clone(),
-        bytes_in,
-        audit_arc.clone(),
-    )
-    .await
+    if body
+        .size_hint()
+        .exact()
+        .is_some_and(|n| n > limits.max_response_body_bytes as u64)
     {
-        Ok(resp) => resp,
-        Err((status, msg, outcome, detail)) => {
-            record_audit(
-                audit_arc.as_deref(),
-                binding_key,
-                &method_str,
-                &canonical_host,
-                &raw_path,
-                Some(status.as_u16()),
-                outcome,
-                bytes_in,
-                0,
-                detail,
-            );
-            plain_response(status, msg)
-        }
+        return Err(response_too_large());
     }
-}
+    headers.remove(header::CONTENT_LENGTH);
 
-#[allow(clippy::too_many_arguments)]
-async fn stream_and_scan_response(
-    status: StatusCode,
-    mut resp_headers: HeaderMap,
-    header_redacted: bool,
-    mut upstream_body: Incoming,
-    binding: Arc<SlotBinding>,
-    binding_key: BindingKey,
-    method: String,
-    host: String,
-    path: String,
-    bytes_in: u64,
-    audit: Option<Arc<AuditStore>>,
-) -> std::result::Result<Response<ProxyBody>, (StatusCode, &'static str, AuditOutcome, Option<String>)>
-{
-    let scanner = Arc::clone(binding.scanner());
-    let limits = binding.policy().limits;
-    let cancel = binding.cancel_token().clone();
-
-    let mut stream_scan = scanner.new_owned_stream();
-    let mut total_raw_read = 0usize;
-    let mut first_safe_chunk: Option<Bytes> = None;
-    let mut eof_reached = false;
-
-    loop {
-        let next_frame = tokio::select! {
-            biased;
-            () = cancel.cancelled() => {
-                return Err((
-                    StatusCode::FORBIDDEN,
-                    "gateway binding revoked",
-                    AuditOutcome::EpochRevoked,
-                    Some("response aborted by epoch fence".into()),
-                ));
-            }
-            frame = upstream_body.frame() => frame,
-        };
-
-        match next_frame {
-            Some(Ok(frame)) => {
-                if let Some(data) = frame.data_ref() {
-                    total_raw_read = total_raw_read.saturating_add(data.len());
-                    if total_raw_read > limits.max_response_body_bytes {
-                        return Err((
-                            StatusCode::BAD_GATEWAY,
-                            "upstream response body exceeds gateway limit",
-                            AuditOutcome::UpstreamError,
-                            Some("response body exceeded cap".into()),
-                        ));
-                    }
-                    match stream_scan.push_chunk(data) {
-                        Ok(safe) => {
-                            if !safe.is_empty() {
-                                first_safe_chunk = Some(Bytes::from(safe));
-                                break;
-                            }
-                        }
-                        Err(GwError::SecretReflected { label, variant }) => {
-                            return Err((
-                                StatusCode::BAD_GATEWAY,
-                                "upstream response blocked: secret reflection detected",
-                                AuditOutcome::ReflectionBlocked,
-                                Some(format!("body reflection blocked ({label}, {variant:?})")),
-                            ));
-                        }
-                        Err(_) => {
-                            return Err((
-                                StatusCode::BAD_GATEWAY,
-                                "upstream response scan error",
-                                AuditOutcome::UpstreamError,
-                                None,
-                            ));
-                        }
-                    }
-                }
-            }
-            Some(Err(_)) => {
-                return Err((
-                    StatusCode::BAD_GATEWAY,
-                    "error reading upstream response body",
-                    AuditOutcome::UpstreamError,
-                    None,
-                ));
-            }
-            None => {
-                eof_reached = true;
-                break;
-            }
-        }
-    }
-
-    if eof_reached {
-        let tail = match stream_scan.finish() {
-            Ok(t) => t,
-            Err(GwError::SecretReflected { label, variant }) => {
-                return Err((
-                    StatusCode::BAD_GATEWAY,
-                    "upstream response blocked: secret reflection detected",
-                    AuditOutcome::ReflectionBlocked,
-                    Some(format!("body reflection blocked ({label}, {variant:?})")),
-                ));
-            }
-            Err(_) => {
-                return Err((
-                    StatusCode::BAD_GATEWAY,
-                    "upstream response scan error",
-                    AuditOutcome::UpstreamError,
-                    None,
-                ));
-            }
-        };
-
-        let bytes_out = tail.len() as u64;
-        let outcome = if header_redacted || !stream_scan.matches().is_empty() {
-            AuditOutcome::ReflectionRedacted
-        } else {
-            AuditOutcome::Allowed
-        };
-        record_audit(
-            audit.as_deref(),
-            &binding_key,
-            &method,
-            &host,
-            &path,
-            Some(status.as_u16()),
-            outcome,
-            bytes_in,
-            bytes_out,
-            None,
-        );
-
-        resp_headers.remove(header::TRANSFER_ENCODING);
-        resp_headers.insert(
-            header::CONTENT_LENGTH,
-            HeaderValue::from_str(&tail.len().to_string()).expect("decimal header"),
-        );
-
-        let mut resp = Response::builder()
-            .status(status)
-            .body(ProxyBody::from_bytes(Bytes::from(tail)))
-            .expect("valid buffered response");
-        *resp.headers_mut() = resp_headers;
-        return Ok(resp);
-    }
-
-    // Large / streaming response: send headers + first safe chunk immediately, then continue
-    // scanning remaining upstream chunks live; abort immediately on reflection or epoch fence.
-    resp_headers.remove(header::CONTENT_LENGTH);
-    resp_headers.remove(header::TRANSFER_ENCODING);
-
-    let (tx, rx) = mpsc::channel::<std::result::Result<Bytes, io::Error>>(8);
-    let mut bytes_out = 0u64;
-    if let Some(first) = first_safe_chunk {
-        bytes_out += first.len() as u64;
-        let _ = tx.send(Ok(first)).await;
-    }
-
-    tokio::spawn(async move {
-        let mut outcome = AuditOutcome::Allowed;
-        let mut detail: Option<String> = None;
-
-        loop {
-            let next_frame = tokio::select! {
-                biased;
-                () = cancel.cancelled() => {
-                    outcome = AuditOutcome::EpochRevoked;
-                    detail = Some("stream aborted by epoch fence".into());
-                    let _ = tx
-                        .send(Err(io::Error::new(
-                            io::ErrorKind::ConnectionAborted,
-                            "gateway binding revoked",
-                        )))
-                        .await;
-                    break;
-                }
-                frame = upstream_body.frame() => frame,
-            };
-
-            match next_frame {
-                Some(Ok(frame)) => {
-                    if let Some(data) = frame.data_ref() {
-                        total_raw_read = total_raw_read.saturating_add(data.len());
-                        if total_raw_read > limits.max_response_body_bytes {
-                            outcome = AuditOutcome::UpstreamError;
-                            detail = Some("streamed response body exceeded cap".into());
-                            let _ = tx
-                                .send(Err(io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    "response body limit exceeded",
-                                )))
-                                .await;
-                            break;
-                        }
-                        match stream_scan.push_chunk(data) {
-                            Ok(safe) => {
-                                if !safe.is_empty() {
-                                    bytes_out += safe.len() as u64;
-                                    if tx.send(Ok(Bytes::from(safe))).await.is_err() {
-                                        break;
-                                    }
-                                }
-                            }
-                            Err(GwError::SecretReflected { label, variant }) => {
-                                outcome = AuditOutcome::ReflectionBlocked;
-                                detail =
-                                    Some(format!("stream reflection blocked ({label}, {variant:?})"));
-                                let _ = tx
-                                    .send(Err(io::Error::new(
-                                        io::ErrorKind::PermissionDenied,
-                                        "secret reflection detected",
-                                    )))
-                                    .await;
-                                break;
-                            }
-                            Err(_) => {
-                                outcome = AuditOutcome::UpstreamError;
-                                let _ = tx
-                                    .send(Err(io::Error::other("reflection scanner error")))
-                                    .await;
-                                break;
-                            }
-                        }
-                    }
-                }
-                Some(Err(e)) => {
-                    outcome = AuditOutcome::UpstreamError;
-                    detail = Some(format!("upstream body read error: {e}"));
-                    let _ = tx
-                        .send(Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "upstream body error",
-                        )))
-                        .await;
-                    break;
-                }
-                None => {
-                    match stream_scan.finish() {
-                        Ok(tail) => {
-                            if !tail.is_empty() {
-                                bytes_out += tail.len() as u64;
-                                let _ = tx.send(Ok(Bytes::from(tail))).await;
-                            }
-                            if header_redacted || !stream_scan.matches().is_empty() {
-                                outcome = AuditOutcome::ReflectionRedacted;
-                            }
-                        }
-                        Err(GwError::SecretReflected { label, variant }) => {
-                            outcome = AuditOutcome::ReflectionBlocked;
-                            detail =
-                                Some(format!("stream tail reflection blocked ({label}, {variant:?})"));
-                            let _ = tx
-                                .send(Err(io::Error::new(
-                                    io::ErrorKind::PermissionDenied,
-                                    "secret reflection detected",
-                                )))
-                                .await;
-                        }
-                        Err(_) => {
-                            outcome = AuditOutcome::UpstreamError;
-                            let _ = tx
-                                .send(Err(io::Error::other("reflection scanner finish error")))
-                                .await;
-                        }
-                    }
-                    break;
-                }
-            }
-        }
-
-        record_audit(
-            audit.as_deref(),
-            &binding_key,
-            &method,
-            &host,
-            &path,
-            Some(status.as_u16()),
-            outcome,
-            bytes_in,
-            bytes_out,
-            detail,
-        );
+    let mut body = Box::new(UpstreamBody {
+        conn,
+        body,
+        scan: scanner.new_owned_stream(),
+        received: 0,
+        max: limits.max_response_body_bytes,
+        redacted,
+        ended: false,
+        idle: Box::pin(tokio::time::sleep(limits.response_idle_timeout)),
+        idle_armed: false,
+        idle_timeout: limits.response_idle_timeout,
     });
-
-    let mut resp = Response::builder()
-        .status(status)
-        .body(ProxyBody::Stream(rx))
-        .expect("valid streaming response");
-    *resp.headers_mut() = resp_headers;
-    Ok(resp)
+    // Up to the first bytes that may leave the scan window a problem can still be answered with a
+    // clean error, and a response that ends within it gets an exact length.
+    let mut first = Bytes::new();
+    if let Some(b) = poll_fn(|cx| body.poll_safe(cx)).await {
+        first = b?;
+        if !body.ended {
+            return Ok(UpstreamResponse {
+                status: resp.status,
+                headers,
+                redacted: body.redacted,
+                body: UpstreamAnswer::Stream(first, body),
+            });
+        }
+    }
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(first.len()));
+    Ok(UpstreamResponse {
+        status: resp.status,
+        headers,
+        redacted: body.redacted,
+        body: UpstreamAnswer::Complete(Some(first)),
+    })
 }
 
-fn check_header_limits(headers: &HeaderMap, limits: ProxyLimits) -> std::result::Result<(), &'static str> {
+/// Refuse a request whose length is ambiguous; return the declared one.
+fn check_framing(headers: &HeaderMap) -> std::result::Result<Option<u64>, Reject> {
+    let bad = |msg| Reject::denied(StatusCode::BAD_REQUEST, msg, EventDetail::AmbiguousLength);
+    let mut lengths = headers.get_all(header::CONTENT_LENGTH).iter();
+    let Some(cl) = lengths.next() else {
+        return Ok(None);
+    };
+    if headers.contains_key(header::TRANSFER_ENCODING) {
+        return Err(bad("ambiguous Content-Length and Transfer-Encoding"));
+    }
+    if lengths.next().is_some() {
+        return Err(bad("duplicate Content-Length header"));
+    }
+    let n = cl.to_str().ok().and_then(|s| s.trim().parse().ok());
+    n.map(Some)
+        .ok_or_else(|| bad("malformed Content-Length header"))
+}
+
+/// The target is in the path, so `Host` only names the gateway. It must still be well-formed.
+fn check_host_header(headers: &HeaderMap) -> std::result::Result<(), Reject> {
+    let mut hosts = headers.get_all(header::HOST).iter();
+    let ok = match (hosts.next(), hosts.next()) {
+        (Some(h), None) => h.to_str().is_ok_and(|h| parse_http_host_header(h).is_ok()),
+        _ => false,
+    };
+    if ok {
+        return Ok(());
+    }
+    Err(Reject::denied(
+        StatusCode::BAD_REQUEST,
+        "exactly one valid Host header is required",
+        EventDetail::BadHostHeader,
+    ))
+}
+
+const fn body_timeout() -> Reject {
+    Reject::new(
+        StatusCode::REQUEST_TIMEOUT,
+        "request body took too long",
+        AuditOutcome::LimitExceeded,
+        EventDetail::BodyTimeout,
+    )
+}
+
+const fn response_too_large() -> Reject {
+    Reject::upstream(
+        StatusCode::BAD_GATEWAY,
+        "upstream response body exceeds gateway limit",
+        EventDetail::ResponseTooLarge,
+    )
+}
+
+/// Read the whole request body. The caller bounds the total time.
+async fn collect_body(
+    mut body: Incoming,
+    shared: &Shared,
+    too_large: impl Fn() -> Reject,
+) -> std::result::Result<Bytes, Reject> {
+    let mut buf = BudgetedBuf::new(Arc::clone(&shared.body_budget));
+    loop {
+        let frame = tokio::time::timeout(shared.limits.body_read_timeout, body.frame())
+            .await
+            .map_err(|_| body_timeout())?;
+        let frame = match frame {
+            None => return Ok(buf.into_bytes()),
+            Some(Ok(f)) => f,
+            Some(Err(_)) => {
+                return Err(Reject::new(
+                    StatusCode::BAD_REQUEST,
+                    "failed reading request body",
+                    AuditOutcome::ClientAborted,
+                    EventDetail::BodyRead,
+                ));
+            }
+        };
+        let Some(data) = frame.data_ref() else {
+            continue;
+        };
+        if buf.len().saturating_add(data.len()) > shared.limits.max_request_body_bytes {
+            return Err(too_large());
+        }
+        if !buf.extend(data) {
+            return Err(Reject::limit(
+                "too much request data in flight, try again later",
+                EventDetail::BodyBudget,
+            ));
+        }
+    }
+}
+
+type UpstreamStream = TlsStream<Box<dyn Io>>;
+type UpstreamConn = Pin<Box<http1::Connection<TokioIo<UpstreamStream>, Full<Bytes>>>>;
+
+/// Get a connection to the upstream and authenticate it.
+async fn connect_tls(
+    index: usize,
+    rule: &RouteRule,
+    shared: &Shared,
+) -> std::result::Result<UpstreamStream, Reject> {
+    let connect = shared.services.connector.connect(index, rule);
+    let stream = match tokio::time::timeout(shared.limits.upstream_connect_timeout, connect).await {
+        Ok(Ok(s)) => s,
+        Err(_) => {
+            return Err(Reject::upstream(
+                StatusCode::GATEWAY_TIMEOUT,
+                "upstream connect timeout",
+                EventDetail::ConnectTimeout,
+            ));
+        }
+        Ok(Err(why)) => {
+            return Err(match why {
+                ConnectFailure::Busy => Reject::limit(
+                    "too many upstream connections, try again later",
+                    EventDetail::Connections,
+                ),
+                ConnectFailure::Dns => Reject::upstream(
+                    StatusCode::BAD_GATEWAY,
+                    "upstream DNS resolution failed",
+                    EventDetail::DnsFailed,
+                ),
+                ConnectFailure::Ssrf => Reject::new(
+                    StatusCode::FORBIDDEN,
+                    "upstream IP blocked by SSRF policy",
+                    AuditOutcome::SsrfBlocked,
+                    EventDetail::ForbiddenAddress,
+                ),
+                ConnectFailure::Connect => Reject::upstream(
+                    StatusCode::BAD_GATEWAY,
+                    "upstream connect failed",
+                    EventDetail::ConnectFailed,
+                ),
+                ConnectFailure::Audit => Reject::limit(
+                    "audit records cannot be stored",
+                    EventDetail::AuditUnavailable,
+                ),
+            });
+        }
+    };
+    let failed = || {
+        Reject::upstream(
+            StatusCode::BAD_GATEWAY,
+            "upstream TLS handshake failed",
+            EventDetail::TlsFailed,
+        )
+    };
+    let name = ServerName::try_from(rule.host.clone()).map_err(|_| failed())?;
+    let tls = TlsConnector::from(Arc::clone(&shared.services.tls)).connect(name, stream);
+    match tokio::time::timeout(shared.limits.tls_handshake_timeout, tls).await {
+        Ok(Ok(s)) => Ok(s),
+        Ok(Err(e)) => {
+            tracing::debug!(host = %rule.host, error = %e, "upstream TLS handshake failed");
+            Err(failed())
+        }
+        Err(_) => Err(Reject::upstream(
+            StatusCode::GATEWAY_TIMEOUT,
+            "upstream TLS handshake timeout",
+            EventDetail::TlsTimeout,
+        )),
+    }
+}
+
+/// Send the request and wait for the response header. Unless it has ended already, the connection
+/// comes back too, because nothing but its owner makes it progress.
+async fn exchange(
+    req: Request<Full<Bytes>>,
+    stream: UpstreamStream,
+    limits: &ProxyLimits,
+) -> std::result::Result<(Option<UpstreamConn>, Response<Incoming>), Reject> {
+    let failed = || {
+        Reject::upstream(
+            StatusCode::BAD_GATEWAY,
+            "upstream request failed",
+            EventDetail::UpstreamRequest,
+        )
+    };
+    let (mut sender, conn) = http1::Builder::new()
+        .max_buf_size(UPSTREAM_BUFFER)
+        .handshake(TokioIo::new(stream))
+        .await
+        .map_err(|_| failed())?;
+    let mut conn = Some(Box::pin(conn));
+    let resp = {
+        let mut resp = std::pin::pin!(sender.send_request(req));
+        let both = poll_fn(|cx| {
+            drive(&mut conn, cx);
+            resp.as_mut().poll(cx)
+        });
+        tokio::time::timeout(limits.upstream_response_timeout, both).await
+    };
+    match resp {
+        Ok(Ok(r)) => Ok((conn, r)),
+        Ok(Err(_)) => Err(failed()),
+        Err(_) => Err(Reject::upstream(
+            StatusCode::GATEWAY_TIMEOUT,
+            "upstream response timeout",
+            EventDetail::UpstreamTimeout,
+        )),
+    }
+}
+
+/// Let the upstream connection progress. Its errors also reach the response it belongs to.
+fn drive(conn: &mut Option<UpstreamConn>, cx: &mut Context<'_>) {
+    if let Some(c) = conn
+        && c.as_mut().poll(cx).is_ready()
+    {
+        *conn = None;
+    }
+}
+
+/// The body of an upstream response, scanned for secrets, together with the connection it comes
+/// from.
+struct UpstreamBody {
+    conn: Option<UpstreamConn>,
+    body: Incoming,
+    scan: OwnedReflectionStream,
+    received: usize,
+    max: usize,
+    /// A secret was replaced, in a header or in the body.
+    redacted: bool,
+    ended: bool,
+    idle: Pin<Box<Sleep>>,
+    idle_armed: bool,
+    idle_timeout: Duration,
+}
+
+impl UpstreamBody {
+    /// The next bytes that are certain not to belong to a secret. `None` or an error is final.
+    fn poll_safe(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<std::result::Result<Bytes, Reject>>> {
+        while !self.ended {
+            drive(&mut self.conn, cx);
+            let scanned = match Pin::new(&mut self.body).poll_frame(cx) {
+                Poll::Pending => {
+                    if !self.idle_armed {
+                        self.idle_armed = true;
+                        self.idle.as_mut().reset(Instant::now() + self.idle_timeout);
+                    }
+                    ready!(self.idle.as_mut().poll(cx));
+                    return self.fail(Reject::upstream(
+                        StatusCode::GATEWAY_TIMEOUT,
+                        "upstream went silent",
+                        EventDetail::ResponseIdle,
+                    ));
+                }
+                Poll::Ready(Some(Err(_))) => {
+                    return self.fail(Reject::upstream(
+                        StatusCode::BAD_GATEWAY,
+                        "error reading upstream response body",
+                        EventDetail::ResponseRead,
+                    ));
+                }
+                Poll::Ready(Some(Ok(frame))) => {
+                    self.idle_armed = false;
+                    // Trailers are not forwarded.
+                    let Some(data) = frame.data_ref() else {
+                        continue;
+                    };
+                    self.received = self.received.saturating_add(data.len());
+                    if self.received > self.max {
+                        return self.fail(response_too_large());
+                    }
+                    self.scan.push_chunk(data)
+                }
+                Poll::Ready(None) => {
+                    self.ended = true;
+                    self.conn = None;
+                    self.scan.finish()
+                }
+            };
+            self.redacted |= !self.scan.matches().is_empty();
+            match scanned {
+                Ok(safe) if safe.is_empty() => {}
+                Ok(safe) => return Poll::Ready(Some(Ok(Bytes::from(safe)))),
+                Err(e) => return self.fail(reflected(&e, EventDetail::BodyReflection)),
+            }
+        }
+        Poll::Ready(None)
+    }
+
+    fn fail(&mut self, why: Reject) -> Poll<Option<std::result::Result<Bytes, Reject>>> {
+        self.ended = true;
+        self.conn = None;
+        Poll::Ready(Some(Err(why)))
+    }
+}
+
+/// Turn a scanner error into a response.
+fn reflected(e: &GwError, detail: fn(EncodingVariant) -> EventDetail) -> Reject {
+    match e {
+        GwError::SecretReflected { variant, .. } => blocked(detail(*variant)),
+        _ => Reject::upstream(
+            StatusCode::BAD_GATEWAY,
+            "upstream response scan error",
+            EventDetail::ResponseRead,
+        ),
+    }
+}
+
+const fn blocked(detail: EventDetail) -> Reject {
+    Reject::new(
+        StatusCode::BAD_GATEWAY,
+        "upstream response blocked: secret reflection detected",
+        AuditOutcome::ReflectionBlocked,
+        detail,
+    )
+}
+
+fn check_header_limits(
+    headers: &HeaderMap,
+    limits: &ProxyLimits,
+) -> std::result::Result<(), &'static str> {
     if headers.len() > limits.max_header_count {
         return Err("too many HTTP headers");
     }
@@ -1235,31 +1135,6 @@ fn check_header_limits(headers: &HeaderMap, limits: ProxyLimits) -> std::result:
         return Err("HTTP headers exceed maximum allowed size");
     }
     Ok(())
-}
-
-fn extract_validated_host(req: &Request<Incoming>) -> std::result::Result<String, &'static str> {
-    let mut hosts = req.headers().get_all(header::HOST).iter();
-    let Some(first) = hosts.next() else {
-        return Err("missing required Host header");
-    };
-    if hosts.next().is_some() {
-        return Err("duplicate Host headers are forbidden");
-    }
-    let Ok(host_str) = first.to_str() else {
-        return Err("non-ASCII Host header");
-    };
-    let (canonical_host, _port) =
-        parse_http_host_header(host_str).map_err(|_| "malformed Host header")?;
-
-    // If request-target is absolute-form (`http://example.com/path`), authority host MUST match Host header.
-    if let Some(uri_host) = req.uri().host() {
-        let (uri_canonical, _) =
-            parse_http_host_header(uri_host).map_err(|_| "malformed URI authority host")?;
-        if uri_canonical != canonical_host {
-            return Err("URI host does not match Host header");
-        }
-    }
-    Ok(canonical_host)
 }
 
 fn collect_connection_nominated_headers(headers: &HeaderMap) -> HashSet<String> {
@@ -1277,93 +1152,76 @@ fn collect_connection_nominated_headers(headers: &HeaderMap) -> HashSet<String> 
     extra
 }
 
+/// The sandbox must have sent the placeholder a credential asks for, once and exactly.
+fn check_placeholder(
+    incoming: &HeaderMap,
+    cred: &CredentialInjection,
+) -> std::result::Result<(), Reject> {
+    let Some(expected) = &cred.require_placeholder else {
+        return Ok(());
+    };
+    let mut vals = incoming.get_all(cred.header_name()).iter();
+    match (vals.next(), vals.next()) {
+        (Some(v), None) if v.to_str().is_ok_and(|v| v.trim() == expected) => Ok(()),
+        _ => Err(Reject::denied(
+            StatusCode::FORBIDDEN,
+            "missing or wrong credential placeholder header",
+            EventDetail::Placeholder,
+        )),
+    }
+}
+
 fn build_upstream_headers(
     incoming: &HeaderMap,
     rule: &RouteRule,
-    binding: &SlotBinding,
-) -> std::result::Result<HeaderMap, (StatusCode, &'static str)> {
-    let conn_nominated = collect_connection_nominated_headers(incoming);
-    let mut out = HeaderMap::new();
-
-    // If a credential rule requires a sandbox placeholder, verify exact match BEFORE stripping.
-    if let Some(cred) = &rule.credential
-        && let Some(expected_placeholder) = &cred.require_placeholder
-    {
-        let Ok(target_name) = HeaderName::from_bytes(cred.header_name().as_bytes()) else {
-            return Err((StatusCode::INTERNAL_SERVER_ERROR, "invalid credential header"));
-        };
-        let mut vals = incoming.get_all(&target_name).iter();
-        let Some(first) = vals.next() else {
-            return Err((
-                StatusCode::FORBIDDEN,
-                "missing required credential placeholder header",
-            ));
-        };
-        if vals.next().is_some() {
-            return Err((
-                StatusCode::FORBIDDEN,
-                "duplicate credential placeholder headers",
-            ));
-        }
-        let Ok(actual) = first.to_str() else {
-            return Err((StatusCode::FORBIDDEN, "invalid credential placeholder"));
-        };
-        if actual.trim() != expected_placeholder.as_str() {
-            return Err((StatusCode::FORBIDDEN, "credential placeholder mismatch"));
-        }
+    has_secrets: bool,
+) -> std::result::Result<HeaderMap, Reject> {
+    let nominated = collect_connection_nominated_headers(incoming);
+    if let Some(cred) = &rule.credential {
+        check_placeholder(incoming, cred)?;
     }
-
-    let cred_header_name = rule.credential.as_ref().map(|c| c.header_name().to_owned());
-
+    let mut out = HeaderMap::new();
     for (name, value) in incoming {
         let lower = name.as_str();
-        if HOP_BY_HOP_HEADERS.contains(&lower) || conn_nominated.contains(lower) {
-            continue;
+        // `Host` is replaced below. The gateway buffers the body, so it computes the length
+        // itself and has already answered `Expect: 100-continue`.
+        let dropped = HOP_BY_HOP_HEADERS.contains(&lower)
+            || nominated.contains(lower)
+            || matches!(lower, "host" | "content-length" | "expect")
+            // A compressed response could carry a secret past the scanner.
+            || (lower == "accept-encoding" && has_secrets)
+            || rule
+                .credential
+                .as_ref()
+                .is_some_and(|c| c.header_name() == lower || CLIENT_CREDENTIAL_HEADERS.contains(&lower));
+        if !dropped {
+            out.append(name.clone(), value.clone());
         }
-        // Replace Host with canonical upstream host below.
-        if lower == "host" {
-            continue;
-        }
-        // Strip sandbox-supplied Content-Length (hyper computes exact length from buffered body).
-        if lower == "content-length" {
-            continue;
-        }
-        // Strip sandbox-supplied Accept-Encoding when secrets are active so upstream cannot
-        // compress reflected secrets past the anti-reflection scanner.
-        if lower == "accept-encoding" && binding.scanner().has_secrets() {
-            continue;
-        }
-        // Strip any sandbox-supplied header with the same name as our injected credential so
-        // the sandbox cannot smuggle a duplicate credential header.
-        if cred_header_name.as_deref() == Some(lower) {
-            continue;
-        }
-        out.append(name.clone(), value.clone());
     }
 
-    // Set canonical upstream Host header.
-    let host_val = HeaderValue::from_str(&rule.upstream_host_header())
-        .map_err(|_| (StatusCode::BAD_REQUEST, "invalid upstream host header"))?;
-    out.insert(header::HOST, host_val);
-
-    // Force `Accept-Encoding: identity` when secrets are active.
-    if binding.scanner().has_secrets() {
+    // Route rules are validated when they are built, so none of these conversions fails.
+    let unusable = || {
+        Reject::denied(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "route cannot be expressed as HTTP headers",
+            EventDetail::UpstreamRequest,
+        )
+    };
+    let host = HeaderValue::from_str(&rule.upstream_host_header()).map_err(|_| unusable())?;
+    out.insert(header::HOST, host);
+    if has_secrets {
         out.insert(
             header::ACCEPT_ENCODING,
             HeaderValue::from_static("identity"),
         );
     }
-
-    // Inject real credential strictly on the host side.
     if let Some(cred) = &rule.credential {
-        let name = HeaderName::from_bytes(cred.header_name().as_bytes())
-            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "invalid credential header"))?;
-        let formatted = cred.formatted_header_value();
-        let val = HeaderValue::from_str(formatted.as_str())
-            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "invalid credential value"))?;
-        out.insert(name, val);
+        let name = HeaderName::from_bytes(cred.header_name().as_bytes()).map_err(|_| unusable())?;
+        let mut value = HeaderValue::from_str(cred.formatted_header_value().as_str())
+            .map_err(|_| unusable())?;
+        value.set_sensitive(true);
+        out.insert(name, value);
     }
-
     Ok(out)
 }
 
@@ -1382,131 +1240,34 @@ fn has_non_identity_content_encoding(headers: &HeaderMap) -> bool {
     false
 }
 
+/// The headers to pass on, and whether a secret was replaced in one of them.
 fn sanitize_response_headers(
     incoming: &HeaderMap,
-    scanner: &crate::reflection::ReflectionScanner,
-) -> Result<(HeaderMap, bool)> {
-    let conn_nominated = collect_connection_nominated_headers(incoming);
+    scanner: &ReflectionScanner,
+) -> std::result::Result<(HeaderMap, bool), Reject> {
+    let nominated = collect_connection_nominated_headers(incoming);
     let mut out = HeaderMap::new();
-    let mut any_redacted = false;
-
+    let mut redacted = false;
     for (name, value) in incoming {
         let lower = name.as_str();
-        if HOP_BY_HOP_HEADERS.contains(&lower) || conn_nominated.contains(lower) {
+        if HOP_BY_HOP_HEADERS.contains(&lower) || nominated.contains(lower) {
             continue;
         }
+        if let Some(m) = scanner.scan_header_name(lower) {
+            return Err(blocked(EventDetail::HeaderReflection(m.variant)));
+        }
+        let mut value = value.clone();
         if scanner.has_secrets() {
-            let (scanned, matches) = scanner.scan_complete(value.as_bytes())?;
-            if !matches.is_empty() {
-                any_redacted = true;
-                let redacted_val = HeaderValue::from_bytes(&scanned).map_err(|_| {
-                    GwError::InvalidPolicy("redacted header value invalid".into())
-                })?;
-                out.append(name.clone(), redacted_val);
-                continue;
+            let (scanned, matches) = scanner
+                .scan_complete(value.as_bytes())
+                .map_err(|e| reflected(&e, EventDetail::HeaderReflection))?;
+            if let Some(m) = matches.first() {
+                redacted = true;
+                value = HeaderValue::from_bytes(&scanned)
+                    .map_err(|_| blocked(EventDetail::HeaderReflection(m.variant)))?;
             }
         }
-        out.append(name.clone(), value.clone());
+        out.append(name.clone(), value);
     }
-    Ok((out, any_redacted))
-}
-
-enum BodyReadError {
-    TooLarge,
-    Cancelled,
-    Io,
-}
-
-async fn collect_limited_body(
-    mut body: Incoming,
-    max_bytes: usize,
-    cancel: &CancellationToken,
-) -> std::result::Result<Bytes, BodyReadError> {
-    let mut buf = Vec::new();
-    loop {
-        let frame = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(BodyReadError::Cancelled),
-            f = body.frame() => f,
-        };
-        match frame {
-            Some(Ok(f)) => {
-                if let Some(data) = f.data_ref() {
-                    if buf.len().saturating_add(data.len()) > max_bytes {
-                        return Err(BodyReadError::TooLarge);
-                    }
-                    buf.extend_from_slice(data);
-                }
-            }
-            Some(Err(_)) => return Err(BodyReadError::Io),
-            None => return Ok(Bytes::from(buf)),
-        }
-    }
-}
-
-enum UpstreamResolveError {
-    Ssrf(String),
-    DnsFailed,
-    Cancelled,
-}
-
-async fn resolve_and_validate_upstream(
-    rule: &RouteRule,
-    ssrf: &crate::policy::SsrfPolicy,
-    cancel: &CancellationToken,
-) -> std::result::Result<SocketAddr, UpstreamResolveError> {
-    if let Some(addr) = rule.upstream_connect_addr {
-        ssrf.check_ip(addr.ip())
-            .map_err(|e| UpstreamResolveError::Ssrf(e.to_string()))?;
-        return Ok(addr);
-    }
-
-    let lookup = tokio::select! {
-        biased;
-        () = cancel.cancelled() => return Err(UpstreamResolveError::Cancelled),
-        res = tokio::net::lookup_host((rule.host.as_str(), rule.upstream_port)) => res,
-    };
-
-    let addrs: Vec<SocketAddr> = lookup
-        .map_err(|_| UpstreamResolveError::DnsFailed)?
-        .collect();
-    if addrs.is_empty() {
-        return Err(UpstreamResolveError::DnsFailed);
-    }
-
-    // Fail closed if ANY returned DNS record points to a blocked SSRF address (defends against
-    // dual-record DNS rebinding / split-horizon tricks).
-    for addr in &addrs {
-        ssrf.check_ip(addr.ip())
-            .map_err(|e| UpstreamResolveError::Ssrf(e.to_string()))?;
-    }
-
-    Ok(addrs[0])
-}
-
-enum ConnectError {
-    Cancelled,
-    Timeout,
-    Io,
-}
-
-async fn connect_upstream(
-    addr: SocketAddr,
-    limits: ProxyLimits,
-    cancel: &CancellationToken,
-) -> std::result::Result<TcpStream, ConnectError> {
-    tokio::select! {
-        biased;
-        () = cancel.cancelled() => Err(ConnectError::Cancelled),
-        res = tokio::time::timeout(limits.upstream_connect_timeout, TcpStream::connect(addr)) => {
-            match res {
-                Ok(Ok(stream)) => {
-                    let _ = stream.set_nodelay(true);
-                    Ok(stream)
-                }
-                Ok(Err(_)) => Err(ConnectError::Io),
-                Err(_) => Err(ConnectError::Timeout),
-            }
-        }
-    }
+    Ok((out, redacted))
 }

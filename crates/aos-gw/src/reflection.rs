@@ -7,7 +7,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder, AhoCorasickKind, MatchKind};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
@@ -44,18 +44,15 @@ pub struct ReflectionMatch {
     pub variant: EncodingVariant,
 }
 
-#[derive(Debug, Clone)]
-struct PatternMeta {
-    label: String,
-    variant: EncodingVariant,
-}
-
 /// Compiled immutable multi-pattern anti-reflection scanner shared across connections
 /// belonging to a single `(slot_id, world_id, epoch)` binding.
 #[derive(Debug)]
 pub struct ReflectionScanner {
     automaton: Option<AhoCorasick>,
-    pattern_meta: Vec<PatternMeta>,
+    /// The patterns that could be (part of) a header name, matched without regard to case, and
+    /// for each its index in `pattern_meta`.
+    names: Option<(AhoCorasick, Vec<usize>)>,
+    pattern_meta: Vec<ReflectionMatch>,
     max_pattern_len: usize,
     action: ReflectionAction,
 }
@@ -68,7 +65,7 @@ impl ReflectionScanner {
     ) -> Result<Self> {
         let mut seen: HashSet<Vec<u8>> = HashSet::new();
         let mut patterns: Vec<Vec<u8>> = Vec::new();
-        let mut pattern_meta: Vec<PatternMeta> = Vec::new();
+        let mut pattern_meta: Vec<ReflectionMatch> = Vec::new();
 
         let mut push_pattern = |pat: Vec<u8>, label: &str, variant: EncodingVariant| {
             if pat.is_empty() {
@@ -76,7 +73,7 @@ impl ReflectionScanner {
             }
             if seen.insert(pat.clone()) {
                 patterns.push(pat);
-                pattern_meta.push(PatternMeta {
+                pattern_meta.push(ReflectionMatch {
                     label: label.to_owned(),
                     variant,
                 });
@@ -122,6 +119,7 @@ impl ReflectionScanner {
         if patterns.is_empty() {
             return Ok(Self {
                 automaton: None,
+                names: None,
                 pattern_meta: Vec::new(),
                 max_pattern_len: 0,
                 action,
@@ -132,10 +130,28 @@ impl ReflectionScanner {
 
         // Use LeftmostLongest so Redact mode consumes full padded encodings (e.g. `YWJjZA==`
         // rather than redacting `YWJjZA` and leaving `==`).
+        // Never a DFA, which the crate picks by itself for up to 100 patterns: with secrets of a
+        // few KiB its transition table takes hundreds of MiB, more than a gateway may use.
+        let failed =
+            |e| GwError::InvalidPolicy(format!("failed to compile reflection scanner: {e}"));
         let automaton = AhoCorasickBuilder::new()
             .match_kind(MatchKind::LeftmostLongest)
+            .kind(Some(AhoCorasickKind::ContiguousNFA))
             .build(&patterns)
-            .map_err(|e| GwError::InvalidPolicy(format!("failed to compile reflection scanner: {e}")))?;
+            .map_err(failed)?;
+        let name_ids: Vec<usize> = (0..patterns.len())
+            .filter(|&i| patterns[i].iter().all(|&b| is_header_name_byte(b)))
+            .collect();
+        let names = if name_ids.is_empty() {
+            None
+        } else {
+            let ac = AhoCorasickBuilder::new()
+                .ascii_case_insensitive(true)
+                .kind(Some(AhoCorasickKind::ContiguousNFA))
+                .build(name_ids.iter().map(|&i| &patterns[i]))
+                .map_err(failed)?;
+            Some((ac, name_ids))
+        };
 
         // Zeroize temporary pattern copies containing secret derivations.
         for pat in &mut patterns {
@@ -147,6 +163,7 @@ impl ReflectionScanner {
 
         Ok(Self {
             automaton: Some(automaton),
+            names,
             pattern_meta,
             max_pattern_len,
             action,
@@ -158,6 +175,7 @@ impl ReflectionScanner {
     pub fn empty(action: ReflectionAction) -> Self {
         Self {
             automaton: None,
+            names: None,
             pattern_meta: Vec::new(),
             max_pattern_len: 0,
             action,
@@ -180,6 +198,15 @@ impl ReflectionScanner {
     #[must_use]
     pub const fn max_pattern_len(&self) -> usize {
         self.max_pattern_len
+    }
+
+    /// Look for a secret in a response header name. Header names are lowercased in transit, so
+    /// this ignores case. A match cannot be redacted, only refused.
+    #[must_use]
+    pub fn scan_header_name(&self, name: &str) -> Option<&ReflectionMatch> {
+        let (ac, ids) = self.names.as_ref()?;
+        ac.find(name)
+            .map(|m| &self.pattern_meta[ids[m.pattern().as_usize()]])
     }
 
     /// Scan a complete buffer (e.g. an HTTP response header value).
@@ -481,6 +508,11 @@ fn percent_encode(raw: &[u8], space_as_plus: bool, upper: bool, encode_all: bool
 
 fn is_unreserved(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
+}
+
+/// `token` of RFC 9110, the bytes a header name may contain.
+fn is_header_name_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
 }
 
 #[cfg(test)]

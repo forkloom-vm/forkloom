@@ -8,6 +8,7 @@ members = [
     "crates/aos-gw",
     "crates/aos-guest",
     "crates/aos-unpack",
+    "crates/aos-gw-worker",
     "crates/agentd",
     "crates/aos-cli",
     "benchmarks/phase0-harness",
