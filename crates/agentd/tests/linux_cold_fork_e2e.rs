@@ -29,6 +29,8 @@
 #![cfg(target_os = "linux")]
 #![forbid(unsafe_code)]
 
+#[path = "linux_cold_fork_e2e/egress.rs"]
+mod egress;
 mod unpack_support;
 
 use std::fs;

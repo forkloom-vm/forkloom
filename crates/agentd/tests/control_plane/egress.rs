@@ -133,6 +133,7 @@ fn with_egress(disk: &str, key: &str, egress: Vec<EgressRoute>) -> CreateWorldRe
     }
 }
 
+#[allow(clippy::result_large_err)]
 async fn create(
     svc: &AgentdService,
     req: &CreateWorldRequest,
