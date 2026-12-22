@@ -1003,9 +1003,20 @@ fn audit_sweep_removes_every_world_and_keeps_what_it_does_not_know() {
     std::fs::create_dir(audit.join("lost+found")).unwrap();
     std::fs::write(audit.join("notes.txt"), b"mine").unwrap();
     std::fs::write(keys.join("other.key"), b"mine").unwrap();
+    // A key is a regular file; whatever else has such a name is not a world's.
+    let odd = format!("{}.key", WorldId::random().to_base32());
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("other.key", keys.join(&odd)).unwrap();
+    #[cfg(not(unix))]
+    std::fs::create_dir(keys.join(&odd)).unwrap();
 
     let store = AuditStore::open(&audit, &keys).unwrap();
-    assert_eq!(store.remove_all_worlds().unwrap().len(), 3);
+    let kept = store.remove_all_worlds().unwrap();
+    assert_eq!(kept.len(), 4);
+    assert!(
+        kept.iter().all(|k| k.ends_with("not a world's")),
+        "{kept:?}"
+    );
     let names = |d: &std::path::Path| {
         let mut v: Vec<_> = std::fs::read_dir(d)
             .unwrap()
@@ -1015,9 +1026,10 @@ fn audit_sweep_removes_every_world_and_keeps_what_it_does_not_know() {
         v
     };
     assert_eq!(names(&audit), ["lost+found", "notes.txt"]);
-    assert_eq!(names(&keys), ["other.key"]);
-    // A removed world stays removed, and a world that never had a log is no error.
-    assert!(store.ensure_world(with_log).is_err());
+    let mut left = [odd, "other.key".to_owned()];
+    left.sort();
+    assert_eq!(names(&keys), left);
+    // A world that never had a log is no error.
     store.remove_world(WorldId::random()).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
 }

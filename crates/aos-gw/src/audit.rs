@@ -384,8 +384,11 @@ impl AuditStore {
     }
 
     fn world(&self, world_id: WorldId) -> Arc<Mutex<WorldState>> {
-        let mut worlds = self.worlds.lock().unwrap_or_else(PoisonError::into_inner);
-        Arc::clone(worlds.entry(world_id).or_default())
+        Arc::clone(self.worlds().entry(world_id).or_default())
+    }
+
+    fn worlds(&self) -> MutexGuard<'_, HashMap<WorldId, Arc<Mutex<WorldState>>>> {
+        self.worlds.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Directory containing `<world>/<seq>.aseg` audit segments.
@@ -491,7 +494,12 @@ impl AuditStore {
         }
 
         let key_path = self.key_slot_path(world_id);
-        let master_key = load_key_slot_file(&key_path, world_id)?;
+        let master_key = load_key_slot_file(&key_path, world_id).inspect_err(|e| {
+            // Late records of a removed world must not leave an entry behind.
+            if matches!(e, GwError::AuditKeyMissing { .. }) {
+                self.worlds().remove(&world_id);
+            }
+        })?;
 
         // If runtime state isn't loaded yet (e.g. reopen after restart), verify existing chain.
         let chain = match state.chain.clone() {
@@ -709,16 +717,19 @@ impl AuditStore {
     }
 
     /// End a world's audit log: [`Self::crypto_shred`], then delete its segments, which nothing
-    /// can read any more. A world without a key or segments is fine.
+    /// can read any more. A world without a key or segments is fine. The world is then forgotten:
+    /// without its key nothing can be appended, and ids are never used again.
     pub fn remove_world(&self, world_id: WorldId) -> Result<()> {
         match self.crypto_shred(world_id) {
             Ok(()) | Err(GwError::AuditKeyMissing { .. }) => {}
             Err(e) => return Err(e),
         }
         match fs::remove_dir_all(self.world_audit_dir(world_id)) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
-            _ => Ok(()),
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
         }
+        self.worlds().remove(&world_id);
+        Ok(())
     }
 
     /// [`Self::remove_world`] for every world that left a key or segments behind. Only for the
@@ -734,9 +745,15 @@ impl AuditStore {
                     .to_str()
                     .and_then(|n| n.strip_suffix(suffix))
                     .and_then(|n| WorldId::from_base32(n).ok());
+                // A world's segments are in a directory, its key is a regular file.
+                let kind = entry.file_type()?;
+                let fits = if suffix.is_empty() {
+                    kind.is_dir()
+                } else {
+                    kind.is_file()
+                };
                 match world {
-                    // A world's segments are in a directory, its key is a file.
-                    Some(w) if entry.file_type()?.is_dir() == suffix.is_empty() => {
+                    Some(w) if fits => {
                         worlds.insert(w);
                     }
                     _ => kept.push(format!("{}: not a world's", entry.path().display())),
@@ -1398,5 +1415,27 @@ mod tests {
         ));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_removed_world_leaves_nothing_in_memory_and_late_records_do_not_bring_it_back() {
+        let dir = std::env::temp_dir().join(format!("forkloom-gw-forget-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = AuditStore::open(dir.join("audit"), dir.join("keys")).unwrap();
+        let w = WorldId::random();
+        store.init_world(w).unwrap();
+        // A writer that got hold of the world before it was removed.
+        let early = store.world(w);
+        store.remove_world(w).unwrap();
+        assert!(store.worlds.lock().unwrap().is_empty());
+        assert!(lock(&early).shredded);
+
+        assert!(matches!(
+            store.append_segment(w, &[sample_record(w, 1)]),
+            Err(GwError::AuditKeyMissing { .. })
+        ));
+        assert!(!store.key_slot_path(w).exists() && !store.world_audit_dir(w).exists());
+        assert!(store.worlds.lock().unwrap().is_empty());
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
