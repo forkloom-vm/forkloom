@@ -221,6 +221,19 @@ fn inspect_result(
                 ))),
             }
         }
+        Failure::Stream(InspectFailure::BeforeDevices {
+            stage,
+            errno,
+            message,
+        }) => {
+            eprintln!(
+                "agentd: Inspector of {base_id} -> {target_id} failed before reporting its \
+                 devices, at {stage:?} (errno {errno:?}): {message}"
+            );
+            Err(internal(format!(
+                "the Inspector failed before reporting its devices (errno {errno:?})"
+            )))
+        }
         Failure::Stream(InspectFailure::Store(e)) => Err(map_store_error(e).into()),
         Failure::Stream(e @ (InspectFailure::Protocol(_) | InspectFailure::Transport(_))) => {
             Err(internal(e.to_string()))
@@ -229,7 +242,7 @@ fn inspect_result(
 }
 
 /// `e` for the log, with any text from the guest sanitized ([`InspectFailure::Guest`]
-/// messages already are).
+/// and [`InspectFailure::BeforeDevices`] messages already are).
 fn logged(e: &Failure) -> String {
     match e {
         Failure::Boot(SandboxError::GuestError { code, message })
@@ -328,6 +341,15 @@ mod tests {
             assert!(!s.message().contains("GUEST-WORDS"), "{}", s.message());
         }
         let s = status(guest(InspectStage::MountBase, Some(5)), false, false);
+        assert!(!s.message().contains("GUEST-WORDS"), "{}", s.message());
+        // Before the devices are reported nothing was mounted: no frame is blamed (R-021-N2).
+        let early = Err(Failure::Stream(InspectFailure::BeforeDevices {
+            stage: InspectStage::MountBase,
+            errno: Some(5),
+            message: "GUEST-WORDS".into(),
+        }));
+        let s = status(early, false, false);
+        assert_eq!(s.code(), Code::Internal);
         assert!(!s.message().contains("GUEST-WORDS"), "{}", s.message());
         // Nor past the deadline, nor as a guest `Error` frame, at boot or in the stream.
         let s = status(guest(InspectStage::Walk, None), false, true);

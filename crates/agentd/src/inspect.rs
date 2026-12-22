@@ -93,6 +93,14 @@ pub enum InspectFailure {
         errno: Option<i32>,
         message: String,
     },
+    /// The guest failed before `InspectDevices`, so before any mount: no frame is to blame
+    /// whatever `stage` says (`message` is already sanitized).
+    #[error("Inspector failed before InspectDevices at {stage:?} (errno {errno:?}): {message}")]
+    BeforeDevices {
+        stage: InspectStage,
+        errno: Option<i32>,
+        message: String,
+    },
     /// Reading a frame failed (transport, deadline or cancel).
     #[error("Inspector transport: {0}")]
     Transport(SandboxError),
@@ -165,6 +173,17 @@ pub fn receive_changes(
                 device_bytes.0, device_bytes.1
             )));
         }
+        GuestResponse::InspectError {
+            stage,
+            errno,
+            message,
+        } => {
+            return Err(InspectFailure::BeforeDevices {
+                stage,
+                errno,
+                message: sanitize_guest_message(&message),
+            });
+        }
         other => {
             return Err(violation(format!(
                 "expected InspectDevices, got {}",
@@ -223,6 +242,7 @@ pub fn receive_changes(
                         if base_leaf.is_none() {
                             return Err(violation(format!("Remove of {path:?}, not a base leaf")));
                         }
+                        charge_bytes(&mut totals, limits, path.len() as u64, 0)?;
                         changes.push(PatchFileChange::Remove { path });
                     }
                     InspectChangeKind::File {
@@ -888,10 +908,39 @@ mod tests {
             run(vec![devices(), err(InspectStage::Walk, Some(5))]),
             "InspectError at Walk",
         );
-        violation_with(
-            run(vec![err(InspectStage::MountBase, Some(5))]),
-            "expected InspectDevices",
-        );
+    }
+
+    /// R-021-N2: a guest that cannot read its device sizes reports `InspectError` as its first
+    /// frame; the reason is kept for the log.
+    #[test]
+    fn a_guest_error_before_the_devices_keeps_its_reason() {
+        let e = run(vec![GuestResponse::InspectError {
+            stage: InspectStage::MountBase,
+            errno: Some(5),
+            message: "reading the \u{1b}device sizes".into(),
+        }])
+        .unwrap_err();
+        assert!(matches!(e, InspectFailure::BeforeDevices { .. }), "{e:?}");
+        assert!(e.to_string().contains("reading the device sizes"), "{e}");
+    }
+
+    /// R-021-N2: the guest counts removed paths against `max_bytes`; so does the host.
+    #[test]
+    fn removed_paths_count_against_the_patch_bytes() {
+        let mut l = limits();
+        l.max_patch_bytes = 6;
+        let frames = |body: u64| {
+            vec![
+                devices(),
+                base(&[("abc", false)]),
+                change("abc", InspectChangeKind::Remove),
+                change("f", file(body, false)),
+                data(&b"0123"[..body as usize]),
+                done(2, body),
+            ]
+        };
+        assert!(run_with(frames(2), &l).0.is_ok());
+        violation_with(run_with(frames(3), &l).0, "the patch exceeds 6 bytes");
     }
 
     #[test]
