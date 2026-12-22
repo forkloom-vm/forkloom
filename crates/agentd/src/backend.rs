@@ -311,6 +311,9 @@ pub struct SpawnWorldSpec {
     /// A Firecracker world's tmpfs staging file (`VOL/worlds/w-<id>.mem.vsnap`), opened
     /// through the `VOL` root fd; `None` when `Volatile` is off (R-016 design §六).
     pub vmem_staging: Option<Arc<std::fs::File>>,
+    /// Starts a Firecracker world's egress gateway; `None` for a world without egress.
+    #[cfg(target_os = "linux")]
+    pub egress: Option<Arc<dyn aos_sandbox::egress::EgressLauncher>>,
 }
 
 /// The sealed `MemImage` and `VmState` objects of a snapshot frame (R-014 design §五), opened
@@ -1538,8 +1541,7 @@ pub fn render_patch(bundle: &aos_store::PatchBundle) -> ValidatedPatchBundle {
 }
 
 /// Composite [`aos_meta::RecoveryHooks`] combining:
-/// * **R2**: Gateway epoch fence advancement ([`aos_gw::EpochFenceRegistry::advance_epoch`]),
-///   stale-epoch cgroup v2 `cgroup.kill` (`<cgroup_root>/epoch-<n>` for `n < current`), the
+/// * **R2**: stale-epoch cgroup v2 `cgroup.kill` (`<cgroup_root>/epoch-<n>` for `n < current`), the
 ///   Firecracker jail root's teardown, and stale world reclamation under `pool_root/worlds/`;
 /// * **R3–R6**: Btrfs subvolume and volatile artifact cleanup via [`TreeStoreRecoveryHooks`].
 #[derive(Debug, Clone)]
@@ -1547,7 +1549,6 @@ pub struct ProductionRecoveryHooks {
     store: TreeStore,
     tree_hooks: TreeStoreRecoveryHooks,
     cgroup_root: PathBuf,
-    gateway_fence: Option<Arc<aos_gw::EpochFenceRegistry>>,
     stale_kill_timeout: Duration,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     fc_jail_root: Option<PathBuf>,
@@ -1568,7 +1569,6 @@ impl ProductionRecoveryHooks {
             store,
             tree_hooks,
             cgroup_root: cgroup_root.into(),
-            gateway_fence: None,
             stale_kill_timeout: DEFAULT_STALE_KILL_TIMEOUT,
             fc_jail_root: None,
             #[cfg(target_os = "linux")]
@@ -1602,24 +1602,13 @@ impl ProductionRecoveryHooks {
         self.stale_kill_timeout = timeout;
         self
     }
-
-    /// Attach a shared [`aos_gw::EpochFenceRegistry`] so R2 recovery advances the gateway epoch
-    /// fence and immediately terminates all stale (`epoch < current`) bindings and streams.
-    #[must_use]
-    pub fn with_gateway_fence(mut self, fence: Arc<aos_gw::EpochFenceRegistry>) -> Self {
-        self.gateway_fence = Some(fence);
-        self
-    }
 }
 
 impl RecoveryHooks for ProductionRecoveryHooks {
-    fn fence_gateway(&mut self, epoch: EpochId) -> io::Result<()> {
-        if let Some(ref fence) = self.gateway_fence {
-            fence
-                .advance_epoch(epoch)
-                .map(|_| ())
-                .map_err(|e| io::Error::other(e.to_string()))?;
-        }
+    /// Nothing to do: a gateway's binding to its world is its process, which lives in the
+    /// epoch's cgroup. [`Self::kill_stale_epochs`] runs next and does not return before all of
+    /// them are gone.
+    fn fence_gateway(&mut self, _epoch: EpochId) -> io::Result<()> {
         Ok(())
     }
 
@@ -1838,9 +1827,10 @@ impl NamespaceSandboxBackend {
             .map_err(|e| {
                 BackendError::Internal(format!("duplicating the tmpfs staging file: {e}"))
             })?;
+        let egress = spec.egress.as_deref();
         match &spec.snapshot {
-            None => driver.spawn(spec.world_id, &files),
-            Some(s) => driver.restore(spec.world_id, &files, &s.mem, &s.vmstate),
+            None => driver.spawn(spec.world_id, &files, egress),
+            Some(s) => driver.restore(spec.world_id, &files, egress, &s.mem, &s.vmstate),
         }
         .map_err(|e| map_sandbox_error(spec.world_id, e))
     }

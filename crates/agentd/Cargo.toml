@@ -35,6 +35,10 @@ tokio.workspace = true
 tokio-stream = { version = "0.1", features = ["net"] }
 tonic.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+zeroize = "1"
+
 [build-dependencies]
 protoc-bin-vendored = "3"
 tonic-build = "0.12"

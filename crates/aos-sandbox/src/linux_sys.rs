@@ -1679,24 +1679,38 @@ pub fn recv_with_fds(sock: RawFd, buf: &mut [u8]) -> io::Result<(usize, Vec<Owne
     }
 }
 
-/// Wait until `fd` is readable or `timeout` passes; `Ok(false)` on timeout.
+/// Wait until `fd` is readable or `timeout` passes; `Ok(false)` on timeout. Signals do not end
+/// the wait, and `fd` is looked at once even with a zero `timeout`.
 pub fn poll_readable(fd: RawFd, timeout: Duration) -> io::Result<bool> {
-    let mut pfd = libc::pollfd {
-        fd,
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    let ms = timeout.as_millis().clamp(0, i32::MAX as u128) as libc::c_int;
-    // SAFETY: one valid `pollfd` for the duration of the call.
-    let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
-    if rc < 0 {
-        let err = io::Error::last_os_error();
-        if err.kind() == io::ErrorKind::Interrupted {
-            return Ok(false);
+    let start = std::time::Instant::now();
+    loop {
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let left = timeout.saturating_sub(start.elapsed());
+        // Rounded up, so that a retry does not end the wait early.
+        let ms = left.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as libc::c_int;
+        // SAFETY: one valid `pollfd` for the duration of the call.
+        let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
+        if rc >= 0 {
+            return Ok(rc > 0);
         }
-        return Err(err);
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
     }
-    Ok(rc > 0)
+}
+
+/// `listen(fd, backlog)`, also on a socket that already listens.
+pub fn set_backlog(fd: RawFd, backlog: i32) -> io::Result<()> {
+    // SAFETY: `listen` takes no pointers.
+    if unsafe { libc::listen(fd, backlog) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Set `O_NONBLOCK` with `fcntl` (std uses `ioctl(FIONBIO)`, which no worker filter allows).
@@ -2283,6 +2297,31 @@ mod tests {
                 None
             }
         }
+    }
+
+    #[test]
+    fn poll_readable_waits_out_its_timeout_when_signals_interrupt_it() {
+        extern "C" fn ignore(_: libc::c_int) {}
+        let (rd, wr) = create_cloexec_pipe().unwrap();
+        // SAFETY: the handler does nothing, and `poller` is not joined before the last signal.
+        unsafe {
+            let handler = ignore as extern "C" fn(libc::c_int);
+            libc::signal(libc::SIGUSR1, handler as libc::sighandler_t);
+            let poller = std::thread::spawn(move || {
+                let start = std::time::Instant::now();
+                let r = poll_readable(rd.as_raw_fd(), Duration::from_millis(600));
+                (r.unwrap(), start.elapsed())
+            });
+            use std::os::unix::thread::JoinHandleExt;
+            for _ in 0..5 {
+                std::thread::sleep(Duration::from_millis(50));
+                libc::pthread_kill(poller.as_pthread_t(), libc::SIGUSR1);
+            }
+            let (readable, waited) = poller.join().unwrap();
+            assert!(!readable);
+            assert!(waited >= Duration::from_millis(600), "{waited:?}");
+        }
+        drop(wr);
     }
 
     fn scratch(name: &str, bytes: &[u8]) -> (std::path::PathBuf, File) {

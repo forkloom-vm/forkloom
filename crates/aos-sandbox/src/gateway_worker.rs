@@ -14,7 +14,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// `memory.max` of a gateway's cgroup (`memory.swap.max` is 0).
@@ -37,6 +37,12 @@ pub struct GatewayWorkerConfig {
     pub spawn_timeout: Duration,
     /// How long to wait for the cgroup to empty after `cgroup.kill`.
     pub stop_timeout: Duration,
+}
+
+/// Why a gateway cannot run on this host as configured, if it cannot.
+#[must_use]
+pub fn gateway_worker_unavailable(worker_bin: &Path, cgroup_root: &Path) -> Option<String> {
+    crate::unpack_worker::worker_unavailable("gateway worker", worker_bin, cgroup_root)
 }
 
 #[cfg(target_os = "linux")]

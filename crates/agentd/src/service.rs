@@ -11,9 +11,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use aos_gw::{
-    AuditStore, BindingKey, CapabilityPolicy, EpochFenceRegistry, GwError, SlotBinding, SlotId,
-};
 use aos_meta::{
     CommitFrameRequest, CommitProofBundle, CreateWorldRequest as MetaCreateWorldRequest,
     DeleteOutcome, FencingToken as MetaFencingToken, FrameDurability as MetaDurability,
@@ -31,22 +28,24 @@ use crate::backend::{
     SandboxBackend, SandboxExecRequest, SandboxExecResult, SandboxOutputChunk, SnapshotFiles,
     SpawnWorldSpec, TreeBackend,
 };
+#[cfg(target_os = "linux")]
+use crate::egress::{Egress, EgressError, EgressStatus};
 use crate::error::{map_meta_error, simple_status, world_lost_status, BackendError};
 use crate::proto::frame_service_server::FrameService;
 use crate::proto::system_service_server::SystemService;
 use crate::proto::world_service_server::WorldService;
 use crate::proto::{
     self, AcquireFenceRequest, AcquireFenceResponse, AdvanceTimelineRequest,
-    AdvanceTimelineResponse, CheckpointRequest, CheckpointResponse,
-    CreateWorldRequest, CreateWorldResponse, DeleteFrameRequest, DeleteFrameResponse,
-    DeleteTimelineRequest, DeleteTimelineResponse, DestroyWorldRequest, DestroyWorldResponse,
-    DriverKind, ErrorCode, ExecEvent, ExecOutputChunk, ExecRequest, ExecResult, ExportPatchRequest,
-    ExportPatchResponse, FrameDurability, FrameInfo, FrameStateKind, GetFrameRequest,
-    GetFrameResponse, GetWorldRequest, GetWorldResponse, HoldInfo, ImportTarRequest,
-    ImportTarResponse, ListFramesRequest, ListFramesResponse, NegotiateVersionRequest,
-    NegotiateVersionResponse, PatchEntry, PinFrameRequest, PinFrameResponse, RenewPinRequest,
-    RenewPinResponse, RenewWorldLeaseRequest, RenewWorldLeaseResponse, TimelineInfo, WorldInfo,
-    WorldStateKind,
+    AdvanceTimelineResponse, CheckpointRequest, CheckpointResponse, CreateWorldRequest,
+    CreateWorldResponse, DeleteFrameRequest, DeleteFrameResponse, DeleteTimelineRequest,
+    DeleteTimelineResponse, DestroyWorldRequest, DestroyWorldResponse, DriverKind, EgressRoute,
+    EgressState, ErrorCode, ExecEvent, ExecOutputChunk, ExecRequest, ExecResult,
+    ExportPatchRequest, ExportPatchResponse, FrameDurability, FrameInfo, FrameStateKind,
+    GetFrameRequest, GetFrameResponse, GetWorldRequest, GetWorldResponse, HoldInfo,
+    ImportTarRequest, ImportTarResponse, ListFramesRequest, ListFramesResponse,
+    NegotiateVersionRequest, NegotiateVersionResponse, PatchEntry, PinFrameRequest,
+    PinFrameResponse, RenewPinRequest, RenewPinResponse, RenewWorldLeaseRequest,
+    RenewWorldLeaseResponse, TimelineInfo, WorldInfo, WorldStateKind,
 };
 use crate::{API_MAJOR, API_MINOR};
 
@@ -95,6 +94,9 @@ struct LiveWorldMeta {
     vmem: bool,
     /// One `Checkpoint` of the world at a time (R-016 design §四, D14).
     checkpoint_lock: Arc<AsyncMutex<()>>,
+    /// Present when the world was created with egress routes.
+    #[cfg(target_os = "linux")]
+    egress: Option<Arc<EgressStatus>>,
 }
 
 /// What a `Volatile` capture of a Firecracker world needs (R-016 design §四).
@@ -147,13 +149,9 @@ struct AgentdInner {
     /// Held while a world is torn down, so a second teardown waits instead of skipping ahead.
     teardowns: Mutex<HashMap<WorldId, Arc<Mutex<()>>>>,
     exec_seq: AtomicU64,
-    /// Shared `aos-gw` Epoch Fence Registry enforcing `(slot_id, world_id, daemon_epoch)` isolation.
-    gateway_fence: Arc<EpochFenceRegistry>,
-    /// Optional `aos-gw` encrypted audit log store for per-world `crypto_shred` on destroy.
-    audit_store: Option<Arc<AuditStore>>,
-    /// Active gateway slot binding per running world.
-    world_slots: Mutex<HashMap<WorldId, SlotId>>,
-    next_slot_id: AtomicU64,
+    /// Egress gateways of Firecracker worlds, or why there are none.
+    #[cfg(target_os = "linux")]
+    egress: Result<Arc<Egress>, String>,
     /// `Volatile` checkpoints of Firecracker worlds, or why they are off.
     #[cfg(target_os = "linux")]
     volatile: Result<VolatileResources, String>,
@@ -213,7 +211,6 @@ impl AgentdService {
         sandbox: Arc<dyn SandboxBackend>,
         max_import_bytes: usize,
     ) -> Self {
-        let initial_epoch = meta.daemon_epoch();
         Self {
             inner: Arc::new(AgentdInner {
                 meta: Mutex::new(meta),
@@ -235,10 +232,8 @@ impl AgentdService {
                 exec_cache: Mutex::new(HashMap::new()),
                 teardowns: Mutex::new(HashMap::new()),
                 exec_seq: AtomicU64::new(1),
-                gateway_fence: Arc::new(EpochFenceRegistry::new(initial_epoch)),
-                audit_store: None,
-                world_slots: Mutex::new(HashMap::new()),
-                next_slot_id: AtomicU64::new(1),
+                #[cfg(target_os = "linux")]
+                egress: Err("egress gateways are not set up".into()),
                 #[cfg(target_os = "linux")]
                 volatile: Err("Volatile checkpoints of Firecracker worlds are not set up".into()),
             }),
@@ -256,21 +251,13 @@ impl AgentdService {
         self
     }
 
-    /// Attach a shared [`aos_gw::EpochFenceRegistry`] and optional [`aos_gw::AuditStore`].
+    /// Give Firecracker worlds egress through `egress`, or refuse it with its reason.
+    #[cfg(target_os = "linux")]
     #[must_use]
-    pub fn with_gateway(
-        mut self,
-        fence: Arc<EpochFenceRegistry>,
-        audit_store: Option<Arc<AuditStore>>,
-    ) -> Self {
-        let current_epoch = self.inner.meta.lock().unwrap().daemon_epoch();
-        if fence.current_epoch() < current_epoch {
-            let _ = fence.advance_epoch(current_epoch);
-        }
+    pub fn with_egress(mut self, egress: Result<Arc<Egress>, String>) -> Self {
         let inner = Arc::get_mut(&mut self.inner)
-            .expect("AgentdService::with_gateway must be called before cloning the service");
-        inner.gateway_fence = fence;
-        inner.audit_store = audit_store;
+            .expect("AgentdService::with_egress must be called before cloning the service");
+        inner.egress = egress;
         self
     }
 
@@ -312,52 +299,6 @@ impl AgentdService {
         self
     }
 
-    /// Shared [`aos_gw::EpochFenceRegistry`] governing `(slot_id, world_id, daemon_epoch)` bindings.
-    #[must_use]
-    pub fn gateway_fence(&self) -> &Arc<EpochFenceRegistry> {
-        &self.inner.gateway_fence
-    }
-
-    /// Optional [`aos_gw::AuditStore`] for encrypted hash-chained gateway audit logs.
-    #[must_use]
-    pub fn audit_store(&self) -> Option<&Arc<AuditStore>> {
-        self.inner.audit_store.as_ref()
-    }
-
-    /// Look up the active [`aos_gw::SlotId`] bound to `world_id`, if any.
-    #[must_use]
-    pub fn world_gateway_slot(&self, world_id: WorldId) -> Option<SlotId> {
-        self.inner.world_slots.lock().unwrap().get(&world_id).cloned()
-    }
-
-    /// Bind (or replace) the [`aos_gw::CapabilityPolicy`] for `world_id` in the [`EpochFenceRegistry`]
-    /// under the current `daemon_epoch`.
-    pub fn bind_world_gateway_policy(
-        &self,
-        world_id: WorldId,
-        policy: CapabilityPolicy,
-    ) -> Result<Arc<SlotBinding>, Status> {
-        let epoch = self.inner.meta.lock().unwrap().daemon_epoch();
-        if let Some(old_slot) = self.inner.world_slots.lock().unwrap().remove(&world_id) {
-            self.inner.gateway_fence.revoke_slot(&old_slot);
-        }
-        let n = self.inner.next_slot_id.fetch_add(1, Ordering::Relaxed);
-        let slot_id = SlotId::new(format!("slot-{n}"))
-            .map_err(|e| Status::internal(format!("invalid slot id: {e}")))?;
-        let key = BindingKey::new(slot_id.clone(), world_id, epoch);
-        let binding = self
-            .inner
-            .gateway_fence
-            .register(key, policy)
-            .map_err(|e| Status::internal(format!("gateway fence register failed: {e}")))?;
-        self.inner
-            .world_slots
-            .lock()
-            .unwrap()
-            .insert(world_id, slot_id);
-        Ok(binding)
-    }
-
     /// Number of cached `Exec` results (for tests).
     #[doc(hidden)]
     #[must_use]
@@ -365,7 +306,7 @@ impl AgentdService {
         self.inner.exec_cache.lock().unwrap().len()
     }
 
-    /// End every world whose lease ran out and tear down its sandbox, rootfs and gateway binding.
+    /// End every world whose lease ran out and tear down its sandbox, gateway and rootfs.
     ///
     /// Worlds with an in-flight `CreateWorld`, `Exec` or `Checkpoint` are postponed until it ends.
     pub fn reap_expired_worlds(&self) -> Result<Vec<WorldId>, aos_meta::MetaError> {
@@ -485,6 +426,57 @@ impl AgentdService {
         Ok(())
     }
 
+    /// Check the routes a world asks for, before anything of it exists.
+    #[cfg(target_os = "linux")]
+    fn approve_egress(
+        &self,
+        driver: DriverKind,
+        routes: &[EgressRoute],
+    ) -> Result<Option<(Arc<Egress>, crate::egress::Approved)>, Status> {
+        if routes.is_empty() {
+            return Ok(None);
+        }
+        if driver != DriverKind::Firecracker {
+            return Err(no_egress("only FIRECRACKER worlds can have egress routes"));
+        }
+        let egress = self.inner.egress.as_ref().map_err(|why| no_egress(why))?;
+        let approved = egress.approve(routes).map_err(|e| {
+            let (grpc, code, msg) = match e {
+                EgressError::Invalid(m) => (Code::InvalidArgument, ErrorCode::InvalidArgument, m),
+                EgressError::Config(m) => (Code::FailedPrecondition, ErrorCode::InvalidArgument, m),
+                EgressError::NoSpace(m) => {
+                    (Code::ResourceExhausted, ErrorCode::ResourceExhausted, m)
+                }
+            };
+            simple_status(grpc, code, msg, "")
+        })?;
+        Ok(Some((Arc::clone(egress), approved)))
+    }
+
+    /// Undo what [`Egress::world`] stored for a world that did not come up.
+    #[cfg(target_os = "linux")]
+    fn forget_egress(&self, wid: WorldId) {
+        if let Ok(egress) = &self.inner.egress {
+            egress.forget(wid);
+        }
+    }
+
+    fn egress_state(&self, rec: &WorldRecord) -> EgressState {
+        #[cfg(target_os = "linux")]
+        if matches!(rec.state, WorldState::Running { .. })
+            && let Some(live) = self.inner.live_worlds.lock().unwrap().get(&rec.world_id)
+            && let Some(status) = &live.egress
+        {
+            return if status.failed() {
+                EgressState::Failed
+            } else {
+                EgressState::Active
+            };
+        }
+        let _ = rec;
+        EgressState::None
+    }
+
     fn teardown_world(&self, wid: WorldId) {
         let lock = self
             .inner
@@ -499,21 +491,14 @@ impl AgentdService {
             eprintln!("agentd: destroying sandbox of world {wid} failed: {e}");
         }
         let live = self.inner.live_worlds.lock().unwrap().remove(&wid);
-        if let Some(live) = live
-            && let Err(e) = self.destroy_world_root(live.driver, wid, &live.rootfs_path)
-        {
-            eprintln!("agentd: destroying rootfs of world {wid} failed: {e}");
-        }
-        if let Some(slot_id) = self.inner.world_slots.lock().unwrap().remove(&wid) {
-            self.inner.gateway_fence.revoke_slot(&slot_id);
-        }
-        self.inner.gateway_fence.revoke_world(wid);
-        if let Some(ref audit) = self.inner.audit_store {
-            match audit.crypto_shred(wid) {
-                Ok(()) | Err(GwError::AuditKeyMissing { .. }) => {}
-                Err(e) => {
-                    eprintln!("agentd: audit crypto_shred for world {wid} returned error: {e}");
-                }
+        if let Some(live) = live {
+            if let Err(e) = self.destroy_world_root(live.driver, wid, &live.rootfs_path) {
+                eprintln!("agentd: destroying rootfs of world {wid} failed: {e}");
+            }
+            // The gateway went with the sandbox, and has said its last.
+            #[cfg(target_os = "linux")]
+            if let (Some(_), Ok(egress)) = (&live.egress, &self.inner.egress) {
+                egress.forget(wid);
             }
         }
         self.inner
@@ -731,6 +716,7 @@ impl AgentdService {
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
+            egress_state: self.egress_state(rec) as i32,
             fencing_token: Some(proto::FencingToken {
                 value: rec.fencing_token.get(),
             }),
@@ -1054,12 +1040,17 @@ fn checkpoint_request_digest(
     *h.finalize().as_bytes()
 }
 
+fn no_egress(why: &str) -> Status {
+    simple_status(Code::Unimplemented, ErrorCode::DriverUnavailable, why, "")
+}
+
 fn create_world_request_digest(
     owner: &str,
     base_frame: FrameId,
     driver: DriverKind,
     labels: &Labels,
     lease_ttl_ms: u64,
+    egress: &[EgressRoute],
 ) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     hash_str(&mut h, "create_world");
@@ -1068,6 +1059,17 @@ fn create_world_request_digest(
     h.update(&(driver as i32).to_le_bytes());
     hash_labels(&mut h, labels);
     h.update(&lease_ttl_ms.to_le_bytes());
+    h.update(&(egress.len() as u64).to_le_bytes());
+    for r in egress {
+        hash_str(&mut h, &r.host);
+        h.update(&r.port.to_le_bytes());
+        hash_str(&mut h, &r.path_prefix);
+        h.update(&(r.methods.len() as u64).to_le_bytes());
+        for m in &r.methods {
+            hash_str(&mut h, m);
+        }
+        hash_str(&mut h, &r.credential);
+    }
     *h.finalize().as_bytes()
 }
 
@@ -1525,8 +1527,14 @@ impl WorldService for AgentdService {
         let labels = parse_labels(req.labels);
 
         let idem_guard = self.lock_idem(idem.as_ref()).await;
-        let full_digest =
-            create_world_request_digest(&req.owner, base_frame, driver, &labels, lease_ttl_ms);
+        let full_digest = create_world_request_digest(
+            &req.owner,
+            base_frame,
+            driver,
+            &labels,
+            lease_ttl_ms,
+            &req.egress,
+        );
         self.check_idem_digest(idem.as_ref(), &req.owner, "create_world", full_digest)?;
 
         let driver_name = match driver {
@@ -1566,6 +1574,13 @@ impl WorldService for AgentdService {
                 "driver {driver_name:?} is not enabled on this agentd"
             ))
             .into());
+        }
+
+        #[cfg(target_os = "linux")]
+        let approved = self.approve_egress(driver, &req.egress)?;
+        #[cfg(not(target_os = "linux"))]
+        if !req.egress.is_empty() {
+            return Err(no_egress("egress gateways need Linux"));
         }
 
         let (world_rec, base_subvol_path, snapshot, op) = {
@@ -1664,27 +1679,41 @@ impl WorldService for AgentdService {
                 }
             };
             let vmem = vmem_staging.is_some();
+            // The audit key exists before the gateway does, and a clone's gateway serves it from
+            // its first instruction.
+            #[cfg(target_os = "linux")]
+            let egress = match approved
+                .map(|(gw, a)| gw.world(world_rec.world_id, a))
+                .transpose()
+            {
+                Ok(e) => e.map(Arc::new),
+                Err(e) => {
+                    svc.forget_egress(world_rec.world_id);
+                    let _ = svc.destroy_world_root(driver, world_rec.world_id, &rootfs_path);
+                    abort();
+                    return Err(
+                        BackendError::Internal(format!("creating the audit key: {e}")).into(),
+                    );
+                }
+            };
+            #[cfg(target_os = "linux")]
+            let egress_status = egress.as_ref().map(|e| e.status());
             if let Err(e) = svc.inner.sandbox.spawn_world(SpawnWorldSpec {
                 world_id: world_rec.world_id,
                 driver,
                 rootfs_path: rootfs_path.clone(),
                 snapshot,
                 vmem_staging,
+                #[cfg(target_os = "linux")]
+                egress: egress.map(|e| e as _),
             }) {
+                #[cfg(target_os = "linux")]
+                if egress_status.is_some() {
+                    svc.forget_egress(world_rec.world_id);
+                }
                 let _ = svc.destroy_world_root(driver, world_rec.world_id, &rootfs_path);
                 abort();
                 return Err(e.into());
-            }
-            if let Err(e) =
-                svc.bind_world_gateway_policy(world_rec.world_id, CapabilityPolicy::deny_all())
-            {
-                let _ = svc.inner.sandbox.destroy_world(world_rec.world_id);
-                let _ = svc.destroy_world_root(driver, world_rec.world_id, &rootfs_path);
-                abort();
-                return Err(e);
-            }
-            if let Some(ref audit) = svc.inner.audit_store {
-                let _ = audit.ensure_world(world_rec.world_id);
             }
             svc.inner.live_worlds.lock().unwrap().insert(
                 world_rec.world_id,
@@ -1694,6 +1723,8 @@ impl WorldService for AgentdService {
                     lease_ttl_ms,
                     vmem,
                     checkpoint_lock: Arc::default(),
+                    #[cfg(target_os = "linux")]
+                    egress: egress_status,
                 },
             );
             svc.store_idem_digest(idem.as_ref(), "create_world", full_digest);

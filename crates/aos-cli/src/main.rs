@@ -14,6 +14,7 @@ use tokio::fs::File;
 use tokio::io::AsyncReadExt;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::StreamExt;
+use tonic::transport::Channel;
 
 use aos_cli::client::{connect_uds, format_status, parse_label_kv};
 use aos_cli::proto::frame_service_client::FrameServiceClient;
@@ -21,11 +22,11 @@ use aos_cli::proto::system_service_client::SystemServiceClient;
 use aos_cli::proto::world_service_client::WorldServiceClient;
 use aos_cli::proto::{
     self, AdvanceTimelineRequest, CheckpointRequest, CreateWorldRequest, DeleteFrameRequest,
-    DeleteTimelineRequest, DestroyWorldRequest, DriverKind, ExecRequest, ExportPatchRequest,
-    FencingToken, FrameDurability, GetFrameRequest, GetWorldRequest, IdempotencyKey,
-    ImportOciHeader, ImportOciRequest, ImportTarHeader, ImportTarRequest, ListFramesRequest,
-    MaterializeBlockRequest, NegotiateVersionRequest,
-    OutputStreamKind, PinFrameRequest, PinSpec, RenewPinRequest, RenewWorldLeaseRequest,
+    DeleteTimelineRequest, DestroyWorldRequest, DriverKind, EgressRoute, ExecRequest,
+    ExportPatchRequest, FencingToken, FrameDurability, GetFrameRequest, GetWorldRequest,
+    IdempotencyKey, ImportOciHeader, ImportOciRequest, ImportTarHeader, ImportTarRequest,
+    ListFramesRequest, MaterializeBlockRequest, NegotiateVersionRequest, OutputStreamKind,
+    PinFrameRequest, PinSpec, RenewPinRequest, RenewWorldLeaseRequest,
 };
 use aos_cli::{DEFAULT_SOCKET_PATH, SUPPORTED_API_MAJOR};
 
@@ -236,6 +237,11 @@ enum WorldCmd {
         lease_ttl_ms: u64,
         #[arg(long = "label", value_parser = parse_label_kv)]
         labels: Vec<(String, String)>,
+        /// JSON file with the HTTPS routes a Firecracker World may use:
+        /// `[{"host": "api.example.com", "methods": ["GET"], "credential": "label"}]`, and
+        /// optionally `port` and `path_prefix`.
+        #[arg(long)]
+        egress_file: Option<PathBuf>,
         #[arg(long)]
         request_id: Option<String>,
     },
@@ -356,6 +362,59 @@ impl Write for OciChunkWriter {
     fn flush(&mut self) -> std::io::Result<()> {
         self.send()
     }
+}
+
+/// One route of `--egress-file`, named as in the API.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EgressFileRoute {
+    host: String,
+    #[serde(default)]
+    port: u32,
+    #[serde(default)]
+    path_prefix: String,
+    methods: Vec<String>,
+    #[serde(default)]
+    credential: String,
+}
+
+fn read_egress_file(path: &std::path::Path) -> Result<Vec<EgressRoute>> {
+    let what = || format!("--egress-file {}", path.display());
+    let raw = std::fs::read(path).with_context(what)?;
+    let routes: Vec<EgressFileRoute> = serde_json::from_slice(&raw).with_context(what)?;
+    // A file was given, so no route at all is a mistake.
+    if routes.is_empty() {
+        return Err(anyhow!("{}: no routes", what()));
+    }
+    let to_proto = |r: EgressFileRoute| EgressRoute {
+        host: r.host,
+        port: r.port,
+        path_prefix: r.path_prefix,
+        methods: r.methods,
+        credential: r.credential,
+    };
+    Ok(routes.into_iter().map(to_proto).collect())
+}
+
+/// Refuse to use an option that the daemon would ignore.
+async fn require_api_minor(channel: Channel, minor: u32, option: &str) -> Result<()> {
+    let resp = SystemServiceClient::new(channel)
+        .negotiate_version(NegotiateVersionRequest {
+            client_name: "aos-cli".into(),
+            client_version: env!("CARGO_PKG_VERSION").into(),
+            supported_api_major: SUPPORTED_API_MAJOR,
+        })
+        .await
+        .map_err(|s| anyhow!("{}", format_status(&s)))?
+        .into_inner();
+    if resp.api_minor < minor {
+        return Err(anyhow!(
+            "{option} requires a daemon with api_minor >= {minor} (daemon serves v{}.{})",
+            resp.api_major,
+            resp.api_minor
+        ));
+    }
+    Ok(())
 }
 
 async fn run(cli: Cli) -> Result<ExitCode> {
@@ -880,8 +939,17 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     driver,
                     lease_ttl_ms,
                     labels,
+                    egress_file,
                     request_id,
                 } => {
+                    let egress = match egress_file {
+                        Some(path) => read_egress_file(&path)?,
+                        None => Vec::new(),
+                    };
+                    if !egress.is_empty() {
+                        // Older daemons ignore the field and would create a World without egress.
+                        require_api_minor(channel, 6, "--egress-file").await?;
+                    }
                     let resp = c
                         .create_world(CreateWorldRequest {
                             owner: cli.owner.clone(),
@@ -890,6 +958,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                             labels: labels_map(labels),
                             lease_ttl_ms,
                             idempotency_key: make_idem(&cli.owner, request_id),
+                            egress,
                         })
                         .await
                         .map_err(|s| anyhow!("{}", format_status(&s)))?
@@ -930,12 +999,19 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                                 "origin_epoch": w.origin_epoch,
                                 "lost_in_epoch": w.lost_in_epoch,
                                 "end_reason": w.end_reason,
+                                "egress_state": w.egress_state,
                             }))?
                         );
                     } else {
                         println!(
-                            "world {} state={} owner={} base={} fence={} epoch={}",
-                            w.world_id, w.state, w.owner, w.base_frame_id, fence, w.origin_epoch
+                            "world {} state={} owner={} base={} fence={} epoch={} egress={}",
+                            w.world_id,
+                            w.state,
+                            w.owner,
+                            w.base_frame_id,
+                            fence,
+                            w.origin_epoch,
+                            w.egress_state
                         );
                     }
                 }
@@ -1000,22 +1076,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     if detach {
                         // Older daemons ignore the field and would run the command in the
                         // foreground.
-                        let resp = SystemServiceClient::new(channel)
-                            .negotiate_version(NegotiateVersionRequest {
-                                client_name: "aos-cli".into(),
-                                client_version: env!("CARGO_PKG_VERSION").into(),
-                                supported_api_major: SUPPORTED_API_MAJOR,
-                            })
-                            .await
-                            .map_err(|s| anyhow!("{}", format_status(&s)))?
-                            .into_inner();
-                        if resp.api_minor < 1 {
-                            return Err(anyhow!(
-                                "--detach requires a daemon with api_minor >= 1 (daemon serves v{}.{})",
-                                resp.api_major,
-                                resp.api_minor
-                            ));
-                        }
+                        require_api_minor(channel, 1, "--detach").await?;
                     }
                     let mut stream = c
                         .exec(ExecRequest {
@@ -1230,7 +1291,22 @@ mod tests {
             &["aos", "frame", "patch", "00000000000000000000000000"],
             &["aos", "timeline", "advance", "main", "--head", "00000000000000000000000000"],
             &["aos", "timeline", "delete", "main"],
-            &["aos", "world", "create", "--base", "00000000000000000000000000"],
+            &[
+                "aos",
+                "world",
+                "create",
+                "--base",
+                "00000000000000000000000000",
+            ],
+            &[
+                "aos",
+                "world",
+                "create",
+                "--base",
+                "00000000000000000000000000",
+                "--egress-file",
+                "e.json",
+            ],
             &["aos", "world", "get", "00000000000000000000000000"],
             &["aos", "world", "acquire-fence", "00000000000000000000000000"],
             &["aos", "world", "renew-lease", "00000000000000000000000000", "--fence", "1"],
@@ -1241,6 +1317,34 @@ mod tests {
         for argv in cases {
             Cli::try_parse_from(*argv).unwrap_or_else(|e| panic!("failed to parse {argv:?}: {e}"));
         }
+    }
+
+    #[test]
+    fn an_egress_file_is_read_strictly() {
+        let path = std::env::temp_dir().join(format!("aos-egress-{}.json", std::process::id()));
+        let read = |json: &str| {
+            std::fs::write(&path, json).unwrap();
+            read_egress_file(&path)
+        };
+        let routes = read(
+            r#"[{"host": "a.test", "methods": ["GET"]},
+                {"host": "b.test", "port": 8443, "path_prefix": "/v1", "methods": ["POST"], "credential": "k"}]"#,
+        )
+        .unwrap();
+        assert_eq!((routes[0].host.as_str(), routes[0].port), ("a.test", 0));
+        assert_eq!(
+            (
+                routes[1].path_prefix.as_str(),
+                routes[1].credential.as_str()
+            ),
+            ("/v1", "k")
+        );
+        // A typo must not silently widen or narrow a route.
+        assert!(read(r#"[{"host": "a.test", "methods": ["GET"], "prefix": "/v1"}]"#).is_err());
+        assert!(read(r#"[{"host": "a.test"}]"#).is_err());
+        assert!(read("[]").is_err());
+        std::fs::remove_file(&path).unwrap();
+        assert!(read_egress_file(&path).is_err());
     }
 
     #[test]

@@ -52,6 +52,15 @@ enum WorldStateKind {
   WORLD_STATE_LOST = 3;
 }
 
+// What a running world's egress gateway does. Ended worlds report NONE.
+enum EgressState {
+  // The world was created without egress routes.
+  EGRESS_STATE_NONE = 0;
+  EGRESS_STATE_ACTIVE = 1;
+  // The gateway is gone and will not come back; the world runs on without egress.
+  EGRESS_STATE_FAILED = 2;
+}
+
 enum DriverKind {
   DRIVER_KIND_UNSPECIFIED = 0;
   DRIVER_KIND_NAMESPACE = 1;
@@ -162,6 +171,8 @@ message WorldInfo {
   uint64 lost_in_epoch = 9;
   uint64 ended_at_ms = 10;
   string end_reason = 11;
+  // Since api_minor 6.
+  EgressState egress_state = 12;
 }
 
 message BoundedOutput {
@@ -402,6 +413,24 @@ message CreateWorldRequest {
   map<string, string> labels = 4;
   uint64 lease_ttl_ms = 5;
   IdempotencyKey idempotency_key = 6;
+  // What a FIRECRACKER world may reach through http://127.0.0.1:19080/<host>[:<port>]/<path>;
+  // at most 64 routes. Empty: nothing. Never inherited from the base frame. Since api_minor 6.
+  repeated EgressRoute egress = 7;
+}
+
+// HTTPS requests a world may send to one upstream.
+message EgressRoute {
+  // DNS name; addresses are refused.
+  string host = 1;
+  // 0 means 443.
+  uint32 port = 2;
+  // Whole path segments; empty means "/".
+  string path_prefix = 3;
+  // At least one of GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS.
+  repeated string methods = 4;
+  // Label of a credential in the daemon's --gateway-config, which the gateway adds to each
+  // request; the world never sees it. Empty: none.
+  string credential = 5;
 }
 
 message CreateWorldResponse {

@@ -8,6 +8,9 @@
 //! * Real Unix `0600` UDS transport end-to-end test (`#[cfg(unix)]`) verifying permissions, symlink
 //!   refusal, and clean socket teardown.
 
+#[cfg(target_os = "linux")]
+#[path = "control_plane/egress.rs"]
+mod egress;
 mod unpack_support;
 
 use std::collections::HashMap;
@@ -255,6 +258,7 @@ async fn full_phase1_control_plane_lifecycle_and_fencing() {
     // 3. CreateWorld + Exec (streaming + idempotent replay + conflict)
     let created_world = svc
         .create_world(Request::new(CreateWorldRequest {
+            egress: Vec::new(),
             owner: "alice".into(),
             base_frame_id: base_frame_id.clone(),
             driver: DriverKind::Namespace as i32,
@@ -572,6 +576,7 @@ async fn daemon_restart_returns_explicit_world_lost_and_outcome_unknown() {
 
     let w = svc1
         .create_world(Request::new(CreateWorldRequest {
+            egress: Vec::new(),
             owner: "bob".into(),
             base_frame_id: fid,
             driver: DriverKind::Namespace as i32,
@@ -738,6 +743,7 @@ async fn idempotency_conflict_and_rollback_safety_across_import_checkpoint_world
     });
     let fc_err = svc
         .create_world(Request::new(CreateWorldRequest {
+            egress: Vec::new(),
             owner: "alice".into(),
             base_frame_id: base_fid.clone(),
             driver: DriverKind::Firecracker as i32,
@@ -755,6 +761,7 @@ async fn idempotency_conflict_and_rollback_safety_across_import_checkpoint_world
     // Retrying with the same key and Namespace driver succeeds and returns a RUNNING world!
     let w = svc
         .create_world(Request::new(CreateWorldRequest {
+            egress: Vec::new(),
             owner: "alice".into(),
             base_frame_id: base_fid.clone(),
             driver: DriverKind::Namespace as i32,
@@ -774,6 +781,7 @@ async fn idempotency_conflict_and_rollback_safety_across_import_checkpoint_world
     // Replaying CreateWorld with same key and different driver -> IdempotencyConflict
     let cw_driver_conflict = svc
         .create_world(Request::new(CreateWorldRequest {
+            egress: Vec::new(),
             owner: "alice".into(),
             base_frame_id: base_fid.clone(),
             driver: DriverKind::Firecracker as i32,
@@ -927,6 +935,7 @@ async fn tree_store_backend_and_production_recovery_hooks_roundtrip() {
 
     let w = svc
         .create_world(Request::new(CreateWorldRequest {
+            egress: Vec::new(),
             owner: "prod".into(),
             base_frame_id: base_fid.clone(),
             driver: DriverKind::Namespace as i32,
@@ -2201,7 +2210,7 @@ async fn negotiate_version_reports_api_1_5() {
         .await
         .unwrap()
         .into_inner();
-    assert_eq!((resp.api_major, resp.api_minor), (1, 5));
+    assert_eq!((resp.api_major, resp.api_minor), (1, 6));
 }
 
 // ---- Firecracker worlds on the dev backend (R-012 §4.1, §4.5, C9) ----

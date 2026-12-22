@@ -361,7 +361,7 @@ mod linux_impl {
     use std::io::{self, Read, Write};
     use std::os::fd::{AsRawFd, OwnedFd};
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-    use std::os::unix::net::UnixStream;
+    use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -382,6 +382,7 @@ mod linux_impl {
         PingReply, ResourceLimits, VmCheckpoint, WorldInfo,
     };
     use crate::driver::{WorldBackend, WorldHandle};
+    use crate::egress::{EGRESS_VSOCK_PORT, EgressGuard, EgressLauncher};
     use crate::error::SandboxError;
     use crate::jail_mounts::unmount_all_at_or_below;
     use crate::linux_sys::{self, ChildExit, ChildStage, ExecPlan};
@@ -405,6 +406,8 @@ mod linux_impl {
     const VSOCK_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(3);
     /// Jail tmpfs space a World needs beyond the `firecracker` copy (sockets, directories).
     const JAIL_WORLD_MARGIN: u64 = 1 << 20;
+    /// Connections of a guest that may wait for its gateway to accept them.
+    const EGRESS_BACKLOG: i32 = 64;
 
     fn unavailable(why: impl Into<String>) -> SandboxError {
         SandboxError::InvalidConfig(why.into())
@@ -653,13 +656,15 @@ mod linux_impl {
         }
 
         /// Cold-boot World `world_id` from its disk image and wait for the guest's `Ping`.
-        /// `files` are regular files in the pool, handed to the World's host uid here.
+        /// `files` are regular files in the pool, handed to the World's host uid here. Without
+        /// `egress` the World reaches nothing outside itself.
         pub fn spawn(
             &self,
             world_id: WorldId,
             files: &WorldFiles,
+            egress: Option<&dyn EgressLauncher>,
         ) -> Result<WorldHandle, SandboxError> {
-            self.start(world_id, files, None)
+            self.start(world_id, files, egress, None)
         }
 
         /// Restore World `world_id` from a snapshot frame (R-014 design §五 steps 2–7): its
@@ -668,11 +673,13 @@ mod linux_impl {
         /// root (`BlockStore::open_frame_object`, R-015-N1). They must be root-owned `0444`
         /// regular files with one link and the snapshot sizes; they are bound read-only into
         /// the chroot. The caller has checked the frame's fingerprint against
-        /// [`Self::fingerprint`].
+        /// [`Self::fingerprint`]. `egress` is this World's own, whatever the snapshotted World
+        /// had.
         pub fn restore(
             &self,
             world_id: WorldId,
             files: &WorldFiles,
+            egress: Option<&dyn EgressLauncher>,
             frame_mem: &File,
             frame_vmstate: &File,
         ) -> Result<WorldHandle, SandboxError> {
@@ -682,6 +689,7 @@ mod linux_impl {
             self.start(
                 world_id,
                 files,
+                egress,
                 Some(Restore {
                     mem: frame_mem,
                     vmstate: frame_vmstate,
@@ -743,6 +751,7 @@ mod linux_impl {
                 vmem: None,
                 disk_size: 0,
                 jailer: None,
+                egress: None,
             };
             let booted = self
                 .boot_inspector(&mut world, &name, h, icfg, initrd, [base, target], &abort)
@@ -853,6 +862,7 @@ mod linux_impl {
             &self,
             world_id: WorldId,
             files: &WorldFiles,
+            egress: Option<&dyn EgressLauncher>,
             restore: Option<Restore<'_>>,
         ) -> Result<WorldHandle, SandboxError> {
             let ids = HostIdRange::claim()?;
@@ -871,8 +881,9 @@ mod linux_impl {
                 vmem: None,
                 disk_size: 0,
                 jailer: None,
+                egress: None,
             };
-            match self.boot(&mut world, world_id, &name, h, files, restore) {
+            match self.boot(&mut world, world_id, &name, h, files, egress, restore) {
                 Ok(conn) => {
                     let info = WorldInfo {
                         world_id,
@@ -906,6 +917,7 @@ mod linux_impl {
             }
         }
 
+        #[allow(clippy::too_many_arguments)]
         fn boot(
             &self,
             world: &mut WorldPaths,
@@ -913,6 +925,7 @@ mod linux_impl {
             name: &str,
             h: u32,
             files: &WorldFiles,
+            egress: Option<&dyn EgressLauncher>,
             restore: Option<Restore<'_>>,
         ) -> Result<VsockConn, SandboxError> {
             let disk = files.disk.as_path();
@@ -1008,6 +1021,12 @@ mod linux_impl {
             }
             self.make_cgroup_and_chroot(world, &limits, binds)?;
             drop((disk_file, staging));
+            if let Some(egress) = egress {
+                // Before the jailer: no process of H exists yet that could swap the socket.
+                let listener = bind_egress_socket(&world.dir.join("root"), h)
+                    .map_err(|e| SandboxError::spawn("bind_egress_socket", e))?;
+                world.egress = Some(egress.launch(listener.into())?);
+            }
             let fsize = disk_size.max(cfg.mem_mib.saturating_mul(1 << 20));
             let root_fd = self.start_jailer(world, name, h, &limits, fsize, &Abort::default())?;
 
@@ -1180,6 +1199,22 @@ mod linux_impl {
             }
             Ok(root_fd)
         }
+    }
+
+    /// Create the socket Firecracker connects to when the guest dials [`EGRESS_VSOCK_PORT`],
+    /// inside the chroot `root` and owned by `h`, which alone may connect to it.
+    pub(super) fn bind_egress_socket(root: &Path, h: u32) -> io::Result<UnixListener> {
+        let dir = linux_sys::open_dir_nofollow_cloexec(root)?;
+        // Through the directory fd: the full path may be too long for a socket address.
+        let path = format!(
+            "/proc/self/fd/{}/v.sock_{EGRESS_VSOCK_PORT}",
+            dir.as_raw_fd()
+        );
+        let listener = UnixListener::bind(&path)?;
+        linux_sys::set_backlog(listener.as_raw_fd(), EGRESS_BACKLOG)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        std::os::unix::fs::lchown(&path, Some(h), Some(h))?;
+        Ok(listener)
     }
 
     /// Configure a cold boot through the API and start the VM: `(vcpus, mem_mib)`, the
@@ -1624,6 +1659,8 @@ mod linux_impl {
         disk_size: u64,
         /// The jailer while not yet reaped.
         jailer: Option<i32>,
+        /// The World's egress gateway, if it has one.
+        egress: Option<Box<dyn EgressGuard>>,
     }
 
     impl WorldPaths {
@@ -1648,10 +1685,17 @@ mod linux_impl {
             }
         }
 
+        /// The egress gateway first, so that its credentials are gone before anything else is,
+        /// then the VM. A gateway that would not stop does not keep the VM alive.
+        fn teardown(&mut self) -> Result<(), SandboxError> {
+            let gateway = self.egress.take().map_or(Ok(()), |mut g| g.stop());
+            self.teardown_vm().and(gateway)
+        }
+
         /// Design §4.4 "destroy" steps 1–2: `cgroup.kill` and `populated 0`, reap the jailer,
         /// remove the cgroup, unmount (non-lazy, deepest first) and delete the chroot tree and
         /// the netns file; hand the disk and staging files back to root (R-014 N2).
-        fn teardown(&mut self) -> Result<(), SandboxError> {
+        fn teardown_vm(&mut self) -> Result<(), SandboxError> {
             kill_cgroup_and_wait(&self.cgroup, KILL_TIMEOUT)
                 .map_err(|e| SandboxError::cgroup(&self.cgroup, e))?;
             if let Some(pid) = self.jailer.take() {
@@ -2337,7 +2381,6 @@ mod linux_impl {
     #[cfg(test)]
     mod tests {
         use std::os::unix::fs::symlink;
-        use std::os::unix::net::UnixListener;
 
         use super::*;
 
@@ -2424,6 +2467,60 @@ mod linux_impl {
         /// R-016 design §六 check 9: a `cgroup_root` the `memory` controller does not reach
         /// (here not a cgroup at all) fails, so `Volatile` stays off.
         #[test]
+        fn the_egress_socket_belongs_to_the_world_and_is_reached_by_its_name() {
+            if linux_sys::current_euid_egid().0 != 0 {
+                eprintln!("skipped: needs root to give the socket away");
+                return;
+            }
+            let dir = std::env::temp_dir().join(format!("fc-egress-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            // Longer than a socket address may be.
+            let root = dir.join("x".repeat(120));
+            fs::create_dir_all(&root).unwrap();
+            let listener = bind_egress_socket(&root, 1_234_567).unwrap();
+            let md = fs::symlink_metadata(root.join("v.sock_1080")).unwrap();
+            assert_eq!((md.uid(), md.gid()), (1_234_567, 1_234_567));
+            assert_eq!(md.permissions().mode() & 0o777, 0o600);
+            let fd = linux_sys::open_dir_nofollow_cloexec(&root).unwrap();
+            open_socket(&fd, "v.sock_1080", 1_234_567).unwrap();
+            listener.accept().unwrap();
+            assert!(bind_egress_socket(&root, 1_234_567).is_err());
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        struct StopRecorder(Arc<Mutex<Vec<bool>>>, PathBuf);
+        impl EgressGuard for StopRecorder {
+            fn stop(&mut self) -> Result<(), SandboxError> {
+                // The chroot must still be there: the gateway goes first.
+                self.0.lock().unwrap().push(self.1.exists());
+                Err(SandboxError::Io(io::Error::other("still there")))
+            }
+        }
+
+        #[test]
+        fn teardown_stops_the_gateway_first_and_goes_on_when_that_fails() {
+            let dir = std::env::temp_dir().join(format!("fc-gwstop-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(dir.join("w/root")).unwrap();
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let mut world = WorldPaths {
+                cgroup: dir.join("no-cgroup"),
+                dir: dir.join("w"),
+                netns: dir.join("no-netns"),
+                disks: Vec::new(),
+                staging: Vec::new(),
+                vmem: None,
+                disk_size: 0,
+                jailer: None,
+                egress: Some(Box::new(StopRecorder(Arc::clone(&seen), dir.join("w")))),
+            };
+            assert!(world.teardown().is_err());
+            assert_eq!(*seen.lock().unwrap(), [true]);
+            assert!(!dir.join("w").exists());
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
         fn a_volatile_cgroup_without_the_memory_controller_is_refused() {
             let dir = fake_vm_dir("volatile-no-cgroup");
             let err = prepare_volatile_cgroup(&dir.join("forkloom.slice")).unwrap_err();
@@ -2507,6 +2604,7 @@ mod linux_impl {
                 vmem: None,
                 disk_size: 0,
                 jailer: None,
+                egress: None,
             };
             FirecrackerWorldBackend::new(
                 info,
@@ -3030,6 +3128,7 @@ mod linux_impl {
                 vmem: None,
                 disk_size: 0,
                 jailer: None,
+                egress: None,
             };
             let root_fd = OwnedFd::from(File::open(dir.join("root")).unwrap());
             (world, root_fd, guest)

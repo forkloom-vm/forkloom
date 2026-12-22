@@ -605,6 +605,8 @@ pub fn build_x86_64_gateway_worker_filter(unlisted: u32) -> Vec<SockFilter> {
 
     // sendto(fd, buf, len, flags, addr, addrlen).
     a.label(SendtoCheck);
+    a.stmt(LD, hi(3));
+    a.jump(JEQ, 0, None, Some(Deny));
     a.stmt(LD, lo(3));
     a.jump(
         BPF_JMP | BPF_JSET | BPF_K,

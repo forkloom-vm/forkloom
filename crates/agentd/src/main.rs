@@ -8,14 +8,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
-use aos_gw::{AuditStore, EpochFenceRegistry};
+use aos_gw::AuditStore;
 use aos_meta::{FsArtifactBackend, MetaConfig, MetaEngine, RecoveryHooks, SystemClock};
 use aos_sandbox::{
     GuestAgentSource, ResourceLimits, DEFAULT_CGROUP_SLICE_ROOT, DEFAULT_DEV_TMPFS_AGENT_PATH,
     DEFAULT_FC_JAIL_ROOT,
 };
 use aos_store::{TreeStore, TreeStoreConfig};
-use aos_types::{BootId, EpochId};
+use aos_types::BootId;
 use clap::{Parser, ValueEnum};
 
 use agentd::backend::{
@@ -23,6 +23,8 @@ use agentd::backend::{
     ProductionRecoveryHooks, SandboxBackend, TreeBackend, TreeStoreBackend,
     DEFAULT_STALE_KILL_TIMEOUT,
 };
+#[cfg(target_os = "linux")]
+use agentd::egress::{Egress, EgressSettings};
 use agentd::host_lock::{acquire_host_lock, DEFAULT_HOST_LOCK_PATH};
 use agentd::materialize::{
     default_mkfs_bin, MaterializeSettings, DEFAULT_MATERIALIZE_TIMEOUT, DEFAULT_MAX_DISK_SIZE_MIB,
@@ -226,6 +228,18 @@ struct Cli {
     /// How many Inspector VMs may run at once; more `ExportPatch` requests are refused.
     #[arg(long, default_value_t = DEFAULT_MAX_CONCURRENT_INSPECTIONS)]
     max_concurrent_inspections: usize,
+    /// Static `aos-gw-worker` binary that serves the egress of each `FIRECRACKER` world that has
+    /// routes (default: `aos-gw-worker` next to the `agentd` executable).
+    #[arg(long)]
+    gateway_worker_bin: Option<PathBuf>,
+    /// JSON file with the credentials and private upstreams egress routes may use, owned by root
+    /// and closed to everyone else. It is read again for every `CreateWorld` with routes.
+    #[arg(long)]
+    gateway_config: Option<PathBuf>,
+    /// Directory of the encrypted egress audit log, best on a disk of its own (default:
+    /// `<meta-dir>/audit`). What an earlier run left there is deleted at the start.
+    #[arg(long)]
+    audit_dir: Option<PathBuf>,
 }
 
 #[tokio::main]
@@ -249,15 +263,18 @@ async fn main() -> Result<()> {
     cfg.allow_same_fs_for_testing = cli.allow_same_fs;
 
     let boot_id = current_boot_id()?;
-    let gateway_fence = Arc::new(EpochFenceRegistry::new(EpochId::FIRST));
     let audit_store = Arc::new(
         AuditStore::open(
-            cli.meta_dir.join("audit"),
+            cli.audit_dir.clone().unwrap_or_else(|| cli.meta_dir.join("audit")),
             cli.meta_dir.join("audit-keys"),
         )
         .map_err(|e| anyhow!("AuditStore::open failed: {e}"))?,
     );
 
+    // Why worlds can have no egress, or what runs their gateways.
+    #[cfg(target_os = "linux")]
+    let mut egress: std::result::Result<Arc<Egress>, String> =
+        Err("the dev backend runs no egress gateways".into());
     // Why `Volatile` checkpoints are off, or what they use (R-016 design §六).
     #[cfg(target_os = "linux")]
     let mut volatile: Result<VolatileResources, String> =
@@ -275,7 +292,6 @@ async fn main() -> Result<()> {
             let (meta, summary) =
                 MetaEngine::open_and_recover(cfg, boot_id, hooks, Arc::new(SystemClock))
                     .map_err(|e| anyhow!("MetaEngine::open_and_recover failed: {e}"))?;
-            let _ = gateway_fence.advance_epoch(meta.daemon_epoch());
             let worlds_dir = cli.pool_dir.join("worlds");
             let tree: Arc<dyn TreeBackend> = Arc::new(LocalDevTreeBackend::new(worlds_dir));
             let sandbox: Arc<dyn SandboxBackend> = Arc::new(InMemorySandboxBackend::new());
@@ -298,7 +314,6 @@ async fn main() -> Result<()> {
             // The operator-mounted tmpfs is checked before recovery, which deletes volatile
             // objects through it; a failed check disables Volatile only (R-016 design §六, D6).
             let hooks = ProductionRecoveryHooks::new(store.clone(), &cli.cgroup_root)
-                .with_gateway_fence(gateway_fence.clone())
                 .with_stale_kill_timeout(Duration::from_secs(cli.stale_kill_timeout_secs))
                 .with_fc_jail_root(&cli.fc_jail_root);
             #[cfg(target_os = "linux")]
@@ -407,6 +422,26 @@ async fn main() -> Result<()> {
                 }),
             };
 
+            #[cfg(target_os = "linux")]
+            {
+                let bin = match cli.gateway_worker_bin {
+                    Some(p) => p,
+                    None => next_to_agentd("aos-gw-worker")?,
+                };
+                let mut settings = EgressSettings::new(
+                    bin,
+                    cli.cgroup_root.clone(),
+                    meta.daemon_epoch(),
+                    &audit_store,
+                );
+                settings.config_file = cli.gateway_config;
+                settings.ready_timeout = Duration::from_secs(cli.fc_handshake_timeout_secs);
+                egress = Egress::new(settings, audit_store.clone());
+                if let Err(why) = &egress {
+                    eprintln!("agentd: warning: egress routes are unavailable: {why}");
+                }
+            }
+
             let mut sbx_cfg = NamespaceSandboxConfig::new(meta.daemon_epoch());
             sbx_cfg.guest_agent = guest_source;
             sbx_cfg.cgroup_root = cli.cgroup_root;
@@ -453,13 +488,22 @@ async fn main() -> Result<()> {
         );
     }
 
+    // Every world of an earlier run is `Lost` by now, and none of this run exists yet.
+    match audit_store.remove_all_worlds() {
+        Ok(kept) => {
+            for why in kept {
+                eprintln!("agentd: warning: audit cleanup kept {why}");
+            }
+        }
+        Err(e) => eprintln!("agentd: warning: audit cleanup failed: {e}"),
+    }
+
     let service = AgentdService::with_max_import_bytes(
         meta,
         tree,
         sandbox,
         cli.max_import_mib.saturating_mul(1024 * 1024),
     )
-    .with_gateway(gateway_fence, Some(audit_store))
     .with_oci_limits(
         cli.max_oci_mib.saturating_mul(1024 * 1024),
         cli.max_oci_unpacked_mib.saturating_mul(1024 * 1024),
@@ -468,7 +512,9 @@ async fn main() -> Result<()> {
     .with_max_concurrent_inspections(cli.max_concurrent_inspections)
     .with_max_disk_size_mib(cli.max_disk_size_mib);
     #[cfg(target_os = "linux")]
-    let service = service.with_volatile(volatile);
+    let service = service
+        .with_volatile(volatile)
+        .with_egress(egress.clone());
 
     let reaper = service.clone();
     tokio::spawn(async move {
@@ -528,6 +574,10 @@ async fn main() -> Result<()> {
         let _ = tokio::signal::ctrl_c().await;
     })
     .await;
+    #[cfg(target_os = "linux")]
+    if let Ok(egress) = &egress {
+        egress.close();
+    }
     drop(host_lock);
     served
 }

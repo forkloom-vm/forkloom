@@ -224,7 +224,7 @@ fn live_firecracker_world_boots_runs_and_leaves_nothing() {
     let world_id = WorldId::random();
     let files = live.world_disk("w.disk.img");
     let disk = &files.disk;
-    let mut handle = live.driver.spawn(world_id, &files).expect("spawn");
+    let mut handle = live.driver.spawn(world_id, &files, None).expect("spawn");
     let name = format!("w-{world_id}");
     let cg = live.epoch_cgroup().join(&name);
 
@@ -311,7 +311,7 @@ fn live_a_jail_root_behind_a_symlinked_parent_is_torn_down() {
 
     let world_id = WorldId::random();
     let files = live.world_disk("w.disk.img");
-    let mut handle = live.driver.spawn(world_id, &files).expect("spawn");
+    let mut handle = live.driver.spawn(world_id, &files, None).expect("spawn");
     let chroot = real_jail.join("firecracker").join(format!("w-{world_id}"));
     assert!(!mounts_at_or_below(&chroot).is_empty());
     let destroyed = handle.destroy();
@@ -356,7 +356,7 @@ fn live_a_disk_that_is_not_ext4_ends_the_vm_before_the_handshake() {
     let world_id = WorldId::random();
     let err = live
         .driver
-        .spawn(world_id, &files)
+        .spawn(world_id, &files, None)
         .err()
         .expect("spawn must fail");
     assert!(
@@ -438,13 +438,13 @@ fn live_a_full_jail_tmpfs_refuses_the_world_with_resource_exhausted() {
     let disk_a = live.world_disk("a.disk.img");
     let mut a = live
         .driver
-        .spawn(WorldId::random(), &disk_a)
+        .spawn(WorldId::random(), &disk_a, None)
         .expect("the first World fits");
     let disk_b = live.world_disk("b.disk.img");
     let b = WorldId::random();
     let err = live
         .driver
-        .spawn(b, &disk_b)
+        .spawn(b, &disk_b, None)
         .err()
         .expect("no room for a second World");
     assert!(matches!(err, SandboxError::ResourceExhausted(_)), "{err}");
@@ -457,7 +457,7 @@ fn live_a_full_jail_tmpfs_refuses_the_world_with_resource_exhausted() {
     a.destroy().unwrap();
     let mut c = live
         .driver
-        .spawn(WorldId::random(), &disk_b)
+        .spawn(WorldId::random(), &disk_b, None)
         .expect("room again after destroy");
     c.destroy().unwrap();
 }
@@ -511,7 +511,7 @@ fn live_a_checkpoint_resumes_the_world_and_restores_into_an_isolated_clone() {
     let bs = pool(&live);
     let src_id = WorldId::random();
     let src_files = pool_world(&bs, src_id);
-    let mut src = live.driver.spawn(src_id, &src_files).expect("spawn");
+    let mut src = live.driver.spawn(src_id, &src_files, None).expect("spawn");
     assert_eq!(
         sh(&mut src, "echo one > /m && sync && cat /m"),
         (Some(0), "one".into())
@@ -546,6 +546,7 @@ fn live_a_checkpoint_resumes_the_world_and_restores_into_an_isolated_clone() {
         .restore(
             clone_id,
             &clone_files,
+            None,
             &bs.open_frame_object(frame, ObjectKind::MemImage).unwrap(),
             &bs.open_frame_object(frame, ObjectKind::VmState).unwrap(),
         )
@@ -584,7 +585,7 @@ fn live_a_failed_checkpoint_resumes_the_world_and_empties_the_staging_files() {
     let bs = pool(&live);
     let id = WorldId::random();
     let files = pool_world(&bs, id);
-    let mut handle = live.driver.spawn(id, &files).expect("spawn");
+    let mut handle = live.driver.spawn(id, &files, None).expect("spawn");
     let h = fs::metadata(&files.mem_staging).unwrap().uid();
 
     // The staging file no longer belongs to the World: the snapshot or the capture fails.
@@ -610,7 +611,7 @@ fn live_restore_refuses_objects_of_the_wrong_size_before_claiming_anything() {
     let bs = pool(&live);
     let id = WorldId::random();
     let files = pool_world(&bs, id);
-    let mut src = live.driver.spawn(id, &files).expect("spawn");
+    let mut src = live.driver.spawn(id, &files, None).expect("spawn");
     let (frame, _) = checkpoint(&bs, &mut src).expect("checkpoint");
     src.destroy().unwrap();
 
@@ -619,7 +620,7 @@ fn live_restore_refuses_objects_of_the_wrong_size_before_claiming_anything() {
     let vmstate = bs.open_frame_object(frame, ObjectKind::VmState).unwrap();
     let err = live
         .driver
-        .restore(clone_id, &files, &vmstate, &vmstate)
+        .restore(clone_id, &files, None, &vmstate, &vmstate)
         .err()
         .expect("restore must fail");
     assert!(err.to_string().contains("check_frame_object"), "{err}");
@@ -657,7 +658,7 @@ fn live_a_4_gib_guest_checkpoints_and_restores() {
     let src_id = WorldId::random();
     let src_files = pool_world(&bs, src_id);
     assert!(fs::metadata(&src_files.disk).unwrap().len() < 4096 << 20);
-    let mut src = live.driver.spawn(src_id, &src_files).expect("spawn");
+    let mut src = live.driver.spawn(src_id, &src_files, None).expect("spawn");
     // 3300 MiB of random data in a guest tmpfs: guest memory past the MMIO gap is in use.
     let (code, sum) = long(
         &mut src,
@@ -689,6 +690,7 @@ fn live_a_4_gib_guest_checkpoints_and_restores() {
         .restore(
             clone_id,
             &clone_files,
+            None,
             &bs.open_frame_object(frame, ObjectKind::MemImage).unwrap(),
             &bs.open_frame_object(frame, ObjectKind::VmState).unwrap(),
         )
@@ -792,7 +794,10 @@ fn live_inspector_streams_the_changes_between_two_disks_and_leaves_nothing() {
     assert_eq!((md.mode() & 0o7777, md.uid()), (0o444, 0));
 
     let files = live.world_disk("w.disk.img");
-    let mut world = live.driver.spawn(WorldId::random(), &files).expect("spawn");
+    let mut world = live
+        .driver
+        .spawn(WorldId::random(), &files, None)
+        .expect("spawn");
     let (rc, out) = sh(
         &mut world,
         "printf 'hi\\n' > /root/r21.txt && ln -s /etc/os-release /root/r21.link \

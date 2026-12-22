@@ -1,0 +1,1083 @@
+//! One world's gateway: starting it, its control channel, and the connections it asks for.
+//!
+//! The gateway parses what the guest and the upstreams send, so nothing it says is trusted. It
+//! names a route by index and `agentd` connects to that route's own host and port; anything a
+//! well-behaved gateway never does ends it.
+
+use std::collections::HashSet;
+use std::fmt;
+use std::io::{self, Read};
+use std::net::SocketAddr;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::net::UnixStream as StdUnixStream;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, mpsc as std_mpsc};
+use std::time::Duration;
+
+use aos_gw::control::{
+    FrameBuf, FromGateway, MAX_CONNECTS, MAX_EVENTS, MAX_FROM_GATEWAY_FRAME, ToGateway, encode,
+};
+use aos_gw::{
+    BindingKey, ConnectFailure, CredentialInjection, RouteRule, SecretValue, SlotId, SsrfPolicy,
+    TokenBucket,
+};
+use aos_sandbox::SandboxError;
+use aos_sandbox::egress::{EgressGuard, EgressLauncher};
+use aos_sandbox::gateway_worker::{GatewayWorker, GatewayWorkerConfig};
+use aos_sandbox::linux_sys::send_with_fd;
+use aos_types::WorldId;
+use tokio::io::Interest;
+use tokio::net::{TcpStream, UnixStream};
+use tokio::sync::{Semaphore, mpsc};
+use tokio::task::JoinSet;
+use tokio::time::{Instant, timeout, timeout_at};
+use zeroize::Zeroizing;
+
+use super::{Approved, DEFAULT_GATEWAY_MEMORY_MAX, Egress, EgressStatus, audit};
+
+/// `clone3` to `execve` of the worker.
+const SPAWN_TIMEOUT: Duration = Duration::from_secs(10);
+/// `cgroup.kill` to an empty cgroup.
+const STOP_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long `stop` waits for the records already received to be written.
+const STORE_TIMEOUT: Duration = Duration::from_secs(30);
+/// DNS and TCP for one `Connect`, waiting included; the gateway gives up after the same time.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+/// How long the gateway may leave a message to it unread.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+/// `Connect` requests per second and at once. The gateway limits its own requests to the same
+/// rate, so its bucket and this one can only disagree by a little.
+const RATE: (u32, u32) = (100, 200);
+/// This many over the rate within [`OVER_RATE_WINDOW`] are no small disagreement.
+const MAX_OVER_RATE: u32 = 200;
+const OVER_RATE_WINDOW: Duration = Duration::from_secs(10);
+
+/// The gateway's process.
+trait Process: Send {
+    /// Kill and reap it. Repeating this is harmless.
+    fn stop(&mut self) -> Result<(), SandboxError>;
+}
+
+impl Process for GatewayWorker {
+    fn stop(&mut self) -> Result<(), SandboxError> {
+        GatewayWorker::stop(self)
+    }
+}
+
+/// Where one route leads.
+struct Upstream {
+    host: String,
+    port: u16,
+    addresses: SsrfPolicy,
+}
+
+/// What the driver needs to start one world's gateway.
+pub struct WorldEgress {
+    egress: Arc<Egress>,
+    world: WorldId,
+    upstreams: Arc<[Upstream]>,
+    /// The routes as audit records see them: labels, but no secrets.
+    labels: Arc<[RouteRule]>,
+    config: Zeroizing<Vec<u8>>,
+    status: Arc<EgressStatus>,
+}
+
+impl fmt::Debug for WorldEgress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorldEgress")
+            .field("world", &self.world)
+            .finish_non_exhaustive()
+    }
+}
+
+impl WorldEgress {
+    pub(super) fn new(
+        egress: &Arc<Egress>,
+        world: WorldId,
+        approved: Approved,
+    ) -> aos_gw::Result<Self> {
+        let config = approved.config(world, egress.settings.epoch);
+        let mut labels = Vec::with_capacity(approved.routes.len());
+        let mut upstreams = Vec::with_capacity(approved.routes.len());
+        for (r, addresses) in approved.routes.into_iter().zip(approved.addresses) {
+            let mut rule = RouteRule::new(&r.host, r.port, &r.path_prefix, r.methods)?;
+            if let Some(c) = r.credential {
+                let hidden = SecretValue::new("not kept here")?;
+                rule = rule.with_credential(CredentialInjection::bearer(c.label, hidden)?);
+            }
+            labels.push(rule);
+            upstreams.push(Upstream {
+                host: r.host,
+                port: r.port,
+                addresses,
+            });
+        }
+        Ok(Self {
+            egress: Arc::clone(egress),
+            world,
+            upstreams: upstreams.into(),
+            labels: labels.into(),
+            config: encode(&ToGateway::Config(Box::new(config)))?,
+            status: Arc::default(),
+        })
+    }
+
+    /// Shared with the running gateway.
+    #[must_use]
+    pub fn status(&self) -> Arc<EgressStatus> {
+        Arc::clone(&self.status)
+    }
+
+    /// Hand over the configuration and the listener, and wait for `Ready`. Blocking, and before
+    /// the gateway has seen a byte of anyone else's. Returns what it said after `Ready`.
+    fn greet(&self, control: &StdUnixStream, listener: OwnedFd) -> io::Result<FrameBuf> {
+        let limit = self.egress.settings.ready_timeout;
+        let until = std::time::Instant::now() + limit;
+        control.set_write_timeout(Some(limit))?;
+        send_with_fd(control.as_raw_fd(), &self.config, listener.as_raw_fd())?;
+        drop(listener);
+        let (mut frames, mut chunk) = (FrameBuf::default(), [0; 4096]);
+        loop {
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            control.set_read_timeout(Some(left))?;
+            // A plain read: should the gateway send fds, the kernel drops them.
+            match (&*control).read(&mut chunk) {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) => frames.push(&chunk[..n]),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                Err(e) => return Err(e),
+            }
+            match frames.next(MAX_FROM_GATEWAY_FRAME)? {
+                None => {}
+                Some(FromGateway::Ready) => return Ok(frames),
+                Some(_) => return Err(io::ErrorKind::InvalidData.into()),
+            }
+        }
+    }
+}
+
+fn failed(what: &str, e: impl fmt::Display) -> SandboxError {
+    SandboxError::spawn("egress_gateway", format!("{what}: {e}"))
+}
+
+impl EgressLauncher for WorldEgress {
+    fn launch(&self, listener: OwnedFd) -> Result<Box<dyn EgressGuard>, SandboxError> {
+        let settings = &self.egress.settings;
+        let mut worker = GatewayWorker::spawn(
+            &GatewayWorkerConfig {
+                worker_bin: settings.worker_bin.clone(),
+                cgroup_root: settings.cgroup_root.clone(),
+                epoch: settings.epoch.get(),
+                cgroup_name: format!("g-{}", self.world),
+                memory_max: DEFAULT_GATEWAY_MEMORY_MAX,
+                spawn_timeout: SPAWN_TIMEOUT,
+                stop_timeout: STOP_TIMEOUT,
+            },
+            &[],
+        )
+        .map_err(|e| failed("spawn", e))?;
+        let control = worker
+            .take_control()
+            .ok_or_else(|| failed("spawn", "no control socket"))?;
+        self.start(worker, control.into(), listener)
+    }
+}
+
+impl WorldEgress {
+    /// Serve `process`, whose end of the control channel is connected to `control`.
+    fn start(
+        &self,
+        process: impl Process + 'static,
+        control: StdUnixStream,
+        listener: OwnedFd,
+    ) -> Result<Box<dyn EgressGuard>, SandboxError> {
+        // From here on an error drops, and so kills, the worker.
+        let frames = self
+            .greet(&control, listener)
+            .map_err(|e| failed("not ready", e))?;
+
+        let runtime = tokio::runtime::Handle::try_current().map_err(|e| failed("no runtime", e))?;
+        let stream = {
+            let _in = runtime.enter();
+            control
+                .set_nonblocking(true)
+                .and_then(|()| UnixStream::from_std(control))
+                .map_err(|e| failed("control socket", e))?
+        };
+        let (out, outbox) = mpsc::unbounded_channel();
+        let session = Arc::new(Session {
+            egress: Arc::clone(&self.egress),
+            world: self.world,
+            upstreams: Arc::clone(&self.upstreams),
+            labels: Arc::clone(&self.labels),
+            status: Arc::clone(&self.status),
+            process: Mutex::new(Box::new(process)),
+            stopping: AtomicBool::new(false),
+            draining: AtomicBool::new(false),
+            waiting: Mutex::default(),
+            resolving: Arc::new(Semaphore::new(1)),
+            out,
+        });
+        let (done, stored) = std_mpsc::channel();
+        runtime.spawn({
+            let session = Arc::clone(&session);
+            async move {
+                session.run(stream, frames, outbox).await;
+                let _ = done.send(());
+            }
+        });
+        Ok(Box::new(Guard {
+            session,
+            stored: Some(stored),
+        }))
+    }
+}
+
+/// The running gateway as the driver sees it.
+struct Guard {
+    session: Arc<Session>,
+    /// Answers once everything the gateway said is dealt with.
+    stored: Option<std_mpsc::Receiver<()>>,
+}
+
+impl EgressGuard for Guard {
+    fn stop(&mut self) -> Result<(), SandboxError> {
+        let s = &self.session;
+        s.stopping.store(true, Ordering::Release);
+        // The lock is released before the wait: the tasks may want it too.
+        s.process().stop()?;
+        // The process is gone, so the channel ends after what is still in it.
+        if let Some(stored) = self.stored.take()
+            && !s.egress.closing.load(Ordering::Acquire)
+            && stored.recv_timeout(STORE_TIMEOUT) == Err(std_mpsc::RecvTimeoutError::Timeout)
+        {
+            eprintln!(
+                "agentd: world {}: its last audit records were not stored in time",
+                s.world
+            );
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        if let Err(e) = self.stop() {
+            eprintln!(
+                "agentd: world {}: stopping its egress gateway failed: {e}",
+                self.session.world
+            );
+        }
+    }
+}
+
+/// A message to the gateway.
+enum Out {
+    Connected(u32, OwnedFd),
+    Failed(u32, ConnectFailure),
+    Drain,
+}
+
+/// What the tasks of one gateway share.
+pub(super) struct Session {
+    pub(super) egress: Arc<Egress>,
+    pub(super) world: WorldId,
+    upstreams: Arc<[Upstream]>,
+    labels: Arc<[RouteRule]>,
+    status: Arc<EgressStatus>,
+    /// The only owner of the process, behind a lock because the tasks and the driver may both
+    /// have to kill it. It is reaped once.
+    process: Mutex<Box<dyn Process>>,
+    /// The world is being destroyed, so the gateway's end is no failure.
+    stopping: AtomicBool,
+    draining: AtomicBool,
+    /// `Connect` requests without an answer.
+    waiting: Mutex<HashSet<u32>>,
+    /// One resolver thread per world.
+    resolving: Arc<Semaphore>,
+    /// Unbounded, but the rate limit bounds how much can pile up before [`WRITE_TIMEOUT`].
+    out: mpsc::UnboundedSender<Out>,
+}
+
+impl Session {
+    fn process(&self) -> std::sync::MutexGuard<'_, Box<dyn Process>> {
+        self.process.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// End the gateway for good; the world runs on without egress. `why` must not contain
+    /// anything a request carried.
+    pub(super) fn fail(self: &Arc<Self>, why: &str) {
+        if self.stopping.load(Ordering::Acquire) {
+            return;
+        }
+        if self.status.fail() {
+            eprintln!(
+                "agentd: world {} lost its egress gateway: {why}",
+                self.world
+            );
+        }
+        let s = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            // On failure the world's teardown tries again.
+            if let Err(e) = s.process().stop() {
+                eprintln!(
+                    "agentd: world {}: killing its egress gateway failed: {e}",
+                    s.world
+                );
+            }
+        });
+    }
+
+    /// Let the gateway finish its requests, report them and exit. Killing it instead would lose
+    /// the last records, which is what someone who filled the log on purpose is after.
+    pub(super) fn drain(&self, why: &str) {
+        if self.stopping.load(Ordering::Acquire) || self.draining.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if self.status.fail() {
+            eprintln!(
+                "agentd: world {} loses its egress gateway: {why}",
+                self.world
+            );
+        }
+        let _ = self.out.send(Out::Drain);
+    }
+
+    async fn run(
+        self: &Arc<Self>,
+        stream: UnixStream,
+        frames: FrameBuf,
+        outbox: mpsc::UnboundedReceiver<Out>,
+    ) {
+        let stream = Arc::new(stream);
+        let writer = tokio::spawn(write(Arc::clone(self), Arc::clone(&stream), outbox));
+        let (records, queue) = mpsc::channel(audit::QUEUE);
+        let store = tokio::spawn(audit::store(Arc::clone(self), queue));
+        // Dropping it aborts the connections still being made.
+        let mut connects = JoinSet::new();
+        let end = self.read(&stream, frames, &mut connects, records).await;
+        self.fail(&match end {
+            Ok(()) => "it exited".to_owned(),
+            Err(e) => e.to_string(),
+        });
+        writer.abort();
+        let _ = store.await;
+    }
+
+    /// Handle what the gateway says until it closes the channel. An error is a violation of the
+    /// protocol. Ends with `records`, so that the task storing them ends too.
+    async fn read(
+        self: &Arc<Self>,
+        stream: &UnixStream,
+        mut frames: FrameBuf,
+        connects: &mut JoinSet<()>,
+        records: mpsc::Sender<Vec<aos_gw::AuditRecord>>,
+    ) -> io::Result<()> {
+        let slot = SlotId::new("gateway").map_err(io::Error::other)?;
+        let key = BindingKey::new(slot, self.world, self.egress.settings.epoch);
+        let mut bucket = TokenBucket::new(RATE.0, RATE.1);
+        let mut over_rate = (Instant::now(), 0);
+        let mut chunk = vec![0; 16 * 1024];
+        loop {
+            while let Some(msg) = frames.next(MAX_FROM_GATEWAY_FRAME)? {
+                match msg {
+                    FromGateway::Connect { req_id, route } => {
+                        while connects.try_join_next().is_some() {}
+                        let route = usize::try_from(route)
+                            .ok()
+                            .filter(|r| *r < self.upstreams.len())
+                            .ok_or_else(|| violation("it named a route it does not have"))?;
+                        {
+                            let mut w = self.waiting();
+                            if w.len() >= MAX_CONNECTS || !w.insert(req_id) {
+                                return Err(violation("it asked for too many connections"));
+                            }
+                        }
+                        if bucket.take() {
+                            self.connect(req_id, route, connects);
+                            continue;
+                        }
+                        if over_rate.0.elapsed() > OVER_RATE_WINDOW {
+                            over_rate = (Instant::now(), 0);
+                        }
+                        over_rate.1 += 1;
+                        if over_rate.1 > MAX_OVER_RATE {
+                            return Err(violation("it asked for connections too fast"));
+                        }
+                        self.answer(req_id, Err(ConnectFailure::Busy));
+                    }
+                    FromGateway::Audit { events } => {
+                        if events.is_empty() || events.len() > MAX_EVENTS {
+                            return Err(violation("an audit message has a wrong length"));
+                        }
+                        let batch = events
+                            .into_iter()
+                            .map(|e| e.into_record(&key, &self.labels))
+                            .collect::<Result<Vec<_>, _>>()
+                            .map_err(|_| violation("an audit record is malformed"))?;
+                        // Waits while the queue is full, and the gateway with it.
+                        if records.send(batch).await.is_err() {
+                            return Err(violation("its audit records cannot be stored"));
+                        }
+                    }
+                    FromGateway::Ready | FromGateway::Probes(_) => {
+                        return Err(violation("it sent a message out of order"));
+                    }
+                }
+            }
+            stream.readable().await?;
+            // A plain read, so any fds it sends are dropped.
+            match stream.try_read(&mut chunk) {
+                Ok(0) => return Ok(()),
+                Ok(n) => frames.push(&chunk[..n]),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                // Killed with our answers unread.
+                Err(e) if e.kind() == io::ErrorKind::ConnectionReset => return Ok(()),
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn waiting(&self) -> std::sync::MutexGuard<'_, HashSet<u32>> {
+        self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Every request gets one answer. It stops counting before the answer goes out, because the
+    /// gateway may ask again as soon as it has it.
+    fn answer(&self, req_id: u32, result: Result<OwnedFd, ConnectFailure>) {
+        self.waiting().remove(&req_id);
+        let _ = self.out.send(match result {
+            Ok(fd) => Out::Connected(req_id, fd),
+            Err(kind) => Out::Failed(req_id, kind),
+        });
+    }
+
+    fn connect(self: &Arc<Self>, req_id: u32, route: usize, connects: &mut JoinSet<()>) {
+        if self.draining.load(Ordering::Acquire) || !self.egress.has_space() {
+            return self.answer(req_id, Err(ConnectFailure::Audit));
+        }
+        let Ok(place) = Arc::clone(&self.egress.connects).try_acquire_owned() else {
+            return self.answer(req_id, Err(ConnectFailure::Busy));
+        };
+        let s = Arc::clone(self);
+        connects.spawn(async move {
+            let result = s.open(&s.upstreams[route]).await;
+            drop(place);
+            s.answer(req_id, result);
+        });
+    }
+
+    async fn open(&self, to: &Upstream) -> Result<OwnedFd, ConnectFailure> {
+        let until = Instant::now() + CONNECT_TIMEOUT;
+        let addrs = timeout_at(until, async {
+            let place = Arc::clone(&self.resolving).acquire_owned().await.ok()?;
+            let addrs = self
+                .egress
+                .resolver
+                .resolve(to.host.clone(), to.port, place);
+            addrs.await.ok()
+        });
+        let addrs = addrs.await.ok().flatten().ok_or(ConnectFailure::Dns)?;
+        let stream = timeout_at(until, dial(&addrs, to.addresses));
+        stream.await.unwrap_or(Err(ConnectFailure::Connect))
+    }
+}
+
+/// Connect to the first address that answers, but to none if any is forbidden: a name that also
+/// points somewhere private is an attack or a mistake.
+async fn dial(addrs: &[SocketAddr], allowed: SsrfPolicy) -> Result<OwnedFd, ConnectFailure> {
+    if addrs.is_empty() {
+        return Err(ConnectFailure::Dns);
+    }
+    if addrs.iter().any(|a| allowed.check_ip(a.ip()).is_err()) {
+        return Err(ConnectFailure::Ssrf);
+    }
+    let fd = async {
+        let s = TcpStream::connect(addrs).await?;
+        // The gateway has no `setsockopt`.
+        s.set_nodelay(true)?;
+        Ok::<_, io::Error>(OwnedFd::from(s.into_std()?))
+    };
+    fd.await.map_err(|_| ConnectFailure::Connect)
+}
+
+fn violation(what: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, what)
+}
+
+/// Send the answers, one at a time, until the gateway is gone.
+async fn write(
+    session: Arc<Session>,
+    stream: Arc<UnixStream>,
+    mut outbox: mpsc::UnboundedReceiver<Out>,
+) {
+    while let Some(msg) = outbox.recv().await {
+        let (msg, fd) = match msg {
+            Out::Connected(req_id, fd) => (ToGateway::Connected { req_id }, Some(fd)),
+            Out::Failed(req_id, kind) => (ToGateway::Failed { req_id, kind }, None),
+            Out::Drain => (ToGateway::Drain, None),
+        };
+        match timeout(WRITE_TIMEOUT, send(&stream, &msg, fd)).await {
+            Ok(Ok(())) => {}
+            // It is gone; the reader finds out by itself, after the last records.
+            Ok(Err(_)) => return,
+            Err(_) => return session.fail("it does not read its messages"),
+        }
+    }
+}
+
+/// `fd` is closed on return: from then on the gateway's copy is the only one.
+async fn send(stream: &UnixStream, msg: &ToGateway, fd: Option<OwnedFd>) -> io::Result<()> {
+    let frame = encode(msg)?;
+    let mut rest = &frame[..];
+    if let Some(fd) = fd {
+        // One byte is sent whole or not at all, so a full socket never splits this.
+        retry(stream, || {
+            send_with_fd(stream.as_raw_fd(), &rest[..1], fd.as_raw_fd())
+        })
+        .await?;
+        rest = &rest[1..];
+    }
+    while !rest.is_empty() {
+        let n = loop {
+            stream.writable().await?;
+            match stream.try_write(rest) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                r => break r?,
+            }
+        };
+        rest = &rest[n..];
+    }
+    Ok(())
+}
+
+async fn retry(stream: &UnixStream, mut op: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    loop {
+        stream.writable().await?;
+        match stream.try_io(Interest::WRITABLE, &mut op) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            r => return r,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::net::{Ipv4Addr, TcpListener};
+    use std::sync::atomic::AtomicU64;
+
+    use aos_gw::{AuditRecord, AuditStore, GatewayEvent};
+    use aos_sandbox::linux_sys::recv_with_fds;
+    use aos_types::EpochId;
+
+    use super::super::{AuditLimits, EgressSettings, Resolve};
+    use super::*;
+    use crate::proto::EgressRoute;
+
+    const SOON: Duration = Duration::from_secs(10);
+
+    fn until(what: &str, mut ok: impl FnMut() -> bool) {
+        let end = std::time::Instant::now() + SOON;
+        while !ok() {
+            assert!(
+                std::time::Instant::now() < end,
+                "waited too long for {what}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// An `Egress` whose DNS, free space and limits the test decides.
+    struct Rig {
+        egress: Arc<Egress>,
+        free: Arc<AtomicU64>,
+        audit: Arc<AuditStore>,
+        runtime: tokio::runtime::Runtime,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Rig {
+        fn new(limits: AuditLimits, resolve: Resolve) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let audit = AuditStore::open(dir.path().join("audit"), dir.path().join("keys"));
+            let audit = Arc::new(audit.unwrap());
+            let free = Arc::new(AtomicU64::new(u64::MAX));
+            // `llm.test` may be private, `a.test` may not.
+            let config = dir.path().join("gw.json");
+            let json = r#"{"private_upstreams": ["llm.test:443"], "credentials":
+                {"key": {"kind": "bearer", "value": "0123456789abcdef", "host": "llm.test"}}}"#;
+            std::fs::write(&config, json).unwrap();
+            let mode = std::os::unix::fs::PermissionsExt::from_mode(0o600);
+            std::fs::set_permissions(&config, mode).unwrap();
+            let mut settings = EgressSettings::new("".into(), "".into(), EpochId::FIRST, &audit);
+            settings.config_file = Some(config);
+            settings.limits = limits;
+            settings.resolve = resolve;
+            let f = Arc::clone(&free);
+            settings.free_space = Box::new(move || Ok(f.load(Ordering::SeqCst)));
+            Self {
+                egress: Egress::unchecked(settings, Arc::clone(&audit)).unwrap(),
+                free,
+                audit,
+                runtime: tokio::runtime::Runtime::new().unwrap(),
+                _dir: dir,
+            }
+        }
+
+        fn gateway(&self) -> Gateway {
+            let route = |host: &str, credential: &str| EgressRoute {
+                host: host.into(),
+                methods: vec!["GET".into()],
+                credential: credential.into(),
+                ..Default::default()
+            };
+            let routes = [route("llm.test", "key"), route("a.test", "")];
+            let world = WorldId::random();
+            let approved = self.egress.approve(&routes).unwrap();
+            let launcher = self.egress.world(world, approved).unwrap();
+            let (ours, theirs) = StdUnixStream::pair().unwrap();
+            theirs.set_read_timeout(Some(SOON)).unwrap();
+            (&theirs)
+                .write_all(&encode(&FromGateway::Ready).unwrap())
+                .unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let stopped = Arc::new(AtomicBool::new(false));
+            let process = FakeProcess(theirs.try_clone().unwrap(), Arc::clone(&stopped));
+            let _in = self.runtime.enter();
+            let guard = launcher.start(process, ours, listener.into()).unwrap();
+            let mut gw = Gateway {
+                world,
+                status: launcher.status(),
+                control: theirs,
+                frames: FrameBuf::default(),
+                guard,
+                stopped,
+            };
+            let (msg, fds) = gw.hear();
+            assert!(
+                matches!(msg, ToGateway::Config(c) if c.routes.len() == 2 && c.world_id == world)
+            );
+            assert_eq!(fds.len(), 1);
+            gw
+        }
+
+        fn records(&self, gw: &Gateway) -> Vec<AuditRecord> {
+            self.audit.read_records(gw.world).unwrap()
+        }
+    }
+
+    /// Dies like a process does: its end of the channel closes, what it wrote stays readable.
+    struct FakeProcess(StdUnixStream, Arc<AtomicBool>);
+
+    impl Process for FakeProcess {
+        fn stop(&mut self) -> Result<(), SandboxError> {
+            let _ = self.0.shutdown(std::net::Shutdown::Both);
+            self.1.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    /// The test plays the gateway.
+    struct Gateway {
+        world: WorldId,
+        status: Arc<EgressStatus>,
+        control: StdUnixStream,
+        frames: FrameBuf,
+        guard: Box<dyn EgressGuard>,
+        stopped: Arc<AtomicBool>,
+    }
+
+    impl Gateway {
+        fn say(&self, msg: &FromGateway) {
+            // Fails when it was killed meanwhile, which the tests check on their own.
+            let _ = (&self.control).write_all(&encode(msg).unwrap());
+        }
+
+        fn ask(&self, req_id: u32, route: u32) {
+            self.say(&FromGateway::Connect { req_id, route });
+        }
+
+        fn report(&self, path: &str, n: usize) {
+            let mut ev = GatewayEvent::new(None, "llm.test", path);
+            ev.route = Some(0);
+            self.say(&FromGateway::Audit {
+                events: vec![ev; n],
+            });
+        }
+
+        fn hear(&mut self) -> (ToGateway, Vec<OwnedFd>) {
+            let (mut chunk, mut fds) = ([0; 4096], Vec::new());
+            loop {
+                if let Some(m) = self.frames.next(1 << 20).unwrap() {
+                    return (m, fds);
+                }
+                // One fd per read at most, and it comes with the first byte of its frame.
+                let (n, f) = recv_with_fds(self.control.as_raw_fd(), &mut chunk).unwrap();
+                assert!(n > 0, "agentd closed the channel");
+                self.frames.push(&chunk[..n]);
+                fds.extend(f);
+            }
+        }
+
+        fn refusal(&mut self) -> (u32, ConnectFailure) {
+            match self.hear() {
+                (ToGateway::Failed { req_id, kind }, fds) if fds.is_empty() => (req_id, kind),
+                _ => panic!("expected a refusal"),
+            }
+        }
+
+        fn assert_killed(&self) {
+            until("the gateway to be killed", || {
+                self.stopped.load(Ordering::SeqCst)
+            });
+            assert!(self.status.failed());
+        }
+
+        fn assert_fine(&self) {
+            assert!(!self.stopped.load(Ordering::SeqCst) && !self.status.failed());
+        }
+    }
+
+    fn loopback() -> Resolve {
+        Arc::new(|_, _| Ok(vec![(Ipv4Addr::LOCALHOST, 9).into()]))
+    }
+
+    #[test]
+    fn what_no_gateway_does_ends_this_one_and_no_other() {
+        let rig = Rig::new(AuditLimits::default(), loopback());
+        let mut other = rig.gateway();
+        let cases: [(&str, fn(&Gateway)); 9] = [
+            ("a route it does not have", |g| g.ask(1, 2)),
+            ("a huge route", |g| g.ask(1, u32::MAX)),
+            ("a second Ready", |g| g.say(&FromGateway::Ready)),
+            ("probes", |g| g.say(&FromGateway::Probes(vec![]))),
+            ("an empty audit message", |g| g.report("/", 0)),
+            ("too many events", |g| g.report("/", MAX_EVENTS + 1)),
+            ("an event over its limits", |g| {
+                let mut ev = GatewayEvent::new(None, "h", "/");
+                ev.path = "x".repeat(513);
+                g.say(&FromGateway::Audit { events: vec![ev] });
+            }),
+            ("a frame that is too long", |g| {
+                (&g.control).write_all(&u32::MAX.to_be_bytes()).unwrap();
+            }),
+            ("no JSON", |g| {
+                (&g.control).write_all(b"\0\0\0\x01x").unwrap()
+            }),
+        ];
+        for (what, act) in cases {
+            let gw = rig.gateway();
+            act(&gw);
+            until(what, || gw.stopped.load(Ordering::SeqCst));
+            assert!(gw.status.failed(), "{what}");
+        }
+        other.assert_fine();
+        other.ask(5, 1);
+        assert_eq!(other.refusal(), (5, ConnectFailure::Ssrf));
+        // Its world's destruction is no failure.
+        other.guard.stop().unwrap();
+        assert!(!other.status.failed());
+    }
+
+    #[test]
+    fn a_connection_reaches_the_routes_own_target_and_belongs_to_the_gateway_alone() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&asked);
+        // The first address refuses connections.
+        let rig = Rig::new(
+            AuditLimits::default(),
+            Arc::new(move |h, p| {
+                seen.lock().unwrap().push((h.to_owned(), p));
+                Ok(vec![
+                    (Ipv4Addr::new(127, 0, 0, 77), addr.port()).into(),
+                    addr,
+                ])
+            }),
+        );
+        let mut gw = rig.gateway();
+        gw.ask(9, 0);
+        let (msg, mut fds) = gw.hear();
+        assert!(matches!(msg, ToGateway::Connected { req_id: 9 }));
+        assert_eq!(*asked.lock().unwrap(), [("llm.test".to_owned(), 443)]);
+        let upstream = std::net::TcpStream::from(fds.remove(0));
+        assert!(fds.is_empty() && upstream.nodelay().unwrap());
+        let (mut peer, _) = l.accept().unwrap();
+        peer.set_read_timeout(Some(SOON)).unwrap();
+        // No copy is left in agentd: closing this one ends the connection.
+        drop(upstream);
+        assert_eq!(peer.read(&mut [0; 1]).unwrap(), 0);
+        gw.assert_fine();
+    }
+
+    #[test]
+    fn failures_to_connect_are_told_apart() {
+        let answer = Arc::new(Mutex::new(Vec::<SocketAddr>::new()));
+        let a = Arc::clone(&answer);
+        let rig = Rig::new(
+            AuditLimits::default(),
+            Arc::new(move |_, _| match a.lock().unwrap().clone() {
+                v if v.is_empty() => Err(io::Error::other("no such name")),
+                v => Ok(v),
+            }),
+        );
+        let mut gw = rig.gateway();
+        let set = |addrs: &[&str]| {
+            *answer.lock().unwrap() = addrs.iter().map(|a| a.parse().unwrap()).collect();
+        };
+        let mut check = |route, want| {
+            gw.ask(3, route);
+            assert_eq!(gw.refusal(), (3, want));
+        };
+        check(0, ConnectFailure::Dns);
+        // One forbidden address among good ones is enough.
+        set(&["1.1.1.1:443", "10.0.0.1:443"]);
+        check(1, ConnectFailure::Ssrf);
+        set(&["127.0.0.1:443", "169.254.169.254:443"]);
+        check(0, ConnectFailure::Ssrf);
+        // A closed port.
+        let closed = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        set(&[&closed.to_string()]);
+        check(0, ConnectFailure::Connect);
+        // No space for audit records, until there is again.
+        rig.free.store(1, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(1100));
+        check(0, ConnectFailure::Audit);
+        assert!(matches!(
+            rig.egress.approve(&[EgressRoute {
+                host: "a.test".into(),
+                methods: vec!["GET".into()],
+                ..Default::default()
+            }]),
+            Err(super::super::EgressError::NoSpace(_))
+        ));
+        rig.free.store(u64::MAX, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(1100));
+        check(0, ConnectFailure::Connect);
+        gw.assert_fine();
+    }
+
+    #[test]
+    fn a_dead_name_server_costs_a_world_one_thread_and_no_violation() {
+        let busy = Arc::new(AtomicU64::new(0));
+        let release = Arc::new(AtomicBool::new(false));
+        let (b, r) = (Arc::clone(&busy), Arc::clone(&release));
+        let rig = Rig::new(
+            AuditLimits::default(),
+            Arc::new(move |_, _| {
+                b.fetch_add(1, Ordering::SeqCst);
+                until("the test to end", || r.load(Ordering::SeqCst));
+                Err(io::Error::other("too late"))
+            }),
+        );
+        let mut gw = rig.gateway();
+        let mut second = rig.gateway();
+        // All places, twice over: each answer makes room for the next request.
+        for round in 0..2 {
+            for i in 0..MAX_CONNECTS as u32 {
+                gw.ask(i, 0);
+            }
+            for _ in 0..MAX_CONNECTS {
+                assert_eq!(gw.refusal().1, ConnectFailure::Dns, "round {round}");
+            }
+        }
+        assert_eq!(busy.load(Ordering::SeqCst), 1);
+        gw.assert_fine();
+        second.ask(1, 0);
+        until("a thread for the other world", || {
+            busy.load(Ordering::SeqCst) == 2
+        });
+        assert_eq!(second.refusal(), (1, ConnectFailure::Dns));
+        // One request more than there are places is not what a gateway does.
+        for i in 0..=MAX_CONNECTS as u32 {
+            gw.ask(i, 0);
+        }
+        gw.assert_killed();
+        second.assert_fine();
+        release.store(true, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn a_repeated_request_id_ends_the_gateway() {
+        let rig = Rig::new(
+            AuditLimits::default(),
+            Arc::new(|_, _| {
+                std::thread::sleep(Duration::from_millis(500));
+                Err(io::Error::other("no"))
+            }),
+        );
+        let gw = rig.gateway();
+        gw.ask(1, 0);
+        gw.ask(1, 0);
+        gw.assert_killed();
+    }
+
+    #[test]
+    fn a_little_over_the_rate_is_refused_and_far_over_it_ends_the_gateway() {
+        let rig = Rig::new(AuditLimits::default(), loopback());
+        let mut gw = rig.gateway();
+        let mut busy = 0;
+        for i in 0..350 {
+            gw.ask(i, 1);
+            busy += u32::from(gw.refusal().1 == ConnectFailure::Busy);
+        }
+        assert!((1..=150).contains(&busy), "{busy}");
+        gw.assert_fine();
+        for i in 0..2000 {
+            let msg = encode(&FromGateway::Connect {
+                req_id: i,
+                route: 1,
+            })
+            .unwrap();
+            if (&gw.control).write_all(&msg).is_err() {
+                break;
+            }
+            // Read, so that this is not about unread messages.
+            gw.control.set_nonblocking(true).unwrap();
+            let _ = (&gw.control).read(&mut [0; 4096]);
+            gw.control.set_nonblocking(false).unwrap();
+        }
+        gw.assert_killed();
+    }
+
+    #[test]
+    fn a_gateway_that_does_not_read_is_ended() {
+        let rig = Rig::new(AuditLimits::default(), loopback());
+        let gw = rig.gateway();
+        // Answers it never reads fill the channel. As many requests are fine when it does read
+        // (see the test above).
+        for i in 0..350 {
+            gw.ask(i, 1);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        gw.assert_killed();
+    }
+
+    #[test]
+    fn records_are_stored_in_batches_and_the_last_ones_before_stop_returns() {
+        let limits = AuditLimits {
+            flush_after: Duration::from_millis(300),
+            ..Default::default()
+        };
+        let rig = Rig::new(limits, loopback());
+        let mut gw = rig.gateway();
+        let segments = |gw: &Gateway| rig.audit.verify_chain(gw.world).unwrap().segment_count;
+        gw.report("/a", 1);
+        gw.report("/b", 2);
+        until("the timer", || segments(&gw) == 1);
+        let r = rig.records(&gw);
+        assert_eq!(r.len(), 3);
+        assert_eq!((r[0].world_id, r[0].epoch), (gw.world, EpochId::FIRST));
+        assert_eq!((r[0].path.as_str(), r[2].path.as_str()), ("/a", "/b"));
+        assert_eq!(r[0].detail.as_deref(), Some("credential key"));
+
+        // The last word of a gateway that is killed right after.
+        gw.report("/last", 7);
+        gw.guard.stop().unwrap();
+        assert_eq!(rig.records(&gw).len(), 10);
+        gw.guard.stop().unwrap();
+        assert!(!gw.status.failed());
+        rig.egress.forget(gw.world);
+        assert!(rig.audit.read_records(gw.world).is_err());
+        assert!(!rig.audit.world_audit_dir(gw.world).exists());
+
+        // A full batch does not wait for the timer.
+        let rig = Rig::new(
+            AuditLimits {
+                flush_after: Duration::from_secs(3600),
+                ..Default::default()
+            },
+            loopback(),
+        );
+        let gw = rig.gateway();
+        gw.report("/", MAX_EVENTS / 2);
+        gw.report("/", MAX_EVENTS / 2);
+        until("a full batch", || {
+            rig.audit.verify_chain(gw.world).unwrap().total_records == MAX_EVENTS as u64
+        });
+    }
+
+    #[test]
+    fn an_almost_full_log_drains_the_gateway_and_a_full_one_kills_it() {
+        let limits = AuditLimits {
+            drain_at: 20_000,
+            quota: 200_000,
+            flush_after: Duration::from_millis(20),
+            ..Default::default()
+        };
+        let rig = Rig::new(limits, loopback());
+        let mut gw = rig.gateway();
+        let mut other = rig.gateway();
+        gw.report(&"p".repeat(400), 60);
+        assert!(matches!(gw.hear().0, ToGateway::Drain));
+        assert!(gw.status.failed());
+        assert!(!gw.stopped.load(Ordering::SeqCst));
+        gw.ask(1, 0);
+        assert_eq!(gw.refusal(), (1, ConnectFailure::Audit));
+        // Requests in flight still get their records.
+        gw.report("/late", 1);
+        until("the late record", || rig.records(&gw).len() == 61);
+        // One that does not leave is made to.
+        for _ in 0..10 {
+            gw.report(&"p".repeat(400), 60);
+        }
+        gw.assert_killed();
+        other.assert_fine();
+        other.ask(1, 1);
+        assert_eq!(other.refusal(), (1, ConnectFailure::Ssrf));
+
+        // One that does leave is reaped.
+        let mut gw = rig.gateway();
+        gw.report(&"p".repeat(400), 60);
+        assert!(matches!(gw.hear().0, ToGateway::Drain));
+        gw.report("/bye", 1);
+        gw.control.shutdown(std::net::Shutdown::Write).unwrap();
+        gw.assert_killed();
+        gw.guard.stop().unwrap();
+        assert_eq!(rig.records(&gw).last().unwrap().path, "/bye");
+    }
+
+    #[test]
+    fn a_failed_write_ends_the_gateway_but_does_not_stop_the_reading() {
+        let limits = AuditLimits {
+            flush_after: Duration::ZERO,
+            ..Default::default()
+        };
+        let rig = Rig::new(limits, loopback());
+        let mut gw = rig.gateway();
+        let mut other = rig.gateway();
+        // Not a directory: no segment can be created in it.
+        let dir = rig.audit.world_audit_dir(gw.world);
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::write(&dir, b"").unwrap();
+        gw.report("/", 1);
+        gw.assert_killed();
+        gw.guard.stop().unwrap();
+        other.report("/", 1);
+        until("the other world's record", || {
+            rig.records(&other).len() == 1
+        });
+        other.ask(1, 1);
+        assert_eq!(other.refusal(), (1, ConnectFailure::Ssrf));
+        other.assert_fine();
+    }
+
+    #[test]
+    fn a_gateway_that_dies_is_a_failure() {
+        let rig = Rig::new(AuditLimits::default(), loopback());
+        let gw = rig.gateway();
+        gw.control.shutdown(std::net::Shutdown::Both).unwrap();
+        gw.assert_killed();
+    }
+}

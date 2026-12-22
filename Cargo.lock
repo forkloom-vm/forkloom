@@ -33,6 +33,7 @@ dependencies = [
  "clap",
  "flate2",
  "hyper-util",
+ "libc",
  "prost",
  "protoc-bin-vendored",
  "rustls",
@@ -48,6 +49,7 @@ dependencies = [
  "tonic",
  "tonic-build",
  "tower 0.4.13",
+ "zeroize",
 ]
 
 [[package]]

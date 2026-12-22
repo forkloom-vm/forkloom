@@ -13,7 +13,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Default `memory.max` of a worker's cgroup.
@@ -37,23 +37,29 @@ pub struct UnpackWorkerConfig {
 /// Why a worker cannot run here; `None` when it can. Cheap enough to call per request.
 #[must_use]
 pub fn unpack_worker_unavailable(cfg: &UnpackWorkerConfig) -> Option<String> {
+    worker_unavailable("unpack worker", &cfg.worker_bin, &cfg.cgroup_root)
+}
+
+pub(crate) fn worker_unavailable(what: &str, bin: &Path, cgroup_root: &Path) -> Option<String> {
     if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        return Some("the unpack worker needs Linux on x86_64".into());
+        return Some(format!("the {what} needs Linux on x86_64"));
     }
     #[cfg(target_os = "linux")]
     if crate::linux_sys::current_euid_egid().0 != 0 {
-        return Some("the unpack worker needs agentd to run as root".into());
+        return Some(format!("the {what} needs agentd to run as root"));
     }
-    if !cfg.worker_bin.is_file() {
-        return Some(format!("unpack worker binary {} not found", cfg.worker_bin.display()));
+    if !bin.is_file() {
+        return Some(format!("{what} binary {} not found", bin.display()));
     }
-    let on_cgroup2 = cfg
-        .cgroup_root
+    let on_cgroup2 = cgroup_root
         .ancestors()
         .find(|p| p.exists())
         .is_some_and(|p| p.join("cgroup.controllers").is_file());
     if !on_cgroup2 {
-        return Some(format!("cgroup root {} is not on cgroup v2", cfg.cgroup_root.display()));
+        return Some(format!(
+            "cgroup root {} is not on cgroup v2",
+            cgroup_root.display()
+        ));
     }
     None
 }

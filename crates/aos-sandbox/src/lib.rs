@@ -28,6 +28,8 @@ pub mod seccomp;
 pub mod unpack_worker;
 
 #[cfg(target_os = "linux")]
+pub mod egress;
+#[cfg(target_os = "linux")]
 pub mod jail_mounts;
 #[cfg(target_os = "linux")]
 pub mod linux_sys;

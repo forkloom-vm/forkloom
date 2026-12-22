@@ -235,6 +235,8 @@ fn gateway_filter_leaves_no_way_to_open_a_connection() {
             0x2000_4040,
             1,           /* MSG_OOB */
             0x0400_0000, /* MSG_ZEROCOPY */
+            hi,
+            hi | 0x40,
         ] {
             assert_eq!(
                 eval(g::SENDTO, [5, 1, 1, flags, 0, 0]),
