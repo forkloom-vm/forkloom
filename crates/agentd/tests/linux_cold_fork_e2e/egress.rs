@@ -10,7 +10,7 @@ mod tls;
 
 use std::net::{SocketAddr, UdpSocket};
 use std::os::unix::fs::PermissionsExt;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -27,9 +27,24 @@ const FAILED: u64 = 2;
 struct Upstream {
     addr: SocketAddr,
     heads: Arc<Mutex<Vec<String>>>,
-    open: Arc<AtomicUsize>,
+    conns: Arc<Mutex<Vec<Arc<Conn>>>>,
+    /// The most connections there were at once.
     most: Arc<AtomicUsize>,
     _runtime: tokio::runtime::Runtime,
+}
+
+struct Conn {
+    sock: std::net::TcpStream,
+    /// The request is read, and the client has nothing more to say.
+    asked: AtomicBool,
+}
+
+impl Conn {
+    /// Whether the client has closed it. The kernel knows before the task that serves it does.
+    fn left(&self) -> bool {
+        let quiet = |e: std::io::Error| e.kind() == std::io::ErrorKind::WouldBlock;
+        self.asked.load(Ordering::SeqCst) && !self.sock.peek(&mut [0]).is_err_and(quiet)
+    }
 }
 
 impl Upstream {
@@ -39,32 +54,44 @@ impl Upstream {
             .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
             .unwrap();
         let addr = listener.local_addr().unwrap();
-        let (heads, open, most): (Arc<Mutex<Vec<String>>>, Arc<AtomicUsize>, Arc<AtomicUsize>) =
-            Default::default();
-        let (h, o, m) = (heads.clone(), open.clone(), most.clone());
+        let heads = Arc::<Mutex<Vec<String>>>::default();
+        let conns = Arc::<Mutex<Vec<Arc<Conn>>>>::default();
+        let most = Arc::<AtomicUsize>::default();
+        let (h, c, m) = (heads.clone(), conns.clone(), most.clone());
         runtime.spawn(async move {
             let acceptor = tls::acceptor(tls::GOOD);
             loop {
                 let (sock, _) = listener.accept().await.unwrap();
-                m.fetch_max(o.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
-                let (acceptor, heads, open) = (acceptor.clone(), h.clone(), o.clone());
+                let sock = sock.into_std().unwrap();
+                let conn = Arc::new(Conn {
+                    sock: sock.try_clone().unwrap(),
+                    asked: AtomicBool::new(false),
+                });
+                let sock = tokio::net::TcpStream::from_std(sock).unwrap();
+                {
+                    let mut conns = c.lock().unwrap();
+                    conns.push(conn.clone());
+                    let now = conns.iter().filter(|c| !c.left()).count();
+                    m.fetch_max(now, Ordering::SeqCst);
+                }
+                let (acceptor, heads, conns) = (acceptor.clone(), h.clone(), c.clone());
                 tokio::spawn(async move {
-                    let _ = answer(acceptor, sock, &heads).await;
-                    open.fetch_sub(1, Ordering::SeqCst);
+                    let _ = answer(acceptor, sock, &heads, &conn.asked).await;
+                    conns.lock().unwrap().retain(|c| !Arc::ptr_eq(c, &conn));
                 });
             }
         });
         Self {
             addr,
             heads,
-            open,
+            conns,
             most,
             _runtime: runtime,
         }
     }
 
     fn open(&self) -> usize {
-        self.open.load(Ordering::SeqCst)
+        self.conns.lock().unwrap().len()
     }
 
     /// `name:port`, as in the guest's URLs.
@@ -77,6 +104,7 @@ async fn answer(
     acceptor: tokio_rustls::TlsAcceptor,
     sock: tokio::net::TcpStream,
     heads: &Mutex<Vec<String>>,
+    asked: &AtomicBool,
 ) -> std::io::Result<()> {
     let mut sock = acceptor.accept(sock).await?;
     let (mut head, mut buf) = (Vec::new(), [0; 1024]);
@@ -87,6 +115,7 @@ async fn answer(
         }
         head.extend_from_slice(&buf[..n]);
     }
+    asked.store(true, Ordering::SeqCst);
     let head = String::from_utf8(head).unwrap();
     let stream = head.starts_with("GET /stream ");
     heads.lock().unwrap().push(head);

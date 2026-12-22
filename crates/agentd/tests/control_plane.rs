@@ -88,13 +88,22 @@ impl TestEnv {
         sandbox: Arc<dyn SandboxBackend>,
     ) -> AgentdService {
         let boot = BootId::parse(TEST_BOOT).unwrap();
-        let (engine, _) = MetaEngine::open_and_recover(
-            self.cfg.clone(),
-            boot,
-            Box::new(FsArtifactBackend::new(&self.tmpfs)),
-            self.clock.clone(),
-        )
-        .expect("open_and_recover");
+        // A test that starts a process shares this one's open files with it until its exec, and
+        // with them the pool lock of a service that is already gone.
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let engine = loop {
+            match MetaEngine::open_and_recover(
+                self.cfg.clone(),
+                boot.clone(),
+                Box::new(FsArtifactBackend::new(&self.tmpfs)),
+                self.clock.clone(),
+            ) {
+                Err(aos_meta::MetaError::PoolLocked { .. }) if std::time::Instant::now() < end => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                r => break r.expect("open_and_recover").0,
+            }
+        };
         AgentdService::new(engine, tree, sandbox)
     }
 }
