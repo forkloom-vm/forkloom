@@ -22,13 +22,25 @@ fn hooks(root: &std::path::Path, timeout: Duration) -> ProductionRecoveryHooks {
     ProductionRecoveryHooks::new(store, root.join("cgroups")).with_stale_kill_timeout(timeout)
 }
 
+/// Replaces `cgroup.events` atomically: R2 may be reading it, and must not see it truncated.
 fn fake_cgroup(dir: &std::path::Path, populated: bool) {
     fs::create_dir_all(dir).unwrap();
+    let tmp = dir.join("cgroup.events.tmp");
     fs::write(
-        dir.join("cgroup.events"),
+        &tmp,
         format!("populated {}\nfrozen 0\n", u8::from(populated)),
     )
     .unwrap();
+    fs::rename(tmp, dir.join("cgroup.events")).unwrap();
+}
+
+/// Held by every test that mounts. Until it execs, a child spawned by one test (`mount`,
+/// `umount`) has copies of the fds another test holds open on its own mount, whose unmount
+/// then fails with `EBUSY`.
+fn mount_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 #[test]
@@ -112,6 +124,7 @@ fn r2_clears_the_tmpfs_staging_files_only_when_volatile_is_available() {
         eprintln!("skipped: needs root to mount a tmpfs");
         return;
     }
+    let _mounts = mount_lock();
     let tmp = tempfile::tempdir().unwrap();
     let vol = tmp.path().join("vol");
     fs::create_dir(&vol).unwrap();
@@ -175,6 +188,7 @@ fn r2_unmounts_the_jail_root_strictly_and_removes_it() {
         eprintln!("skipped: needs root");
         return;
     }
+    let _mounts = mount_lock();
     let tmp = tempfile::tempdir().unwrap();
     let jail = tmp.path().join("jail");
     fs::create_dir(&jail).unwrap();
@@ -224,6 +238,7 @@ fn r2_unmounts_a_jail_root_named_through_a_symlinked_parent() {
         eprintln!("skipped: needs root");
         return;
     }
+    let _mounts = mount_lock();
     let tmp = tempfile::tempdir().unwrap();
     let real = tmp.path().join("run");
     fs::create_dir(&real).unwrap();
