@@ -361,7 +361,6 @@ impl Session {
         let writer = tokio::spawn(write(Arc::clone(self), Arc::clone(&stream), outbox));
         let (records, queue) = mpsc::channel(audit::QUEUE);
         let store = tokio::spawn(audit::store(Arc::clone(self), queue));
-        // Dropping it aborts the connections still being made.
         let mut connects = JoinSet::new();
         let end = self.read(&stream, frames, &mut connects, records).await;
         self.fail(&match end {
@@ -369,6 +368,8 @@ impl Session {
             Err(e) => e.to_string(),
         });
         writer.abort();
+        // Storing the last records may take a while; the places are for others by then.
+        connects.abort_all();
         let _ = store.await;
     }
 
@@ -1020,6 +1021,41 @@ mod tests {
         }
         until("the end", || gw.stopped.load(Ordering::SeqCst));
         assert!(gw.status.failed());
+    }
+
+    #[test]
+    fn a_gateway_that_is_gone_keeps_no_places_while_its_records_are_stored() {
+        let release = Arc::new(AtomicBool::new(false));
+        let r = Arc::clone(&release);
+        let mut rig = Rig::new(
+            AuditLimits::default(),
+            Arc::new(move |_, _| {
+                until("the test to end", || r.load(Ordering::SeqCst));
+                Err(io::Error::other("too late"))
+            }),
+        );
+        // Storing needs a blocking thread, and the only one is taken until `_hold` is dropped.
+        rig.runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let gw = rig.gateway();
+        let (_hold, held) = std::sync::mpsc::channel::<()>();
+        rig.runtime.spawn_blocking(move || held.recv());
+
+        let free = || rig.egress.connects.available_permits();
+        gw.ask(1, 0);
+        until("the request", || {
+            free() == super::super::MAX_CONNECTS_TOTAL - 1
+        });
+        gw.report("/last", 1);
+        gw.control.shutdown(std::net::Shutdown::Write).unwrap();
+        // Well before the connection would time out by itself.
+        std::thread::sleep(CONNECT_TIMEOUT / 5);
+        let free = free();
+        release.store(true, Ordering::SeqCst);
+        assert_eq!(free, super::super::MAX_CONNECTS_TOTAL);
     }
 
     #[test]
