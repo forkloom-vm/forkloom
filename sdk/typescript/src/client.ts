@@ -23,6 +23,7 @@ import {
   DestroyWorldRequest,
   DestroyWorldResponse,
   DriverKind,
+  EgressState,
   ExecEvent,
   ExecOutputChunk,
   ExecRequest,
@@ -135,6 +136,7 @@ function mapWorld(raw: any): WorldInfo {
     lostInEpoch: toBigInt(raw?.lostInEpoch),
     endedAtMs: toBigInt(raw?.endedAtMs),
     endReason: raw?.endReason ?? "",
+    egressState: (raw?.egressState ?? EgressState.NONE) as EgressState,
   };
 }
 
@@ -716,6 +718,10 @@ export class ForkloomClient {
     opts?: CallOptions,
   ): Promise<CreateWorldResponse> {
     await this.ensureNegotiated(opts);
+    if (req.egress?.length && (this.negotiatedInfo?.apiMinor ?? 0) < 6) {
+      // Older daemons ignore the field and would create a World without egress.
+      throw new ForkloomError("egress requires a daemon with apiMinor >= 6");
+    }
     const raw = await this.unary<any>(
       this.worldClient,
       "CreateWorld",
@@ -726,6 +732,7 @@ export class ForkloomClient {
         labels: req.labels ?? {},
         leaseTtlMs: toUint64String(req.leaseTtlMs),
         idempotencyKey: encodeIdem(req.idempotencyKey),
+        egress: req.egress ?? [],
       },
       opts,
     );

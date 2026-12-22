@@ -27,6 +27,12 @@ class WorldStateKind(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     WORLD_STATE_DESTROYED: _ClassVar[WorldStateKind]
     WORLD_STATE_LOST: _ClassVar[WorldStateKind]
 
+class EgressState(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    EGRESS_STATE_NONE: _ClassVar[EgressState]
+    EGRESS_STATE_ACTIVE: _ClassVar[EgressState]
+    EGRESS_STATE_FAILED: _ClassVar[EgressState]
+
 class DriverKind(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = ()
     DRIVER_KIND_UNSPECIFIED: _ClassVar[DriverKind]
@@ -74,6 +80,9 @@ WORLD_STATE_UNSPECIFIED: WorldStateKind
 WORLD_STATE_RUNNING: WorldStateKind
 WORLD_STATE_DESTROYED: WorldStateKind
 WORLD_STATE_LOST: WorldStateKind
+EGRESS_STATE_NONE: EgressState
+EGRESS_STATE_ACTIVE: EgressState
+EGRESS_STATE_FAILED: EgressState
 DRIVER_KIND_UNSPECIFIED: DriverKind
 DRIVER_KIND_NAMESPACE: DriverKind
 DRIVER_KIND_FIRECRACKER: DriverKind
@@ -225,7 +234,7 @@ class TimelineInfo(_message.Message):
     def __init__(self, name: _Optional[str] = ..., owner: _Optional[str] = ..., head_frame_id: _Optional[str] = ...) -> None: ...
 
 class WorldInfo(_message.Message):
-    __slots__ = ("world_id", "owner", "base_frame_id", "driver", "state", "labels", "fencing_token", "origin_epoch", "lost_in_epoch", "ended_at_ms", "end_reason")
+    __slots__ = ("world_id", "owner", "base_frame_id", "driver", "state", "labels", "fencing_token", "origin_epoch", "lost_in_epoch", "ended_at_ms", "end_reason", "egress_state")
     class LabelsEntry(_message.Message):
         __slots__ = ("key", "value")
         KEY_FIELD_NUMBER: _ClassVar[int]
@@ -244,6 +253,7 @@ class WorldInfo(_message.Message):
     LOST_IN_EPOCH_FIELD_NUMBER: _ClassVar[int]
     ENDED_AT_MS_FIELD_NUMBER: _ClassVar[int]
     END_REASON_FIELD_NUMBER: _ClassVar[int]
+    EGRESS_STATE_FIELD_NUMBER: _ClassVar[int]
     world_id: str
     owner: str
     base_frame_id: str
@@ -255,7 +265,8 @@ class WorldInfo(_message.Message):
     lost_in_epoch: int
     ended_at_ms: int
     end_reason: str
-    def __init__(self, world_id: _Optional[str] = ..., owner: _Optional[str] = ..., base_frame_id: _Optional[str] = ..., driver: _Optional[_Union[DriverKind, str]] = ..., state: _Optional[_Union[WorldStateKind, str]] = ..., labels: _Optional[_Mapping[str, str]] = ..., fencing_token: _Optional[_Union[FencingToken, _Mapping]] = ..., origin_epoch: _Optional[int] = ..., lost_in_epoch: _Optional[int] = ..., ended_at_ms: _Optional[int] = ..., end_reason: _Optional[str] = ...) -> None: ...
+    egress_state: EgressState
+    def __init__(self, world_id: _Optional[str] = ..., owner: _Optional[str] = ..., base_frame_id: _Optional[str] = ..., driver: _Optional[_Union[DriverKind, str]] = ..., state: _Optional[_Union[WorldStateKind, str]] = ..., labels: _Optional[_Mapping[str, str]] = ..., fencing_token: _Optional[_Union[FencingToken, _Mapping]] = ..., origin_epoch: _Optional[int] = ..., lost_in_epoch: _Optional[int] = ..., ended_at_ms: _Optional[int] = ..., end_reason: _Optional[str] = ..., egress_state: _Optional[_Union[EgressState, str]] = ...) -> None: ...
 
 class BoundedOutput(_message.Message):
     __slots__ = ("head", "tail", "total_bytes", "omitted_bytes", "truncated")
@@ -580,7 +591,7 @@ class ExportPatchResponse(_message.Message):
     def __init__(self, base_frame_id: _Optional[str] = ..., target_frame_id: _Optional[str] = ..., unified_diff: _Optional[bytes] = ..., entries: _Optional[_Iterable[_Union[PatchEntry, _Mapping]]] = ..., blake3_hex: _Optional[str] = ...) -> None: ...
 
 class CreateWorldRequest(_message.Message):
-    __slots__ = ("owner", "base_frame_id", "driver", "labels", "lease_ttl_ms", "idempotency_key")
+    __slots__ = ("owner", "base_frame_id", "driver", "labels", "lease_ttl_ms", "idempotency_key", "egress")
     class LabelsEntry(_message.Message):
         __slots__ = ("key", "value")
         KEY_FIELD_NUMBER: _ClassVar[int]
@@ -594,13 +605,29 @@ class CreateWorldRequest(_message.Message):
     LABELS_FIELD_NUMBER: _ClassVar[int]
     LEASE_TTL_MS_FIELD_NUMBER: _ClassVar[int]
     IDEMPOTENCY_KEY_FIELD_NUMBER: _ClassVar[int]
+    EGRESS_FIELD_NUMBER: _ClassVar[int]
     owner: str
     base_frame_id: str
     driver: DriverKind
     labels: _containers.ScalarMap[str, str]
     lease_ttl_ms: int
     idempotency_key: IdempotencyKey
-    def __init__(self, owner: _Optional[str] = ..., base_frame_id: _Optional[str] = ..., driver: _Optional[_Union[DriverKind, str]] = ..., labels: _Optional[_Mapping[str, str]] = ..., lease_ttl_ms: _Optional[int] = ..., idempotency_key: _Optional[_Union[IdempotencyKey, _Mapping]] = ...) -> None: ...
+    egress: _containers.RepeatedCompositeFieldContainer[EgressRoute]
+    def __init__(self, owner: _Optional[str] = ..., base_frame_id: _Optional[str] = ..., driver: _Optional[_Union[DriverKind, str]] = ..., labels: _Optional[_Mapping[str, str]] = ..., lease_ttl_ms: _Optional[int] = ..., idempotency_key: _Optional[_Union[IdempotencyKey, _Mapping]] = ..., egress: _Optional[_Iterable[_Union[EgressRoute, _Mapping]]] = ...) -> None: ...
+
+class EgressRoute(_message.Message):
+    __slots__ = ("host", "port", "path_prefix", "methods", "credential")
+    HOST_FIELD_NUMBER: _ClassVar[int]
+    PORT_FIELD_NUMBER: _ClassVar[int]
+    PATH_PREFIX_FIELD_NUMBER: _ClassVar[int]
+    METHODS_FIELD_NUMBER: _ClassVar[int]
+    CREDENTIAL_FIELD_NUMBER: _ClassVar[int]
+    host: str
+    port: int
+    path_prefix: str
+    methods: _containers.RepeatedScalarFieldContainer[str]
+    credential: str
+    def __init__(self, host: _Optional[str] = ..., port: _Optional[int] = ..., path_prefix: _Optional[str] = ..., methods: _Optional[_Iterable[str]] = ..., credential: _Optional[str] = ...) -> None: ...
 
 class CreateWorldResponse(_message.Message):
     __slots__ = ("world",)

@@ -10,6 +10,7 @@ import {
   DEFAULT_TARGET,
   DiskNotCleanError,
   DriverKind,
+  EgressState,
   ERROR_CODE_ASCII_KEY,
   ERROR_DETAIL_BIN_KEY,
   ErrorCode,
@@ -52,6 +53,7 @@ interface MockState {
   apiMajor: number;
   apiMinor: number;
   lastExec?: any;
+  lastCreateWorld?: any;
   daemonVersion: string;
   daemonEpoch: bigint;
   negotiateCalls: number;
@@ -287,6 +289,7 @@ function createMockServer(): Promise<{
   server.addService(pkg.forkloom.v1.WorldService.service, {
     CreateWorld(call: any, cb: any) {
       state.recordedCalls.push("CreateWorld");
+      state.lastCreateWorld = call.request;
       const err = popError();
       if (err) return cb(err);
       cb(null, { world: sampleWorld("wld_created", call.request.owner) });
@@ -769,6 +772,26 @@ describe("@forkloom-vm/sdk", () => {
       await client.negotiateVersion();
       await client.execCollect(req);
       assert.equal(state.lastExec.detached, true);
+    } finally {
+      state.apiMinor = 0;
+      client.close();
+    }
+  });
+
+  it("sends egress only to daemons that know it", async () => {
+    const client = new ForkloomClient({ target });
+    const req = {
+      owner: "alice",
+      baseFrameId: "frm_01",
+      egress: [{ host: "api.test", pathPrefix: "/v1", methods: ["GET"], credential: "key" }],
+    };
+    try {
+      await assert.rejects(() => client.createWorld(req), /apiMinor/);
+      state.apiMinor = 6;
+      await client.negotiateVersion();
+      const { world } = await client.createWorld(req);
+      assert.equal(world.egressState, EgressState.NONE);
+      assert.deepEqual({ ...state.lastCreateWorld.egress[0] }, { ...req.egress[0], port: 0 });
     } finally {
       state.apiMinor = 0;
       client.close();

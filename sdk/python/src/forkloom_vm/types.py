@@ -29,6 +29,8 @@ FrameDurability = pb.FrameDurability
 FrameStateKind = pb.FrameStateKind
 WorldStateKind = pb.WorldStateKind
 DriverKind = pb.DriverKind
+EgressRoute = pb.EgressRoute
+EgressState = pb.EgressState
 OutputStreamKind = pb.OutputStreamKind
 ErrorCode = pb.ErrorCode
 

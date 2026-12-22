@@ -41,6 +41,14 @@ export enum DriverKind {
   FIRECRACKER = "DRIVER_KIND_FIRECRACKER",
 }
 
+export enum EgressState {
+  /** Created without egress routes, or not running any more. */
+  NONE = "EGRESS_STATE_NONE",
+  ACTIVE = "EGRESS_STATE_ACTIVE",
+  /** The gateway is gone for good; the World runs on without egress. */
+  FAILED = "EGRESS_STATE_FAILED",
+}
+
 export enum OutputStreamKind {
   UNSPECIFIED = "OUTPUT_STREAM_UNSPECIFIED",
   STDOUT = "OUTPUT_STREAM_STDOUT",
@@ -128,6 +136,20 @@ export interface WorldInfo {
   lostInEpoch: bigint;
   endedAtMs: bigint;
   endReason: string;
+  egressState: EgressState;
+}
+
+/** HTTPS requests a Firecracker World may send to one upstream. */
+export interface EgressRoute {
+  /** DNS name. */
+  host: string;
+  /** Default 443. */
+  port?: number;
+  /** Whole path segments; default "/". */
+  pathPrefix?: string;
+  methods: string[];
+  /** Label of a credential in agentd's `--gateway-config`. */
+  credential?: string;
 }
 
 export interface BoundedOutput {
@@ -303,6 +325,8 @@ export interface CreateWorldRequest {
   driver?: DriverKind;
   labels?: Record<string, string>;
   leaseTtlMs?: Uint64Input;
+  /** What a Firecracker World may reach; without it the World has no network. */
+  egress?: EgressRoute[];
   idempotencyKey?: IdempotencyKey;
 }
 

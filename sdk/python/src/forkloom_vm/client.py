@@ -515,11 +515,20 @@ class ForkloomClient:
         driver: int = pb.DRIVER_KIND_NAMESPACE,
         labels: Mapping[str, str] | None = None,
         lease_ttl_ms: int = 0,
+        egress: Iterable[pb.EgressRoute] = (),
         idempotency_key: pb.IdempotencyKey | None = None,
         timeout: float | None = None,
     ) -> pb.CreateWorldResponse:
-        """Create a stateful sandbox World from a Base Frame (`WorldService.CreateWorld`)."""
+        """Create a stateful sandbox World from a Base Frame (`WorldService.CreateWorld`).
+
+        ``egress`` lists the HTTPS upstreams a Firecracker World may use; without it the World
+        has no network.
+        """
         self._ensure_negotiated(timeout=timeout)
+        egress = list(egress)
+        if egress and (self._server_info is None or self._server_info.api_minor < 6):
+            # Older daemons ignore the field and would create a World without egress.
+            raise ForkloomError("egress requires a daemon with api_minor >= 6")
         req = pb.CreateWorldRequest(
             owner=owner,
             base_frame_id=base_frame_id,
@@ -527,6 +536,7 @@ class ForkloomClient:
             labels=dict(labels) if labels else None,
             lease_ttl_ms=lease_ttl_ms,
             idempotency_key=idempotency_key,
+            egress=egress,
         )
         try:
             return self._worlds.CreateWorld(req, timeout=self._effective_timeout(timeout))

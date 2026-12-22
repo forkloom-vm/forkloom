@@ -22,6 +22,7 @@ from forkloom_vm import (
     SUPPORTED_API_MAJOR,
     DiskNotCleanError,
     DriverKind,
+    EgressRoute,
     ErrorCode,
     FencedOutError,
     ForkloomClient,
@@ -71,6 +72,7 @@ class MockState:
     api_major: int = 1
     api_minor: int = 0
     last_exec: pb.ExecRequest | None = None
+    last_create_world: pb.CreateWorldRequest | None = None
     daemon_version: str = "0.1.0-alpha.0"
     daemon_epoch: int = 7
     enabled_drivers: list[str] = field(default_factory=lambda: ["namespace", "firecracker"])
@@ -297,6 +299,7 @@ class MockAgentd(
         self, request: pb.CreateWorldRequest, context: grpc.ServicerContext
     ) -> pb.CreateWorldResponse:
         self.state.recorded_calls.append("CreateWorld")
+        self.state.last_create_world = request
         self._maybe_fail(context)
         return pb.CreateWorldResponse(world=self._sample_world("wld_created", request.owner))
 
@@ -594,6 +597,16 @@ def test_all_17_rpcs_and_streaming(mock_server: tuple[str, MockState]) -> None:
         client.negotiate_version()
         client.exec_collect(wid, "alice", tok, ["/bin/server"], detached=True)
         assert state.last_exec is not None and state.last_exec.detached
+
+        # So does egress; silently creating a World without it would be worse than an error.
+        route = EgressRoute(host="api.test", methods=["GET"], credential="key")
+        with pytest.raises(ForkloomError, match="api_minor"):
+            client.create_world("alice", "frm_01", egress=[route])
+        state.api_minor = 6
+        client.negotiate_version()
+        client.create_world("alice", "frm_01", egress=iter([route]))
+        assert state.last_create_world is not None
+        assert list(state.last_create_world.egress) == [route]
 
         # 16. Checkpoint
         ck = client.checkpoint(
