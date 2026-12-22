@@ -316,6 +316,9 @@ pub(crate) fn export_patch_cancellable(
         }
     }
 
+    // Not needed any more: free them before validation, which has large tables of its own.
+    drop(base_map);
+    drop(target_map);
     validate_raw_bundle(
         changes,
         patch_path_validator(opts)
