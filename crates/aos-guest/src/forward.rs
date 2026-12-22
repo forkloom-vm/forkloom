@@ -9,8 +9,8 @@
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -23,6 +23,8 @@ pub const MAX_CONNECTIONS: usize = 64;
 
 const BUFFER: usize = 16 * 1024;
 const STACK: usize = 128 * 1024;
+/// How long a client may go on after the gateway has ended the connection.
+const LINGER: Duration = Duration::from_secs(1);
 
 /// A place among the [`MAX_CONNECTIONS`].
 struct Place(Arc<AtomicUsize>);
@@ -75,20 +77,28 @@ where
 
 /// Copy both ways until both directions have ended. The client may end its direction first and
 /// still get an answer. The gateway ends its own only when it is done with the connection, so
-/// that ends the other direction too: an idle client would keep its place otherwise.
+/// that ends the other direction too: an idle client would keep its place otherwise. It does so
+/// after [`LINGER`], because data that meets a socket shut down for reading resets the connection,
+/// and the client would lose what it has not read of the answer.
 ///
 /// Both sockets are closed only at the end: closing one while the other thread still blocks on
 /// it would not wake that thread, and could leave it with a reused fd number.
 fn relay(client: TcpStream, host: UnixStream) -> io::Result<()> {
     let _ = client.set_nodelay(true);
     let (mut client_rd, mut host_wr) = (client.try_clone()?, host.try_clone()?);
+    let (going, ended) = mpsc::channel::<()>();
     let back = thread::Builder::new()
         .name("aos-guest-egress".to_owned())
         .stack_size(STACK)
         .spawn({
             let (mut client, mut host) = (client.try_clone()?, host.try_clone()?);
             move || {
-                let _ = pump(&mut host, &mut client);
+                let done =
+                    pump(&mut host, &mut client).and_then(|()| client.shutdown(Shutdown::Write));
+                if done.is_ok() {
+                    // Until the other direction has ended by itself.
+                    let _ = ended.recv_timeout(LINGER);
+                }
                 end(&client, &host);
             }
         })?;
@@ -96,6 +106,7 @@ fn relay(client: TcpStream, host: UnixStream) -> io::Result<()> {
     if done.is_err() {
         end(&client, &host);
     }
+    drop(going);
     let _ = back.join();
     Ok(())
 }
@@ -209,6 +220,25 @@ mod tests {
         let mut answer = String::new();
         c.read_to_string(&mut answer).unwrap();
         assert_eq!(answer, "answer");
+    }
+
+    /// The gateway may refuse a request before it has seen all of it.
+    #[test]
+    fn data_that_crosses_the_end_of_the_host_side_does_not_cost_the_answer() {
+        let rig = Rig::new("cross");
+        let mut c = rig.connect();
+        let (mut h, _) = rig.host.accept().unwrap();
+        // More than the client's socket takes, so that some still waits in the forwarder's.
+        let sent = vec![7u8; 1 << 20];
+        h.write_all(&sent).unwrap();
+        drop(h);
+        thread::sleep(Duration::from_millis(100));
+        c.write_all(b"the rest").unwrap();
+        thread::sleep(Duration::from_millis(100));
+        let mut answer = Vec::new();
+        c.read_to_end(&mut answer).unwrap();
+        assert!(answer == sent, "only {} bytes", answer.len());
+        rig.all_returned();
     }
 
     #[test]
