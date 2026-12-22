@@ -20,6 +20,7 @@ forkloom/
 │   ├── aos-meta/              # redb single-commit-point state machine & epoch recovery
 │   ├── aos-sandbox/           # NamespaceDriver (cold fork) & FirecrackerDriver (hot fork)
 │   ├── aos-gw/                # Isolated zero-trust egress & credential injection gateway
+│   ├── aos-gw-worker/         # Static musl process that runs one World's gateway in isolation
 │   ├── aos-guest/             # Static musl PID-1 guest agent (cgroup freeze, vsock reseed)
 │   ├── aos-unpack/            # Static musl worker that unpacks ImportTar / ImportOci input in isolation
 │   ├── agentd/                # Host control daemon (gRPC over Unix Domain Socket)

@@ -55,6 +55,9 @@ cp target/x86_64-unknown-linux-musl/release/aos-guest $R/sbin/init
 # 否则用 --unpack-worker-bin 指定；cargo 构建产物在 target/x86_64-unknown-linux-musl/release/，
 # 不在 agentd 旁边，测试经 FORKLOOM_UNPACK_WORKER 或该默认路径找到它。
 cargo build -p aos-unpack --locked --release --target x86_64-unknown-linux-musl --features fake-worker
+# 出网网关 worker（S5；agentd 尚未接入，目前只有 crates/aos-gw-worker/tests/live.rs 使用）。
+# 测试经 FORKLOOM_GATEWAY_WORKER 或同一默认路径找到它
+cargo build -p aos-gw-worker --locked --release --target x86_64-unknown-linux-musl
 # OCI 导入的实机测试用两个真实镜像（仓库之外；未设置下面的环境变量时打印 skipping）
 O=~/work/forkloom-vm/oci-fixtures; mkdir -p $O && cd $O
 skopeo copy --override-os linux --override-arch amd64 docker://docker.io/library/alpine:3.20 oci:alpine:3.20
