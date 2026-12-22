@@ -286,6 +286,7 @@ pub(crate) fn export_patch_cancellable(
                     target_root,
                     path,
                     budget,
+                    cancel,
                 )?;
                 total_bytes = total_bytes.saturating_add(contents.len() as u64);
                 changes.push(PatchFileChange::PutFile {
@@ -335,6 +336,9 @@ pub fn validate_raw_bundle(
     Ok(untrusted.validate(&PatchBundleValidator::new(path_validator))?)
 }
 
+/// Bytes read between two looks at the cancel flag.
+const READ_CHUNK: usize = 64 * 1024;
+
 fn check_cancel(cancel: &AtomicBool) -> Result<()> {
     if cancel.load(Ordering::Relaxed) {
         return Err(StoreError::Cancelled);
@@ -348,7 +352,7 @@ fn hash_file_reader<R: Read>(
     cancel: &AtomicBool,
 ) -> Result<(u64, [u8; 32])> {
     let mut hasher = blake3::Hasher::new();
-    let mut buf = [0u8; 64 * 1024];
+    let mut buf = [0u8; READ_CHUNK];
     let mut total = 0u64;
     loop {
         check_cancel(cancel)?;
@@ -527,14 +531,20 @@ fn read_file_bytes_safe(
     root_fd: &std::os::fd::OwnedFd,
     rel_path: &str,
     limit: u64,
+    cancel: &AtomicBool,
 ) -> Result<Vec<u8>> {
     let f = crate::openat2::linux_impl::open_file_in_root_readonly(root_fd, rel_path)
         .map_err(|e| StoreError::io(format!("openat2 read {rel_path:?}"), e))?;
-    read_bounded(f, rel_path, limit)
+    read_bounded(f, rel_path, limit, cancel)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn read_file_bytes_safe(root: &Path, rel_path: &str, limit: u64) -> Result<Vec<u8>> {
+fn read_file_bytes_safe(
+    root: &Path,
+    rel_path: &str,
+    limit: u64,
+    cancel: &AtomicBool,
+) -> Result<Vec<u8>> {
     let mut p = root.to_path_buf();
     for seg in rel_path.split('/') {
         p.push(seg);
@@ -549,15 +559,28 @@ fn read_file_bytes_safe(root: &Path, rel_path: &str, limit: u64) -> Result<Vec<u
     }
     let f = std::fs::File::open(&p)
         .map_err(|e| StoreError::io(format!("opening {}", p.display()), e))?;
-    read_bounded(f, rel_path, limit)
+    read_bounded(f, rel_path, limit, cancel)
 }
 
-fn read_bounded<R: Read>(reader: R, path: &str, limit: u64) -> Result<Vec<u8>> {
+fn read_bounded<R: Read>(
+    reader: R,
+    path: &str,
+    limit: u64,
+    cancel: &AtomicBool,
+) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut limited = reader.take(limit.saturating_add(1));
-    limited
-        .read_to_end(&mut out)
-        .map_err(|e| StoreError::io(format!("reading file {path:?}"), e))?;
+    loop {
+        check_cancel(cancel)?;
+        let n = limited
+            .by_ref()
+            .take(READ_CHUNK as u64)
+            .read_to_end(&mut out)
+            .map_err(|e| StoreError::io(format!("reading file {path:?}"), e))?;
+        if n == 0 {
+            break;
+        }
+    }
     if out.len() as u64 > limit {
         return Err(StoreError::DiffError {
             path: path.to_owned(),
@@ -565,4 +588,51 @@ fn read_bounded<R: Read>(reader: R, path: &str, limit: u64) -> Result<Vec<u8>> {
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Endless; sets `cancel` once `after` bytes were read.
+    struct CancelledMeanwhile<'a> {
+        cancel: &'a AtomicBool,
+        after: usize,
+        read: &'a mut usize,
+    }
+
+    impl Read for CancelledMeanwhile<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            *self.read += buf.len();
+            if *self.read >= self.after {
+                self.cancel.store(true, Ordering::Relaxed);
+            }
+            Ok(buf.len())
+        }
+    }
+
+    #[test]
+    fn reading_one_large_file_stops_once_cancelled() {
+        let (cancel, mut read) = (AtomicBool::new(false), 0);
+        let file = CancelledMeanwhile {
+            cancel: &cancel,
+            after: 3 * READ_CHUNK,
+            read: &mut read,
+        };
+        let r = read_bounded(file, "f", 64 << 20, &cancel);
+        assert!(matches!(r, Err(StoreError::Cancelled)));
+        assert!(read <= 4 * READ_CHUNK, "{read} bytes read");
+    }
+
+    #[test]
+    fn a_file_is_read_whole_up_to_the_limit_and_refused_beyond_it() {
+        let data: Vec<u8> = (0..3 * READ_CHUNK + 7).map(|i| i as u8).collect();
+        let len = data.len() as u64;
+        let go = AtomicBool::new(false);
+        assert_eq!(read_bounded(&data[..], "f", len, &go).unwrap(), data);
+        assert!(matches!(
+            read_bounded(&data[..], "f", len - 1, &go),
+            Err(StoreError::DiffError { .. })
+        ));
+    }
 }
