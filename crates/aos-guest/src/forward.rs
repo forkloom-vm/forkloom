@@ -73,9 +73,12 @@ where
     }
 }
 
-/// Copy both ways until both directions have ended. Both sockets are closed only then: closing
-/// one while the other thread still blocks on it would not wake that thread, and could leave it
-/// with a reused fd number.
+/// Copy both ways until both directions have ended. The client may end its direction first and
+/// still get an answer. The gateway ends its own only when it is done with the connection, so
+/// that ends the other direction too: an idle client would keep its place otherwise.
+///
+/// Both sockets are closed only at the end: closing one while the other thread still blocks on
+/// it would not wake that thread, and could leave it with a reused fd number.
 fn relay(client: TcpStream, host: UnixStream) -> io::Result<()> {
     let _ = client.set_nodelay(true);
     let (mut client_rd, mut host_wr) = (client.try_clone()?, host.try_clone()?);
@@ -85,23 +88,23 @@ fn relay(client: TcpStream, host: UnixStream) -> io::Result<()> {
         .spawn({
             let (mut client, mut host) = (client.try_clone()?, host.try_clone()?);
             move || {
-                let done =
-                    pump(&mut host, &mut client).and_then(|()| client.shutdown(Shutdown::Write));
-                finish(done, &client, &host);
+                let _ = pump(&mut host, &mut client);
+                end(&client, &host);
             }
         })?;
     let done = pump(&mut client_rd, &mut host_wr).and_then(|()| host.shutdown(Shutdown::Write));
-    finish(done, &client, &host);
+    if done.is_err() {
+        end(&client, &host);
+    }
     let _ = back.join();
     Ok(())
 }
 
-/// An error in one direction ends the other one too, which `shutdown` wakes up.
-fn finish(done: io::Result<()>, client: &TcpStream, host: &UnixStream) {
-    if done.is_err() {
-        let _ = client.shutdown(Shutdown::Both);
-        let _ = host.shutdown(Shutdown::Both);
-    }
+/// End both directions. `shutdown` wakes a thread that blocks on either socket; what was already
+/// written still arrives.
+fn end(client: &TcpStream, host: &UnixStream) {
+    let _ = client.shutdown(Shutdown::Both);
+    let _ = host.shutdown(Shutdown::Both);
 }
 
 fn pump(from: &mut impl Read, to: &mut impl Write) -> io::Result<()> {
@@ -193,6 +196,19 @@ mod tests {
         c.read_to_string(&mut answer).unwrap();
         assert_eq!(answer, "answer");
         rig.all_returned();
+    }
+
+    #[test]
+    fn an_idle_client_does_not_keep_its_place_once_the_host_side_has_ended() {
+        let rig = Rig::new("idle");
+        let mut c = rig.connect();
+        let (mut h, _) = rig.host.accept().unwrap();
+        h.write_all(b"answer").unwrap();
+        drop(h);
+        rig.all_returned();
+        let mut answer = String::new();
+        c.read_to_string(&mut answer).unwrap();
+        assert_eq!(answer, "answer");
     }
 
     #[test]
