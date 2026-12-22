@@ -1,9 +1,9 @@
-# Guest Kernel & Inspector Initramfs Build System
+# Guest Kernel & Initramfs Build System
 
 This directory holds reproducible build scripts, kernel configuration fragments, and Kconfig verification assertions (Linux `>= 5.18`, target **6.18 LTS**) for:
 
 1. **`vmlinux`**: Minimal, moduleless (`CONFIG_MODULES=n`) Firecracker `x86_64` guest kernel built with `virtio-mmio` (`CONFIG_VIRTIO_PCI=n`, keeping `CONFIG_PCI=y`, which Linux 6.6 `x86_64` needed for `CONFIG_ACPI=y` -> `CONFIG_VMGENID=y`), `virtio-rng`, `cgroup v2` + freezer, `virtio-vsock`, `virtio-blk` + `ext4`, `zstd` initramfs support, and `NETLINK_SOCK_DIAG` + `INET_TCP_DIAG` + `INET_DIAG_DESTROY` for post-fork external TCP teardown.
-2. **`inspector.cpio.zst`**: Deterministic, networkless, read-only initramfs used by ephemeral `Inspector VM` instances to mount untrusted block snapshots (`/dev/vda`, `/dev/vdb`) with `ro,noload,nosuid,nodev,noexec` completely off the host kernel.
+2. **`aos-guest-initramfs.cpio.zst`**: Deterministic initramfs holding only the static `aos-guest`. It boots Firecracker worlds and, with `aos-guest --inspect`, the ephemeral networkless Inspector VM that mounts untrusted block snapshots off the host kernel.
 
 ---
 
@@ -14,7 +14,6 @@ This directory holds reproducible build scripts, kernel configuration fragments,
 | `firecracker-6.18-x86_64.config.fragment` | Minimal Linux 6.18 LTS Kconfig fragment pinning all required features **and** their hidden Kconfig parent dependencies. |
 | `required-kconfig.txt` | Mandatory Kconfig assertions checked by `build-kernel.sh` after `make olddefconfig` so no required symbol can be silently dropped. |
 | `build-kernel.sh` | Reproducible `vmlinux` builder with `SOURCE_DATE_EPOCH` determinism, `olddefconfig` verification, and GPL-2.0-only compliance manifest generation. |
-| `build-inspector-initramfs.sh` | Reproducible `inspector.cpio.zst` builder (`cpio --reproducible -R 0:0` + `zstd`) with zero network tools and license/checksum manifest generation. |
 | `build-guest-initramfs.sh` | Deterministic `aos-guest-initramfs.cpio.zst` for Firecracker worlds: `aos-guest` itself is `/init` and switches to the world's ext4 disk (`--root-device`). |
 | `build-mke2fs.sh` | Static musl `mke2fs` (e2fsprogs 1.47.4, pinned SHA-256) that `agentd` runs inside the `MaterializeBlock` worker sandbox. |
 
@@ -67,34 +66,14 @@ Outputs are written to `guest-image/dist/kernel/`:
 - `LICENSE.GPL-2.0`
 - `SHA256SUMS`
 
-### 2. Build `inspector.cpio.zst`
-
-```bash
-sudo apt-get install -y busybox-static cpio zstd file
-
-cd guest-image
-./build-inspector-initramfs.sh
-
-# Optional: embed a static musl aos-inspector binary (required unless booting with
-# kernel cmdline `forkloom.inspector_allow_fallback=1` for dev/bringup)
-INSPECTOR_BIN="../target/x86_64-unknown-linux-musl/release/aos-inspector" \
-  ./build-inspector-initramfs.sh
-```
-
-Outputs are written to `guest-image/dist/inspector/`:
-- `inspector.cpio.zst`
-- `inspector-manifest.json`
-- `GPL-2.0-NOTICE.txt`
-- `SHA256SUMS`
-
-### 3. Build Static `aos-guest` PID-1 Binary (`x86_64-unknown-linux-musl`)
+### 2. Build Static `aos-guest` PID-1 Binary (`x86_64-unknown-linux-musl`)
 
 ```bash
 rustup target add x86_64-unknown-linux-musl
 cargo build --release --target x86_64-unknown-linux-musl -p aos-guest --bin aos-guest
 ```
 
-### 4. Build the static `mke2fs` for `MaterializeBlock`
+### 3. Build the static `mke2fs` for `MaterializeBlock`
 
 `agentd` runs `mke2fs -d` inside the materialize worker: an empty read-only root with no `/etc`,
 `/lib`, `/dev` or `/proc`, under a seccomp allowlist. Ubuntu ships only a dynamically linked
@@ -118,7 +97,7 @@ Pass the binary and its printed SHA-256 to `agentd` as `--mkfs-ext4-bin` and
 `--mkfs-ext4-sha256`. Forkloom does not ship this binary; anyone redistributing it must meet
 GPL-2.0 for e2fsprogs (corresponding source: the upstream tarball recorded in `manifest.json`).
 
-### 5. Build the Firecracker world initramfs
+### 4. Build the Firecracker world and Inspector initramfs
 
 ```bash
 cargo build --release --target x86_64-unknown-linux-musl -p aos-guest --bin aos-guest
@@ -140,7 +119,7 @@ the serial console off PID 1 starts with fds 0..=2 closed, and the Rust runtime 
 
 ## GPL-2.0-only Compliance Notice
 
-While all Forkloom userspace code (including `crates/aos-guest`) is licensed under **Apache-2.0**, any distributed `vmlinux` binary (and any `inspector.cpio.zst` bundling `busybox-static`) is governed by **GPL-2.0-only**. Release pipelines **MUST** publish alongside every binary bundle:
+While all Forkloom userspace code (including `crates/aos-guest`) is licensed under **Apache-2.0**, any distributed `vmlinux` binary is governed by **GPL-2.0-only**. Release pipelines **MUST** publish alongside every binary bundle:
 
 1. The exact upstream kernel tarball URL and SHA-256 digest (`manifest.json`),
 2. Any applied patch series and their SHA-256 digests (`manifest.json`),

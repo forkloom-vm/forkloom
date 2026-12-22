@@ -308,13 +308,14 @@ python3 -m venv ~/work/forkloom-vm/venv
      - `meta` 锁内：检查帧种类、属主与 `disk_clean`，经池根分别打开两帧的盘对象，并核对 root 所有、`0444`、单链接、512 字节整数倍；之后删帧只会 unlink，不影响已打开的对象；
      - 锁外取许可，在阻塞线程中：把两份对象 `FICLONE` 成 `pool/worlds/i-<id>.{base,target}.img`（root `0600`；等长时 target 加长 1 MiB）→ 启动 Inspector（不配网卡，空 netns；先配 base 盘、后配 target 盘）→ 客体先报告两块设备的大小，宿主与副本长度逐一核对，防止盘序颠倒 → 客体先挂 base 并发完 base 的叶子，再挂 target，发改动与文件内容 → 宿主逐帧检查顺序与各项限额 → 拆除 VM、删除副本 → 最后校验并渲染；
      - 所有等待按不超过 250 ms 切片，每片检查取消标志与总时限；结果先按取消标志与时钟判断，再看出错的步骤。
-   - **Inspector 的 initramfs**：`aos-guest --inspect` 是现有 `guest-image/build-guest-initramfs.sh` 产物的一种运行模式，可与 World 共用同一文件。单独配置的意义在于更换 Inspector 时不改变 World 的快照指纹（R-020 D11）。**本批之前构建的 initramfs 不含 inspect 模式，须用本批的 `aos-guest` 重新构建。** `guest-image/build-inspector-initramfs.sh` 是更早的原型，与 R-020 设计（D4、D11）不符，生产不使用，待清理。
+   - **Inspector 的 initramfs**：`aos-guest --inspect` 是现有 `guest-image/build-guest-initramfs.sh` 产物的一种运行模式，可与 World 共用同一文件。单独配置的意义在于更换 Inspector 时不改变 World 的快照指纹（R-020 D11）。**本批之前构建的 initramfs 不含 inspect 模式，须用本批的 `aos-guest` 重新构建。** 更早的原型脚本 `build-inspector-initramfs.sh`（`inspector.cpio.zst`）与 R-020 设计（D4、D11）不符，已删除。
    - **信任边界**：
      - 宿主从不挂载、也不解析帧中的 ext4，解析发生在 Inspector 的客体内核里；
      - base 的叶子表来自客体，宿主无法独立核实：被恶意镜像攻破的 Inspector 可以操纵补丁内容，但仍受校验器与全部限额约束。"从 `TreeSubvol` 父帧取可信 base 树"的加固本批不做（R-020 评审裁定）；
      - 宿主为 base 树与改动花费的内存和 CPU 都有预算：条目数、路径字节、折叠键、分量数、前缀工作量与符号链接展开工作量。
    - **符号链接目标展开（R-020-N7）**：校验器对每次展开设单次工作量上限；Inspector 路径另把所有展开计入整包的前缀工作量预算（256 Mi）。tree 路径同一校验器，只受单次上限约束。
    - **内存默认值的适用范围**：客体内存要同时容纳 base 与 target 两张叶子表。256 MiB 面向一万到十万个文件的镜像；更大的镜像需要调高 `--fc-inspector-mem-mib`。内存不够时客体被 OOM，宿主看到连接断开，返回 `INTERNAL`。
+   - **宿主内存估算**（按各上限常量推算，未实测）：单个请求在 `agentd` 中的峰值，常见补丁约 0.8 GiB；最坏情形（改动全是符号链接）约 1.0–1.1 GiB。同时运行多个 Inspector 时按 `--max-concurrent-inspections` 相乘（默认 2）。这些数由宿主的限额常量封顶，与客体报告的内容无关；不含渲染出的 `unified_diff`（文件内容的又一份拷贝，与 tree 路径相同）和 Inspector VM 自身的客体内存。
    - **更换客体内核时须核对**：Inspector 依赖客体内核以只读方式挂载可写副本时回放 ext4 日志、忽略 target 副本尾部多出的 1 MiB，并支持帧镜像用到的全部 ext4 特性。更换客体内核（或物化所用的 `mke2fs`）后须重跑下面的 aos-sandbox 实机测试（G18）。
    - **崩溃恢复**：不新增步骤。Inspector 的 cgroup 在 epoch 目录下，由 R2 删除；jail 随 jail 根由 R2 删除；副本在 `pool/worlds/` 下，由 R2 回收（实机测试验证）。
    - **实机验证**（真实启动 VM）：
@@ -347,7 +348,7 @@ python3 -m venv ~/work/forkloom-vm/venv
    - `agentd`：`CreateWorld` 的克隆与启动、`DestroyWorld` 的拆除（R-013-N3）以及 `Checkpoint`（R-014 D6）已移到阻塞线程；`ExportPatch` 的扫描与比较、`CreateWorld` 中其余的同步 I/O 仍在 tokio 工作线程上，待移出。
    - `agentd`：`API_MINOR` 随各刀提升，当前为 5，`control_plane.rs` 断言握手返回 `(1, 5)`（R-011-C1 已关闭）。
    - `agentd` tree 路径 `ExportPatch`（R-020 第十二节第 4、6、7 条，留给同一个后续小批）：扫描与比较移出 tokio 工作线程；`validate_entries` 的平方级 CPU；是否像盘帧一样无条件要求同一属主（先排查有没有调用方依赖不带 `owner` 的跨属主比较）。
-   - Inspector：各上限默认值、256 MiB 客体内存与 600 s 时限在真实大镜像上的余量待裸金属实测；删除过时的原型脚本 `guest-image/build-inspector-initramfs.sh`。
+   - Inspector：各上限默认值、256 MiB 客体内存与 600 s 时限在真实大镜像上的余量待裸金属实测。
    - `aos-meta` / `aos-store`：隔离宽限期跨重启保持单调计时；清理文件名非 UTF-8 或含 `\` 的隔离对象。
    - `aos-store` 测试：R6 满池实机测试的前半段没有真正走到"池满时释放压舱文件再重试"的分支，需要另行构造元数据空间耗尽的场景（R-006-N1）。
    - OCI 导入：
@@ -377,4 +378,4 @@ python3 -m venv ~/work/forkloom-vm/venv
      - 命名空间 World 的 Exec 仍只限制每次读的等待时间，客体滴字节可以拖过 Exec 超时（直到 `DestroyWorld` 或租约到期）；Firecracker 已改为整次调用一个截止时间（R-013-N2），命名空间驱动应照做。
 5. **Track B 裸金属基准补采（待租用 Stage 1 裸金属主机）**：在非嵌套裸金属 NVMe 主机补采 `F0-1/F0-2/F0-5/F0-6` 与 Phase 1/2 可外发权威延迟及 16 路克隆 `PSS` 基线。
 
-> **备忘**：按 `AGENTS.md` 现行编制，主会话（`Arch-Zero`）负责研发，`fsck` 由创始人在外部调用 Gemini 系模型评审（主审 `gemini-4-carbon-high`，第二意见 `gemini-4-neon-high`），写代码与评审的模型来自不同厂商。`ARCHITECTURE_V2.md` 第七节（v2.2 补强）与 `meta/forkloom.redb` 独立 `ext4/XFS` 分盘定论已在 Phase 1 `v0.1.0` 生产代码中 100% 落地验证。
+> **备忘**：按 `AGENTS.md` 现行编制，主会话（`Arch-Zero`）负责研发，`fsck` 由创始人在外部调用 Gemini 系模型评审（`gemini-4-neon-high`，唯一评审），写代码与评审的模型来自不同厂商。`ARCHITECTURE_V2.md` 第七节（v2.2 补强）与 `meta/forkloom.redb` 独立 `ext4/XFS` 分盘定论已在 Phase 1 `v0.1.0` 生产代码中 100% 落地验证。
