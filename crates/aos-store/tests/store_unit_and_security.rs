@@ -721,6 +721,37 @@ fn export_patch_scans_deep_trees_without_recursion_and_refuses_overlong_paths() 
     assert_eq!(patch.changes()[0].path(), file);
 }
 
+/// Many symlinks with long targets are refused by the work budget of the whole patch, not
+/// expanded one after the other.
+#[cfg(target_os = "linux")]
+#[test]
+fn export_patch_bounds_the_symlink_work_of_a_whole_patch() {
+    let dir = tempfile::tempdir().unwrap();
+    let (base, target) = (dir.path().join("base"), dir.path().join("target"));
+    std::fs::create_dir(&base).unwrap();
+    std::fs::create_dir(&target).unwrap();
+    let link = |i: usize| {
+        std::os::unix::fs::symlink(vec!["a"; 1500].join("/"), target.join(format!("s{i}")))
+            .unwrap();
+    };
+    let export = || {
+        aos_store::patch::export_patch_between_roots(&base, &target, &ExportPatchOptions::default())
+    };
+    // One costs about 2.25 M of the 256 Mi.
+    (0..50).for_each(link);
+    assert_eq!(export().unwrap().len(), 50);
+    (50..150).for_each(link);
+    let refused = export();
+    assert!(
+        matches!(
+            &refused,
+            Err(StoreError::PatchValidation(e))
+                if matches!(e.kind, PatchPathViolation::PathThroughSymlink { .. })
+        ),
+        "{refused:?}"
+    );
+}
+
 #[test]
 fn export_patch_gives_up_once_cancelled() {
     let root = scratch_dir("cancel");

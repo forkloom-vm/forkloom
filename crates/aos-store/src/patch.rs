@@ -18,6 +18,9 @@ use crate::error::{Result, StoreError};
 pub const DEFAULT_MAX_PATCH_BYTES: u64 = 256 * 1024 * 1024;
 /// Default maximum number of diff entries in a single exported patch.
 pub const DEFAULT_MAX_PATCH_ENTRIES: usize = 100_000;
+/// Symlink-expansion work allowed for one exported patch, as for an Inspector's
+/// (`PatchPathValidator::with_symlink_work_budget`).
+const MAX_PATCH_SYMLINK_WORK: u64 = 256 << 20;
 /// Longest relative path the scan accepts: `PATH_MAX` counts the terminating NUL.
 #[cfg(target_os = "linux")]
 const MAX_SCAN_PATH_BYTES: usize = 4095;
@@ -305,6 +308,7 @@ pub(crate) fn export_patch_cancellable(
     validate_raw_bundle(
         changes,
         patch_path_validator(opts)
+            .with_symlink_work_budget(MAX_PATCH_SYMLINK_WORK)
             .with_base_tree(base_tree),
     )
 }
