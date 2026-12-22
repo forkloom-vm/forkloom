@@ -3,7 +3,7 @@
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use aos_meta::{
     CommitFrameRequest, CommitProofBundle, FrameDurability, MetaConfig, MetaEngine, ObjectKind,
@@ -664,5 +664,81 @@ fn export_patch_blocks_dotgit_windows_reserved_symlink_and_fold_attacks() {
     ));
 
     let _ = Path::new(".");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A tree of `levels` nested directories named `name` under `top`, made in halves so that no
+/// path handed to the kernel is too long; returns the length of the deepest relative path.
+#[cfg(target_os = "linux")]
+fn nested_dirs(top: &Path, name: &str, levels: usize) -> usize {
+    let half = vec![name; levels / 2].join("/");
+    let spare = top.with_extension("spare");
+    std::fs::create_dir_all(top.join(&half)).unwrap();
+    std::fs::create_dir_all(spare.join(&half)).unwrap();
+    std::fs::rename(spare.join(name), top.join(&half).join(name)).unwrap();
+    std::fs::remove_dir(&spare).unwrap();
+    half.len() * 2 + 1
+}
+
+/// The depth of a tree is the workload's choice: the scan must not use stack or descriptors for
+/// each level, and must refuse what `openat2` cannot open from the root.
+#[cfg(target_os = "linux")]
+#[test]
+fn export_patch_scans_deep_trees_without_recursion_and_refuses_overlong_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let (base, deep, long) = (
+        dir.path().join("base"),
+        dir.path().join("deep"),
+        dir.path().join("long"),
+    );
+    std::fs::create_dir(&base).unwrap();
+    assert!(nested_dirs(&deep, "d", 1900) < 4096);
+    let file = format!("{}/f", vec!["d"; 1900].join("/"));
+    std::fs::write(deep.join(&file), b"x").unwrap();
+    assert!(nested_dirs(&long, &"d".repeat(200), 22) > 4096);
+    let export = |target: &Path| {
+        let (base, target) = (base.clone(), target.to_owned());
+        std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(move || {
+                aos_store::patch::export_patch_between_roots(
+                    &base,
+                    &target,
+                    &ExportPatchOptions::default(),
+                )
+            })
+            .unwrap()
+            .join()
+            .unwrap()
+    };
+    let refused = export(&long);
+    assert!(
+        matches!(&refused, Err(StoreError::DiffError { reason, .. }) if reason.contains("4095")),
+        "{refused:?}"
+    );
+    let patch = export(&deep).unwrap();
+    assert_eq!(patch.len(), 1);
+    assert_eq!(patch.changes()[0].path(), file);
+}
+
+#[test]
+fn export_patch_gives_up_once_cancelled() {
+    let root = scratch_dir("cancel");
+    let store = TreeStore::open(TreeStoreConfig::for_testing(root.join("pool"))).unwrap();
+    let tar = build_tar(|b| append_regular(b, "f", b"x", 0o644));
+    let tree = store
+        .import_tar(
+            FrameId::random(),
+            std::io::Cursor::new(tar),
+            &TarImportOptions::default(),
+        )
+        .unwrap()
+        .into_inner();
+    let opts = ExportPatchOptions::default();
+    let export = |cancel: bool| {
+        store.export_patch_cancellable(&tree, &tree, &opts, &AtomicBool::new(cancel))
+    };
+    assert!(export(false).unwrap().is_empty());
+    assert!(matches!(export(true), Err(StoreError::Cancelled)));
     std::fs::remove_dir_all(root).unwrap();
 }

@@ -18,7 +18,7 @@ use aos_types::{EpochId, FrameId, PersistProof, Persisted};
 use crate::error::is_enospc;
 use crate::error::{Result, StoreError};
 use crate::kind::SubvolHandle;
-use crate::patch::{ExportPatchOptions, PatchBundle, export_patch_between_roots};
+use crate::patch::{ExportPatchOptions, PatchBundle, export_patch_cancellable};
 use crate::safe_tar::{TarImportOptions, unpack_tar_safely};
 
 /// Subdirectory holding canonical `aos_meta::ManagedObject` frame subvolumes.
@@ -794,6 +794,17 @@ impl TreeStore {
         target: &SubvolHandle,
         opts: &ExportPatchOptions,
     ) -> Result<PatchBundle> {
+        self.export_patch_cancellable(base, target, opts, &std::sync::atomic::AtomicBool::new(false))
+    }
+
+    /// [`Self::export_patch`], which gives up with [`StoreError::Cancelled`] once `cancel` is set.
+    pub fn export_patch_cancellable(
+        &self,
+        base: &SubvolHandle,
+        target: &SubvolHandle,
+        opts: &ExportPatchOptions,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<PatchBundle> {
         if !path_exists_nofollow(base.path())? {
             return Err(StoreError::NotFound {
                 path: base.path().to_path_buf(),
@@ -804,7 +815,7 @@ impl TreeStore {
                 path: target.path().to_path_buf(),
             });
         }
-        export_patch_between_roots(base.path(), target.path(), opts)
+        export_patch_cancellable(base.path(), target.path(), opts, cancel)
     }
 
     // ========================================================================= internals

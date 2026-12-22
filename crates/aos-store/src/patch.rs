@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use aos_types::{
     BaseKind, BaseTree, PatchEntry, PatchPathError, PatchPathValidator, PatchSet, PathPolicy,
@@ -17,6 +18,9 @@ use crate::error::{Result, StoreError};
 pub const DEFAULT_MAX_PATCH_BYTES: u64 = 256 * 1024 * 1024;
 /// Default maximum number of diff entries in a single exported patch.
 pub const DEFAULT_MAX_PATCH_ENTRIES: usize = 100_000;
+/// Longest relative path the scan accepts: `PATH_MAX` counts the terminating NUL.
+#[cfg(target_os = "linux")]
+const MAX_SCAN_PATH_BYTES: usize = 4095;
 
 /// Options for [`crate::TreeStore::export_patch`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -194,8 +198,19 @@ pub fn export_patch_between_roots(
     target_root: &Path,
     opts: &ExportPatchOptions,
 ) -> Result<PatchBundle> {
-    let base_map = scan_tree(base_root)?;
-    let target_map = scan_tree(target_root)?;
+    export_patch_cancellable(base_root, target_root, opts, &AtomicBool::new(false))
+}
+
+/// [`export_patch_between_roots`], which gives up with [`StoreError::Cancelled`] once `cancel`
+/// is set.
+pub(crate) fn export_patch_cancellable(
+    base_root: &Path,
+    target_root: &Path,
+    opts: &ExportPatchOptions,
+    cancel: &AtomicBool,
+) -> Result<PatchBundle> {
+    let base_map = scan_tree(base_root, cancel)?;
+    let target_map = scan_tree(target_root, cancel)?;
 
     // Build trusted `BaseTree` for base-collision and base-symlink checks.
     let mut base_tree = BaseTree::new();
@@ -232,6 +247,7 @@ pub fn export_patch_between_roots(
         .map_err(|e| StoreError::io(format!("opening target tree {}", target_root.display()), e))?;
 
     for (path, t_leaf) in &target_map {
+        check_cancel(cancel)?;
         let base_leaf = base_map.get(path);
         if base_leaf == Some(t_leaf) {
             continue;
@@ -288,7 +304,8 @@ pub fn export_patch_between_roots(
 
     validate_raw_bundle(
         changes,
-        patch_path_validator(opts).with_base_tree(base_tree),
+        patch_path_validator(opts)
+            .with_base_tree(base_tree),
     )
 }
 
@@ -314,11 +331,23 @@ pub fn validate_raw_bundle(
     Ok(untrusted.validate(&PatchBundleValidator::new(path_validator))?)
 }
 
-fn hash_file_reader<R: Read>(reader: &mut R, path: &str) -> Result<(u64, [u8; 32])> {
+fn check_cancel(cancel: &AtomicBool) -> Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(StoreError::Cancelled);
+    }
+    Ok(())
+}
+
+fn hash_file_reader<R: Read>(
+    reader: &mut R,
+    path: &str,
+    cancel: &AtomicBool,
+) -> Result<(u64, [u8; 32])> {
     let mut hasher = blake3::Hasher::new();
     let mut buf = [0u8; 64 * 1024];
     let mut total = 0u64;
     loop {
+        check_cancel(cancel)?;
         let n = reader
             .read(&mut buf)
             .map_err(|e| StoreError::io(format!("reading {path:?} for diff"), e))?;
@@ -331,85 +360,86 @@ fn hash_file_reader<R: Read>(reader: &mut R, path: &str) -> Result<(u64, [u8; 32
     Ok((total, *hasher.finalize().as_bytes()))
 }
 
+/// The leaves of the tree under `root`. Its depth is up to whoever wrote it, so this walks with an
+/// explicit stack of relative directory paths and keeps one directory open at a time.
 #[cfg(target_os = "linux")]
-fn scan_tree(root: &Path) -> Result<BTreeMap<String, TreeLeaf>> {
-    let root_fd = crate::openat2::linux_impl::open_root_dir(root)
-        .map_err(|e| StoreError::io(format!("opening tree root {}", root.display()), e))?;
-    let mut out = BTreeMap::new();
-    scan_dir_linux(&root_fd, "", &mut out)?;
-    Ok(out)
-}
-
-#[cfg(target_os = "linux")]
-fn scan_dir_linux(
-    dir_fd: &std::os::fd::OwnedFd,
-    prefix: &str,
-    out: &mut BTreeMap<String, TreeLeaf>,
-) -> Result<()> {
+fn scan_tree(root: &Path, cancel: &AtomicBool) -> Result<BTreeMap<String, TreeLeaf>> {
     use crate::openat2::linux_impl;
 
-    let names = linux_impl::read_dir_names(dir_fd)
-        .map_err(|e| StoreError::io(format!("reading directory {prefix:?}"), e))?;
-    for raw_name in names {
-        let name = raw_name.to_str().ok_or_else(|| StoreError::DiffError {
-            path: if prefix.is_empty() {
-                raw_name.to_string_lossy().into_owned()
-            } else {
-                format!("{prefix}/{}", raw_name.to_string_lossy())
-            },
-            reason: "non-UTF-8 filename in tree".into(),
-        })?;
-        let rel = if prefix.is_empty() {
-            name.to_owned()
-        } else {
-            format!("{prefix}/{name}")
-        };
-        let st = linux_impl::lstat_in_dir(dir_fd, &raw_name)
-            .map_err(|e| StoreError::io(format!("lstat {rel:?}"), e))?;
-        match st.st_mode & libc::S_IFMT {
-            libc::S_IFDIR => {
-                let child_fd = linux_impl::open_child_dir(dir_fd, name)
-                    .map_err(|e| StoreError::io(format!("openat2 dir {rel:?}"), e))?;
-                scan_dir_linux(&child_fd, &rel, out)?;
-            }
-            libc::S_IFREG => {
-                let mut f = linux_impl::open_child_file_readonly(dir_fd, name)
-                    .map_err(|e| StoreError::io(format!("openat2 file {rel:?}"), e))?;
-                let (size, blake3) = hash_file_reader(&mut f, &rel)?;
-                let executable = (st.st_mode & 0o111) != 0;
-                out.insert(
-                    rel,
-                    TreeLeaf::File {
-                        size,
-                        blake3,
-                        executable,
-                    },
-                );
-            }
-            libc::S_IFLNK => {
-                let raw_target = linux_impl::readlink_in_dir(dir_fd, &raw_name)
-                    .map_err(|e| StoreError::io(format!("readlinkat {rel:?}"), e))?;
-                let target = raw_target.into_string().map_err(|os| StoreError::DiffError {
-                    path: rel.clone(),
-                    reason: format!("non-UTF-8 symlink target: {}", os.to_string_lossy()),
-                })?;
-                out.insert(rel, TreeLeaf::Symlink { target });
-            }
-            other => {
+    let root_fd = linux_impl::open_root_dir(root)
+        .map_err(|e| StoreError::io(format!("opening tree root {}", root.display()), e))?;
+    let mut out = BTreeMap::new();
+    let mut stack = vec![String::new()];
+    while let Some(dir) = stack.pop() {
+        let dir_fd = linux_impl::open_dir_in_root(&root_fd, &dir)
+            .map_err(|e| StoreError::io(format!("openat2 dir {dir:?}"), e))?;
+        let names = linux_impl::read_dir_names(&dir_fd)
+            .map_err(|e| StoreError::io(format!("reading directory {dir:?}"), e))?;
+        for raw_name in names {
+            check_cancel(cancel)?;
+            let join = |name: &str| {
+                if dir.is_empty() {
+                    name.to_owned()
+                } else {
+                    format!("{dir}/{name}")
+                }
+            };
+            let name = raw_name.to_str().ok_or_else(|| StoreError::DiffError {
+                path: join(&raw_name.to_string_lossy()),
+                reason: "non-UTF-8 filename in tree".into(),
+            })?;
+            let rel = join(name);
+            if rel.len() > MAX_SCAN_PATH_BYTES {
                 return Err(StoreError::DiffError {
                     path: rel,
-                    reason: format!("unsupported special file type (mode=0o{other:o})"),
+                    reason: format!("path longer than {MAX_SCAN_PATH_BYTES} bytes"),
                 });
+            }
+            let st = linux_impl::lstat_in_dir(&dir_fd, &raw_name)
+                .map_err(|e| StoreError::io(format!("lstat {rel:?}"), e))?;
+            match st.st_mode & libc::S_IFMT {
+                libc::S_IFDIR => stack.push(rel),
+                libc::S_IFREG => {
+                    let mut f = linux_impl::open_child_file_readonly(&dir_fd, name)
+                        .map_err(|e| StoreError::io(format!("openat2 file {rel:?}"), e))?;
+                    let (size, blake3) = hash_file_reader(&mut f, &rel, cancel)?;
+                    let executable = (st.st_mode & 0o111) != 0;
+                    out.insert(
+                        rel,
+                        TreeLeaf::File {
+                            size,
+                            blake3,
+                            executable,
+                        },
+                    );
+                }
+                libc::S_IFLNK => {
+                    let raw_target = linux_impl::readlink_in_dir(&dir_fd, &raw_name)
+                        .map_err(|e| StoreError::io(format!("readlinkat {rel:?}"), e))?;
+                    let target = raw_target
+                        .into_string()
+                        .map_err(|os| StoreError::DiffError {
+                            path: rel.clone(),
+                            reason: format!("non-UTF-8 symlink target: {}", os.to_string_lossy()),
+                        })?;
+                    out.insert(rel, TreeLeaf::Symlink { target });
+                }
+                other => {
+                    return Err(StoreError::DiffError {
+                        path: rel,
+                        reason: format!("unsupported special file type (mode=0o{other:o})"),
+                    });
+                }
             }
         }
     }
-    Ok(())
+    Ok(out)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn scan_tree(root: &Path) -> Result<BTreeMap<String, TreeLeaf>> {
+fn scan_tree(root: &Path, cancel: &AtomicBool) -> Result<BTreeMap<String, TreeLeaf>> {
     let mut out = BTreeMap::new();
-    scan_dir_portable(root, "", &mut out)?;
+    scan_dir_portable(root, "", cancel, &mut out)?;
     Ok(out)
 }
 
@@ -417,6 +447,7 @@ fn scan_tree(root: &Path) -> Result<BTreeMap<String, TreeLeaf>> {
 fn scan_dir_portable(
     dir: &Path,
     prefix: &str,
+    cancel: &AtomicBool,
     out: &mut BTreeMap<String, TreeLeaf>,
 ) -> Result<()> {
     let mut entries: Vec<_> = std::fs::read_dir(dir)
@@ -426,6 +457,7 @@ fn scan_dir_portable(
     entries.sort_by_key(std::fs::DirEntry::file_name);
 
     for ent in entries {
+        check_cancel(cancel)?;
         let raw_name = ent.file_name();
         let name = raw_name.to_str().ok_or_else(|| StoreError::DiffError {
             path: if prefix.is_empty() {
@@ -456,11 +488,11 @@ fn scan_dir_portable(
                 .to_owned();
             out.insert(rel, TreeLeaf::Symlink { target });
         } else if ft.is_dir() {
-            scan_dir_portable(&child_path, &rel, out)?;
+            scan_dir_portable(&child_path, &rel, cancel, out)?;
         } else if ft.is_file() {
             let mut f = std::fs::File::open(&child_path)
                 .map_err(|e| StoreError::io(format!("opening {}", child_path.display()), e))?;
-            let (size, blake3) = hash_file_reader(&mut f, &rel)?;
+            let (size, blake3) = hash_file_reader(&mut f, &rel, cancel)?;
             #[cfg(unix)]
             let executable = {
                 use std::os::unix::fs::PermissionsExt;
