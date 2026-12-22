@@ -1391,21 +1391,21 @@ impl FrameService for AgentdService {
                 ));
             }
 
+            // R-020 design D13: one owner, whether or not the request names it.
+            if base_owner != target_owner {
+                return Err(simple_status(
+                    Code::PermissionDenied,
+                    ErrorCode::OwnerMismatch,
+                    format!(
+                        "base frame {base_id} and target frame {target_id} have different owners"
+                    ),
+                    base_id.to_string(),
+                ));
+            }
+
             // R-020 design D3: trees with trees, disk images with disk images.
             let source = match (frame_kind(base_objs), frame_kind(target_objs)) {
                 (FrameKind::Disk, FrameKind::Disk) => {
-                    // D13: one owner, whether or not the request names it.
-                    if base_owner != target_owner {
-                        return Err(simple_status(
-                            Code::PermissionDenied,
-                            ErrorCode::OwnerMismatch,
-                            format!(
-                                "base frame {base_id} and target frame {target_id} have \
-                                 different owners"
-                            ),
-                            base_id.to_string(),
-                        ));
-                    }
                     // D4: the base's journal must hold everything too.
                     if !base_clean {
                         return Err(simple_status(

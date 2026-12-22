@@ -2507,6 +2507,17 @@ async fn export_patch_pairs_trees_with_trees_and_disk_images_with_disk_images() 
         assert_eq!(decode_error_detail(&err).unwrap().resource_id, other_disk);
     }
 
+    // R-020 design §十二 7: so must two trees.
+    for owner in ["", "bob"] {
+        let err = export(owner, &other_tree, &tree).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied, "owner {owner:?}");
+        assert_eq!(error_code(&err), ErrorCode::OwnerMismatch as i32);
+        assert_eq!(decode_error_detail(&err).unwrap().resource_id, other_tree);
+    }
+    export("", &tree, &tree)
+        .await
+        .expect("trees of one owner, which the request does not name");
+
     // The owner check still comes first.
     let err = svc
         .export_patch(Request::new(ExportPatchRequest {
