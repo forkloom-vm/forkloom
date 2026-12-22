@@ -28,7 +28,7 @@ use aos_sandbox::linux_sys::send_with_fd;
 use aos_types::WorldId;
 use tokio::io::Interest;
 use tokio::net::{TcpStream, UnixStream};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout, timeout_at};
 use zeroize::Zeroizing;
@@ -279,7 +279,9 @@ impl Drop for Guard {
 
 /// A message to the gateway.
 enum Out {
-    Connected(u32, OwnedFd),
+    /// With its place among the connections of all worlds, which it keeps until it is sent:
+    /// until then `agentd` holds the socket.
+    Connected(u32, OwnedFd, OwnedSemaphorePermit),
     Failed(u32, ConnectFailure),
     Drain,
 }
@@ -297,11 +299,11 @@ pub(super) struct Session {
     /// The world is being destroyed, so the gateway's end is no failure.
     stopping: AtomicBool,
     draining: AtomicBool,
-    /// `Connect` requests without an answer.
+    /// `Connect` requests whose answer has not been sent, [`MAX_CONNECTS`] at most.
     waiting: Mutex<HashSet<u32>>,
     /// One resolver thread per world.
     resolving: Arc<Semaphore>,
-    /// Unbounded, but the rate limit bounds how much can pile up before [`WRITE_TIMEOUT`].
+    /// Holds one message for each request in `waiting` at most, and one `Drain`.
     out: mpsc::UnboundedSender<Out>,
 }
 
@@ -410,7 +412,7 @@ impl Session {
                         if over_rate.1 > MAX_OVER_RATE {
                             return Err(violation("it asked for connections too fast"));
                         }
-                        self.answer(req_id, Err(ConnectFailure::Busy));
+                        self.refuse(req_id, ConnectFailure::Busy);
                     }
                     FromGateway::Audit { events } => {
                         if events.is_empty() || events.len() > MAX_EVENTS {
@@ -448,28 +450,26 @@ impl Session {
         self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Every request gets one answer. It stops counting before the answer goes out, because the
-    /// gateway may ask again as soon as it has it.
-    fn answer(&self, req_id: u32, result: Result<OwnedFd, ConnectFailure>) {
-        self.waiting().remove(&req_id);
-        let _ = self.out.send(match result {
-            Ok(fd) => Out::Connected(req_id, fd),
-            Err(kind) => Out::Failed(req_id, kind),
-        });
+    /// Every request gets one answer.
+    fn refuse(&self, req_id: u32, kind: ConnectFailure) {
+        let _ = self.out.send(Out::Failed(req_id, kind));
     }
 
     fn connect(self: &Arc<Self>, req_id: u32, route: usize, connects: &mut JoinSet<()>) {
         if self.draining.load(Ordering::Acquire) || !self.egress.has_space() {
-            return self.answer(req_id, Err(ConnectFailure::Audit));
+            return self.refuse(req_id, ConnectFailure::Audit);
         }
         let Ok(place) = Arc::clone(&self.egress.connects).try_acquire_owned() else {
-            return self.answer(req_id, Err(ConnectFailure::Busy));
+            return self.refuse(req_id, ConnectFailure::Busy);
         };
         let s = Arc::clone(self);
         connects.spawn(async move {
-            let result = s.open(&s.upstreams[route]).await;
-            drop(place);
-            s.answer(req_id, result);
+            match s.open(&s.upstreams[route]).await {
+                Ok(fd) => {
+                    let _ = s.out.send(Out::Connected(req_id, fd, place));
+                }
+                Err(kind) => s.refuse(req_id, kind),
+            }
         });
     }
 
@@ -518,10 +518,18 @@ async fn write(
     mut outbox: mpsc::UnboundedReceiver<Out>,
 ) {
     while let Some(msg) = outbox.recv().await {
-        let (msg, fd) = match msg {
-            Out::Connected(req_id, fd) => (ToGateway::Connected { req_id }, Some(fd)),
-            Out::Failed(req_id, kind) => (ToGateway::Failed { req_id, kind }, None),
-            Out::Drain => (ToGateway::Drain, None),
+        // An answered request stops counting just before the answer goes out, because the gateway
+        // may ask again as soon as it has it.
+        let (msg, fd, _place) = match msg {
+            Out::Connected(req_id, fd, place) => {
+                session.waiting().remove(&req_id);
+                (ToGateway::Connected { req_id }, Some(fd), Some(place))
+            }
+            Out::Failed(req_id, kind) => {
+                session.waiting().remove(&req_id);
+                (ToGateway::Failed { req_id, kind }, None, None)
+            }
+            Out::Drain => (ToGateway::Drain, None, None),
         };
         match timeout(WRITE_TIMEOUT, send(&stream, &msg, fd)).await {
             Ok(Ok(())) => {}
@@ -649,6 +657,7 @@ mod tests {
                 .unwrap();
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let stopped = Arc::new(AtomicBool::new(false));
+            let agentds_end = ours.try_clone().unwrap();
             let process = FakeProcess(theirs.try_clone().unwrap(), Arc::clone(&stopped));
             let _in = self.runtime.enter();
             let guard = launcher.start(process, ours, listener.into()).unwrap();
@@ -656,6 +665,7 @@ mod tests {
                 world,
                 status: launcher.status(),
                 control: theirs,
+                agentds_end,
                 frames: FrameBuf::default(),
                 guard,
                 stopped,
@@ -689,6 +699,7 @@ mod tests {
         world: WorldId,
         status: Arc<EgressStatus>,
         control: StdUnixStream,
+        agentds_end: StdUnixStream,
         frames: FrameBuf,
         guard: Box<dyn EgressGuard>,
         stopped: Arc<AtomicBool>,
@@ -698,6 +709,17 @@ mod tests {
         fn say(&self, msg: &FromGateway) {
             // Fails when it was killed meanwhile, which the tests check on their own.
             let _ = (&self.control).write_all(&encode(msg).unwrap());
+        }
+
+        /// Leave no room in the channel to the gateway. Returns how many bytes that took.
+        fn fill(&self) -> usize {
+            let mut sent = 0;
+            for size in [4096, 1] {
+                while let Ok(n) = (&self.agentds_end).write(&vec![0; size]) {
+                    sent += n;
+                }
+            }
+            sent
         }
 
         fn ask(&self, req_id: u32, route: u32) {
@@ -753,7 +775,8 @@ mod tests {
     fn what_no_gateway_does_ends_this_one_and_no_other() {
         let rig = Rig::new(AuditLimits::default(), loopback());
         let mut other = rig.gateway();
-        let cases: [(&str, fn(&Gateway)); 9] = [
+        type Act = fn(&Gateway);
+        let cases: [(&str, Act); 9] = [
             ("a route it does not have", |g| g.ask(1, 2)),
             ("a huge route", |g| g.ask(1, u32::MAX)),
             ("a second Ready", |g| g.say(&FromGateway::Ready)),
@@ -955,13 +978,48 @@ mod tests {
     fn a_gateway_that_does_not_read_is_ended() {
         let rig = Rig::new(AuditLimits::default(), loopback());
         let gw = rig.gateway();
-        // Answers it never reads fill the channel. As many requests are fine when it does read
-        // (see the test above).
-        for i in 0..350 {
-            gw.ask(i, 1);
-            std::thread::sleep(Duration::from_millis(2));
-        }
+        gw.fill();
+        gw.ask(1, 1);
         gw.assert_killed();
+    }
+
+    /// A gateway that reads slowly enough to never hit the write timeout must not collect
+    /// `agentd`'s file descriptors either.
+    #[test]
+    fn answers_that_are_not_sent_yet_keep_their_places() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let rig = Rig::new(AuditLimits::default(), Arc::new(move |_, _| Ok(vec![addr])));
+        let mut gw = rig.gateway();
+        let filled = gw.fill();
+        for i in 0..MAX_CONNECTS as u32 {
+            gw.ask(i, 0);
+        }
+        let _peers: Vec<_> = (0..MAX_CONNECTS).map(|_| l.accept().unwrap()).collect();
+        std::thread::sleep(Duration::from_millis(100));
+        let free = || rig.egress.connects.available_permits();
+        assert_eq!(free(), super::super::MAX_CONNECTS_TOTAL - MAX_CONNECTS);
+
+        // Reading gives them back, and the gateway may ask as many times again.
+        gw.control.read_exact(&mut vec![0; filled]).unwrap();
+        // An fd may arrive with the end of the frame before its own.
+        let mut fds = Vec::new();
+        for _ in 0..MAX_CONNECTS {
+            let (msg, f) = gw.hear();
+            assert!(matches!(msg, ToGateway::Connected { .. }));
+            fds.extend(f);
+        }
+        assert_eq!(fds.len(), MAX_CONNECTS);
+        until("the places", || free() == super::super::MAX_CONNECTS_TOTAL);
+        gw.assert_fine();
+
+        // One request more than there are places, all of them answered but none delivered.
+        gw.fill();
+        for i in 0..=MAX_CONNECTS as u32 {
+            gw.ask(i, 1);
+        }
+        until("the end", || gw.stopped.load(Ordering::SeqCst));
+        assert!(gw.status.failed());
     }
 
     #[test]
