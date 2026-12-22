@@ -1696,11 +1696,13 @@ fn a_world_destroyed_under_an_operation_is_not_running() {
 }
 
 type Callback = Arc<Mutex<Option<Box<dyn Fn() + Send>>>>;
+/// Gets the comparison's cancel flag.
+type ExportHook = Arc<Mutex<Option<Arc<dyn Fn(&std::sync::atomic::AtomicBool) + Send + Sync>>>>;
 
 /// Runs `during` after each patch was computed, before it is returned.
 struct HookedExport {
     inner: LocalDevTreeBackend,
-    during: Callback,
+    during: ExportHook,
 }
 
 impl TreeBackend for HookedExport {
@@ -1721,10 +1723,16 @@ impl TreeBackend for HookedExport {
     fn destroy_subvolume(&self, path: &Path) -> Result<(), BackendError> {
         self.inner.destroy_subvolume(path)
     }
-    fn export_patch(&self, base: &Path, to: &Path) -> Result<ValidatedPatchBundle, BackendError> {
-        let bundle = self.inner.export_patch(base, to);
-        if let Some(f) = self.during.lock().unwrap().take() {
-            f();
+    fn export_patch(
+        &self,
+        base: &Path,
+        to: &Path,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<ValidatedPatchBundle, BackendError> {
+        let bundle = self.inner.export_patch(base, to, cancel);
+        let during = self.during.lock().unwrap().clone();
+        if let Some(f) = during {
+            f(cancel);
         }
         bundle
     }
@@ -1733,7 +1741,7 @@ impl TreeBackend for HookedExport {
 #[tokio::test]
 async fn export_patch_fails_when_a_frame_is_deleted_underneath_it() {
     let env = TestEnv::new("export-race");
-    let during = Callback::default();
+    let during = ExportHook::default();
     let svc = env.boot_service_on(
         Arc::new(HookedExport {
             inner: LocalDevTreeBackend::new(env.root.join("worlds")),
@@ -1753,7 +1761,7 @@ async fn export_patch_fails_when_a_frame_is_deleted_underneath_it() {
     export().await.expect("undisturbed export");
 
     let (s, f) = (svc.clone(), base.clone());
-    *during.lock().unwrap() = Some(Box::new(move || {
+    *during.lock().unwrap() = Some(Arc::new(move |_| {
         let (s, f) = (s.clone(), f.clone());
         std::thread::spawn(move || {
             tokio::runtime::Runtime::new()
@@ -1775,6 +1783,112 @@ async fn export_patch_fails_when_a_frame_is_deleted_underneath_it() {
         decode_error_detail(&err).unwrap().code,
         ErrorCode::FrameNotFound as i32
     );
+}
+
+fn hooked_export(tag: &str) -> (TestEnv, AgentdService, ExportHook) {
+    let env = TestEnv::new(tag);
+    let during = ExportHook::default();
+    let svc = env.boot_service_on(
+        Arc::new(HookedExport {
+            inner: LocalDevTreeBackend::new(env.root.join("worlds")),
+            during: during.clone(),
+        }),
+        Arc::new(InMemorySandboxBackend::new()),
+    );
+    (env, svc, during)
+}
+
+fn export_of(tree: &str) -> Request<ExportPatchRequest> {
+    Request::new(ExportPatchRequest {
+        owner: "bob".into(),
+        base_frame_id: tree.into(),
+        target_frame_id: tree.into(),
+    })
+}
+
+const SOON: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The one runtime thread stays free while two trees are compared.
+#[tokio::test]
+async fn export_patch_of_trees_does_not_hold_up_the_runtime() {
+    let (_env, svc, during) = hooked_export("export-off-runtime");
+    let tree = import_base(&svc, "bob").await;
+    let (tick, ticked) = std::sync::mpsc::channel();
+    let (report, reported) = std::sync::mpsc::channel();
+    let ticked = Mutex::new(ticked);
+    *during.lock().unwrap() = Some(Arc::new(move |_| {
+        let ran = ticked.lock().unwrap().recv_timeout(SOON);
+        report.send(ran.is_ok()).unwrap();
+    }));
+    let (patch, _) = tokio::join!(svc.export_patch(export_of(&tree)), async {
+        tick.send(())
+    });
+    patch.unwrap();
+    assert!(
+        reported.recv().unwrap(),
+        "no other task ran during the comparison"
+    );
+}
+
+/// Only so many trees are compared at once, and the rest wait instead of failing.
+#[tokio::test]
+async fn export_patches_of_trees_beyond_the_limit_wait_their_turn() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (_env, svc, during) = hooked_export("export-limit");
+    let tree = import_base(&svc, "bob").await;
+    let (enter, mut entered) = tokio::sync::mpsc::unbounded_channel();
+    let (leave, left) = std::sync::mpsc::channel::<()>();
+    let left = Mutex::new(left);
+    let (running, most) = (AtomicUsize::new(0), Arc::new(AtomicUsize::new(0)));
+    let seen = most.clone();
+    *during.lock().unwrap() = Some(Arc::new(move |_| {
+        seen.fetch_max(running.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+        enter.send(()).unwrap();
+        left.lock().unwrap().recv_timeout(SOON).unwrap();
+        running.fetch_sub(1, Ordering::SeqCst);
+    }));
+    let exports: Vec<_> = (0..6)
+        .map(|_| {
+            let (svc, tree) = (svc.clone(), tree.clone());
+            tokio::spawn(async move { svc.export_patch(export_of(&tree)).await })
+        })
+        .collect();
+    for _ in 0..4 {
+        entered.recv().await.unwrap();
+    }
+    let fifth = tokio::time::timeout(std::time::Duration::from_millis(300), entered.recv()).await;
+    assert!(fifth.is_err(), "more than four at once");
+    for _ in 0..6 {
+        leave.send(()).unwrap();
+    }
+    for e in exports {
+        e.await.unwrap().unwrap();
+    }
+    assert_eq!(most.load(Ordering::SeqCst), 4);
+}
+
+/// A comparison nobody waits for any more is told to stop.
+#[tokio::test]
+async fn export_patch_of_trees_is_cancelled_when_the_caller_goes_away() {
+    let (_env, svc, during) = hooked_export("export-cancel");
+    let tree = import_base(&svc, "bob").await;
+    let (enter, mut entered) = tokio::sync::mpsc::unbounded_channel();
+    let (report, mut reported) = tokio::sync::mpsc::unbounded_channel();
+    *during.lock().unwrap() = Some(Arc::new(move |cancel| {
+        enter.send(()).unwrap();
+        let end = std::time::Instant::now() + SOON;
+        while !cancel.load(std::sync::atomic::Ordering::SeqCst) && std::time::Instant::now() < end {
+            std::thread::yield_now();
+        }
+        report
+            .send(cancel.load(std::sync::atomic::Ordering::SeqCst))
+            .unwrap();
+    }));
+    let export = tokio::spawn(async move { svc.export_patch(export_of(&tree)).await });
+    entered.recv().await.unwrap();
+    export.abort();
+    assert!(reported.recv().await.unwrap(), "never cancelled");
 }
 
 #[tokio::test]
@@ -1987,7 +2101,7 @@ async fn materialize_block_needs_a_backend_that_supports_it() {
     let svc = env.boot_service_on(
         Arc::new(HookedExport {
             inner: LocalDevTreeBackend::new(env.root.join("worlds")),
-            during: Callback::default(),
+            during: ExportHook::default(),
         }),
         Arc::new(InMemorySandboxBackend::new()),
     );
@@ -2025,8 +2139,13 @@ impl TreeBackend for HookedMaterialize {
     fn destroy_subvolume(&self, path: &Path) -> Result<(), BackendError> {
         self.inner.destroy_subvolume(path)
     }
-    fn export_patch(&self, base: &Path, to: &Path) -> Result<ValidatedPatchBundle, BackendError> {
-        self.inner.export_patch(base, to)
+    fn export_patch(
+        &self,
+        base: &Path,
+        to: &Path,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<ValidatedPatchBundle, BackendError> {
+        self.inner.export_patch(base, to, cancel)
     }
     fn materialize_precheck(&self) -> Result<(), BackendError> {
         self.inner.materialize_precheck()
@@ -2113,8 +2232,13 @@ impl TreeBackend for FailingMaterialize {
     fn destroy_subvolume(&self, path: &Path) -> Result<(), BackendError> {
         self.inner.destroy_subvolume(path)
     }
-    fn export_patch(&self, base: &Path, to: &Path) -> Result<ValidatedPatchBundle, BackendError> {
-        self.inner.export_patch(base, to)
+    fn export_patch(
+        &self,
+        base: &Path,
+        to: &Path,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<ValidatedPatchBundle, BackendError> {
+        self.inner.export_patch(base, to, cancel)
     }
     fn materialize_precheck(&self) -> Result<(), BackendError> {
         Ok(())

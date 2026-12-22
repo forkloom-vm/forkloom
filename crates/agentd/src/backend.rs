@@ -171,10 +171,12 @@ pub trait TreeBackend: Send + Sync {
 
     /// Compute and validate a zero-trust patch bundle from `base_path` to `target_path`.
     /// Every implementation MUST validate all paths through `Untrusted` + `PatchPathValidator`.
+    /// May give up once `cancel` is set.
     fn export_patch(
         &self,
         base_path: &Path,
         target_path: &Path,
+        cancel: &AtomicBool,
     ) -> Result<ValidatedPatchBundle, BackendError>;
 
     /// The path policy and patch limits of [`Self::export_patch`], which the Inspector path
@@ -805,6 +807,7 @@ impl TreeBackend for LocalDevTreeBackend {
         &self,
         base_path: &Path,
         target_path: &Path,
+        _cancel: &AtomicBool,
     ) -> Result<ValidatedPatchBundle, BackendError> {
         let mut base_files = BTreeMap::new();
         let mut target_files = BTreeMap::new();
@@ -1454,6 +1457,7 @@ impl TreeBackend for TreeStoreBackend {
         &self,
         base_path: &Path,
         target_path: &Path,
+        cancel: &AtomicBool,
     ) -> Result<ValidatedPatchBundle, BackendError> {
         let base = self.store.open_subvolume(base_path).map_err(map_store_error)?;
         let target = self
@@ -1462,7 +1466,7 @@ impl TreeBackend for TreeStoreBackend {
             .map_err(map_store_error)?;
         let bundle = self
             .store
-            .export_patch(&base, &target, &self.patch_opts)
+            .export_patch_cancellable(&base, &target, &self.patch_opts, cancel)
             .map_err(map_store_error)?;
         Ok(render_patch(&bundle))
     }

@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -26,7 +26,7 @@ use tonic::{Code, Request, Response, Status, Streaming};
 
 use crate::backend::{
     SandboxBackend, SandboxExecRequest, SandboxExecResult, SandboxOutputChunk, SnapshotFiles,
-    SpawnWorldSpec, TreeBackend,
+    SpawnWorldSpec, TreeBackend, ValidatedPatchBundle,
 };
 #[cfg(target_os = "linux")]
 use crate::egress::{Egress, EgressError, EgressStatus};
@@ -57,6 +57,8 @@ mod tar;
 
 /// Default most Inspector VMs at once (`--max-concurrent-inspections`, R-020 design §七 1).
 pub const DEFAULT_MAX_CONCURRENT_INSPECTIONS: usize = 2;
+/// `ExportPatch`es of trees that run at once; more wait their turn.
+const MAX_CONCURRENT_TREE_EXPORTS: usize = 4;
 pub use oci::{DEFAULT_MAX_OCI_SPOOL_BYTES, LABEL_CONFIG_DIGEST, LABEL_MANIFEST_DIGEST};
 pub use tar::DEFAULT_MAX_CONCURRENT_TAR_IMPORTS;
 
@@ -133,6 +135,8 @@ struct AgentdInner {
     tar_permits: Arc<tokio::sync::Semaphore>,
     /// Concurrent Inspector VMs (`ExportPatch` of `DiskImage` frames).
     inspect_permits: Arc<tokio::sync::Semaphore>,
+    /// Concurrent `ExportPatch`es of trees.
+    export_permits: Arc<tokio::sync::Semaphore>,
     max_oci_spool_bytes: u64,
     oci_opts: aos_store::OciImportOptions,
     /// Upper bound on `MaterializeBlock.disk_size_mib`.
@@ -222,6 +226,7 @@ impl AgentdService {
                 inspect_permits: Arc::new(tokio::sync::Semaphore::new(
                     DEFAULT_MAX_CONCURRENT_INSPECTIONS,
                 )),
+                export_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TREE_EXPORTS)),
                 max_oci_spool_bytes: DEFAULT_MAX_OCI_SPOOL_BYTES,
                 oci_opts: aos_store::OciImportOptions::default(),
                 max_disk_size_mib: crate::materialize::DEFAULT_MAX_DISK_SIZE_MIB,
@@ -1126,6 +1131,33 @@ impl SystemService for AgentdService {
     }
 }
 
+impl AgentdService {
+    /// Compare two trees on a blocking thread, in turn; given up once the caller is gone. The
+    /// outer error is the task's, the inner one the comparison's.
+    async fn export_tree_patch(
+        &self,
+        base: PathBuf,
+        target: PathBuf,
+    ) -> Result<Result<ValidatedPatchBundle, BackendError>, Status> {
+        let permit = self
+            .inner
+            .export_permits
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("never closed");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let _cancel_on_drop = oci::CancelOnDrop(cancel.clone());
+        let tree = self.inner.tree.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            tree.export_patch(&base, &target, &cancel)
+        })
+        .await
+        .map_err(|e| Status::internal(format!("ExportPatch task failed: {e}")))
+    }
+}
+
 // ============================================================================ FrameService
 
 #[tonic::async_trait]
@@ -1460,7 +1492,7 @@ impl FrameService for AgentdService {
 
         let bundle = match source {
             PatchSource::Trees(base_path, target_path) => {
-                let bundle = self.inner.tree.export_patch(&base_path, &target_path);
+                let bundle = self.export_tree_patch(base_path, target_path).await?;
                 // The trees were read without a hold. Deletion is recorded before it starts, so
                 // if both frames are still committed neither was touched while the diff was
                 // computed.
@@ -1476,7 +1508,7 @@ impl FrameService for AgentdService {
                         }
                     }
                 }
-                bundle.map_err(Status::from)?
+                bundle?
             }
             // The objects were opened under the lock; a later deletion only unlinks them, so
             // the copies are of the committed images (D6).
