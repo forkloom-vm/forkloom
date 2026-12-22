@@ -57,6 +57,20 @@ impl Scratch {
         self.base.join("rootfs")
     }
 
+    /// Copied by another process: a child that a parallel test is starting shares this process's
+    /// open files until its exec, and a program open for writing cannot be executed (`ETXTBSY`).
+    fn copy_agent(&self, to: &Path) {
+        let from = self.rootfs().join("sbin/init");
+        assert!(
+            Command::new("cp")
+                .arg(from)
+                .arg(to)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
     fn spec(&self) -> SpawnWorldSpec {
         let mut spec = SpawnWorldSpec::new(
             WorldId::random(),
@@ -247,7 +261,7 @@ fn bind_mounted_host_agent_works_from_root_only_dir_and_stays_readonly() {
     fs::create_dir(&host_dir).unwrap();
     fs::set_permissions(&host_dir, fs::Permissions::from_mode(0o700)).unwrap();
     let host_bin = host_dir.join("aos-guest");
-    fs::copy(scratch.rootfs().join("sbin/init"), &host_bin).unwrap();
+    scratch.copy_agent(&host_bin);
     fs::set_permissions(&host_bin, fs::Permissions::from_mode(0o700)).unwrap();
     let before = fs::read(&host_bin).unwrap();
 
@@ -278,7 +292,7 @@ fn bind_mounted_host_agent_may_be_given_through_a_symlink() {
         return;
     };
     let host_bin = scratch.base.join("aos-guest");
-    fs::copy(scratch.rootfs().join("sbin/init"), &host_bin).unwrap();
+    scratch.copy_agent(&host_bin);
     let link = scratch.base.join("aos-guest-current");
     std::os::unix::fs::symlink(&host_bin, &link).unwrap();
     let mut spec = scratch.spec();
@@ -299,7 +313,7 @@ fn host_agent_in_dev_tmpfs_needs_no_mountpoint_in_the_image() {
         return;
     };
     let host_bin = scratch.base.join("aos-guest");
-    fs::copy(scratch.rootfs().join("sbin/init"), &host_bin).unwrap();
+    scratch.copy_agent(&host_bin);
     let rootfs = scratch.rootfs();
     fs::remove_dir_all(rootfs.join("sbin")).unwrap();
     fs::create_dir_all(rootfs.join("usr/sbin")).unwrap();
@@ -402,13 +416,16 @@ fn exec_without_room_for_drain_threads_fails_and_keeps_the_world() {
         return;
     };
     // aos-guest's main and reaper threads plus the Exec child leave room for one drain thread
-    // at 4 and for none at 3.
+    // at 4 and for none at 3. The command must not end before the second one is tried.
     for pids_max in [3, 4] {
         let mut spec = scratch.spec();
         spec.limits.pids_max = Some(pids_max);
         let mut world = NamespaceDriver::new().spawn_world(spec).unwrap();
         let err = world
-            .exec(ExecRequest::new("tight", vec!["/bin/true".into()]))
+            .exec(ExecRequest::new(
+                "tight",
+                vec!["/bin/sleep".into(), "5".into()],
+            ))
             .err();
         assert!(
             matches!(&err, Some(SandboxError::GuestError { code: ErrorCode::ExecFailed, message })
@@ -742,7 +759,8 @@ fn detached_processes_share_the_world_pids_limit() {
     assert_eq!(world.ping(5).expect("aos-guest survives").nonce, 5);
 
     // With one or two task slots left a foreground Exec can start its child but not both output
-    // drain threads; it must fail on its own and leave aos-guest and the services running.
+    // drain threads; it must fail on its own and leave aos-guest and the services running. The
+    // command lasts, because one that has ended makes room for the second thread.
     let cg = world.info().cgroup_path.clone().unwrap();
     let read = |f: &str| fs::read_to_string(cg.join(f)).unwrap();
     for free in 1..=2u32 {
@@ -756,7 +774,10 @@ fn detached_processes_share_the_world_pids_limit() {
         }
         let services = read("detached/cgroup.procs").lines().count();
         let err = world
-            .exec(ExecRequest::new("fg", vec!["/bin/true".into()]))
+            .exec(ExecRequest::new(
+                "fg",
+                vec!["/bin/sleep".into(), "5".into()],
+            ))
             .err();
         assert!(
             matches!(&err, Some(SandboxError::GuestError { code: ErrorCode::ExecFailed, .. })),

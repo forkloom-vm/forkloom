@@ -94,7 +94,7 @@ impl TestEnv {
         let engine = loop {
             match MetaEngine::open_and_recover(
                 self.cfg.clone(),
-                boot.clone(),
+                boot,
                 Box::new(FsArtifactBackend::new(&self.tmpfs)),
                 self.clock.clone(),
             ) {
