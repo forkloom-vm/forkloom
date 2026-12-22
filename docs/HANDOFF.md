@@ -316,7 +316,7 @@ python3 -m venv ~/work/forkloom-vm/venv
      - 宿主从不挂载、也不解析帧中的 ext4，解析发生在 Inspector 的客体内核里；
      - base 的叶子表来自客体，宿主无法独立核实：被恶意镜像攻破的 Inspector 可以操纵补丁内容，但仍受校验器与全部限额约束。"从 `TreeSubvol` 父帧取可信 base 树"的加固本批不做（R-020 评审裁定）；
      - 宿主为 base 树与改动花费的内存和 CPU 都有预算：条目数、路径字节、折叠键、分量数、前缀工作量与符号链接展开工作量。
-   - **符号链接目标展开（R-020-N7）**：校验器对每次展开设单次工作量上限；Inspector 路径另把所有展开计入整包的前缀工作量预算（256 Mi）。tree 路径同一校验器，只受单次上限约束。
+   - **符号链接目标展开（R-020-N7）**：校验器对每次展开设单次工作量上限；Inspector 路径另把所有展开计入整包的前缀工作量预算（256 Mi）。tree 路径用同一校验器，自 R-027 起整个补丁同样以 256 Mi 为上限。
    - **内存默认值的适用范围**：客体内存要同时容纳 base 与 target 两张叶子表。256 MiB 面向一万到十万个文件的镜像；更大的镜像需要调高 `--fc-inspector-mem-mib`。内存不够时客体被 OOM，宿主看到连接断开，返回 `INTERNAL`。
    - **宿主内存估算**（按各上限常量推算，未实测）：单个请求在 `agentd` 中的峰值，常见补丁约 0.8 GiB；最坏情形（改动全是符号链接）约 1.0–1.1 GiB。同时运行多个 Inspector 时按 `--max-concurrent-inspections` 相乘（默认 2）。这些数由宿主的限额常量封顶，与客体报告的内容无关；不含渲染出的 `unified_diff`（文件内容的又一份拷贝，与 tree 路径相同）和 Inspector VM 自身的客体内存。
    - **更换客体内核时须核对**：Inspector 依赖客体内核以只读方式挂载可写副本时回放 ext4 日志、忽略 target 副本尾部多出的 1 MiB，并支持帧镜像用到的全部 ext4 特性。更换客体内核（或物化所用的 `mke2fs`）后须重跑下面的 aos-sandbox 实机测试（G18）。
@@ -379,12 +379,11 @@ python3 -m venv ~/work/forkloom-vm/venv
      - 转发器在客体的 `aos-guest` 里，须用本批的 `aos-guest` 重建 initramfs。initramfs 摘要是快照指纹的一部分，**旧快照帧不能再恢复**；
      - `agentd` 的打开文件数上限低于 1024 时不提供出网。
    - **验证**：`linux_cold_fork_e2e` 的 `live_egress_*`（真实客体、真实网关、本地 HTTPS 上游），`control_plane` 的 `egress` 模块（真实网关，不启动 VM），`agentd` 单元测试中 `egress::gateway` 的违规网关用例。
-   - **已知的测试偶发失败**：`linux_hardening_tests` 整体并行运行时，`detached_processes_share_the_world_pids_limit`、`exec_without_room_for_drain_threads_fails_and_keeps_the_world` 与 `bind_mounted_host_agent_*` 偶尔失败。前两个要求短命令在两个线程启动之前不结束，后一组是并行 `fork` 造成的 `ETXTBSY`；`main` 上同样会出现，与 S5 无关，待单独修正。
 
 ## 三、下一阶段任务清单（Next：Phase 2 — Firecracker Live Hot-Fork Engine `v0.5`）
 
 1. **`crates/aos-store` `BlockStore` 与 `Inspector VM` 块级补丁提取（`Forge` 负责）**：
-   - 实现 `BlockStore`（`StoreObject<Block>` Btrfs `FICLONE` 块镜像克隆、零宿主挂载铁律）与只读无网 `Inspector VM`（`inspector.cpio.zst`）块级 Diff 提取并接入 `Untrusted<RawPatchBundle>` -> `PatchPathValidator`。
+   - 实现 `BlockStore`（`StoreObject<Block>` Btrfs `FICLONE` 块镜像克隆、零宿主挂载铁律）与只读无网 `Inspector VM` 块级 Diff 提取并接入 `Untrusted<RawPatchBundle>` -> `PatchPathValidator`。
    - 进度：`BlockStore` 已在 S1 完成（第二节第 9 项）；`Inspector VM` 块级 Diff 已在 S4 完成（R-020 设计，R-021 实现，第二节第 12 项）。
 2. **`crates/aos-sandbox` `FirecrackerDriver` 热分叉与 `Volatile`/`Durable` 双档记忆帧（`Forge` 负责）**：
    - 严格按 `Guest FreezeAndSync -> VMM Paused -> Snapshot Create -> Disk FICLONE -> fsync -> VMM Resume -> PostForkReseed (VMGenID + 熵重种 + SOCK_DESTROY)` 顺序实现微虚拟机热快照与 O(1) `MAP_PRIVATE` 内存共享恢复；
