@@ -21,6 +21,10 @@ pub const DEFAULT_MAX_PATCH_ENTRIES: usize = 100_000;
 /// Symlink-expansion work allowed for one exported patch, as for an Inspector's
 /// (`PatchPathValidator::with_symlink_work_budget`).
 const MAX_PATCH_SYMLINK_WORK: u64 = 256 << 20;
+/// Default most entries (files, symlinks and directories) in each tree compared.
+pub const DEFAULT_MAX_TREE_ENTRIES: u64 = 1_000_000;
+/// Default most bytes of relative paths and symlink targets in each tree compared (128 MiB).
+pub const DEFAULT_MAX_TREE_PATH_BYTES: u64 = 128 << 20;
 /// Longest relative path the scan accepts: `PATH_MAX` counts the terminating NUL.
 #[cfg(target_os = "linux")]
 const MAX_SCAN_PATH_BYTES: usize = 4095;
@@ -36,6 +40,10 @@ pub struct ExportPatchOptions {
     pub max_patch_bytes: u64,
     /// Maximum number of change entries in the exported patch.
     pub max_patch_entries: usize,
+    /// Maximum number of files, symlinks and directories in each of the two trees.
+    pub max_tree_entries: u64,
+    /// Maximum bytes of the relative paths of those entries and of symlink targets, per tree.
+    pub max_tree_path_bytes: u64,
 }
 
 impl Default for ExportPatchOptions {
@@ -45,6 +53,8 @@ impl Default for ExportPatchOptions {
             allowed_gitlinks: Vec::new(),
             max_patch_bytes: DEFAULT_MAX_PATCH_BYTES,
             max_patch_entries: DEFAULT_MAX_PATCH_ENTRIES,
+            max_tree_entries: DEFAULT_MAX_TREE_ENTRIES,
+            max_tree_path_bytes: DEFAULT_MAX_TREE_PATH_BYTES,
         }
     }
 }
@@ -212,8 +222,8 @@ pub(crate) fn export_patch_cancellable(
     opts: &ExportPatchOptions,
     cancel: &AtomicBool,
 ) -> Result<PatchBundle> {
-    let base_map = scan_tree(base_root, cancel)?;
-    let target_map = scan_tree(target_root, cancel)?;
+    let base_map = scan_tree(base_root, opts, cancel)?;
+    let target_map = scan_tree(target_root, opts, cancel)?;
 
     // Build trusted `BaseTree` for base-collision and base-symlink checks.
     let mut base_tree = BaseTree::new();
@@ -368,21 +378,88 @@ fn hash_file_reader<R: Read>(
     Ok((total, *hasher.finalize().as_bytes()))
 }
 
+/// What one tree may still hold: whatever the scan keeps in memory is charged here first.
+struct TreeBudget<'a> {
+    opts: &'a ExportPatchOptions,
+    entries: u64,
+    path_bytes: u64,
+}
+
+impl<'a> TreeBudget<'a> {
+    fn new(opts: &'a ExportPatchOptions) -> Self {
+        Self {
+            opts,
+            entries: 0,
+            path_bytes: 0,
+        }
+    }
+
+    /// Charge an entry of directory `dir` whose name has `name_len` bytes.
+    fn charge_entry(&mut self, dir: &str, name_len: usize) -> Result<()> {
+        self.entries += 1;
+        if self.entries > self.opts.max_tree_entries {
+            return Err(StoreError::DiffError {
+                path: dir.to_owned(),
+                reason: format!(
+                    "tree exceeds max_tree_entries ({})",
+                    self.opts.max_tree_entries
+                ),
+            });
+        }
+        let parent = if dir.is_empty() { 0 } else { dir.len() + 1 };
+        self.charge_bytes(dir, parent + name_len)
+    }
+
+    fn charge_bytes(&mut self, path: &str, n: usize) -> Result<()> {
+        self.path_bytes += n as u64;
+        if self.path_bytes > self.opts.max_tree_path_bytes {
+            return Err(StoreError::DiffError {
+                path: path.to_owned(),
+                reason: format!(
+                    "tree exceeds max_tree_path_bytes ({})",
+                    self.opts.max_tree_path_bytes
+                ),
+            });
+        }
+        Ok(())
+    }
+}
+
 /// The leaves of the tree under `root`. Its depth is up to whoever wrote it, so this walks with an
 /// explicit stack of relative directory paths and keeps one directory open at a time.
 #[cfg(target_os = "linux")]
-fn scan_tree(root: &Path, cancel: &AtomicBool) -> Result<BTreeMap<String, TreeLeaf>> {
+fn scan_tree(
+    root: &Path,
+    opts: &ExportPatchOptions,
+    cancel: &AtomicBool,
+) -> Result<BTreeMap<String, TreeLeaf>> {
     use crate::openat2::linux_impl;
 
     let root_fd = linux_impl::open_root_dir(root)
         .map_err(|e| StoreError::io(format!("opening tree root {}", root.display()), e))?;
     let mut out = BTreeMap::new();
+    let mut budget = TreeBudget::new(opts);
     let mut stack = vec![String::new()];
     while let Some(dir) = stack.pop() {
         let dir_fd = linux_impl::open_dir_in_root(&root_fd, &dir)
             .map_err(|e| StoreError::io(format!("openat2 dir {dir:?}"), e))?;
-        let names = linux_impl::read_dir_names(&dir_fd)
-            .map_err(|e| StoreError::io(format!("reading directory {dir:?}"), e))?;
+        // Charged while listing: one directory may hold more names than fit in memory.
+        let mut names = Vec::new();
+        let mut refused = None;
+        let listed = linux_impl::for_each_dir_name(&dir_fd, |name| {
+            match check_cancel(cancel).and_then(|()| budget.charge_entry(&dir, name.len())) {
+                Ok(()) => names.push(name),
+                Err(e) => {
+                    refused = Some(e);
+                    return Err(std::io::ErrorKind::Other.into());
+                }
+            }
+            Ok(())
+        });
+        if let Some(e) = refused {
+            return Err(e);
+        }
+        listed.map_err(|e| StoreError::io(format!("reading directory {dir:?}"), e))?;
         for raw_name in names {
             check_cancel(cancel)?;
             let join = |name: &str| {
@@ -430,6 +507,7 @@ fn scan_tree(root: &Path, cancel: &AtomicBool) -> Result<BTreeMap<String, TreeLe
                             path: rel.clone(),
                             reason: format!("non-UTF-8 symlink target: {}", os.to_string_lossy()),
                         })?;
+                    budget.charge_bytes(&rel, target.len())?;
                     out.insert(rel, TreeLeaf::Symlink { target });
                 }
                 other => {
@@ -445,9 +523,13 @@ fn scan_tree(root: &Path, cancel: &AtomicBool) -> Result<BTreeMap<String, TreeLe
 }
 
 #[cfg(not(target_os = "linux"))]
-fn scan_tree(root: &Path, cancel: &AtomicBool) -> Result<BTreeMap<String, TreeLeaf>> {
+fn scan_tree(
+    root: &Path,
+    opts: &ExportPatchOptions,
+    cancel: &AtomicBool,
+) -> Result<BTreeMap<String, TreeLeaf>> {
     let mut out = BTreeMap::new();
-    scan_dir_portable(root, "", cancel, &mut out)?;
+    scan_dir_portable(root, "", &mut TreeBudget::new(opts), cancel, &mut out)?;
     Ok(out)
 }
 
@@ -455,6 +537,7 @@ fn scan_tree(root: &Path, cancel: &AtomicBool) -> Result<BTreeMap<String, TreeLe
 fn scan_dir_portable(
     dir: &Path,
     prefix: &str,
+    budget: &mut TreeBudget<'_>,
     cancel: &AtomicBool,
     out: &mut BTreeMap<String, TreeLeaf>,
 ) -> Result<()> {
@@ -467,6 +550,7 @@ fn scan_dir_portable(
     for ent in entries {
         check_cancel(cancel)?;
         let raw_name = ent.file_name();
+        budget.charge_entry(prefix, raw_name.len())?;
         let name = raw_name.to_str().ok_or_else(|| StoreError::DiffError {
             path: if prefix.is_empty() {
                 raw_name.to_string_lossy().into_owned()
@@ -494,9 +578,10 @@ fn scan_dir_portable(
                     reason: "non-UTF-8 symlink target".into(),
                 })?
                 .to_owned();
+            budget.charge_bytes(&rel, target.len())?;
             out.insert(rel, TreeLeaf::Symlink { target });
         } else if ft.is_dir() {
-            scan_dir_portable(&child_path, &rel, cancel, out)?;
+            scan_dir_portable(&child_path, &rel, budget, cancel, out)?;
         } else if ft.is_file() {
             let mut f = std::fs::File::open(&child_path)
                 .map_err(|e| StoreError::io(format!("opening {}", child_path.display()), e))?;
@@ -634,5 +719,26 @@ mod tests {
             read_bounded(&data[..], "f", len - 1, &go),
             Err(StoreError::DiffError { .. })
         ));
+    }
+
+    /// The names of one directory are not all collected before the limit applies.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn listing_a_directory_ends_at_the_first_error() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..10 {
+            std::fs::write(dir.path().join(i.to_string()), b"").unwrap();
+        }
+        let fd = crate::openat2::linux_impl::open_root_dir(dir.path()).unwrap();
+        let mut seen = 0;
+        let r = crate::openat2::linux_impl::for_each_dir_name(&fd, |_| {
+            seen += 1;
+            if seen == 3 {
+                return Err(std::io::ErrorKind::Other.into());
+            }
+            Ok(())
+        });
+        assert!(r.is_err());
+        assert_eq!(seen, 3);
     }
 }

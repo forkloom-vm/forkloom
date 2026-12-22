@@ -332,6 +332,7 @@ python3 -m venv ~/work/forkloom-vm/venv
      - 比较在阻塞线程上进行，同时最多 4 个，其余排队等待（不报错）；调用方断开后尽快停止。
      - base 与 target 必须属于同一属主，请求不带 `owner` 时也一样，否则返回 `PERMISSION_DENIED` + `OWNER_MISMATCH`。
      - 扫描目录树不再递归：以前很深的目录会让 `agentd` 栈溢出而中止。树中任何相对路径超过 4095 字节时拒绝导出，与 Inspector 一致。
+     - 两棵树各自最多 100 万个条目（文件、符号链接和目录，含空目录），相对路径与符号链接目标合计最多 128 MiB，超出时拒绝导出（R-028）。
      - 整个补丁的符号链接展开工作量上限为 256 Mi，与 Inspector 一致，超出时返回 `PathThroughSymlink`。
      - `validate_entries` 对每个目录前缀只检查一次，也不再为每条改动重复查找 base 中仅大小写不同的同名项；Inspector 路径共用这段代码，同样受益。
 

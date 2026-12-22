@@ -773,3 +773,45 @@ fn export_patch_gives_up_once_cancelled() {
     assert!(matches!(export(true), Err(StoreError::Cancelled)));
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// Files, symlinks, directories (also empty ones) and symlink targets of either tree count
+/// against its limits, which are inclusive.
+#[test]
+fn export_patch_bounds_the_entries_and_path_bytes_of_each_tree() {
+    let root = scratch_dir("tree-limits");
+    let (empty, tree) = (root.join("empty"), root.join("tree"));
+    std::fs::create_dir(&empty).unwrap();
+    // 4 entries with paths of 1 + 3 + 3 + 5 = 12 bytes.
+    std::fs::create_dir_all(tree.join("d/e/f")).unwrap();
+    std::fs::write(tree.join("d/g"), b"contents do not count").unwrap();
+    let export = |base: &Path, target: &Path, entries: u64, bytes: u64| {
+        let opts = ExportPatchOptions {
+            max_tree_entries: entries,
+            max_tree_path_bytes: bytes,
+            ..ExportPatchOptions::default()
+        };
+        match aos_store::patch::export_patch_between_roots(base, target, &opts) {
+            Ok(p) => Ok(p.len()),
+            Err(StoreError::DiffError { reason, .. }) => Err(reason),
+            Err(e) => panic!("{e}"),
+        }
+    };
+    for (base, target) in [(&empty, &tree), (&tree, &empty)] {
+        assert_eq!(export(base, target, 4, 12), Ok(1));
+        let e = export(base, target, 3, 12).unwrap_err();
+        assert!(e.contains("max_tree_entries (3)"), "{e}");
+        let e = export(base, target, 4, 11).unwrap_err();
+        assert!(e.contains("max_tree_path_bytes (11)"), "{e}");
+    }
+    // Each tree has limits of its own.
+    assert_eq!(export(&tree, &tree, 4, 12), Ok(0));
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("target", tree.join("l")).unwrap();
+        assert_eq!(export(&empty, &tree, 5, 19), Ok(2));
+        let e = export(&empty, &tree, 5, 18).unwrap_err();
+        assert!(e.contains("max_tree_path_bytes (18)"), "{e}");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}

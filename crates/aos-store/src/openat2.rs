@@ -484,6 +484,21 @@ pub mod linux_impl {
 
     /// List immediate child entry names of `dir_fd` (excluding `.` and `..`), sorted.
     pub fn read_dir_names(dir_fd: &OwnedFd) -> io::Result<Vec<OsString>> {
+        let mut names = Vec::new();
+        for_each_dir_name(dir_fd, |name| {
+            names.push(name);
+            Ok(())
+        })?;
+        names.sort();
+        Ok(names)
+    }
+
+    /// Hand `f` each entry name of a directory, except `.` and `..`, as it is read (in no
+    /// particular order); the first error of `f` ends the listing.
+    pub fn for_each_dir_name(
+        dir_fd: &OwnedFd,
+        mut f: impl FnMut(OsString) -> io::Result<()>,
+    ) -> io::Result<()> {
         let dup = dup_cloexec(dir_fd)?;
         // SAFETY: `fdopendir` takes ownership of `dup`.
         let dirp = unsafe { libc::fdopendir(std::os::fd::IntoRawFd::into_raw_fd(dup)) };
@@ -504,7 +519,6 @@ pub mod linux_impl {
         // an earlier listing of the same fd stopped.
         // SAFETY: `guard.0` is a valid `DIR*`.
         unsafe { libc::rewinddir(guard.0) };
-        let mut names = Vec::new();
         loop {
             // Reset errno before readdir to distinguish end-of-stream from error.
             // SAFETY: `__errno_location` is standard Linux/glibc/musl thread-local errno pointer;
@@ -525,10 +539,9 @@ pub mod linux_impl {
             if bytes == b"." || bytes == b".." {
                 continue;
             }
-            names.push(OsString::from_vec(bytes.to_vec()));
+            f(OsString::from_vec(bytes.to_vec()))?;
         }
-        names.sort();
-        Ok(names)
+        Ok(())
     }
 
     fn dup_cloexec(fd: &OwnedFd) -> io::Result<OwnedFd> {
