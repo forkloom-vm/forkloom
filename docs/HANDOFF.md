@@ -327,7 +327,13 @@ python3 -m venv ~/work/forkloom-vm/venv
      - aos-store（实机 Btrfs）：源对象已 `unlinkat`（`nlink` 为 0）后 `FICLONE` 出的副本内容正确；
      - 盘序颠倒（客体报告的设备大小与宿主不符）由假客体的单元测试覆盖；
      - 两个 SDK 各有一条"Firecracker Checkpoint → `ExportPatch`"的实机用例。
-   - **S4 未做**：各上限默认值、256 MiB 客体内存与 600 s 时限在真实大镜像上的余量（待裸金属实测）；tree 路径 `ExportPatch` 仍在 tokio 工作线程上做阻塞 I/O、`validate_entries` 的平方级 CPU、tree 路径是否也要求同一属主，三项留给后续小批；网络（S5）。
+   - **S4 未做**：各上限默认值、256 MiB 客体内存与 600 s 时限在真实大镜像上的余量（待裸金属实测）；网络（S5）。tree 路径 `ExportPatch` 的遗留项已在 R-027 完成，见下一条。
+   - **tree 路径 `ExportPatch`（R-027）**：
+     - 比较在阻塞线程上进行，同时最多 4 个，其余排队等待（不报错）；调用方断开后尽快停止。
+     - base 与 target 必须属于同一属主，请求不带 `owner` 时也一样，否则返回 `PERMISSION_DENIED` + `OWNER_MISMATCH`。
+     - 扫描目录树不再递归：以前很深的目录会让 `agentd` 栈溢出而中止。树中任何相对路径超过 4095 字节时拒绝导出，与 Inspector 一致。
+     - 整个补丁的符号链接展开工作量上限为 256 Mi，与 Inspector 一致，超出时返回 `PathThroughSymlink`。
+     - `validate_entries` 对每个目录前缀只检查一次，也不再为每条改动重复查找 base 中仅大小写不同的同名项；Inspector 路径共用这段代码，同样受益。
 
 ---
 
@@ -391,9 +397,8 @@ python3 -m venv ~/work/forkloom-vm/venv
    - `agentd` + `aos-gw`：审计的留存期、导出与只读查询接口待定；L2（局部临时 CA）与 L3（白名单 DNS、tap、`nftables`）未做。
    - `sdk/typescript`：`live_e2e.test.ts` 在外部传入 `FORKLOOM_LIVE_SOCKET` 模式下使用独立临时目录初始化 `baseDir` 并显式关闭临时文件描述符；`sync-proto` 在仓库之外跳过同步，使 `sdk/typescript` 可单独打包。
    - `aos-sandbox`：启用 `CLONE_NEWCGROUP`；`aos-guest` 与工作负载分属不同 cgroup（`w-<id>/agent` 与 `workload`）。
-   - `agentd`：`CreateWorld` 的克隆与启动、`DestroyWorld` 的拆除（R-013-N3）以及 `Checkpoint`（R-014 D6）已移到阻塞线程；`ExportPatch` 的扫描与比较、`CreateWorld` 中其余的同步 I/O 仍在 tokio 工作线程上，待移出。
+   - `agentd`：`CreateWorld` 的克隆与启动、`DestroyWorld` 的拆除（R-013-N3）以及 `Checkpoint`（R-014 D6）已移到阻塞线程；`ExportPatch` 的扫描与比较也已移出（R-027）；`CreateWorld` 中其余的同步 I/O 仍在 tokio 工作线程上，待移出。
    - `agentd`：`API_MINOR` 随各刀提升，当前为 6，`control_plane.rs` 断言握手返回 `(1, 6)`（R-011-C1 已关闭）。
-   - `agentd` tree 路径 `ExportPatch`（R-020 第十二节第 4、6、7 条，留给同一个后续小批）：扫描与比较移出 tokio 工作线程；`validate_entries` 的平方级 CPU；是否像盘帧一样无条件要求同一属主（先排查有没有调用方依赖不带 `owner` 的跨属主比较）。
    - Inspector：各上限默认值、256 MiB 客体内存与 600 s 时限在真实大镜像上的余量待裸金属实测。
    - `aos-meta` / `aos-store`：隔离宽限期跨重启保持单调计时；清理文件名非 UTF-8 或含 `\` 的隔离对象。
    - `aos-store` 测试：R6 满池实机测试的前半段没有真正走到"池满时释放压舱文件再重试"的分支，需要另行构造元数据空间耗尽的场景（R-006-N1）。
@@ -409,7 +414,6 @@ python3 -m venv ~/work/forkloom-vm/venv
    - 隔离解包（R-009 设计定稿的已接受缺口）：
      - setuid/setgid 位的剥离只靠 worker 自身代码。`MaterializeBlock` 的 `mke2fs -d` 原样复制 setuid/setgid 位，Firecracker World 的根盘也不以 `nosuid` 挂载：正常镜像里的 `su`、`ping` 等需要这些位（R-012 设计第 4.7 节）。在支持非 root Exec（例如按镜像 `User` 运行）之前，决定是否扫描"源帧里本不该有的 setuid"；
      - 池空间：worker 可写满池，与 World 相同，靠压舱文件与超时缓解；
-     - `export_patch` 的目录递归扫描在极深的树上可能栈溢出（原有问题，worker 写出的树与 World 产出的树同样适用）。
      - 起 worker 与建目标挂载的失败一律返回 `FailedPrecondition`，宿主 id 段用尽这类暂时的容量问题应改为 `ResourceExhausted`，其余意外错误为 `Internal`（R-010-C4 / N1）；
      - 测试还没有直接断言宿主 id 段已归还：`aos-sandbox` 可提供只读的占用计数，在串行测试前后比较（R-010-C3 / N3）；
      - `memory.max` 默认值（门禁 6）是在 ext4 目标上测的，在裸金属 Btrfs 池压测时重跑 `gate6_memory_peak_*` 留档（R-010-C5）。
