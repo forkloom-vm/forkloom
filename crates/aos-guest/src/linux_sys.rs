@@ -430,6 +430,37 @@ impl VsockListener {
     }
 }
 
+/// Connect to vsock `port` of the host.
+pub fn vsock_connect_host(port: u32) -> io::Result<OwnedFd> {
+    // SAFETY: `socket(AF_VSOCK, SOCK_STREAM | SOCK_CLOEXEC, 0)` creates a fresh fd or -1.
+    let raw = unsafe { libc::socket(AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw` is a newly created owned fd.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let addr = SockAddrVm {
+        svm_family: AF_VSOCK as libc::sa_family_t,
+        svm_reserved1: 0,
+        svm_port: port,
+        svm_cid: libc::VMADDR_CID_HOST,
+        svm_flags: 0,
+        svm_zero: [0; 3],
+    };
+    // SAFETY: `fd` is valid and `addr` has the exact layout of Linux `struct sockaddr_vm`.
+    let rc = unsafe {
+        libc::connect(
+            fd.as_raw_fd(),
+            (&addr as *const SockAddrVm).cast::<libc::sockaddr>(),
+            mem::size_of::<SockAddrVm>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(fd)
+}
+
 /// Adopt an inherited `socketpair` file descriptor passed by `NamespaceDriver`.
 ///
 /// Explicitly sets `FD_CLOEXEC` on `fd` before wrapping so untrusted `Exec` child

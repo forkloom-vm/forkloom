@@ -140,6 +140,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         if let Err(err) = linux_sys::bring_up_loopback() {
             eprintln!("aos-guest: warning: failed to bring up loopback interface lo: {err}");
         }
+        if root_device.is_some()
+            && let Err(err) = start_egress_forwarder()
+        {
+            eprintln!("aos-guest: warning: no egress port in this world: {err}");
+        }
         // Background orphan reaper for orphaned grandchildren when running as PID 1.
         // Coordinates with `ActiveChildren` so direct Exec/hook children are never stolen.
         thread::Builder::new()
@@ -184,6 +189,23 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
+}
+
+/// Serve `127.0.0.1:19080` on a thread of its own. The port exists in every Firecracker world;
+/// without a gateway on the host its connections are closed at once.
+#[cfg(target_os = "linux")]
+fn start_egress_forwarder() -> std::io::Result<()> {
+    use aos_guest::forward::{EGRESS_LISTEN, EGRESS_VSOCK_PORT, serve};
+
+    let listener = std::net::TcpListener::bind(EGRESS_LISTEN)?;
+    std::thread::Builder::new()
+        .name("aos-guest-egress".to_owned())
+        .spawn(move || {
+            serve(&listener, &std::sync::Arc::default(), || {
+                aos_guest::linux_sys::vsock_connect_host(EGRESS_VSOCK_PORT).map(Into::into)
+            })
+        })?;
+    Ok(())
 }
 
 #[cfg(not(target_os = "linux"))]

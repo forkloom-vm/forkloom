@@ -25,6 +25,8 @@ pub mod state;
 pub mod truncation;
 
 #[cfg(target_os = "linux")]
+pub mod forward;
+#[cfg(target_os = "linux")]
 pub mod inspect;
 #[cfg(target_os = "linux")]
 pub mod linux_backend;
