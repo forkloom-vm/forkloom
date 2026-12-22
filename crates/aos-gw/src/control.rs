@@ -72,7 +72,7 @@ pub struct GatewayConfig {
 }
 
 /// One approved route.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RouteConfig {
     pub host: String,
     pub port: u16,
@@ -82,7 +82,7 @@ pub struct RouteConfig {
 }
 
 /// The credential a route injects.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct CredentialConfig {
     pub label: String,
     /// Header that carries the value as is; `None` means `Authorization: Bearer <value>`.

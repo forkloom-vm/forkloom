@@ -15,11 +15,11 @@
 //!   `fsync`ing the directory. Physical flash wear-leveling remnants rely on full-disk LUKS
 //!   encryption as the outer defense (ARCHITECTURE_V2 §6.2).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use aos_types::{EpochId, WorldId};
@@ -321,6 +321,8 @@ pub struct SegmentReceipt {
     pub record_count: u64,
     /// `blake3` hash of `header || ciphertext` forming the chain link for `seq + 1`.
     pub segment_hash: [u8; 32],
+    /// Size of the segment file.
+    pub bytes: u64,
 }
 
 /// Report returned by [`AuditStore::verify_chain`].
@@ -340,19 +342,29 @@ struct WorldChainState {
     prev_hash: [u8; 32],
 }
 
+impl WorldChainState {
+    fn after(report: &ChainVerificationReport) -> Self {
+        Self {
+            next_seq: report.segment_count + 1,
+            prev_hash: report.tip_hash,
+        }
+    }
+}
+
 /// Segmented hash-chained encrypted audit store backed by independent `0600` per-world
 /// key-slot files and atomic `audit/<world>/<seq>.aseg` segments.
 #[derive(Debug)]
 pub struct AuditStore {
     audit_dir: PathBuf,
     key_dir: PathBuf,
-    state: Mutex<AuditRuntimeState>,
+    /// One lock per world, held across its `fsync`s, so that worlds do not wait for each other.
+    worlds: Mutex<HashMap<WorldId, Arc<Mutex<WorldState>>>>,
 }
 
 #[derive(Debug, Default)]
-struct AuditRuntimeState {
-    chains: HashMap<WorldId, WorldChainState>,
-    shredded: HashSet<WorldId>,
+struct WorldState {
+    chain: Option<WorldChainState>,
+    shredded: bool,
 }
 
 impl AuditStore {
@@ -367,8 +379,13 @@ impl AuditStore {
         Ok(Self {
             audit_dir,
             key_dir,
-            state: Mutex::new(AuditRuntimeState::default()),
+            worlds: Mutex::default(),
         })
+    }
+
+    fn world(&self, world_id: WorldId) -> Arc<Mutex<WorldState>> {
+        let mut worlds = self.worlds.lock().unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(worlds.entry(world_id).or_default())
     }
 
     /// Directory containing `<world>/<seq>.aseg` audit segments.
@@ -405,8 +422,12 @@ impl AuditStore {
     /// Generate and durably persist a fresh 256-bit master wrap key in a `0600` key-slot file
     /// for `world_id`. Fails if the key slot already exists or if `world_id` was shredded.
     pub fn init_world(&self, world_id: WorldId) -> Result<PathBuf> {
-        let mut rt = self.state.lock().expect("audit store lock poisoned");
-        if rt.shredded.contains(&world_id) {
+        let world = self.world(world_id);
+        self.init_locked(world_id, &mut lock(&world))
+    }
+
+    fn init_locked(&self, world_id: WorldId, state: &mut WorldState) -> Result<PathBuf> {
+        if state.shredded {
             return Err(GwError::AuditKeyMissing { world_id });
         }
 
@@ -425,44 +446,29 @@ impl AuditStore {
         fs::create_dir_all(&world_dir)?;
         fsync_dir(&world_dir)?;
 
-        rt.chains.insert(
-            world_id,
-            WorldChainState {
-                next_seq: 1,
-                prev_hash: [0u8; 32],
-            },
-        );
+        state.chain = Some(WorldChainState {
+            next_seq: 1,
+            prev_hash: [0u8; 32],
+        });
         Ok(key_path)
     }
 
     /// Ensure a world has an initialized key slot (idempotent for fresh worlds, NEVER resurrects
     /// a crypto-shredded world).
     pub fn ensure_world(&self, world_id: WorldId) -> Result<()> {
-        let key_path = self.key_slot_path(world_id);
-        {
-            let rt = self.state.lock().expect("audit store lock poisoned");
-            if rt.shredded.contains(&world_id) {
-                return Err(GwError::AuditKeyMissing { world_id });
-            }
-            if rt.chains.contains_key(&world_id) && fs::symlink_metadata(&key_path).is_ok() {
-                return Ok(());
-            }
+        let world = self.world(world_id);
+        let mut state = lock(&world);
+        if state.shredded {
+            return Err(GwError::AuditKeyMissing { world_id });
         }
-        if fs::symlink_metadata(&key_path).is_ok() {
+        if fs::symlink_metadata(self.key_slot_path(world_id)).is_err() {
+            return self.init_locked(world_id, &mut state).map(|_| ());
+        }
+        if state.chain.is_none() {
             // Existing key slot on disk (e.g. after daemon restart): verify chain to resume tip.
-            let report = self.verify_chain(world_id)?;
-            let mut rt = self.state.lock().expect("audit store lock poisoned");
-            rt.chains.insert(
-                world_id,
-                WorldChainState {
-                    next_seq: report.segment_count + 1,
-                    prev_hash: report.tip_hash,
-                },
-            );
-            Ok(())
-        } else {
-            self.init_world(world_id).map(|_| ())
+            state.chain = Some(WorldChainState::after(&self.verify_chain(world_id)?));
         }
+        Ok(())
     }
 
     /// Append a batch of one or more sanitized audit records as a new atomic, AEAD-encrypted,
@@ -478,8 +484,9 @@ impl AuditStore {
             ));
         }
 
-        let mut rt = self.state.lock().expect("audit store lock poisoned");
-        if rt.shredded.contains(&world_id) {
+        let world = self.world(world_id);
+        let mut state = lock(&world);
+        if state.shredded {
             return Err(GwError::AuditKeyMissing { world_id });
         }
 
@@ -487,16 +494,13 @@ impl AuditStore {
         let master_key = load_key_slot_file(&key_path, world_id)?;
 
         // If runtime state isn't loaded yet (e.g. reopen after restart), verify existing chain.
-        let chain = if let Some(c) = rt.chains.get(&world_id).cloned() {
-            c
-        } else {
-            let report = verify_chain_unlocked(&self.world_audit_dir(world_id), world_id, &master_key)?;
-            let c = WorldChainState {
-                next_seq: report.segment_count + 1,
-                prev_hash: report.tip_hash,
-            };
-            rt.chains.insert(world_id, c.clone());
-            c
+        let chain = match state.chain.clone() {
+            Some(c) => c,
+            None => WorldChainState::after(&verify_chain_unlocked(
+                &self.world_audit_dir(world_id),
+                world_id,
+                &master_key,
+            )?),
         };
 
         let world_dir = self.world_audit_dir(world_id);
@@ -579,18 +583,16 @@ impl AuditStore {
         fs::rename(&tmp_path, &final_path)?;
         fsync_dir(&world_dir)?;
 
-        rt.chains.insert(
-            world_id,
-            WorldChainState {
-                next_seq: seq + 1,
-                prev_hash: segment_hash,
-            },
-        );
+        state.chain = Some(WorldChainState {
+            next_seq: seq + 1,
+            prev_hash: segment_hash,
+        });
 
         Ok(SegmentReceipt {
             seq,
             record_count,
             segment_hash,
+            bytes: (header.len() + ciphertext.len() + segment_hash.len()) as u64,
         })
     }
 
@@ -662,9 +664,10 @@ impl AuditStore {
     /// Note: SSD flash wear-leveling physical remnants rely on full-disk LUKS encryption
     /// as documented in ARCHITECTURE_V2 §6.2.
     pub fn crypto_shred(&self, world_id: WorldId) -> Result<()> {
-        let mut rt = self.state.lock().expect("audit store lock poisoned");
-        rt.chains.remove(&world_id);
-        rt.shredded.insert(world_id);
+        let world = self.world(world_id);
+        let mut state = lock(&world);
+        state.chain = None;
+        state.shredded = true;
 
         let key_path = self.key_slot_path(world_id);
         let md = match fs::symlink_metadata(&key_path) {
@@ -704,6 +707,53 @@ impl AuditStore {
         fsync_dir(&self.key_dir)?;
         Ok(())
     }
+
+    /// End a world's audit log: [`Self::crypto_shred`], then delete its segments, which nothing
+    /// can read any more. A world without a key or segments is fine.
+    pub fn remove_world(&self, world_id: WorldId) -> Result<()> {
+        match self.crypto_shred(world_id) {
+            Ok(()) | Err(GwError::AuditKeyMissing { .. }) => {}
+            Err(e) => return Err(e),
+        }
+        match fs::remove_dir_all(self.world_audit_dir(world_id)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// [`Self::remove_world`] for every world that left a key or segments behind. Only for the
+    /// start of `agentd`, when no world runs. Returns what was kept and why: entries that do not
+    /// name a world are never deleted, and one failure does not stop the rest.
+    pub fn remove_all_worlds(&self) -> Result<Vec<String>> {
+        let (mut worlds, mut kept) = (BTreeSet::new(), Vec::new());
+        for (dir, suffix) in [(&self.audit_dir, ""), (&self.key_dir, ".key")] {
+            for entry in fs::read_dir(dir)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                let world = name
+                    .to_str()
+                    .and_then(|n| n.strip_suffix(suffix))
+                    .and_then(|n| WorldId::from_base32(n).ok());
+                match world {
+                    // A world's segments are in a directory, its key is a file.
+                    Some(w) if entry.file_type()?.is_dir() == suffix.is_empty() => {
+                        worlds.insert(w);
+                    }
+                    _ => kept.push(format!("{}: not a world's", entry.path().display())),
+                }
+            }
+        }
+        for w in worlds {
+            if let Err(e) = self.remove_world(w) {
+                kept.push(format!("world {w}: {e}"));
+            }
+        }
+        Ok(kept)
+    }
+}
+
+fn lock(world: &Mutex<WorldState>) -> MutexGuard<'_, WorldState> {
+    world.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn fill_random(buf: &mut [u8]) -> Result<()> {

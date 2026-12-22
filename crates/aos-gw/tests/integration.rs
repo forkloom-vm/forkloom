@@ -985,3 +985,82 @@ fn l3_allowlist_and_audit_crypto_shred_contract() {
     assert_eq!(&dns_resp[0..2], &[0xab, 0xcd]);
     assert_eq!(dns_resp[3] & 0x0f, DnsRcode::NxDomain as u8);
 }
+
+#[test]
+fn audit_sweep_removes_every_world_and_keeps_what_it_does_not_know() {
+    let dir = std::env::temp_dir().join(format!("forkloom-gw-sweep-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (audit, keys) = (dir.join("audit"), dir.join("keys"));
+    let (with_log, key_only, dir_only) = (WorldId::random(), WorldId::random(), WorldId::random());
+    {
+        let store = AuditStore::open(&audit, &keys).unwrap();
+        store.init_world(with_log).unwrap();
+        store.init_world(key_only).unwrap();
+        std::fs::remove_dir(store.world_audit_dir(key_only)).unwrap();
+        std::fs::write(store.world_audit_dir(with_log).join("00000001.aseg"), b"x").unwrap();
+        std::fs::create_dir(store.world_audit_dir(dir_only)).unwrap();
+    }
+    std::fs::create_dir(audit.join("lost+found")).unwrap();
+    std::fs::write(audit.join("notes.txt"), b"mine").unwrap();
+    std::fs::write(keys.join("other.key"), b"mine").unwrap();
+
+    let store = AuditStore::open(&audit, &keys).unwrap();
+    assert_eq!(store.remove_all_worlds().unwrap().len(), 3);
+    let names = |d: &std::path::Path| {
+        let mut v: Vec<_> = std::fs::read_dir(d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        v.sort();
+        v
+    };
+    assert_eq!(names(&audit), ["lost+found", "notes.txt"]);
+    assert_eq!(names(&keys), ["other.key"]);
+    // A removed world stays removed, and a world that never had a log is no error.
+    assert!(store.ensure_world(with_log).is_err());
+    store.remove_world(WorldId::random()).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn private_upstreams_never_include_link_local_or_metadata_addresses() {
+    let p = SsrfPolicy::allow_private();
+    let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+    for a in [
+        "127.0.0.1",
+        "127.8.8.8",
+        "10.1.2.3",
+        "172.16.0.1",
+        "192.168.1.1",
+        "::1",
+        "fd12::1",
+        "fc00::1",
+        "::ffff:10.0.0.1",
+        "8.8.8.8",
+    ] {
+        assert!(p.check_ip(ip(a)).is_ok(), "{a}");
+    }
+    for a in [
+        "169.254.169.254",
+        "169.254.0.1",
+        "::ffff:169.254.169.254",
+        "fe80::1",
+        "fd00:ec2::254",
+        "fd20:ce::254",
+        "fd00:42::42",
+        "168.63.129.16",
+        "100.100.100.200",
+        "0.0.0.0",
+        "::",
+        "224.0.0.1",
+        "255.255.255.255",
+        "ff02::1",
+        "64:ff9b::a9fe:a9fe",
+    ] {
+        assert!(p.check_ip(ip(a)).is_err(), "{a}");
+        assert!(SsrfPolicy::strict().check_ip(ip(a)).is_err(), "{a}");
+    }
+    for a in ["127.0.0.1", "10.1.2.3", "::1", "fd12::1"] {
+        assert!(SsrfPolicy::strict().check_ip(ip(a)).is_err(), "{a}");
+    }
+}

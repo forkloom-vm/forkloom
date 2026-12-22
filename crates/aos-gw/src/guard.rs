@@ -13,7 +13,7 @@ use tokio::time::{Instant, Sleep};
 
 /// Token bucket: `rate` tokens per second, at most `burst` saved up.
 #[derive(Debug)]
-pub(crate) struct TokenBucket {
+pub struct TokenBucket {
     rate: f64,
     burst: f64,
     tokens: f64,
@@ -21,7 +21,8 @@ pub(crate) struct TokenBucket {
 }
 
 impl TokenBucket {
-    pub(crate) fn new(rate: u32, burst: u32) -> Self {
+    #[must_use]
+    pub fn new(rate: u32, burst: u32) -> Self {
         Self {
             rate: rate.into(),
             burst: burst.into(),
@@ -30,7 +31,8 @@ impl TokenBucket {
         }
     }
 
-    pub(crate) fn take(&mut self) -> bool {
+    /// Take one token; `false` if there is none.
+    pub fn take(&mut self) -> bool {
         let now = Instant::now();
         self.tokens = (self.tokens + (now - self.last).as_secs_f64() * self.rate).min(self.burst);
         self.last = now;

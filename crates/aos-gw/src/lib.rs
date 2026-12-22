@@ -34,6 +34,7 @@ pub use epoch::{
     ActiveConnectionGuard, BindingKey, EpochAdvanceReport, EpochFenceRegistry, SlotBinding, SlotId,
 };
 pub use error::{GwError, Result};
+pub use guard::TokenBucket;
 pub use l1_proxy::{GatewayListener, L1ProxyHandle, L1ProxyServer, ProxyServices};
 pub use l3_allowlist::{
     DnsDecision, DnsDenyReason, DnsRcode, DomainAllowlist, DomainRule, EgressDecision,

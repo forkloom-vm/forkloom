@@ -628,7 +628,13 @@ pub struct SsrfPolicy {
     /// Test-only escape hatch allowing loopback (`127.0.0.1` / `::1`) while still blocking
     /// metadata (`169.254.169.254`), RFC1918, link-local, CGNAT, and multicast ranges.
     allow_loopback: bool,
+    /// Allow loopback, RFC1918 and unique local addresses.
+    allow_private: bool,
 }
+
+/// `/32` prefixes inside fc00::/7 that hold cloud metadata services: AWS (`fd00:ec2::254`),
+/// Google Cloud (`fd20:ce::254`) and Scaleway (`fd00:42::42`).
+const METADATA_ULA_PREFIXES: [[u16; 2]; 3] = [[0xfd00, 0x0ec2], [0xfd20, 0x00ce], [0xfd00, 0x0042]];
 
 impl Default for SsrfPolicy {
     fn default() -> Self {
@@ -643,6 +649,17 @@ impl SsrfPolicy {
     pub const fn strict() -> Self {
         Self {
             allow_loopback: false,
+            allow_private: false,
+        }
+    }
+
+    /// For an upstream the operator listed in `private_upstreams`: loopback, RFC1918 and unique
+    /// local addresses are allowed too. Link-local and cloud metadata addresses never are.
+    #[must_use]
+    pub const fn allow_private() -> Self {
+        Self {
+            allow_loopback: false,
+            allow_private: true,
         }
     }
 
@@ -654,6 +671,7 @@ impl SsrfPolicy {
     pub const fn allow_loopback_for_tests() -> Self {
         Self {
             allow_loopback: true,
+            allow_private: false,
         }
     }
 
@@ -667,6 +685,15 @@ impl SsrfPolicy {
 
     fn check_ipv4(&self, ip: Ipv4Addr) -> Result<()> {
         let [a, b, c, _d] = ip.octets();
+        if ip == Ipv4Addr::new(168, 63, 129, 16) {
+            return Err(GwError::SsrfBlocked {
+                ip: IpAddr::V4(ip),
+                reason: "Azure platform address (168.63.129.16)",
+            });
+        }
+        if self.allow_private && (ip.is_loopback() || ip.is_private()) {
+            return Ok(());
+        }
         if a == 127 {
             if self.allow_loopback && ip == Ipv4Addr::LOCALHOST {
                 return Ok(());
@@ -751,7 +778,7 @@ impl SsrfPolicy {
             });
         }
         if ip.is_loopback() {
-            if self.allow_loopback {
+            if self.allow_loopback || self.allow_private {
                 return Ok(());
             }
             return Err(GwError::SsrfBlocked {
@@ -789,6 +816,9 @@ impl SsrfPolicy {
         }
         // Unique local address (fc00::/7)
         if (segs[0] & 0xfe00) == 0xfc00 {
+            if self.allow_private && !METADATA_ULA_PREFIXES.contains(&[segs[0], segs[1]]) {
+                return Ok(());
+            }
             return Err(GwError::SsrfBlocked {
                 ip: IpAddr::V6(ip),
                 reason: "IPv6 unique local private address (fc00::/7)",
