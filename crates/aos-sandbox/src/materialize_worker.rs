@@ -350,7 +350,7 @@ mod linux {
             cg_fd.as_raw_fd(),
             child_sock.as_raw_fd(),
             None,
-            sync_rd.as_raw_fd(),
+            (sync_rd.as_raw_fd(), sync_wr.as_raw_fd()),
             err_wr.as_raw_fd(),
         )
         .map_err(|e| early(SandboxError::spawn("clone3_materialize_worker", e)))?;

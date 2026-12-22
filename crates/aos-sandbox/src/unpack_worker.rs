@@ -64,7 +64,7 @@ pub use linux::UnpackWorker;
 pub use crate::linux_sys::ChildExit;
 
 #[cfg(target_os = "linux")]
-mod linux {
+pub(crate) mod linux {
     use std::fs::{self, File};
     use std::io::{self, Write};
     use std::os::fd::{AsRawFd, OwnedFd, RawFd};
@@ -86,6 +86,92 @@ mod linux {
 
     static NEXT_WORKER: AtomicU64 = AtomicU64::new(0);
 
+    /// How to start one worker program; shared by `aos-unpack` and `aos-gw-worker`.
+    pub(crate) struct WorkerLaunch<'a> {
+        /// File name in the worker's root, also `argv[0]`.
+        pub program: &'static str,
+        pub worker_bin: &'a Path,
+        pub keep_caps: Vec<u32>,
+        pub die_with_parent_thread: bool,
+        pub spawn_timeout: Duration,
+    }
+
+    impl WorkerLaunch<'_> {
+        /// Clone, map ids and wait for `execve`. An error carries the pid when a child exists
+        /// that the caller must kill and reap.
+        #[allow(clippy::type_complexity)]
+        pub(crate) fn spawn_into(
+            self,
+            input: Option<&File>,
+            args: &[&str],
+            cgroup: &Path,
+            host_ids: &HostIdRange,
+            limits: &ResourceLimits,
+        ) -> Result<(i32, OwnedFd, File), (SandboxError, Option<i32>)> {
+            let early = |e: SandboxError| (e, None);
+            write_cgroup_limits(cgroup, limits).map_err(early)?;
+            let cg_fd = linux_sys::open_dir_nofollow_cloexec(cgroup)
+                .map_err(|e| early(SandboxError::cgroup(cgroup, e)))?;
+            let bin = fs::canonicalize(self.worker_bin).map_err(|e| {
+                early(SandboxError::InvalidConfig(format!(
+                    "{} {}: {e}",
+                    self.program,
+                    self.worker_bin.display()
+                )))
+            })?;
+            let bin_mnt = linux_sys::clone_detached_mount(&bin, true)
+                .map_err(|e| early(SandboxError::spawn("clone_worker_binary_mount", e)))?;
+            let mut plan = WorkerLaunchPlan::new(
+                self.program,
+                bin_mnt.as_raw_fd(),
+                self.keep_caps,
+                args,
+                build_x86_64_baseline_filter(),
+            )
+            .map_err(|e| early(SandboxError::InvalidConfig(e.to_string())))?;
+            plan.die_with_parent_thread = self.die_with_parent_thread;
+            let (parent_sock, child_sock) = linux_sys::create_cloexec_socketpair().map_err(|e| early(SandboxError::Io(e)))?;
+            let (sync_rd, sync_wr) = linux_sys::create_cloexec_pipe().map_err(|e| early(SandboxError::Io(e)))?;
+            let (err_rd, err_wr) = linux_sys::create_cloexec_pipe().map_err(|e| early(SandboxError::Io(e)))?;
+
+            let pid = linux_sys::spawn_worker_child(
+                &plan,
+                cg_fd.as_raw_fd(),
+                child_sock.as_raw_fd(),
+                input.map(AsRawFd::as_raw_fd),
+                (sync_rd.as_raw_fd(), sync_wr.as_raw_fd()),
+                err_wr.as_raw_fd(),
+            )
+            .map_err(|e| early(SandboxError::spawn("clone3_worker", e)))?;
+            drop((child_sock, sync_rd, err_wr, cg_fd));
+            let late = |e: SandboxError| (e, Some(pid));
+
+            let map = [IdMapRange::new(0, host_ids.first_id(), DEFAULT_USERNS_ID_COUNT)];
+            configure_userns_maps(pid, &map, &map, true).map_err(late)?;
+            let userns = File::open(format!("/proc/{pid}/ns/user")).map_err(|e| late(SandboxError::spawn("open_worker_userns", e)))?;
+            File::from(sync_wr)
+                .write_all(b"G")
+                .map_err(|e| late(SandboxError::spawn("sync_pipe_write", e)))?;
+            drop(bin_mnt);
+            let err_buf = linux_sys::read_to_end_within(err_rd, self.spawn_timeout)
+                .map_err(|e| late(SandboxError::spawn("err_pipe_read", e)))?;
+            if !err_buf.is_empty() {
+                let e = if err_buf.len() >= 8 {
+                    let stage = u32::from_ne_bytes([err_buf[0], err_buf[1], err_buf[2], err_buf[3]]);
+                    let errno = i32::from_ne_bytes([err_buf[4], err_buf[5], err_buf[6], err_buf[7]]);
+                    SandboxError::SpawnFailed {
+                        stage: ChildStage::from_u32(stage),
+                        message: format!("{} (errno={errno})", io::Error::from_raw_os_error(errno)),
+                    }
+                } else {
+                    SandboxError::spawn("worker_setup", "short error report")
+                };
+                return Err(late(e));
+            }
+            Ok((pid, parent_sock, userns))
+        }
+    }
+
     /// A running (or finished, not yet reaped) worker and everything claimed for it.
     pub struct UnpackWorker {
         pid: i32,
@@ -99,10 +185,15 @@ mod linux {
 
     impl UnpackWorker {
         /// Start a worker with `args`, handing it `input` (read-only) as fd 4.
-        pub fn spawn(cfg: &UnpackWorkerConfig, input: Option<&File>, args: &[&str]) -> Result<Self, SandboxError> {
+        pub fn spawn(
+            cfg: &UnpackWorkerConfig,
+            input: Option<&File>,
+            args: &[&str],
+        ) -> Result<Self, SandboxError> {
             let host_ids = HostIdRange::claim()?;
             let epoch_dir = cfg.cgroup_root.join(format!("epoch-{}", cfg.epoch));
-            let cgroup = epoch_dir.join(format!("u-{}", NEXT_WORKER.fetch_add(1, Ordering::Relaxed)));
+            let cgroup =
+                epoch_dir.join(format!("u-{}", NEXT_WORKER.fetch_add(1, Ordering::Relaxed)));
             let limits = ResourceLimits {
                 memory_max_bytes: Some(cfg.memory_max),
                 pids_max: Some(1),
@@ -111,7 +202,14 @@ mod linux {
             fs::create_dir_all(&epoch_dir).map_err(|e| SandboxError::cgroup(&epoch_dir, e))?;
             enable_cgroup_controllers(&epoch_dir, &limits)?;
             fs::create_dir(&cgroup).map_err(|e| SandboxError::cgroup(&cgroup, e))?;
-            let res = Self::spawn_into(cfg, input, args, &cgroup, &host_ids, &limits);
+            let launch = WorkerLaunch {
+                program: "aos-unpack",
+                worker_bin: &cfg.worker_bin,
+                keep_caps: vec![CAP_CHOWN, CAP_FOWNER],
+                die_with_parent_thread: true,
+                spawn_timeout: cfg.spawn_timeout,
+            };
+            let res = launch.spawn_into(input, args, &cgroup, &host_ids, &limits);
             match res {
                 Ok((pid, ipc, userns)) => Ok(Self {
                     pid,
@@ -133,71 +231,6 @@ mod linux {
                     Err(e)
                 }
             }
-        }
-
-        #[allow(clippy::type_complexity)]
-        fn spawn_into(
-            cfg: &UnpackWorkerConfig,
-            input: Option<&File>,
-            args: &[&str],
-            cgroup: &Path,
-            host_ids: &HostIdRange,
-            limits: &ResourceLimits,
-        ) -> Result<(i32, OwnedFd, File), (SandboxError, Option<i32>)> {
-            let early = |e: SandboxError| (e, None);
-            write_cgroup_limits(cgroup, limits).map_err(early)?;
-            let cg_fd = linux_sys::open_dir_nofollow_cloexec(cgroup).map_err(|e| early(SandboxError::cgroup(cgroup, e)))?;
-            let bin = fs::canonicalize(&cfg.worker_bin)
-                .map_err(|e| early(SandboxError::InvalidConfig(format!("unpack worker {}: {e}", cfg.worker_bin.display()))))?;
-            let bin_mnt = linux_sys::clone_detached_mount(&bin, true)
-                .map_err(|e| early(SandboxError::spawn("clone_worker_binary_mount", e)))?;
-            let plan = WorkerLaunchPlan::new(
-                "aos-unpack",
-                bin_mnt.as_raw_fd(),
-                vec![CAP_CHOWN, CAP_FOWNER],
-                args,
-                build_x86_64_baseline_filter(),
-            )
-            .map_err(|e| early(SandboxError::InvalidConfig(e.to_string())))?;
-            let (parent_sock, child_sock) = linux_sys::create_cloexec_socketpair().map_err(|e| early(SandboxError::Io(e)))?;
-            let (sync_rd, sync_wr) = linux_sys::create_cloexec_pipe().map_err(|e| early(SandboxError::Io(e)))?;
-            let (err_rd, err_wr) = linux_sys::create_cloexec_pipe().map_err(|e| early(SandboxError::Io(e)))?;
-
-            let pid = linux_sys::spawn_worker_child(
-                &plan,
-                cg_fd.as_raw_fd(),
-                child_sock.as_raw_fd(),
-                input.map(AsRawFd::as_raw_fd),
-                sync_rd.as_raw_fd(),
-                err_wr.as_raw_fd(),
-            )
-            .map_err(|e| early(SandboxError::spawn("clone3_unpack_worker", e)))?;
-            drop((child_sock, sync_rd, err_wr, cg_fd));
-            let late = |e: SandboxError| (e, Some(pid));
-
-            let map = [IdMapRange::new(0, host_ids.first_id(), DEFAULT_USERNS_ID_COUNT)];
-            configure_userns_maps(pid, &map, &map, true).map_err(late)?;
-            let userns = File::open(format!("/proc/{pid}/ns/user")).map_err(|e| late(SandboxError::spawn("open_worker_userns", e)))?;
-            File::from(sync_wr)
-                .write_all(b"G")
-                .map_err(|e| late(SandboxError::spawn("sync_pipe_write", e)))?;
-            drop(bin_mnt);
-            let err_buf = linux_sys::read_to_end_within(err_rd, cfg.spawn_timeout)
-                .map_err(|e| late(SandboxError::spawn("err_pipe_read", e)))?;
-            if !err_buf.is_empty() {
-                let e = if err_buf.len() >= 8 {
-                    let stage = u32::from_ne_bytes([err_buf[0], err_buf[1], err_buf[2], err_buf[3]]);
-                    let errno = i32::from_ne_bytes([err_buf[4], err_buf[5], err_buf[6], err_buf[7]]);
-                    SandboxError::SpawnFailed {
-                        stage: ChildStage::from_u32(stage),
-                        message: format!("{} (errno={errno})", io::Error::from_raw_os_error(errno)),
-                    }
-                } else {
-                    SandboxError::spawn("unpack_worker_setup", "short error report")
-                };
-                return Err(late(e));
-            }
-            Ok((pid, parent_sock, userns))
         }
 
         /// Host pid of the worker.
@@ -301,7 +334,7 @@ mod linux {
         }
     }
 
-    fn remove_cgroup(cg: &Path) {
+    pub(crate) fn remove_cgroup(cg: &Path) {
         // A reaped task can linger in `cgroup.procs` for a moment.
         for _ in 0..100 {
             if fs::remove_dir(cg).is_ok() || !cg.exists() {

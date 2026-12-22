@@ -1140,6 +1140,10 @@ pub struct WorkerLaunchPlan {
     /// `RLIMIT_FSIZE` (soft = hard). `SIGXFSZ` is then ignored, so a write past the limit
     /// fails with `EFBIG` instead of killing the program.
     pub fsize_limit: Option<u64>,
+    /// Set `PR_SET_PDEATHSIG = SIGKILL`. It fires when the *thread* that cloned the worker
+    /// exits, so it must be `false` for a worker that outlives the thread that started it
+    /// (the gateway: `CreateWorld` runs on a blocking-pool thread).
+    pub die_with_parent_thread: bool,
 }
 
 impl WorkerLaunchPlan {
@@ -1175,6 +1179,7 @@ impl WorkerLaunchPlan {
             keep_ipc: true,
             stderr_fd: None,
             fsize_limit: None,
+            die_with_parent_thread: true,
         })
     }
 }
@@ -1326,12 +1331,15 @@ unsafe fn run_worker_child_setup(
     plan: &WorkerLaunchPlan,
     ipc_fd: RawFd,
     input_fd: Option<RawFd>,
-    sync_rd_fd: RawFd,
+    (sync_rd_fd, sync_wr_fd): (RawFd, RawFd),
     err_wr_fd: RawFd,
 ) -> ! {
     // SAFETY: Runs only in the freshly cloned child before `execve`; every pointer comes from
     // `plan`, allocated in the parent before `clone3`.
     unsafe {
+        // The clone copied the parent's end of the sync pipe too. While this process holds it,
+        // the read below never sees EOF if the parent dies.
+        libc::close(sync_wr_fd);
         let mut go = [0u8; 1];
         loop {
             let n = libc::read(sync_rd_fd, go.as_mut_ptr().cast::<libc::c_void>(), 1);
@@ -1355,7 +1363,9 @@ unsafe fn run_worker_child_setup(
             fail_child(err_wr_fd, ChildStage::SetResUid, raw_errno());
         }
         // After the credential change, which clears it (R-009-C7).
-        if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
+        if plan.die_with_parent_thread
+            && libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0
+        {
             fail_child(err_wr_fd, ChildStage::WorkerPrctl, raw_errno());
         }
 
@@ -1510,14 +1520,15 @@ unsafe fn run_worker_child_setup(
     }
 }
 
-/// Spawn the unpack worker with `clone3(CLONE_NEWUSER | NEWNS | NEWPID | NEWNET | NEWIPC |
-/// NEWUTS [| CLONE_INTO_CGROUP])`. Returns the child's host pid.
+/// Spawn a worker with `clone3(CLONE_NEWUSER | NEWNS | NEWPID | NEWNET | NEWIPC |
+/// NEWUTS [| CLONE_INTO_CGROUP])`. Returns the child's host pid. `sync` is the (read, write)
+/// pair of the pipe on which the child waits for the go byte.
 pub fn spawn_worker_child(
     plan: &WorkerLaunchPlan,
     cgroup_dirfd: RawFd,
     ipc_fd: RawFd,
     input_fd: Option<RawFd>,
-    sync_rd_fd: RawFd,
+    sync: (RawFd, RawFd),
     err_wr_fd: RawFd,
 ) -> io::Result<i32> {
     let flags = u64::from(CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWNET | CLONE_NEWIPC | CLONE_NEWUTS)
@@ -1544,7 +1555,7 @@ pub fn spawn_worker_child(
     }
     if pid == 0 {
         // SAFETY: we are the cloned child; the function diverges.
-        unsafe { run_worker_child_setup(plan, ipc_fd, input_fd, sync_rd_fd, err_wr_fd) };
+        unsafe { run_worker_child_setup(plan, ipc_fd, input_fd, sync, err_wr_fd) };
     }
     Ok(pid as i32)
 }
@@ -1688,6 +1699,30 @@ pub fn poll_readable(fd: RawFd, timeout: Duration) -> io::Result<bool> {
     Ok(rc > 0)
 }
 
+/// Set `O_NONBLOCK` with `fcntl` (std uses `ioctl(FIONBIO)`, which no worker filter allows).
+pub fn set_nonblocking(fd: RawFd) -> io::Result<()> {
+    // SAFETY: `fcntl` takes no pointers here.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// `pidfd_open(pid)`: readable once `pid` has exited. Call it only for an unreaped child.
+pub fn pidfd_open(pid: i32) -> io::Result<OwnedFd> {
+    // SAFETY: plain syscall; a non-negative return is a fresh `O_CLOEXEC` fd.
+    unsafe {
+        let fd = libc::syscall(libc::SYS_pidfd_open, pid, 0);
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(OwnedFd::from_raw_fd(fd as RawFd))
+    }
+}
+
 /// How a reaped child ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChildExit {
@@ -1753,13 +1788,15 @@ pub fn adopt_worker_fds() -> Option<(File, File)> {
     Some(unsafe { (File::from_raw_fd(WORKER_IPC_FD), File::from_raw_fd(WORKER_INPUT_FD)) })
 }
 
-/// Worker side: set `PDEATHSIG` again (exec may clear it), make the process non-dumpable
-/// (exec resets that), then install `filter`. Call before reading any input; the allowlist
-/// has no `prctl`, so this order is the only one that works.
-pub fn worker_lockdown(filter: &[SockFilter]) -> io::Result<()> {
+/// Worker side: with `die_with_parent_thread`, set `PDEATHSIG` again (exec may clear it); make
+/// the process non-dumpable (exec resets that), then install `filter`. Call before reading any
+/// input; the allowlist has no `prctl`, so this order is the only one that works.
+pub fn worker_lockdown(filter: &[SockFilter], die_with_parent_thread: bool) -> io::Result<()> {
     // SAFETY: `prctl` takes no pointers here; `fprog` points at `filter`, alive for the call.
     unsafe {
-        if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
+        if die_with_parent_thread
+            && libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0
+        {
             return Err(io::Error::last_os_error());
         }
         if libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) != 0 {

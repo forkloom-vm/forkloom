@@ -49,7 +49,7 @@ mod linux {
 
     pub fn run() -> i32 {
         // Before any input is read.
-        if worker_lockdown(&build_x86_64_unpack_worker_filter()).is_err() {
+        if worker_lockdown(&build_x86_64_unpack_worker_filter(), true).is_err() {
             return EXIT_LOCKDOWN;
         }
         let Some((mut ipc, input)) = adopt_worker_fds() else {

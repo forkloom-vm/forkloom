@@ -173,6 +173,111 @@ fn materialize_filter_allows_only_the_measured_set_and_checks_arguments() {
 }
 
 #[test]
+fn gateway_filter_leaves_no_way_to_open_a_connection() {
+    use aos_sandbox::seccomp::{
+        GATEWAY_WORKER_ALLOWED, build_x86_64_gateway_worker_filter, gateway_nr as g, worker_nr as w,
+    };
+    let hi = 1u64 << 32;
+    for unlisted in [ret_errno(EPERM), SECCOMP_RET_KILL_PROCESS] {
+        let f = build_x86_64_gateway_worker_filter(unlisted);
+        let eval =
+            |nr: u32, args: [u64; 6]| eval_filter(&f, &SeccompData::x86_64(nr, args)).unwrap();
+
+        for &nr in GATEWAY_WORKER_ALLOWED {
+            assert_eq!(eval(nr, [0; 6]), SECCOMP_RET_ALLOW, "nr {nr}");
+        }
+        for nr in [
+            41, /* socket */
+            42, /* connect */
+            43, /* accept */
+            49, /* bind */
+            50, /* listen */
+            53, /* socketpair */
+            54, /* setsockopt */
+            w::SENDMSG,
+            307, /* sendmmsg */
+            nr::IOCTL,
+            w::OPENAT,
+            nr::CLONE,
+            nr::CLONE3,
+            57,  /* fork */
+            58,  /* vfork */
+            59,  /* execve */
+            322, /* execveat */
+            62,  /* kill */
+            157, /* prctl */
+            nr::PTRACE,
+            nr::BPF,
+            nr::IO_URING_SETUP,
+            32,  /* dup */
+            434, /* pidfd_open */
+            438, /* pidfd_getfd */
+        ] {
+            assert_eq!(eval(nr, [0; 6]), unlisted, "nr {nr}");
+        }
+        // sendto flags (args[3]) and address (args[4]).
+        for flags in [0u64, 0x40, 0x4000, 0x4040] {
+            assert_eq!(
+                eval(g::SENDTO, [5, 1, 1, flags, 0, 0]),
+                SECCOMP_RET_ALLOW,
+                "flags {flags:#x}"
+            );
+            for addr in [1u64, hi] {
+                assert_eq!(
+                    eval(g::SENDTO, [5, 1, 1, flags, addr, 16]),
+                    unlisted,
+                    "addr {addr:#x}"
+                );
+            }
+        }
+        for flags in [
+            0x2000_0000u64, /* MSG_FASTOPEN */
+            0x2000_4040,
+            1,           /* MSG_OOB */
+            0x0400_0000, /* MSG_ZEROCOPY */
+        ] {
+            assert_eq!(
+                eval(g::SENDTO, [5, 1, 1, flags, 0, 0]),
+                unlisted,
+                "flags {flags:#x}"
+            );
+        }
+        for cmd in [1, 2, 3, 4] {
+            assert_eq!(
+                eval(w::FCNTL, [0, cmd, 0, 0, 0, 0]),
+                SECCOMP_RET_ALLOW,
+                "fcntl {cmd}"
+            );
+        }
+        for cmd in [
+            0,    /* F_DUPFD */
+            8,    /* F_SETOWN */
+            1030, /* F_DUPFD_CLOEXEC */
+            hi | 1,
+        ] {
+            assert_eq!(
+                eval(w::FCNTL, [0, cmd, 0, 0, 0, 0]),
+                unlisted,
+                "fcntl {cmd:#x}"
+            );
+        }
+        for nr in [w::MMAP, w::MPROTECT] {
+            assert_eq!(eval(nr, [0, 4096, 3, 0, 0, 0]), SECCOMP_RET_ALLOW);
+            assert_eq!(eval(nr, [0, 4096, 4, 0, 0, 0]), unlisted);
+            assert_eq!(eval(nr, [0, 4096, hi | 3, 0, 0, 0]), unlisted);
+        }
+        let i386 = SeccompData {
+            nr: 0,
+            arch: 0x4000_0003,
+            instruction_pointer: 0,
+            args: [0; 6],
+        };
+        assert_eq!(eval_filter(&f, &i386).unwrap(), SECCOMP_RET_KILL_PROCESS);
+        assert_eq!(eval(0x4000_0000, [0; 6]), SECCOMP_RET_KILL_PROCESS);
+    }
+}
+
+#[test]
 fn seccomp_filter_btrfs_ioctl_returns_eopnotsupp_not_kill() {
     let filter = build_x86_64_baseline_filter();
 

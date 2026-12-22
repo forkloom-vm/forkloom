@@ -242,6 +242,8 @@ enum Label {
     FcntlCheck,
     ProtCheck,
     ArchPrctlCheck,
+    SendtoCheck,
+    Deny,
     Enotty,
 }
 
@@ -518,6 +520,126 @@ pub fn build_x86_64_unpack_worker_filter() -> Vec<SockFilter> {
     for (label, ret) in [
         (Allow, SECCOMP_RET_ALLOW),
         (Eperm, ret_errno(EPERM)),
+        (Kill, SECCOMP_RET_KILL_PROCESS),
+    ] {
+        a.label(label);
+        a.stmt(BPF_RET | BPF_K, ret);
+    }
+    a.finish()
+}
+
+/// x86_64 numbers of the syscalls the gateway filter names that [`worker_nr`] lacks.
+pub mod gateway_nr {
+    pub const SENDTO: u32 = 44;
+    pub const RECVFROM: u32 = 45;
+    pub const SHUTDOWN: u32 = 48;
+    pub const EPOLL_WAIT: u32 = 232;
+    pub const EPOLL_CTL: u32 = 233;
+    pub const EPOLL_PWAIT: u32 = 281;
+    pub const ACCEPT4: u32 = 288;
+}
+
+/// Syscalls `aos-gw-worker` may make with any arguments (R-023 design, section 4).
+///
+/// It only ever works on descriptors `agentd` handed it, so nothing here creates a socket or
+/// names an address: no `socket`, `connect`, `bind`, `listen`, `sendmsg`, `setsockopt` or
+/// `ioctl`.
+pub const GATEWAY_WORKER_ALLOWED: &[u32] = &[
+    worker_nr::READ,
+    worker_nr::WRITE,
+    worker_nr::READV,
+    worker_nr::WRITEV,
+    worker_nr::CLOSE,
+    worker_nr::RECVMSG,
+    gateway_nr::RECVFROM,
+    gateway_nr::SHUTDOWN,
+    gateway_nr::ACCEPT4,
+    gateway_nr::EPOLL_WAIT,
+    gateway_nr::EPOLL_PWAIT,
+    gateway_nr::EPOLL_CTL,
+    worker_nr::BRK,
+    worker_nr::MUNMAP,
+    worker_nr::MREMAP,
+    worker_nr::MADVISE,
+    worker_nr::FUTEX,
+    worker_nr::GETRANDOM,
+    worker_nr::CLOCK_GETTIME,
+    worker_nr::RT_SIGRETURN,
+    worker_nr::RT_SIGPROCMASK,
+    worker_nr::SIGALTSTACK,
+    worker_nr::EXIT,
+    worker_nr::EXIT_GROUP,
+];
+
+/// The only `sendto` flags allowed: `MSG_DONTWAIT | MSG_NOSIGNAL`.
+pub const GATEWAY_SENDTO_FLAGS: u32 = 0x40 | 0x4000;
+
+/// Compile the allowlist `aos-gw-worker` installs before it reads its configuration, on top of
+/// the baseline it was exec'd under. Anything not listed returns `unlisted`. With conditions:
+/// - `sendto` only without an address and with [`GATEWAY_SENDTO_FLAGS`]. `MSG_FASTOPEN` opens
+///   a connection to any address, and the upstream sockets live in the host's network
+///   namespace, so it would undo the ban on `connect`;
+/// - `fcntl` only with the commands in [`UNPACK_WORKER_FCNTL_CMDS`];
+/// - `mmap` / `mprotect` only without `PROT_EXEC`.
+pub fn build_x86_64_gateway_worker_filter(unlisted: u32) -> Vec<SockFilter> {
+    use Label::*;
+    const JEQ: u16 = BPF_JMP | BPF_JEQ | BPF_K;
+    const LD: u16 = BPF_LD | BPF_W | BPF_ABS;
+    let hi = |arg: u32| OFF_ARG0_LO + 8 * arg + 4;
+    let lo = |arg: u32| OFF_ARG0_LO + 8 * arg;
+    let mut a = Asm::default();
+
+    a.stmt(LD, OFF_ARCH);
+    a.jump(JEQ, AUDIT_ARCH_X86_64, None, Some(Kill));
+    a.stmt(LD, OFF_NR);
+    a.jump(BPF_JMP | BPF_JGE | BPF_K, X32_SYSCALL_BIT, Some(Kill), None);
+
+    for &sys_nr in GATEWAY_WORKER_ALLOWED {
+        a.jump(JEQ, sys_nr, Some(Allow), None);
+    }
+    a.jump(JEQ, gateway_nr::SENDTO, Some(SendtoCheck), None);
+    a.jump(JEQ, worker_nr::FCNTL, Some(FcntlCheck), None);
+    a.jump(JEQ, worker_nr::MMAP, Some(ProtCheck), None);
+    a.jump(JEQ, worker_nr::MPROTECT, Some(ProtCheck), None);
+    a.stmt(BPF_RET | BPF_K, unlisted);
+
+    // sendto(fd, buf, len, flags, addr, addrlen).
+    a.label(SendtoCheck);
+    a.stmt(LD, lo(3));
+    a.jump(
+        BPF_JMP | BPF_JSET | BPF_K,
+        !GATEWAY_SENDTO_FLAGS,
+        Some(Deny),
+        None,
+    );
+    a.stmt(LD, hi(4));
+    a.jump(JEQ, 0, None, Some(Deny));
+    a.stmt(LD, lo(4));
+    a.jump(JEQ, 0, Some(Allow), Some(Deny));
+
+    a.label(FcntlCheck);
+    a.stmt(LD, hi(1));
+    a.jump(JEQ, 0, None, Some(Deny));
+    a.stmt(LD, lo(1));
+    for &cmd in UNPACK_WORKER_FCNTL_CMDS {
+        a.jump(JEQ, cmd, Some(Allow), None);
+    }
+    a.stmt(BPF_RET | BPF_K, unlisted);
+
+    a.label(ProtCheck);
+    a.stmt(LD, hi(2));
+    a.jump(JEQ, 0, None, Some(Deny));
+    a.stmt(LD, lo(2));
+    a.jump(
+        BPF_JMP | BPF_JSET | BPF_K,
+        PROT_EXEC,
+        Some(Deny),
+        Some(Allow),
+    );
+
+    for (label, ret) in [
+        (Allow, SECCOMP_RET_ALLOW),
+        (Deny, unlisted),
         (Kill, SECCOMP_RET_KILL_PROCESS),
     ] {
         a.label(label);

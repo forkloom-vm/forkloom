@@ -21,6 +21,7 @@ pub mod config;
 pub mod driver;
 pub mod error;
 pub mod firecracker;
+pub mod gateway_worker;
 pub mod materialize_worker;
 pub mod namespace;
 pub mod seccomp;
