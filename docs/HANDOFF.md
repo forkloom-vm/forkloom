@@ -1,6 +1,6 @@
 # 跨设备研发交接与进度基线（Handoff & Progress State）
 
-> **最新同步状态**：当前版本 **`v0.1.2`**（Rust crate `0.1.2-alpha.0`，Python `forkloom-vm` `0.1.2a0`，TypeScript `@forkloom-vm/sdk` `0.1.2-alpha.0`）。`v0.1.2` 新增 OCI 镜像导入，并把 `ImportTar` / `ImportOci` 的解包移入隔离进程 `aos-unpack`（见第二节第 8 项）。**升级注意**：生产后端的两种导入现在需要 root、x86_64、cgroup v2，以及与 `agentd` 同目录的 `aos-unpack`（或 `--unpack-worker-bin`），否则返回 `FailedPrecondition`；非 root 部署的 `ImportTar` 不再可用。`v0.1.0` 发布后的加固评审查出了沙箱隔离与控制面的问题，其中包括 P0，`v0.1.1` 起已全部修复（见第二节第 7 项），**请勿再使用 `v0.1.0`**。各批修复均经红队 `fsck` 外部评审通过后合入，并在原生 Linux / WSL2（`wsl -d Forkloom-Dev`，Ubuntu 24.04，Linux `6.18.58.1-WSL2`）完成实机验证。下一里程碑：**Phase 2 — Firecracker Live Hot-Fork Engine（`v0.5`）**，按 S1–S5 分五刀推进（R-012 设计）；第一刀 **S1：Firecracker 冷启动 World**（R-013）已实现，见第二节第 9 项；第二刀 **S2：Firecracker World 的 Durable 快照与恢复**（R-015）已实现，见第二节第 10 项；第三刀 **S3：Firecracker World 的 Volatile 快照与恢复**（R-017，其后 R-018、R-019 修正与补测）已实现，见第二节第 11 项；第四刀 **S4：Inspector VM 与 Firecracker 帧的 `ExportPatch`**（R-020 设计，R-021 实现）已实现，见第二节第 12 项；四者均尚未发版，接口版本为 `api_minor = 5`。第五刀 S5（网络）未开始。Phase 2 的设计取舍见 `ARCHITECTURE_V2.md` 第九节。
+> **最新同步状态**：当前版本 **`v0.1.2`**（Rust crate `0.1.2-alpha.0`，Python `forkloom-vm` `0.1.2a0`，TypeScript `@forkloom-vm/sdk` `0.1.2-alpha.0`）。`v0.1.2` 新增 OCI 镜像导入，并把 `ImportTar` / `ImportOci` 的解包移入隔离进程 `aos-unpack`（见第二节第 8 项）。**升级注意**：生产后端的两种导入现在需要 root、x86_64、cgroup v2，以及与 `agentd` 同目录的 `aos-unpack`（或 `--unpack-worker-bin`），否则返回 `FailedPrecondition`；非 root 部署的 `ImportTar` 不再可用。`v0.1.0` 发布后的加固评审查出了沙箱隔离与控制面的问题，其中包括 P0，`v0.1.1` 起已全部修复（见第二节第 7 项），**请勿再使用 `v0.1.0`**。各批修复均经红队 `fsck` 外部评审通过后合入，并在原生 Linux / WSL2（`wsl -d Forkloom-Dev`，Ubuntu 24.04，Linux `6.18.58.1-WSL2`）完成实机验证。下一里程碑：**Phase 2 — Firecracker Live Hot-Fork Engine（`v0.5`）**，按 S1–S5 分五刀推进（R-012 设计）；第一刀 **S1：Firecracker 冷启动 World**（R-013）已实现，见第二节第 9 项；第二刀 **S2：Firecracker World 的 Durable 快照与恢复**（R-015）已实现，见第二节第 10 项；第三刀 **S3：Firecracker World 的 Volatile 快照与恢复**（R-017，其后 R-018、R-019 修正与补测）已实现，见第二节第 11 项；第四刀 **S4：Inspector VM 与 Firecracker 帧的 `ExportPatch`**（R-020 设计，R-021 实现）已实现，见第二节第 12 项；第五刀 **S5：经 `vsock` 的 L1 出网网关**（R-023 设计，R-024、R-025 实现）已实现，见第二节第 13 项；五者均尚未发版，接口版本为 `api_minor = 6`。S5 只做 L1：tap 网卡、`nftables` 与白名单 DNS（L3）不在其中。Phase 2 的设计取舍见 `ARCHITECTURE_V2.md` 第九节。
 
 ---
 
@@ -55,8 +55,8 @@ cp target/x86_64-unknown-linux-musl/release/aos-guest $R/sbin/init
 # 否则用 --unpack-worker-bin 指定；cargo 构建产物在 target/x86_64-unknown-linux-musl/release/，
 # 不在 agentd 旁边，测试经 FORKLOOM_UNPACK_WORKER 或该默认路径找到它。
 cargo build -p aos-unpack --locked --release --target x86_64-unknown-linux-musl --features fake-worker
-# 出网网关 worker（S5；agentd 尚未接入，目前只有 crates/aos-gw-worker/tests/live.rs 使用）。
-# 测试经 FORKLOOM_GATEWAY_WORKER 或同一默认路径找到它
+# 出网网关 worker（S5；带 egress 的 Firecracker World 必需）。agentd 默认在自身可执行文件同目录找
+# aos-gw-worker，否则用 --gateway-worker-bin 指定；测试经 FORKLOOM_GATEWAY_WORKER 或上面的构建目录找到它
 cargo build -p aos-gw-worker --locked --release --target x86_64-unknown-linux-musl
 # OCI 导入的实机测试用两个真实镜像（仓库之外；未设置下面的环境变量时打印 skipping）
 O=~/work/forkloom-vm/oci-fixtures; mkdir -p $O && cd $O
@@ -331,6 +331,49 @@ python3 -m venv ~/work/forkloom-vm/venv
 
 ---
 
+13. **Phase 2 S5：Firecracker World 的 L1 出网网关（R-023 设计，R-024、R-025 实现）**：
+   - **沙箱内的用法**：客体 `aos-guest` 监听 `127.0.0.1:19080`，目标写在路径第一段：`http://127.0.0.1:19080/<host>[:<port>]/<path>`，例如 `OPENAI_BASE_URL=http://127.0.0.1:19080/api.openai.com/v1`。省略端口即 443。网关以 HTTPS 连接上游，并按路由注入凭证；World 里没有真密钥。它是反向网关，不能当 `HTTP_PROXY` 用。
+   - **接口**（`api_minor = 6`）：
+     - `CreateWorldRequest.egress`：至多 64 条路由，每条含 `host`（只接受 DNS 名）、`port`、`path_prefix`、`methods`、`credential`（运维文件里的标签）；为空即没有任何出网。CLI 为 `aos world create --egress-file <json>`，SDK 为 `create_world(egress=[EgressRoute(...)])` / `createWorld({ egress: [...] })`。`agentd` 低于 `api_minor 6` 时三者都拒绝发送，因为旧 `agentd` 会忽略该字段；
+     - `WorldInfo.egress_state`：`NONE` / `ACTIVE` / `FAILED`。`FAILED` 表示网关已经结束且不会重启，World 继续运行但没有出网；需要出网时从帧重建 World；
+     - 错误码：路由有误，或凭证不存在、不允许用于该路由，返回 `INVALID_ARGUMENT`（后两种消息相同）；Namespace World 或网关不可用返回 `UNIMPLEMENTED` + `DRIVER_UNAVAILABLE`；运维文件有误返回 `FAILED_PRECONDITION`；审计空间不足返回 `RESOURCE_EXHAUSTED`。
+   - **新参数**：
+
+     | 参数 | 默认 | 说明 |
+     |---|---|---|
+     | `--gateway-worker-bin` | 与 `agentd` 同目录的 `aos-gw-worker` | 静态网关程序；不可用时 `agentd` 告警后照常启动，只是拒绝带 `egress` 的请求 |
+     | `--gateway-config` | 无 | 凭证、`private_upstreams` 与 `extra_ca_file`；须为 root 所有且组和其他用户无任何权限。每次 `CreateWorld` 重新读取，已运行的 World 继续用旧值 |
+     | `--audit-dir` | `<meta-dir>/audit` | 加密的出网审计，宜放在单独的盘上 |
+
+     ```json
+     {
+       "credentials": {
+         "openai": {"kind": "bearer", "value": "…", "host": "api.openai.com", "path_prefix": "/v1"},
+         "anthropic": {"kind": "header", "header": "x-api-key", "value": "…", "host": "api.anthropic.com"}
+       },
+       "private_upstreams": ["llm.corp.internal:8443"],
+       "extra_ca_file": "/etc/forkloom/corp-ca.pem"
+     }
+     ```
+
+     `private_upstreams` 只为列出的 `host:port` 放行回环、RFC 1918 与 ULA 地址；链路本地与云元数据地址始终拒绝。
+   - **使用时要知道的行为**：
+     - Checkpoint 会中断正在进行的请求，客户端须自己重试；Checkpoint 之后可以立即发新请求；
+     - 路由不记录在帧里：从快照创建的 World 只有它自己的请求里写明的 `egress`；
+     - 客户端半关闭连接后，网关不保证返回剩余的响应；响应里的 `Location` 不改写，跟随到 `https://…` 的重定向会失败；
+     - 每个 World 至多 64 个并发连接，新请求约每秒 100 个（突发 200）；
+     - 同时有 8 个以上 World 查询没有应答的域名时，其他 World 的新请求会因为等不到解析线程而失败，World 的创建、Checkpoint 与销毁不受影响。
+   - **审计**：
+     - 记录按批写入（256 条或 5 秒），`agentd` 崩溃会丢失尚未写入的记录；
+     - 每个 World 至多 64 MiB：到 63 MiB 时网关做完在途请求后退出，状态变为 `FAILED`。文件系统剩余空间低于 1 GiB 时不建立新连接。写入失败则杀掉该 World 的网关；
+     - World 结束时先销毁密钥，再删除记录。目前没有读取接口，留存与导出待定。
+   - **升级注意**：
+     - **`agentd` 启动时会删除 `--audit-dir` 中以前运行留下的所有 World 的审计密钥与记录**，不认识的条目保留；需要旧数据的，升级前先移走；
+     - 转发器在客体的 `aos-guest` 里，须用本批的 `aos-guest` 重建 initramfs。initramfs 摘要是快照指纹的一部分，**旧快照帧不能再恢复**；
+     - `agentd` 的打开文件数上限低于 1024 时不提供出网。
+   - **验证**：`linux_cold_fork_e2e` 的 `live_egress_*`（真实客体、真实网关、本地 HTTPS 上游），`control_plane` 的 `egress` 模块（真实网关，不启动 VM），`agentd` 单元测试中 `egress::gateway` 的违规网关用例。
+   - **已知的测试偶发失败**：`linux_hardening_tests` 整体并行运行时，`detached_processes_share_the_world_pids_limit`、`exec_without_room_for_drain_threads_fails_and_keeps_the_world` 与 `bind_mounted_host_agent_*` 偶尔失败。前两个要求短命令在两个线程启动之前不结束，后一组是并行 `fork` 造成的 `ETXTBSY`；`main` 上同样会出现，与 S5 无关，待单独修正。
+
 ## 三、下一阶段任务清单（Next：Phase 2 — Firecracker Live Hot-Fork Engine `v0.5`）
 
 1. **`crates/aos-store` `BlockStore` 与 `Inspector VM` 块级补丁提取（`Forge` 负责）**：
@@ -342,14 +385,14 @@ python3 -m venv ~/work/forkloom-vm/venv
    - XSAVE：Firecracker v1.18.0 + 6.18 客体在 AMD Zen 3 + Linux 6.18 宿主上不带 `noxsaves` 也能正常启动（R-012 门禁）；S2 的快照恢复在同一主机上未见 `#GP`（R-014 门禁与 R-015 实机测试），其他 CPU 型号靠指纹拒绝。
 3. **`agentd` / `aos-cli` / SDK 热分叉编排与池水位保护（`Mach` 负责）**：
    - 在 `agentd` 接入 `FirecrackerDriver`（`--driver firecracker`）、`Volatile` `tmpfs` 配额水位监控与 `Durable` 异步晋升（Promotion）。
-   - 进度：`agentd` 已接入 `FirecrackerDriver`（`CreateWorld` 的 `FIRECRACKER`）；S3 的 Volatile 快照在 tmpfs 中预留空间，满时返回 `RESOURCE_EXHAUSTED`，不做水位监控；晋升是对恢复出的 World 做 Durable Checkpoint，没有异步晋升（第二节第 11 项）；网络槽位属 S5。
+   - 进度：`agentd` 已接入 `FirecrackerDriver`（`CreateWorld` 的 `FIRECRACKER`）；S3 的 Volatile 快照在 tmpfs 中预留空间，满时返回 `RESOURCE_EXHAUSTED`，不做水位监控；晋升是对恢复出的 World 做 Durable Checkpoint，没有异步晋升（第二节第 11 项）；经 `vsock` 的出网网关已在 S5 完成（第二节第 13 项），网络槽位（tap）未做。
 4. **已登记的非阻塞 P2 演进项（Phase 2/3 收敛）**：
    - `aos-store`：`safe_tar` 在 `reject_dotgit=false` 时将常规文件/硬链接 `.git` 代理路径一并纳入整包大小写/Unicode-NFD 折叠冲突检查；`import_local_dir` 改为流式管道以限制超大本地工作区峰值 RSS。
-   - `agentd` + `aos-gw`：Phase 3 启用强制加密审计时，在 `CreateWorld` 传播 `AuditStore::ensure_world` I/O 错误，并在启动恢复阶段自动清扫已 `Destroyed` 世界的残留 `.key` 槽位。
+   - `agentd` + `aos-gw`：审计的留存期、导出与只读查询接口待定；L2（局部临时 CA）与 L3（白名单 DNS、tap、`nftables`）未做。
    - `sdk/typescript`：`live_e2e.test.ts` 在外部传入 `FORKLOOM_LIVE_SOCKET` 模式下使用独立临时目录初始化 `baseDir` 并显式关闭临时文件描述符；`sync-proto` 在仓库之外跳过同步，使 `sdk/typescript` 可单独打包。
    - `aos-sandbox`：启用 `CLONE_NEWCGROUP`；`aos-guest` 与工作负载分属不同 cgroup（`w-<id>/agent` 与 `workload`）。
    - `agentd`：`CreateWorld` 的克隆与启动、`DestroyWorld` 的拆除（R-013-N3）以及 `Checkpoint`（R-014 D6）已移到阻塞线程；`ExportPatch` 的扫描与比较、`CreateWorld` 中其余的同步 I/O 仍在 tokio 工作线程上，待移出。
-   - `agentd`：`API_MINOR` 随各刀提升，当前为 5，`control_plane.rs` 断言握手返回 `(1, 5)`（R-011-C1 已关闭）。
+   - `agentd`：`API_MINOR` 随各刀提升，当前为 6，`control_plane.rs` 断言握手返回 `(1, 6)`（R-011-C1 已关闭）。
    - `agentd` tree 路径 `ExportPatch`（R-020 第十二节第 4、6、7 条，留给同一个后续小批）：扫描与比较移出 tokio 工作线程；`validate_entries` 的平方级 CPU；是否像盘帧一样无条件要求同一属主（先排查有没有调用方依赖不带 `owner` 的跨属主比较）。
    - Inspector：各上限默认值、256 MiB 客体内存与 600 s 时限在真实大镜像上的余量待裸金属实测。
    - `aos-meta` / `aos-store`：隔离宽限期跨重启保持单调计时；清理文件名非 UTF-8 或含 `\` 的隔离对象。
