@@ -464,6 +464,13 @@ fn is_windows_reserved_name(component: &str) -> bool {
 thread_local! {
     /// Number of `fold_component` calls on this thread (CPU-cost observable for tests).
     static FOLD_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Number of base index entries looked at on this thread.
+    static BASE_VISITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn count_base_visit() {
+    #[cfg(test)]
+    BASE_VISITS.with(|c| c.set(c.get() + 1));
 }
 
 fn fold_component(component: &str) -> String {
@@ -525,6 +532,29 @@ impl FoldedStack {
     fn pop(&mut self) -> Option<()> {
         self.key.truncate(self.marks.pop()?);
         Some(())
+    }
+}
+
+/// Folded directory prefixes whose checks have passed, so that entries sharing directories check
+/// each of them once. A prefix check may depend on nothing but the folded prefix.
+#[derive(Default)]
+struct CheckedDirs<'a>(HashSet<&'a str>);
+
+impl<'a> CheckedDirs<'a> {
+    /// The directory prefixes of the folded path `key` not returned before, shortest first.
+    fn unchecked(&mut self, key: &'a str) -> Vec<&'a str> {
+        let mut new = Vec::new();
+        let mut end = key.len();
+        // Bottom-up: the set is prefix-closed, so the first known prefix ends the walk.
+        while let Some(pos) = key[..end].rfind('/') {
+            if !self.0.insert(&key[..pos]) {
+                break;
+            }
+            new.push(&key[..pos]);
+            end = pos;
+        }
+        new.reverse();
+        new
     }
 }
 
@@ -823,41 +853,47 @@ impl PatchPathValidator {
         Ok(())
     }
 
-    fn active_base_symlink(
-        &self,
-        folded_key: &str,
-        ops: &HashMap<&str, &PatchOp>,
-    ) -> Option<String> {
-        let base = self.base.as_ref()?;
-        for (q, is_dir) in base.fold.get(folded_key).into_iter().flatten() {
-            if !is_dir
-                && base.tree.leaf(q) == Some(BaseKind::Symlink)
-                && !ops.contains_key(q.as_str())
-            {
-                return Some(q.clone());
+    /// The base symlinks this patch leaves in place, by folded path (the first spelling of each).
+    fn active_base_symlinks(&self, ops: &HashMap<&str, &PatchOp>) -> HashMap<&str, &str> {
+        let mut active = HashMap::new();
+        let Some(base) = &self.base else {
+            return active;
+        };
+        for (key, entries) in &base.fold {
+            for (q, is_dir) in entries {
+                count_base_visit();
+                if !is_dir
+                    && base.tree.leaf(q) == Some(BaseKind::Symlink)
+                    && !ops.contains_key(q.as_str())
+                {
+                    active.insert(key.as_str(), q.as_str());
+                    break;
+                }
             }
         }
-        None
+        active
     }
 
     fn check_symlink_chain(
         &self,
         origin_path: &str,
-        start_dir: &[&str],
+        origin_key: &str,
         origin_target: &str,
-        patch_symlinks: &HashMap<String, (&str, &str)>,
-        ops: &HashMap<&str, &PatchOp>,
+        patch_symlinks: &HashMap<&str, (&str, &str)>,
+        base_symlinks: &HashMap<&str, &str>,
         total_work_left: &mut Option<u64>,
     ) -> Result<(), PatchPathError> {
         let mut stack = FoldedStack {
             key: String::new(),
-            marks: Vec::with_capacity(start_dir.len()),
+            marks: Vec::new(),
         };
-        for c in start_dir {
-            stack.push(&self.fold_one(c));
+        if let Some((dir, _)) = origin_key.rsplit_once('/') {
+            for c in dir.split('/') {
+                stack.push(c);
+            }
         }
         let mut active: HashSet<String> = HashSet::new();
-        active.insert(self.fold_path(origin_path));
+        active.insert(origin_key.to_owned());
         let mut first_traversed: Option<String> = None;
         let mut hops = 0usize;
         let mut work = ExpansionWork {
@@ -870,7 +906,7 @@ impl PatchPathValidator {
             origin_target,
             &mut stack,
             patch_symlinks,
-            ops,
+            base_symlinks,
             &mut active,
             &mut first_traversed,
             &mut hops,
@@ -892,8 +928,8 @@ impl PatchPathValidator {
         origin_target: &str,
         current_target: &str,
         stack: &mut FoldedStack,
-        patch_symlinks: &HashMap<String, (&str, &str)>,
-        ops: &HashMap<&str, &PatchOp>,
+        patch_symlinks: &HashMap<&str, (&str, &str)>,
+        base_symlinks: &HashMap<&str, &str>,
         active: &mut HashSet<String>,
         first_traversed: &mut Option<String>,
         hops: &mut usize,
@@ -941,7 +977,7 @@ impl PatchPathValidator {
                         ));
                     }
                     stack.push(&folded);
-                    if let Some((link_path, link_target)) = patch_symlinks.get(&stack.key) {
+                    if let Some((link_path, link_target)) = patch_symlinks.get(stack.key.as_str()) {
                         let key = stack.key.clone();
                         if first_traversed.is_none() {
                             *first_traversed = Some((*link_path).to_owned());
@@ -964,17 +1000,19 @@ impl PatchPathValidator {
                             link_target,
                             stack,
                             patch_symlinks,
-                            ops,
+                            base_symlinks,
                             active,
                             first_traversed,
                             hops,
                             work,
                         )?;
                         active.remove(&key);
-                    } else if let Some(base_link) = self.active_base_symlink(&stack.key, ops) {
+                    } else if let Some(base_link) = base_symlinks.get(stack.key.as_str()) {
                         return Err(err(
                             origin_path,
-                            PatchPathViolation::PathThroughSymlink { symlink: base_link },
+                            PatchPathViolation::PathThroughSymlink {
+                                symlink: (*base_link).to_owned(),
+                            },
                         ));
                     }
                 }
@@ -986,7 +1024,8 @@ impl PatchPathValidator {
     /// Validate every entry and the relations between them (and the base tree, if configured).
     pub fn validate_entries(&self, entries: &[PatchEntry]) -> Result<(), PatchPathError> {
         // 1. per-entry syntax, duplicates, entry-kind rules
-        let mut parsed: Vec<(&PatchEntry, Vec<&str>)> = Vec::with_capacity(entries.len());
+        //    (`key` is the folded path; its directory prefixes are the folded prefixes)
+        let mut parsed: Vec<(&PatchEntry, String)> = Vec::with_capacity(entries.len());
         let mut seen: HashSet<&str> = HashSet::with_capacity(entries.len());
         for e in entries {
             let comps = self.check_path_syntax(&e.path)?;
@@ -994,7 +1033,7 @@ impl PatchPathValidator {
                 return Err(err(&e.path, PatchPathViolation::DuplicateEntry));
             }
             self.check_entry_kind(e, &comps)?;
-            parsed.push((e, comps));
+            parsed.push((e, self.fold_path(&e.path)));
         }
 
         let ops: HashMap<&str, &PatchOp> =
@@ -1007,56 +1046,44 @@ impl PatchPathValidator {
 
         // 2. no path (or symlink target) may traverse a symlink (created by this patch, or
         //    existing in the base)
-        let mut patch_symlinks: HashMap<String, (&str, &str)> = HashMap::new();
-        for (e, _) in &parsed {
+        let mut patch_symlinks: HashMap<&str, (&str, &str)> = HashMap::new();
+        for (e, key) in &parsed {
             if let PatchOp::Put(EntryKind::Symlink { target }) = &e.op {
-                patch_symlinks.insert(
-                    self.fold_path(&e.path),
-                    (e.path.as_str(), target.as_str()),
-                );
+                patch_symlinks.insert(key, (e.path.as_str(), target.as_str()));
             }
         }
-        for (e, comps) in &parsed {
-            let mut prefix = String::new();
-            for (i, c) in comps[..comps.len() - 1].iter().enumerate() {
-                if i > 0 {
-                    prefix.push('/');
-                }
-                prefix.push_str(c);
-                let key = self.fold_path(&prefix);
-                if let Some((link, _)) = patch_symlinks.get(&key) {
+        let base_symlinks = self.active_base_symlinks(&ops);
+        let mut dirs = CheckedDirs::default();
+        for (e, key) in &parsed {
+            for dir in dirs.unchecked(key) {
+                let link = patch_symlinks.get(dir).map(|(link, _)| link);
+                if let Some(link) = link.or_else(|| base_symlinks.get(dir)) {
                     return Err(err(
                         &e.path,
                         PatchPathViolation::PathThroughSymlink { symlink: (*link).to_owned() },
                     ));
                 }
-                if let Some(link) = self.active_base_symlink(&key, &ops) {
-                    return Err(err(
-                        &e.path,
-                        PatchPathViolation::PathThroughSymlink { symlink: link },
-                    ));
-                }
             }
         }
         let mut total_work_left = self.symlink_work_budget;
-        for (e, comps) in &parsed {
+        for (e, key) in &parsed {
             if let PatchOp::Put(EntryKind::Symlink { target }) = &e.op {
                 self.check_symlink_chain(
                     &e.path,
-                    &comps[..comps.len() - 1],
+                    key,
                     target,
                     &patch_symlinks,
-                    &ops,
+                    &base_symlinks,
                     &mut total_work_left,
                 )?;
             }
         }
 
         // 3. collisions and file/directory conflicts among the patch's own `Put`s
-        let mut put_keys: HashMap<String, &str> = HashMap::new();
-        for (e, _) in &parsed {
+        let mut put_keys: HashMap<&str, &str> = HashMap::new();
+        for (e, key) in &parsed {
             if matches!(e.op, PatchOp::Put(_))
-                && let Some(prev) = put_keys.insert(self.fold_path(&e.path), e.path.as_str())
+                && let Some(prev) = put_keys.insert(key, e.path.as_str())
             {
                 return Err(err(
                     &e.path,
@@ -1064,17 +1091,13 @@ impl PatchPathValidator {
                 ));
             }
         }
-        for (e, comps) in &parsed {
+        let mut dirs = CheckedDirs::default();
+        for (e, key) in &parsed {
             if !matches!(e.op, PatchOp::Put(_)) {
                 continue;
             }
-            let mut prefix = String::new();
-            for (i, c) in comps[..comps.len() - 1].iter().enumerate() {
-                if i > 0 {
-                    prefix.push('/');
-                }
-                prefix.push_str(c);
-                if let Some(other) = put_keys.get(&self.fold_path(&prefix)) {
+            for dir in dirs.unchecked(key) {
+                if let Some(other) = put_keys.get(dir) {
                     return Err(err(
                         &e.path,
                         PatchPathViolation::FileDirectoryConflict { other: (*other).to_owned() },
@@ -1085,7 +1108,8 @@ impl PatchPathValidator {
 
         // 4. new entries against the base tree
         if let Some(base) = &self.base {
-            for (e, comps) in &parsed {
+            let mut dirs = CheckedDirs::default();
+            for (e, key) in &parsed {
                 if !matches!(e.op, PatchOp::Put(_)) {
                     continue;
                 }
@@ -1093,8 +1117,8 @@ impl PatchPathValidator {
                     // Modification of an existing leaf: it cannot introduce a *new* collision.
                     continue;
                 }
-                let key = self.fold_path(&e.path);
-                for (q, is_dir) in base.fold.get(&key).into_iter().flatten() {
+                for (q, is_dir) in base.fold.get(key).into_iter().flatten() {
+                    count_base_visit();
                     if *is_dir {
                         if base.tree.leaves_under(q).all(|l| removed.contains(l.as_str())) {
                             continue;
@@ -1114,14 +1138,9 @@ impl PatchPathValidator {
                         PatchPathViolation::BaseCollision { existing: q.clone() },
                     ));
                 }
-                let mut prefix = String::new();
-                for (i, c) in comps[..comps.len() - 1].iter().enumerate() {
-                    if i > 0 {
-                        prefix.push('/');
-                    }
-                    prefix.push_str(c);
-                    for (q, is_dir) in base.fold.get(&self.fold_path(&prefix)).into_iter().flatten()
-                    {
+                for dir in dirs.unchecked(key) {
+                    for (q, is_dir) in base.fold.get(dir).into_iter().flatten() {
+                        count_base_visit();
                         if !is_dir && !removed.contains(q.as_str()) {
                             return Err(err(
                                 &e.path,
@@ -2023,5 +2042,68 @@ mod tests {
         assert_eq!(cross().fold_len("É"), 3);
         assert_eq!(posix().fold_len("É"), 2);
         assert_eq!(cross().fold_len("A/ſ"), 3);
+    }
+
+    /// Entries that share directories check each directory once, not once per entry and level.
+    #[test]
+    fn t29_shared_directories_are_folded_and_checked_once() {
+        let dir = vec!["d"; 60].join("/");
+        let base = BaseTree::from_entries([(format!("{dir}/old"), BaseKind::File)]);
+        let v = cross().with_base_tree(base);
+        let paths: Vec<String> = (0..300).map(|i| format!("{dir}/f{i}")).collect();
+        let entries: Vec<PatchEntry> = paths.into_iter().map(PatchEntry::file).collect();
+        let (folds, visits) = (fold_calls(), base_visits());
+        assert!(v.validate_entries(&entries).is_ok());
+        let (folds, visits) = (fold_calls() - folds, base_visits() - visits);
+        // 61 components in each path.
+        assert!(folds <= 300 * 61, "{folds} fold_component calls");
+        assert!(visits < 1_000, "{visits} base entries looked at");
+    }
+
+    fn base_visits() -> u64 {
+        BASE_VISITS.with(std::cell::Cell::get)
+    }
+
+    /// `n` spellings of one name that differ only in case.
+    fn spellings(n: usize) -> Vec<String> {
+        (0..n)
+            .map(|i| {
+                (0..10)
+                    .map(|b| if i >> b & 1 == 1 { 'A' } else { 'a' })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// A base tree may hold many spellings of one name, all under one fold key: they are looked
+    /// at once per patch, not once per entry whose path or target has that name.
+    #[test]
+    fn t30_many_base_spellings_are_not_searched_for_every_entry() {
+        const N: usize = 500;
+        let names = spellings(N);
+        // Symlinks that point at the name.
+        let base = BaseTree::from_entries(names.iter().map(|n| (n.clone(), BaseKind::File)));
+        let v = cross().with_base_tree(base);
+        let links: Vec<PatchEntry> = (0..N)
+            .map(|i| PatchEntry::symlink(format!("l{i}"), names[0].clone()))
+            .collect();
+        let before = base_visits();
+        assert!(v.validate_entries(&links).is_ok());
+        let visits = base_visits() - before;
+        assert!(visits <= 4 * N as u64, "{visits} base entries looked at");
+
+        // New files in directories of that name.
+        let base =
+            BaseTree::from_entries(names.iter().map(|n| (format!("{n}/old"), BaseKind::File)));
+        let v = cross().with_base_tree(base);
+        let files: Vec<PatchEntry> = names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| PatchEntry::file(format!("{n}/new{i}")))
+            .collect();
+        let before = base_visits();
+        assert!(v.validate_entries(&files).is_ok());
+        let visits = base_visits() - before;
+        assert!(visits <= 4 * N as u64, "{visits} base entries looked at");
     }
 }
