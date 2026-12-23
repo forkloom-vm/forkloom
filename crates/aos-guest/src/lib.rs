@@ -25,6 +25,8 @@ pub mod state;
 pub mod truncation;
 
 #[cfg(target_os = "linux")]
+pub mod dns;
+#[cfg(target_os = "linux")]
 pub mod forward;
 #[cfg(target_os = "linux")]
 pub mod inspect;

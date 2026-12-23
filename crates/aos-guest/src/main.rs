@@ -23,6 +23,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut pid1_mode = std::process::id() == 1;
     let mut root_device: Option<String> = None;
     let mut inspect = false;
+    let mut net = false;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -73,9 +74,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--inspect" => {
                 inspect = true;
             }
+            "--net" => {
+                net = true;
+            }
             "--help" | "-h" => {
                 eprintln!(
-                    "aos-guest [--vsock-port PORT | --socketpair-fd FD] [--workload-cgroup PATH] [--no-cgroup] [--exec-cgroup-fds PROCS_FD,KILL_FD,DETACHED_FD] [--pid1] [--root-device DEV | --inspect]"
+                    "aos-guest [--vsock-port PORT | --socketpair-fd FD] [--workload-cgroup PATH] [--no-cgroup] [--exec-cgroup-fds PROCS_FD,KILL_FD,DETACHED_FD] [--pid1] [--root-device DEV [--net] | --inspect]"
                 );
                 return Ok(());
             }
@@ -85,6 +89,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    if net && root_device.is_none() {
+        return Err("--net needs --root-device".into());
+    }
     if inspect {
         // Inspector VM (R-020 design §五 1): stay in the initramfs, mount only proc, sysfs and
         // devtmpfs, no cgroups, no loopback, no reaper. Any setup failure exits PID 1.
@@ -144,6 +151,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             && let Err(err) = start_egress_forwarder()
         {
             eprintln!("aos-guest: warning: no egress port in this world: {err}");
+        }
+        if net {
+            start_network();
         }
         // Background orphan reaper for orphaned grandchildren when running as PID 1.
         // Coordinates with `ActiveChildren` so direct Exec/hook children are never stolen.
@@ -206,6 +216,28 @@ fn start_egress_forwarder() -> std::io::Result<()> {
             })
         })?;
     Ok(())
+}
+
+/// Configure `eth0` and serve DNS (R-030 design, section 7). Each step helps without the others,
+/// and the world is of use without any of them.
+#[cfg(target_os = "linux")]
+fn start_network() {
+    use aos_guest::dns::{DNS_GATEWAY, DNS_LISTEN, serve};
+    use aos_guest::linux_sys;
+
+    let dns = || {
+        let udp = std::net::UdpSocket::bind(DNS_LISTEN)?;
+        serve(udp, std::net::TcpListener::bind(DNS_LISTEN)?, DNS_GATEWAY)
+    };
+    for (what, res) in [
+        ("eth0", linux_sys::bring_up_eth0()),
+        ("DNS", dns()),
+        ("/etc/resolv.conf", linux_sys::cover_resolv_conf()),
+    ] {
+        if let Err(err) = res {
+            eprintln!("aos-guest: warning: network of this world: {what}: {err}");
+        }
+    }
 }
 
 #[cfg(not(target_os = "linux"))]

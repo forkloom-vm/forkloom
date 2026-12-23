@@ -35,6 +35,8 @@ const VMADDR_CID_ANY: u32 = u32::MAX;
 /// Linux `SIOCGIFFLAGS` / `SIOCSIFFLAGS` ioctls (`include/uapi/linux/sockios.h`).
 const SIOCGIFFLAGS: libc::c_ulong = 0x8913;
 const SIOCSIFFLAGS: libc::c_ulong = 0x8914;
+const SIOCSIFADDR: libc::c_ulong = 0x8916;
+const SIOCSIFNETMASK: libc::c_ulong = 0x891c;
 
 #[repr(C)]
 struct RandPoolInfo64 {
@@ -513,6 +515,22 @@ pub fn file_from_inherited_fd(fd: RawFd) -> io::Result<File> {
 /// The Linux kernel leaves `lo` in `DOWN` state until userspace raises `IFF_UP`;
 /// raising it causes `devinet`/`addrconf` to automatically attach `127.0.0.1/8` and `::1/128`.
 pub fn bring_up_loopback() -> io::Result<()> {
+    bring_up("lo", None)
+}
+
+/// Give `eth0` the address every world has (R-030 design, section 5) and raise it: no default
+/// route, and no IPv6, which the host drops.
+pub fn bring_up_eth0() -> io::Result<()> {
+    match std::fs::write("/proc/sys/net/ipv6/conf/eth0/disable_ipv6", "1") {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let mask = std::net::Ipv4Addr::new(255, 255, 255, 252);
+    bring_up("eth0", Some((std::net::Ipv4Addr::new(198, 18, 0, 2), mask)))
+}
+
+/// Raise the interface `name`, after giving it an address and netmask if there are any.
+fn bring_up(name: &str, addr: Option<(std::net::Ipv4Addr, std::net::Ipv4Addr)>) -> io::Result<()> {
     // SAFETY: `socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0)` returns a fresh fd or -1.
     let raw = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
     if raw < 0 {
@@ -523,8 +541,36 @@ pub fn bring_up_loopback() -> io::Result<()> {
 
     // SAFETY: `libc::ifreq` is a POD C struct zero-initialized before setting `ifr_name`.
     let mut ifr: libc::ifreq = unsafe { mem::zeroed() };
-    ifr.ifr_name[0] = b'l' as libc::c_char;
-    ifr.ifr_name[1] = b'o' as libc::c_char;
+    // Shorter than the field, so the last byte stays zero.
+    for (to, from) in ifr
+        .ifr_name
+        .iter_mut()
+        .zip(name.bytes().take(libc::IFNAMSIZ - 1))
+    {
+        *to = from as libc::c_char;
+    }
+
+    if let Some((addr, mask)) = addr {
+        for (op, a) in [(SIOCSIFADDR, addr), (SIOCSIFNETMASK, mask)] {
+            let mut ifr = ifr;
+            let sin = libc::sockaddr_in {
+                sin_family: libc::AF_INET as libc::sa_family_t,
+                sin_port: 0,
+                sin_addr: libc::in_addr {
+                    s_addr: u32::from(a).to_be(),
+                },
+                sin_zero: [0; 8],
+            };
+            // SAFETY: both are plain 16-byte C structs, the second being the general form of
+            // the first.
+            ifr.ifr_ifru.ifru_addr =
+                unsafe { mem::transmute::<libc::sockaddr_in, libc::sockaddr>(sin) };
+            // SAFETY: `fd` is a valid AF_INET socket and `ifr` holds the address `op` reads.
+            if unsafe { libc::ioctl(fd.as_raw_fd(), op as _, &ifr as *const libc::ifreq) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
 
     // SAFETY: `fd` is a valid AF_INET socket and `&mut ifr` is a properly aligned `ifreq`.
     if unsafe { libc::ioctl(fd.as_raw_fd(), SIOCGIFFLAGS as _, &mut ifr as *mut libc::ifreq) } != 0 {
@@ -542,11 +588,41 @@ pub fn bring_up_loopback() -> io::Result<()> {
         ifr.ifr_ifru.ifru_flags |= (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short;
     }
 
-    // SAFETY: `fd` is valid and `ifr` holds the updated `ifru_flags` for `"lo"`.
+    // SAFETY: `fd` is valid and `ifr` holds the updated `ifru_flags`.
     if unsafe { libc::ioctl(fd.as_raw_fd(), SIOCSIFFLAGS as _, &ifr as *const libc::ifreq) } != 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// Point the resolver at `127.0.0.1` by mounting a read-only file over `/etc/resolv.conf`; the
+/// disk, and so every checkpoint and patch, keeps the original. Without the file there is nothing
+/// to do: resolvers ask `127.0.0.1` then.
+pub fn cover_resolv_conf() -> io::Result<()> {
+    const TARGET: &str = "/etc/resolv.conf";
+    // On devtmpfs, so in memory; unlinked below, the mount keeps it.
+    const SOURCE: &str = "/dev/.aos-resolv.conf";
+    // Follows links as resolvers do. The root was changed to the disk, so none leads out of it.
+    match std::fs::metadata(TARGET) {
+        Ok(m) if m.is_file() => {}
+        Ok(_) => return Err(io::Error::other("not a regular file")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    }
+    std::fs::write(SOURCE, "nameserver 127.0.0.1\n")?;
+    let res = std::fs::set_permissions(SOURCE, std::os::unix::fs::PermissionsExt::from_mode(0o444))
+        .and_then(|()| mount_raw(SOURCE, TARGET, None, libc::MS_BIND))
+        .and_then(|()| {
+            let flags = libc::MS_REMOUNT
+                | libc::MS_BIND
+                | libc::MS_RDONLY
+                | libc::MS_NOSUID
+                | libc::MS_NODEV
+                | libc::MS_NOEXEC;
+            mount_raw("none", TARGET, None, flags)
+        });
+    std::fs::remove_file(SOURCE)?;
+    res
 }
 
 /// The PID-1 virtual filesystems, in mount order.
