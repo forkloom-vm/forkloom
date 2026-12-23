@@ -1083,7 +1083,7 @@ fn create_world_request_digest(
         }
         hash_str(&mut h, &r.credential);
     }
-    h.update(&(tls_routes.len() as u64).to_le_bytes());
+    // Nothing without them: a key from before there were any still stands for the same request.
     for r in tls_routes {
         hash_str(&mut h, &r.host);
         h.update(&r.port.to_le_bytes());
