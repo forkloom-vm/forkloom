@@ -1,0 +1,181 @@
+//! The network of a Firecracker World (R-030 design, section 5): a tap, one address and a
+//! constant nftables table, all inside the World's own network namespace. The guest's packets
+//! end there. The host neither forwards them nor changes its own firewall, so everything goes
+//! away with the namespace.
+//!
+//! The only way out of the namespace are the listening sockets made here, which the driver
+//! hands to the World's gateway.
+
+#![forbid(unsafe_code)]
+
+use std::io::{self, Read, Write};
+use std::net::{Ipv4Addr, TcpListener};
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::egress::NetListeners;
+use crate::linux_sys;
+
+/// The tap Firecracker opens. A snapshot names it, so it never changes.
+pub const TAP: &str = "tap0";
+/// The host's end. The ARP entry in a restored guest names it, so it never changes either.
+pub const HOST_MAC: [u8; 6] = [0x06, 0x00, 0xc6, 0x12, 0x00, 0x01];
+/// The guest's end.
+pub const GUEST_MAC: &str = "06:00:c6:12:00:02";
+/// Where a World finds its gateway. Every World uses the same two addresses (RFC 2544, never on
+/// the internet); they exist only inside its namespace.
+pub const HOST_ADDR: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 1);
+const NETMASK: Ipv4Addr = Ipv4Addr::new(255, 255, 255, 252);
+/// Packets per second Firecracker takes from the guest: part of the host's work on a packet may
+/// not be charged to the World's cgroup.
+pub const MAX_GUEST_PACKETS_PER_SEC: u32 = 50_000;
+
+/// Port of the DNS listener.
+pub const DNS_PORT: u16 = 53;
+/// Connections of a guest that may wait for its gateway to accept them.
+const BACKLOG: i32 = 64;
+/// `SO_RCVBUF` and `SO_SNDBUF` of a connection; the kernel doubles it. A guest that does not
+/// read must not hold much of the host's memory.
+const SOCKET_BUFFER: libc::c_int = 128 * 1024;
+
+const NFT_TIMEOUT: Duration = Duration::from_secs(10);
+const POLL: Duration = Duration::from_millis(2);
+/// Longest error text of `nft` that is kept.
+const MAX_NFT_STDERR: u64 = 1024;
+
+/// The same for every World. Ports are not listed: nothing but the listeners below uses the
+/// address, and the kernel refuses other ports at once. Fragments are dropped before the kernel
+/// collects them. The kernel may have one limit on its ICMP errors for the whole host, so a guest
+/// gets few of them.
+///
+/// ARP is only taken from the guest's address: the kernel remembers who asks, in one table for all
+/// namespaces, which a guest that asks from many addresses could fill for the whole host.
+const RULES: &str = "\
+table inet forkloom {
+  chain fragments {
+    type filter hook prerouting priority 0; policy accept;
+    ip frag-off & 0x3fff != 0 drop
+  }
+  chain incoming {
+    type filter hook input priority 0; policy drop;
+    iifname \"tap0\" ip saddr 198.18.0.2 ip daddr 198.18.0.1 jump guest
+  }
+  chain guest {
+    meta l4proto tcp accept
+    meta l4proto udp limit rate 5/second reject
+  }
+  chain forwarded { type filter hook forward priority 0; policy drop; }
+}
+table arp forkloom {
+  chain incoming {
+    type filter hook input priority 0; policy drop;
+    arp saddr ip 198.18.0.2 accept
+  }
+}
+";
+
+/// Create a network namespace, bind it at `netns` (an existing empty file) and set up the network
+/// in it, with the tap for `owner`. With `tls_ports` it also listens there on [`DNS_PORT`] and on
+/// each of them. On an error the caller unmounts `netns`, and whatever was done goes with it.
+pub(crate) fn set_up(
+    netns: &Path,
+    owner: u32,
+    nft: &Path,
+    tls_ports: &[u16],
+) -> io::Result<Option<NetListeners>> {
+    // A thread of its own, because it stays in the namespace until it ends. It makes the namespace
+    // itself instead of opening `netns`: children that other threads start meanwhile would have
+    // a copy of that fd until their `exec`, and the file could not be unmounted for so long.
+    thread::scope(|s| {
+        thread::Builder::new()
+            .name("world-net".to_owned())
+            .spawn_scoped(s, || {
+                linux_sys::move_to_new_netns(netns).map_err(|e| at("namespace", e))?;
+                load_rules(nft).map_err(|e| at("nft", e))?;
+                linux_sys::create_tap(TAP, owner, HOST_MAC, HOST_ADDR, NETMASK)
+                    .map_err(|e| at("tap", e))?;
+                if tls_ports.is_empty() {
+                    return Ok(None);
+                }
+                Ok(Some(NetListeners {
+                    dns: listen(DNS_PORT)?,
+                    tls: tls_ports
+                        .iter()
+                        .map(|p| listen(*p))
+                        .collect::<io::Result<_>>()?,
+                }))
+            })?
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("the thread panicked")))
+    })
+}
+
+fn at(what: &str, e: io::Error) -> io::Error {
+    io::Error::new(e.kind(), format!("{what}: {e}"))
+}
+
+/// The guest cannot connect yet: its VM does not exist. So the options are in place before the
+/// first connection, which inherits them.
+///
+/// Closing a connection discards it at once (`SO_LINGER` of zero). Otherwise a guest that stops
+/// reading could keep a closed connection, and with it the namespace of a destroyed World, in
+/// the kernel for minutes.
+fn listen(port: u16) -> io::Result<OwnedFd> {
+    let open = || {
+        let l = TcpListener::bind((HOST_ADDR, port))?;
+        linux_sys::discard_on_close(l.as_raw_fd())?;
+        linux_sys::set_socket_buffers(l.as_raw_fd(), SOCKET_BUFFER)?;
+        linux_sys::set_backlog(l.as_raw_fd(), BACKLOG)?;
+        Ok(l.into())
+    };
+    open().map_err(|e| at(&format!("port {port}"), e))
+}
+
+/// Run `nft -f -` in this thread's namespace. It is in no World's cgroup, so it is killed here
+/// when it takes too long, and by the kernel when `agentd` dies.
+fn load_rules(nft: &Path) -> io::Result<()> {
+    let mut cmd = Command::new(nft);
+    cmd.args(["-f", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    linux_sys::die_with_this_thread(&mut cmd);
+    let mut child = cmd.spawn()?;
+    // Smaller than a pipe holds, so this does not block. A child that has ended says why below.
+    let _ = child
+        .stdin
+        .take()
+        .map(|mut i| i.write_all(RULES.as_bytes()));
+    let end = Instant::now() + NFT_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < end => thread::sleep(POLL),
+            other => {
+                let _ = child.kill();
+                let _ = child.wait();
+                other?;
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("no result within {NFT_TIMEOUT:?}"),
+                ));
+            }
+        }
+    };
+    if status.success() {
+        return Ok(());
+    }
+    let mut why = Vec::new();
+    if let Some(err) = child.stderr.take() {
+        // Whatever is there: a process it left behind could keep the pipe open.
+        linux_sys::set_nonblocking(err.as_raw_fd())?;
+        let _ = err.take(MAX_NFT_STDERR).read_to_end(&mut why);
+    }
+    Err(io::Error::other(format!(
+        "{status}: {}",
+        String::from_utf8_lossy(&why).trim()
+    )))
+}

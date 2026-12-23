@@ -17,9 +17,31 @@ pub const EGRESS_VSOCK_PORT: u32 = 1080;
 
 /// Starts a World's gateway.
 pub trait EgressLauncher: Send + Sync + fmt::Debug {
-    /// Start the gateway on `listener` and return once it accepts connections. Called before
+    /// Ports of the World's TLS routes, each once and none of them 53. With any, the World needs
+    /// a network, and `launch` gets [`EgressListeners::net`].
+    fn tls_ports(&self) -> &[u16];
+
+    /// Start the gateway on `listeners` and return once it accepts connections. Called before
     /// the VM exists, so a World never runs without the gateway it was promised.
-    fn launch(&self, listener: OwnedFd) -> Result<Box<dyn EgressGuard>, SandboxError>;
+    fn launch(&self, listeners: EgressListeners) -> Result<Box<dyn EgressGuard>, SandboxError>;
+}
+
+/// The sockets a World's connections arrive at. Nobody else holds them.
+#[derive(Debug)]
+pub struct EgressListeners {
+    /// `v.sock_1080`: connections through [`EGRESS_VSOCK_PORT`].
+    pub vsock: OwnedFd,
+    /// Those in the World's network namespace, if it has TLS routes.
+    pub net: Option<NetListeners>,
+}
+
+/// TCP listeners on the host's address in a World's network namespace (R-030 design, section 5).
+#[derive(Debug)]
+pub struct NetListeners {
+    /// DNS over TCP.
+    pub dns: OwnedFd,
+    /// One for each of [`EgressLauncher::tls_ports`], in that order.
+    pub tls: Vec<OwnedFd>,
 }
 
 /// Owns a World's running gateway. Dropping it stops the gateway too.

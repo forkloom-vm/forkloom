@@ -1990,6 +1990,7 @@ impl SandboxBackend for NamespaceSandboxBackend {
                 vcpus: f.vcpus,
                 mem_mib: f.mem_mib,
                 cpu_id_sha256: f.cpu_id_sha256,
+                net: f.net,
             });
         }
         Err(BackendError::DriverUnavailable(

@@ -2558,6 +2558,7 @@ async fn a_firecracker_checkpoint_that_cannot_run_leaves_nothing() {
         vcpus: 1,
         mem_mib: 512,
         cpu_id_sha256: "cc".into(),
+        net: false,
     });
     let not_kept = if cfg!(target_os = "linux") {
         "block images"

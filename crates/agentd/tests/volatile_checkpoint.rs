@@ -167,6 +167,7 @@ impl SandboxBackend for FakeVm {
             vcpus: 1,
             mem_mib: MEM_MIB,
             cpu_id_sha256: "cc".into(),
+            net: false,
         })
     }
     fn vm_world_status(&self, world_id: WorldId) -> Option<VmWorldStatus> {

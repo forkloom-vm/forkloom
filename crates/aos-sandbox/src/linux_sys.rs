@@ -2271,6 +2271,170 @@ unsafe fn child_copy(src: RawFd, dst: RawFd, len: libc::off_t, mut use_cfr: bool
     0
 }
 
+// ---- The network of a Firecracker World (R-030 design, section 5) ----
+
+const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
+const TUNSETPERSIST: libc::c_ulong = 0x4004_54cb;
+const TUNSETOWNER: libc::c_ulong = 0x4004_54cc;
+const SIOCSIFADDR: libc::c_ulong = 0x8916;
+const SIOCSIFNETMASK: libc::c_ulong = 0x891c;
+const SIOCSIFHWADDR: libc::c_ulong = 0x8924;
+
+/// Move the calling thread, and only it, into a new network namespace for good, and bind that
+/// onto `target` (an existing empty file). The thread must not do anything else afterwards; see
+/// [`bind_new_netns`] for a namespace nothing has to be done in.
+pub fn move_to_new_netns(target: &Path) -> io::Result<()> {
+    let target = path_cstr(target)?;
+    // SAFETY: `unshare` takes no pointers, and which namespace a thread is in is no matter of
+    // memory safety; `mount` gets NUL-terminated strings that outlive the call.
+    let rc = unsafe {
+        match libc::unshare(libc::CLONE_NEWNET) {
+            0 => libc::mount(
+                c"/proc/thread-self/ns/net".as_ptr(),
+                target.as_ptr(),
+                ptr::null(),
+                libc::MS_BIND,
+                ptr::null(),
+            ),
+            rc => rc,
+        }
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Create the tap `name` in the calling thread's network namespace, let the uid `owner` open it,
+/// and bring it up with `mac` and `addr`. It stays until the namespace ends.
+pub fn create_tap(
+    name: &str,
+    owner: u32,
+    mac: [u8; 6],
+    addr: std::net::Ipv4Addr,
+    netmask: std::net::Ipv4Addr,
+) -> io::Result<()> {
+    // SAFETY: `ifreq` is a plain C struct; all zeroes is valid.
+    let mut named: libc::ifreq = unsafe { mem::zeroed() };
+    // The last byte stays zero.
+    if name.len() >= named.ifr_name.len() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    for (to, from) in named.ifr_name.iter_mut().zip(name.bytes()) {
+        *to = from as libc::c_char;
+    }
+    let check = |rc: libc::c_int| match rc {
+        0.. => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    };
+
+    let tun = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/net/tun")?;
+    let mut ifr = named;
+    ifr.ifr_ifru.ifru_flags =
+        (libc::IFF_TAP | libc::IFF_NO_PI | libc::IFF_VNET_HDR) as libc::c_short;
+    // SAFETY: `tun` is open and `ifr` a valid `ifreq`; the other two take a number.
+    unsafe {
+        check(libc::ioctl(tun.as_raw_fd(), TUNSETIFF as _, &mut ifr))?;
+        check(libc::ioctl(
+            tun.as_raw_fd(),
+            TUNSETOWNER as _,
+            libc::c_ulong::from(owner),
+        ))?;
+        check(libc::ioctl(
+            tun.as_raw_fd(),
+            TUNSETPERSIST as _,
+            1 as libc::c_ulong,
+        ))?;
+    }
+
+    // Any socket of the namespace does for configuring its interfaces.
+    let sock = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))?;
+    let set = |op: libc::c_ulong, ifr: &libc::ifreq| {
+        // SAFETY: `sock` is open and `ifr` a valid `ifreq` with the member `op` reads.
+        check(unsafe { libc::ioctl(sock.as_raw_fd(), op as _, ptr::from_ref(ifr)) })
+    };
+    let mut ifr = named;
+    // SAFETY: a union member of plain integers.
+    let hw = unsafe { &mut ifr.ifr_ifru.ifru_hwaddr };
+    hw.sa_family = libc::ARPHRD_ETHER;
+    for (to, from) in hw.sa_data.iter_mut().zip(mac) {
+        *to = from as libc::c_char;
+    }
+    set(SIOCSIFHWADDR, &ifr)?;
+    for (op, a) in [(SIOCSIFADDR, addr), (SIOCSIFNETMASK, netmask)] {
+        let mut ifr = named;
+        ifr.ifr_ifru.ifru_addr = ipv4_sockaddr(a);
+        set(op, &ifr)?;
+    }
+    let mut ifr = named;
+    ifr.ifr_ifru.ifru_flags = libc::IFF_UP as libc::c_short;
+    set(SIOCSIFFLAGS, &ifr)
+}
+
+fn ipv4_sockaddr(addr: std::net::Ipv4Addr) -> libc::sockaddr {
+    let sin = libc::sockaddr_in {
+        sin_family: libc::AF_INET as libc::sa_family_t,
+        sin_port: 0,
+        sin_addr: libc::in_addr {
+            s_addr: u32::from(addr).to_be(),
+        },
+        sin_zero: [0; 8],
+    };
+    // SAFETY: both are plain 16-byte C structs, the second being the general form of the first.
+    unsafe { mem::transmute::<libc::sockaddr_in, libc::sockaddr>(sin) }
+}
+
+fn set_socket_option<T>(sock: RawFd, option: libc::c_int, value: &T) -> io::Result<()> {
+    // SAFETY: `value` is a live `T` and its size is given.
+    let rc = unsafe {
+        libc::setsockopt(
+            sock,
+            libc::SOL_SOCKET,
+            option,
+            ptr::from_ref(value).cast(),
+            mem::size_of::<T>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// `SO_LINGER` of zero: closing the socket resets the connection and frees it at once. Accepted
+/// connections inherit it from their listener.
+pub fn discard_on_close(sock: RawFd) -> io::Result<()> {
+    let linger = libc::linger {
+        l_onoff: 1,
+        l_linger: 0,
+    };
+    set_socket_option(sock, libc::SO_LINGER, &linger)
+}
+
+/// `SO_RCVBUF` and `SO_SNDBUF`. Accepted connections inherit them from their listener.
+pub fn set_socket_buffers(sock: RawFd, bytes: libc::c_int) -> io::Result<()> {
+    set_socket_option(sock, libc::SO_RCVBUF, &bytes)?;
+    set_socket_option(sock, libc::SO_SNDBUF, &bytes)
+}
+
+/// Have the kernel kill the child of `cmd` when the thread that spawns it ends, and so also when
+/// this process does.
+pub fn die_with_this_thread(cmd: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: the hook makes one async-signal-safe system call.
+    unsafe {
+        cmd.pre_exec(
+            || match libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) {
+                0 => Ok(()),
+                _ => Err(io::Error::last_os_error()),
+            },
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Write;

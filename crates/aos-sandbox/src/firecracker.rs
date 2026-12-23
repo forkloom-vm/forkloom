@@ -65,6 +65,15 @@ pub struct FirecrackerConfig {
     /// The Inspector VM of `ExportPatch` on `DiskImage` frames (R-020 design §三 5); `None`
     /// disables it.
     pub inspector: Option<InspectorConfig>,
+    /// Give every World a network interface (`--fc-net`, R-030 design §4.2).
+    pub net: Option<NetConfig>,
+}
+
+/// How the driver sets up the network of its worlds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetConfig {
+    /// The `nft` command; a bare name is looked up in `PATH`.
+    pub nft: PathBuf,
 }
 
 /// How the driver runs Inspector VMs (R-020 design §三 5).
@@ -101,12 +110,14 @@ pub struct WorldFiles {
 }
 
 /// Kernel command line of every World: serial off, the initramfs's `/init` is `aos-guest`,
-/// and the arguments after `--` reach it as argv (design §4.4, N6).
+/// and the arguments after `--` reach it as argv (design §4.4, N6). `net` tells it that there is
+/// a network interface.
 #[must_use]
-pub fn boot_args() -> String {
+pub fn boot_args(net: bool) -> String {
     format!(
         "console=ttyS0 reboot=k panic=1 pci=off rdinit=/init 8250.nr_uarts=0 -- \
-         --root-device /dev/vda --vsock-port {GUEST_VSOCK_PORT}"
+         --root-device /dev/vda --vsock-port {GUEST_VSOCK_PORT}{}",
+        if net { " --net" } else { "" }
     )
 }
 
@@ -268,6 +279,18 @@ pub const RESTORE_VMSTATE: &str = "/vmstate";
 /// Where a restoring Firecracker reads the frame's memory inside its chroot (read-only bind).
 pub const RESTORE_MEM: &str = "/mem";
 
+/// `PUT /network-interfaces/eth0`.
+#[cfg(target_os = "linux")]
+fn network_interface_body() -> serde_json::Value {
+    use crate::world_net::{GUEST_MAC, MAX_GUEST_PACKETS_PER_SEC, TAP};
+    serde_json::json!({
+        "iface_id": "eth0",
+        "host_dev_name": TAP,
+        "guest_mac": GUEST_MAC,
+        "tx_rate_limiter": {"ops": {"size": MAX_GUEST_PACKETS_PER_SEC, "refill_time": 1000}},
+    })
+}
+
 /// What a Firecracker snapshot depends on (R-014 design §七, D3): a snapshot is restored only
 /// where every field is equal. `agentd` stores it with the frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -284,6 +307,8 @@ pub struct VmFingerprint {
     pub mem_mib: u64,
     /// [`cpu_identity_sha256`] of this host.
     pub cpu_id_sha256: String,
+    /// Whether every World has a network interface. One cannot be added or removed on restore.
+    pub net: bool,
 }
 
 /// The `/proc/cpuinfo` fields that make up the host CPU identity, in hashing order.
@@ -382,13 +407,16 @@ mod linux_impl {
         PingReply, ResourceLimits, VmCheckpoint, WorldInfo,
     };
     use crate::driver::{WorldBackend, WorldHandle};
-    use crate::egress::{EGRESS_VSOCK_PORT, EgressGuard, EgressLauncher};
+    use crate::egress::{
+        EGRESS_VSOCK_PORT, EgressGuard, EgressLauncher, EgressListeners, NetListeners,
+    };
     use crate::error::SandboxError;
     use crate::jail_mounts::unmount_all_at_or_below;
     use crate::linux_sys::{self, ChildExit, ChildStage, ExecPlan};
     use crate::namespace::linux_impl::{
         HostIdRange, enable_cgroup_controllers, write_cgroup_limits,
     };
+    use crate::world_net;
 
     const CGROUP2_MOUNT: &str = "/sys/fs/cgroup";
     const HANDSHAKE_NONCE: u64 = 0x464C_4F4F_4D02;
@@ -512,6 +540,8 @@ mod linux_impl {
         /// The file under `<jail>/boot` an Inspector binds as its initramfs; `None` without
         /// an Inspector.
         inspector_initrd: Option<&'static str>,
+        /// Why worlds have no network although [`FirecrackerConfig::net`] asks for one.
+        net_error: Option<String>,
     }
 
     /// Verified initramfs copies under `<jail>/boot`.
@@ -549,6 +579,7 @@ mod linux_impl {
                     vcpus: cfg.vcpus,
                     mem_mib: cfg.mem_mib,
                     cpu_id_sha256,
+                    net: false,
                 });
 
             // The Inspector's initramfs, verified like the World's; the World's copy serves
@@ -634,12 +665,56 @@ mod linux_impl {
                 let _ = crate::jail_mounts::remove_jail_root(jail);
                 return Err(SandboxError::Io(e));
             }
-            Ok(Self {
+            let mut driver = Self {
                 cfg,
                 world_jail_bytes,
                 fingerprint,
                 inspector_initrd: inspector_initrd.map(|(name, _)| name),
-            })
+                net_error: None,
+            };
+            if let Err(e) = driver.try_net() {
+                driver.net_error = Some(e.to_string());
+                driver.cfg.net = None;
+            }
+            if let Ok(f) = &mut driver.fingerprint {
+                f.net = driver.cfg.net.is_some();
+            }
+            Ok(driver)
+        }
+
+        /// Why worlds have no network although the configuration asks for one. The driver works
+        /// without.
+        pub fn net_error(&self) -> Option<&str> {
+            self.net_error.as_deref()
+        }
+
+        /// Set up the network of a World once, with a listener, and remove it.
+        fn try_net(&self) -> Result<(), SandboxError> {
+            let path = self.cfg.jail_root.join("netns").join("probe");
+            // The listeners are closed before the namespace is unmounted.
+            let res = self.create_netns(&path, 0, &[443]).map(drop);
+            res.and(remove_netns(&path))
+        }
+
+        /// A network namespace bound at `path`, with a network if worlds have one: a tap for `h`
+        /// and listeners on `tls_ports`.
+        fn create_netns(
+            &self,
+            path: &Path,
+            h: u32,
+            tls_ports: &[u16],
+        ) -> Result<Option<NetListeners>, SandboxError> {
+            if self.cfg.net.is_none() && !tls_ports.is_empty() {
+                return Err(unavailable(
+                    "worlds have no network on this host (--fc-net)",
+                ));
+            }
+            create_netns_file(path)?;
+            match &self.cfg.net {
+                Some(net) => world_net::set_up(path, h, &net.nft, tls_ports)
+                    .map_err(|e| SandboxError::spawn("world_net", e)),
+                None => create_empty_netns(path).map(|()| None),
+            }
         }
 
         /// What a snapshot taken on this host depends on (R-014 D3); an error when the host
@@ -833,6 +908,8 @@ mod linux_impl {
             abort.check()?;
             self.make_cgroup_and_chroot(world, &limits, binds)?;
             drop((files, kernel, initrd));
+            create_netns_file(&world.netns)?;
+            create_empty_netns(&world.netns)?;
             let fsize = sizes[0]
                 .max(sizes[1])
                 .max(icfg.mem_mib.saturating_mul(1 << 20));
@@ -843,6 +920,7 @@ mod linux_impl {
                 (icfg.vcpus, icfg.mem_mib),
                 &inspect_boot_args(),
                 &[("base", "/base.img"), ("target", "/target.img")],
+                false,
                 abort,
             )?;
 
@@ -1021,11 +1099,14 @@ mod linux_impl {
             }
             self.make_cgroup_and_chroot(world, &limits, binds)?;
             drop((disk_file, staging));
+            let tls_ports = egress.map_or(&[][..], |e| e.tls_ports());
+            let net = self.create_netns(&world.netns, h, tls_ports)?;
             if let Some(egress) = egress {
                 // Before the jailer: no process of H exists yet that could swap the socket.
-                let listener = bind_egress_socket(&world.dir.join("root"), h)
-                    .map_err(|e| SandboxError::spawn("bind_egress_socket", e))?;
-                world.egress = Some(egress.launch(listener.into())?);
+                let vsock = bind_egress_socket(&world.dir.join("root"), h)
+                    .map_err(|e| SandboxError::spawn("bind_egress_socket", e))?
+                    .into();
+                world.egress = Some(egress.launch(EgressListeners { vsock, net })?);
             }
             let fsize = disk_size.max(cfg.mem_mib.saturating_mul(1 << 20));
             let root_fd = self.start_jailer(world, name, h, &limits, fsize, &Abort::default())?;
@@ -1055,8 +1136,9 @@ mod linux_impl {
                 &root_fd,
                 h,
                 (cfg.vcpus, cfg.mem_mib),
-                &boot_args(),
+                &boot_args(cfg.net.is_some()),
                 &[("disk", "/disk.img")],
+                cfg.net.is_some(),
                 &Abort::default(),
             )?;
 
@@ -1106,7 +1188,7 @@ mod linux_impl {
             Ok(())
         }
 
-        /// The netns file, then the jailer born in the VM's cgroup, then its `api.sock`.
+        /// The jailer, born in the VM's cgroup, then its `api.sock`.
         /// Returns the chroot's directory fd. Every wait also ends at `abort`.
         fn start_jailer(
             &self,
@@ -1118,13 +1200,6 @@ mod linux_impl {
             abort: &Abort,
         ) -> Result<OwnedFd, SandboxError> {
             let cfg = &self.cfg;
-            OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&world.netns)?;
-            linux_sys::bind_new_netns(&world.netns)
-                .map_err(|e| SandboxError::spawn("create_netns", e))?;
             let root_fd = linux_sys::open_dir_nofollow_cloexec(&world.dir.join("root"))?;
 
             let epoch_dir = world.cgroup.parent().expect("world cgroup has a parent");
@@ -1220,13 +1295,15 @@ mod linux_impl {
     /// Configure a cold boot through the API and start the VM: `(vcpus, mem_mib)`, the
     /// kernel and initramfs bound at `/vmlinux` and `/initrd`, `drives` as `(id, path in the
     /// chroot)` in guest order (`vda`, `vdb`, ...), all writable (ext4 replays its journal even
-    /// on a read-only mount), the vsock and the entropy device.
+    /// on a read-only mount), the vsock, the entropy device and, with `net`, the network
+    /// interface.
     fn configure_and_start(
         root_fd: &OwnedFd,
         h: u32,
         (vcpus, mem_mib): (u32, u64),
         boot_args: &str,
         drives: &[(&str, &str)],
+        net: bool,
         abort: &Abort,
     ) -> Result<(), SandboxError> {
         let api = |method: &str, path: &str, body: serde_json::Value| -> Result<(), SandboxError> {
@@ -1273,6 +1350,9 @@ mod linux_impl {
             serde_json::json!({"guest_cid": GUEST_CID, "uds_path": "/v.sock"}),
         )?;
         api("PUT", "/entropy", serde_json::json!({}))?;
+        if net {
+            api("PUT", "/network-interfaces/eth0", network_interface_body())?;
+        }
         api(
             "PUT",
             "/actions",
@@ -1643,6 +1723,29 @@ mod linux_impl {
         Ok(s.sock)
     }
 
+    /// The file a namespace is bound onto.
+    fn create_netns_file(path: &Path) -> io::Result<()> {
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .map(drop)
+    }
+
+    fn create_empty_netns(path: &Path) -> Result<(), SandboxError> {
+        linux_sys::bind_new_netns(path).map_err(|e| SandboxError::spawn("create_netns", e))
+    }
+
+    /// Unmount and delete a netns file. The namespace ends once no process or socket uses it.
+    fn remove_netns(path: &Path) -> Result<(), SandboxError> {
+        unmount_all_at_or_below(path)?;
+        match fs::remove_file(path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+
     /// Host resources of one World.
     struct WorldPaths {
         cgroup: PathBuf,
@@ -1703,17 +1806,12 @@ mod linux_impl {
                 linux_sys::wait_child(pid, false)?;
             }
             remove_cgroup_tree(&self.cgroup).map_err(|e| SandboxError::cgroup(&self.cgroup, e))?;
-            for path in [&self.dir, &self.netns] {
-                unmount_all_at_or_below(path)?;
-            }
+            unmount_all_at_or_below(&self.dir)?;
             match fs::remove_dir_all(&self.dir) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
                 _ => {}
             }
-            match fs::remove_file(&self.netns) {
-                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
-                _ => {}
-            }
+            remove_netns(&self.netns)?;
             // Back to root before H's id range is released: the caller deletes the files later,
             // and a failure there must not leave a file owned by an id that gets reused. Every
             // file is tried; the first error is returned.
@@ -2402,6 +2500,7 @@ mod linux_impl {
                 handshake_timeout: Duration::from_secs(10),
                 snapshot_timeout: Duration::from_secs(120),
                 inspector: None,
+                net: None,
             }
         }
 
@@ -3549,7 +3648,9 @@ mod tests {
 
     #[test]
     fn boot_args_hand_the_root_device_and_port_to_init() {
-        let args = boot_args();
+        assert!(boot_args(true).ends_with(" --net"));
+        let args = boot_args(false);
+        assert!(!args.contains("--net"));
         assert!(args.contains("rdinit=/init"));
         assert!(args.contains("8250.nr_uarts=0"));
         assert!(args.ends_with(" -- --root-device /dev/vda --vsock-port 5000"));

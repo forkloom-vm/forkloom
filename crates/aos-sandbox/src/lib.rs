@@ -33,6 +33,8 @@ pub mod egress;
 pub mod jail_mounts;
 #[cfg(target_os = "linux")]
 pub mod linux_sys;
+#[cfg(target_os = "linux")]
+pub mod world_net;
 
 pub use client::GuestRpcClient;
 pub use config::{

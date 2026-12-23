@@ -361,6 +361,7 @@ pub fn vm_meta() -> aos_meta::VmSnapshotMeta {
         vcpus: 1,
         mem_mib: 512,
         cpu_id_sha256: "cc".repeat(32),
+        net: false,
     }
 }
 

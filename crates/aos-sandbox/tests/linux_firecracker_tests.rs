@@ -20,13 +20,16 @@ use std::time::{Duration, Instant};
 use aos_guest::{GuestResponse, InspectChangeKind, InspectStage};
 use aos_meta::ObjectKind;
 use aos_sandbox::firecracker::{
-    FirecrackerConfig, FirecrackerDriver, InspectStream, InspectorConfig, WorldFiles,
+    FirecrackerConfig, FirecrackerDriver, InspectStream, InspectorConfig, NetConfig, WorldFiles,
 };
 use aos_sandbox::{
     DEFAULT_CGROUP_SLICE_ROOT, ExecRequest, FreezeOptions, InspectRequest, SandboxError,
 };
 use aos_types::{EpochId, FrameId, WorldId};
 use sha2::{Digest, Sha256};
+
+#[path = "linux_firecracker_tests/net.rs"]
+mod net;
 
 fn env_path(name: &str) -> PathBuf {
     PathBuf::from(
@@ -108,6 +111,17 @@ impl Live {
         mem_mib: u64,
         inspector: Option<InspectorConfig>,
     ) -> Option<Self> {
+        Self::with_devices(tag, jail_size_mib, jail_root, mem_mib, inspector, None)
+    }
+
+    fn with_devices(
+        tag: &str,
+        jail_size_mib: u64,
+        jail_root: PathBuf,
+        mem_mib: u64,
+        inspector: Option<InspectorConfig>,
+        net: Option<NetConfig>,
+    ) -> Option<Self> {
         if !fc_live() {
             return None;
         }
@@ -135,6 +149,7 @@ impl Live {
             handshake_timeout: Duration::from_secs(20),
             snapshot_timeout: Duration::from_secs(120),
             inspector,
+            net,
         };
         let driver = FirecrackerDriver::init(cfg.clone()).expect("driver init");
         Some(Self { driver, cfg, dir })
@@ -397,6 +412,7 @@ fn live_init_refuses_a_wrong_kernel_digest_and_mounts_nothing() {
         handshake_timeout: Duration::from_secs(5),
         snapshot_timeout: Duration::from_secs(120),
         inspector: None,
+        net: None,
     };
     let err = FirecrackerDriver::init(cfg.clone())
         .unwrap_err()

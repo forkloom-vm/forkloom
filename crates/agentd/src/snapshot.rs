@@ -132,6 +132,7 @@ fn fingerprint_mismatches(frame: &VmSnapshotMeta, host: &VmSnapshotMeta) -> Vec<
         frame.cpu_id_sha256.clone(),
         host.cpu_id_sha256.clone(),
     );
+    cmp("net", frame.net.to_string(), host.net.to_string());
     out
 }
 
@@ -149,6 +150,7 @@ mod tests {
             vcpus: 1,
             mem_mib: 512,
             cpu_id_sha256: "cc".into(),
+            net: false,
         }
     }
 
@@ -298,6 +300,13 @@ mod tests {
         let m = refused(restore(&f, || Ok(host)));
         assert!(m.contains("mem_mib: frame 512, host 256"), "{m}");
         assert!(m.contains("cpu_id_sha256: frame cc, host dd"), "{m}");
+        assert!(!m.contains("net: "), "{m}");
+        let host = VmSnapshotMeta {
+            net: true,
+            ..meta()
+        };
+        let m = fingerprint_mismatches(&meta(), &host).join("; ");
+        assert!(m.contains("net: frame false, host true"), "{m}");
         assert!(!m.contains("vcpus"), "{m}");
     }
 

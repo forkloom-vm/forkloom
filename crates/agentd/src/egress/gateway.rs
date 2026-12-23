@@ -22,7 +22,7 @@ use aos_gw::{
     TokenBucket,
 };
 use aos_sandbox::SandboxError;
-use aos_sandbox::egress::{EgressGuard, EgressLauncher};
+use aos_sandbox::egress::{EgressGuard, EgressLauncher, EgressListeners};
 use aos_sandbox::gateway_worker::{GatewayWorker, GatewayWorkerConfig};
 use aos_sandbox::linux_sys::send_with_fd;
 use aos_types::WorldId;
@@ -167,7 +167,12 @@ fn failed(what: &str, e: impl fmt::Display) -> SandboxError {
 }
 
 impl EgressLauncher for WorldEgress {
-    fn launch(&self, listener: OwnedFd) -> Result<Box<dyn EgressGuard>, SandboxError> {
+    /// No request can name a TLS route yet.
+    fn tls_ports(&self) -> &[u16] {
+        &[]
+    }
+
+    fn launch(&self, listeners: EgressListeners) -> Result<Box<dyn EgressGuard>, SandboxError> {
         let settings = &self.egress.settings;
         let mut worker = GatewayWorker::spawn(
             &GatewayWorkerConfig {
@@ -185,7 +190,7 @@ impl EgressLauncher for WorldEgress {
         let control = worker
             .take_control()
             .ok_or_else(|| failed("spawn", "no control socket"))?;
-        self.start(worker, control.into(), listener)
+        self.start(worker, control.into(), listeners.vsock)
     }
 }
 

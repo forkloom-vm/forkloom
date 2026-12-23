@@ -30,7 +30,7 @@ use agentd::materialize::{
     default_mkfs_bin, MaterializeSettings, DEFAULT_MATERIALIZE_TIMEOUT, DEFAULT_MAX_DISK_SIZE_MIB,
 };
 use aos_sandbox::firecracker::{
-    DEFAULT_FC_HANDSHAKE_TIMEOUT, DEFAULT_FC_SNAPSHOT_TIMEOUT, FirecrackerConfig, InspectorConfig,
+    DEFAULT_FC_HANDSHAKE_TIMEOUT, DEFAULT_FC_SNAPSHOT_TIMEOUT, FirecrackerConfig, InspectorConfig, NetConfig,
 };
 use aos_sandbox::materialize_worker::MaterializeConfig;
 #[cfg(target_os = "linux")]
@@ -198,6 +198,12 @@ struct Cli {
     /// Guest memory in MiB of every `FIRECRACKER` world.
     #[arg(long, default_value_t = 512)]
     fc_mem_mib: u64,
+    /// Give every `FIRECRACKER` world a network interface that reaches nothing by itself. Needs
+    /// `/dev/net/tun`, nf_tables (families inet and arp), the `nft` command and a guest initramfs
+    /// of this version: with an older one no world starts. Checkpoints taken with and without this
+    /// option cannot be restored into each other's worlds.
+    #[arg(long)]
+    fc_net: bool,
     /// Added to `--fc-mem-mib` for the world cgroup's `memory.max` (Firecracker's own memory).
     #[arg(long, default_value_t = 128)]
     fc_vmm_overhead_mib: u64,
@@ -420,6 +426,7 @@ async fn main() -> Result<()> {
                     vcpus: cli.fc_inspector_vcpus,
                     timeout: Duration::from_secs(cli.fc_inspect_timeout_secs),
                 }),
+                net: cli.fc_net.then(|| NetConfig { nft: "nft".into() }),
             };
 
             #[cfg(target_os = "linux")]
@@ -613,7 +620,12 @@ fn with_firecracker(sandbox: NamespaceSandboxBackend, cfg: FirecrackerConfig) ->
         return sandbox;
     }
     match aos_sandbox::firecracker::FirecrackerDriver::init(cfg) {
-        Ok(driver) => sandbox.with_firecracker(driver),
+        Ok(driver) => {
+            if let Some(why) = driver.net_error() {
+                eprintln!("agentd: warning: FIRECRACKER worlds have no network: {why}");
+            }
+            sandbox.with_firecracker(driver)
+        }
         Err(e) => {
             eprintln!("agentd: warning: FIRECRACKER worlds are unavailable: {e}");
             sandbox

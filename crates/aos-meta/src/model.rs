@@ -352,6 +352,10 @@ pub struct VmSnapshotMeta {
     pub mem_mib: u64,
     /// SHA-256 (hex) of the host CPU identity (vendor, family, model, stepping, flags).
     pub cpu_id_sha256: String,
+    /// Whether the VM has a network interface (R-030 design §4.2). Frames written before the
+    /// field existed have none.
+    #[serde(default)]
+    pub net: bool,
 }
 
 /// Frame state machine: `Preparing -> Committed -> Deleting -> (removed)`; recovery rolls every
@@ -692,6 +696,13 @@ impl QuarantineRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_snapshot_written_before_worlds_had_networks_has_none() {
+        let old = r#"{"firecracker_version": "v1.18.0", "kernel_sha256": "aa",
+            "initrd_sha256": "bb", "vcpus": 1, "mem_mib": 512, "cpu_id_sha256": "cc"}"#;
+        assert!(!serde_json::from_str::<VmSnapshotMeta>(old).unwrap().net);
+    }
 
     #[test]
     fn object_names_roundtrip_and_parser_is_strict() {

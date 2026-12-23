@@ -31,6 +31,8 @@
 
 #[path = "linux_cold_fork_e2e/egress.rs"]
 mod egress;
+#[path = "linux_cold_fork_e2e/net.rs"]
+mod net;
 mod unpack_support;
 
 use std::fs;

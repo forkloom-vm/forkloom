@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use agentd::egress::{Egress, EgressSettings};
 use agentd::proto::{EgressRoute, EgressState};
 use aos_gw::{AuditOutcome, AuditStore};
-use aos_sandbox::egress::EgressGuard;
+use aos_sandbox::egress::{EgressGuard, EgressListeners};
 use aos_types::EpochId;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -76,7 +76,7 @@ impl SandboxBackend for GatewayVm {
             std::thread::scope(|s| {
                 let start = || {
                     let _in = runtime.enter();
-                    egress.launch(listener.into())
+                    egress.launch(EgressListeners { vsock: listener.into(), net: None })
                 };
                 s.spawn(start).join().unwrap()
             })
