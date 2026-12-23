@@ -10,7 +10,7 @@
 //! | [`upstream`] | Who opens the upstream connection ([`Connector`]) and the TLS settings on top of it |
 //! | [`dns`], [`client_hello`], [`tunnel`] | DNS answers and TLS connections passed through by server name |
 //! | [`control`] | Messages between `agentd` and one world's `aos-gw-worker` |
-//! | [`l3_allowlist`] | Strict L3 domain allowlist (`NXDOMAIN` default), multi-tenant shared CDN rejection, and UDP / QUIC-443 denial |
+//! | [`l3_allowlist`] | Shared platforms that TLS routes must not name |
 //! | [`reflection`] | Sliding-window multi-pattern anti-reflection scanner across arbitrary chunk boundaries (raw, Base64, URL-encoded, hex) |
 //! | [`audit`] | Segmented XChaCha20-Poly1305 encrypted `blake3` hash-chained audit log (`audit/<world>/<seq>.aseg`) and independent `0600` key-slot `crypto_shred` |
 
@@ -41,11 +41,7 @@ pub use epoch::{
 pub use error::{GwError, Result};
 pub use guard::TokenBucket;
 pub use l1_proxy::{GatewayListener, L1ProxyHandle, L1ProxyServer, ProxyServices};
-pub use l3_allowlist::{
-    DnsDecision, DnsDenyReason, DnsRcode, DomainAllowlist, DomainRule, EgressDecision,
-    EgressDenyReason, SHARED_MULTI_TENANT_CDN_SUFFIXES, TransportProtocol,
-    build_nxdomain_wire_response, is_shared_multi_tenant_cdn,
-};
+pub use l3_allowlist::{SHARED_MULTI_TENANT_CDN_SUFFIXES, is_shared_multi_tenant_cdn};
 pub use policy::{
     AllowedMethod, CapabilityPolicy, CredentialInjection, CredentialKind, HOP_BY_HOP_HEADERS,
     ProxyLimits, ReflectionAction, RouteMatch, RouteRule, SecretValue, SsrfPolicy,

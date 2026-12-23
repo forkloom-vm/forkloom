@@ -78,26 +78,6 @@ pub enum GwError {
         reason: &'static str,
     },
 
-    /// Multi-tenant shared CDN domain is forbidden for L3 blind passthrough.
-    #[error("multi-tenant shared CDN domain forbidden for L3 passthrough: {domain}")]
-    SharedCdnForbidden {
-        /// Rejected domain or wildcard pattern.
-        domain: String,
-    },
-
-    /// Invalid domain name or allowlist pattern.
-    #[error("invalid domain pattern {pattern:?}: {reason}")]
-    InvalidDomain {
-        /// Offending domain or pattern.
-        pattern: String,
-        /// Reason for rejection.
-        reason: &'static str,
-    },
-
-    /// Invalid DNS wire-format query.
-    #[error("invalid DNS wire packet: {0}")]
-    InvalidDnsPacket(&'static str),
-
     /// Upstream response reflected a registered secret (never contains the secret bytes).
     #[error("secret reflection detected for label {label:?} via {variant:?} encoding")]
     SecretReflected {

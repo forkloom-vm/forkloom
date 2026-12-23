@@ -21,10 +21,9 @@ use std::time::{Duration, Instant};
 
 use aos_gw::{
     AllowedMethod, AuditOutcome, AuditStore, BindingKey, CapabilityPolicy, CredentialInjection,
-    DirectConnector, DnsDecision, DnsDenyReason, DnsRcode, DomainAllowlist, EgressDecision,
-    EgressDenyReason, EpochFenceRegistry, GatewayListener, GwError, L1ProxyHandle, L1ProxyServer,
+    DirectConnector,     EpochFenceRegistry, GatewayListener, GwError, L1ProxyHandle, L1ProxyServer,
     ProxyLimits, ProxyServices, ReflectionAction, Reporter, RouteRule, SecretValue, SlotId,
-    SsrfPolicy, TransportProtocol, build_nxdomain_wire_response, client_tls_config,
+    SsrfPolicy, client_tls_config,
 };
 use aos_types::{EpochId, WorldId};
 use base64::Engine;
@@ -936,54 +935,6 @@ async fn l1_proxy_prebound_std_tcp_and_unix_uds_handoff() {
     }
 
     upstream_task.abort();
-}
-
-#[test]
-fn l3_allowlist_and_audit_crypto_shred_contract() {
-    // Verify L3 allowlist, shared CDN rejection, NXDOMAIN, and UDP/QUIC-443 denial.
-    let mut allowlist = DomainAllowlist::from_patterns(["api.openai.com", "*.github.com"]).unwrap();
-    assert!(matches!(
-        allowlist.add_pattern("*.cloudfront.net"),
-        Err(GwError::SharedCdnForbidden { .. })
-    ));
-    assert!(matches!(
-        allowlist.add_pattern("*.workers.dev"),
-        Err(GwError::SharedCdnForbidden { .. })
-    ));
-    assert!(allowlist.evaluate_dns("api.openai.com").is_allowed());
-    assert!(allowlist.evaluate_dns("raw.github.com").is_allowed());
-    assert_eq!(
-        allowlist.evaluate_dns("evil.net"),
-        DnsDecision::Deny {
-            rcode: DnsRcode::NxDomain,
-            reason: DnsDenyReason::NotAllowlisted,
-        }
-    );
-    assert_eq!(
-        allowlist.evaluate_dns("app.pages.dev"),
-        DnsDecision::Deny {
-            rcode: DnsRcode::NxDomain,
-            reason: DnsDenyReason::SharedMultiTenantCdn,
-        }
-    );
-    assert_eq!(
-        allowlist.evaluate_egress(
-            TransportProtocol::Udp,
-            "api.openai.com",
-            443,
-            Some("1.1.1.1".parse().unwrap())
-        ),
-        EgressDecision::Deny(EgressDenyReason::QuicUdp443Forbidden)
-    );
-
-    // Build wire NXDOMAIN packet.
-    let dns_q: Vec<u8> = vec![
-        0xab, 0xcd, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 4, b't', b'e',
-        b's', b't', 3, b'c', b'o', b'm', 0, 0x00, 0x01, 0x00, 0x01,
-    ];
-    let dns_resp = build_nxdomain_wire_response(&dns_q).unwrap();
-    assert_eq!(&dns_resp[0..2], &[0xab, 0xcd]);
-    assert_eq!(dns_resp[3] & 0x0f, DnsRcode::NxDomain as u8);
 }
 
 #[test]

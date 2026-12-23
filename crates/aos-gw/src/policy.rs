@@ -11,7 +11,6 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::error::{GwError, Result};
-use crate::l3_allowlist::DomainAllowlist;
 
 /// Minimum byte length for a registered secret to avoid degenerate false positives.
 pub const MIN_SECRET_LEN: usize = 4;
@@ -940,8 +939,6 @@ impl Default for ProxyLimits {
 pub struct CapabilityPolicy {
     /// Fine-grained L1 reverse proxy route rules (host + path_prefix + methods + credential).
     pub routes: Vec<RouteRule>,
-    /// Optional L3 DNS / egress domain allowlist attached to this world.
-    pub l3_allowlist: Option<DomainAllowlist>,
     /// SSRF IP blocklist policy (defaults to [`SsrfPolicy::strict`]).
     pub ssrf: SsrfPolicy,
     /// Request/response header, body, and timeout limits.
@@ -954,7 +951,6 @@ impl Default for CapabilityPolicy {
     fn default() -> Self {
         Self {
             routes: Vec::new(),
-            l3_allowlist: None,
             ssrf: SsrfPolicy::strict(),
             limits: ProxyLimits::default(),
             reflection_action: ReflectionAction::Abort,
@@ -984,13 +980,6 @@ impl CapabilityPolicy {
     #[must_use]
     pub fn with_route(mut self, rule: RouteRule) -> Self {
         self.routes.push(rule);
-        self
-    }
-
-    /// Attach an L3 domain allowlist.
-    #[must_use]
-    pub fn with_l3_allowlist(mut self, allowlist: DomainAllowlist) -> Self {
-        self.l3_allowlist = Some(allowlist);
         self
     }
 
