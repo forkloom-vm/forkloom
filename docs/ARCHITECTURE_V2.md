@@ -68,7 +68,7 @@ flowchart TB
             GW_FENCE["daemon_epoch 纪元围栏校验器"]
             L1["L1: vsock 显式网关 (BASE_URL 转发 / SigV4 重签)"]
             L2["L2: 局部临时 CA MITM + 流式 Aho-Corasick 防反射"]
-            L3["L3: 白名单 DNS + SNI/IP 直通 (禁多租户 CDN)"]
+            L3["L3: 白名单 DNS + 按 SNI 直通 (禁共享平台后缀)"]
             AUDIT["分段 AEAD 加密哈希链审计器"]
         end
     end
@@ -141,7 +141,7 @@ pub struct Ephemeral<T> { inner: T, boot_id: u128 }
 2. **R1 纪元递增与跨重启 `Volatile` 失效（A1）**：读取宿主 `/proc/sys/kernel/random/boot_id`；`daemon_epoch += 1` 写入 `redb`。若检测到 `boot_id` 与上一纪元不同，立即将所有 `Volatile` 状态的 `Committed` 帧批量置为 `Expired`，移除其全部 `Hold` 并排队回收其磁盘克隆文件。**实现（S3）**：这些帧移入 `Deleting`（原因 `StaleBoot`），并清除其 `Hold`；紧接 R1 另有一步：tmpfs 可用时，内存对象已不在 tmpfs 中的本次开机 Volatile 帧同样移入 `Deleting`，见第 9.5 节。
 3. **R2 旧纪元进程与网关围栏清剿（A7）**：
    - **网关纪元围栏**：首先连接 `aos-gw` 下发新 `daemon_epoch`，强制 `aos-gw` 立即作废所有 `< current_epoch` 的 `(slot, world, epoch)` 凭证绑定并清空对应连接状态，收到确认后方继续；
-   - **进程树全歼**：所有沙箱与 `jailer` 子进程在创建时均通过 `clone3(CLONE_INTO_CGROUP)` 直接放入 `/sys/fs/cgroup/forkloom.slice/epoch-<e>/w-<id>`，恢复时对旧纪元 cgroup 写入 `cgroup.kill` 确保零漏网进程；回收网络槽位并执行 `conntrack -D` 清空残留连接跟踪表；将旧纪元活动 `World` 置为 `Lost`。
+   - **进程树全歼**：所有沙箱与 `jailer` 子进程在创建时均通过 `clone3(CLONE_INTO_CGROUP)` 直接放入 `/sys/fs/cgroup/forkloom.slice/epoch-<e>/w-<id>`，恢复时对旧纪元 cgroup 写入 `cgroup.kill` 确保零漏网进程；回收网络槽位（每个 World 用自己的 netns，不做 NAT 也不用连接跟踪，因此无需 `conntrack -D`，见第 9.8 节）；将旧纪元活动 `World` 置为 `Lost`。
 4. **R3~R5 确定性清理**：回滚全部 `Preparing` 帧，续完所有 `Deleting` 帧的物理删除。
 5. **R6 带隔离区与熔断阈值的孤儿回收（A5）**：扫描 `objects/` 中不在活跃集合内的受管命名对象——**若孤儿对象数量超过安全阈值（如 > 50 个或占池总对象 > 10%），立即中止自动清理并拒绝启动，提示人工核查是否误恢复了旧版 `redb` 备份**；阈值内的少量崩溃孤儿先 `rename` 移入 `pool/quarantine/<epoch>/` 保留宽限期（如 24 小时）后，由 `agentd` 周期 GC 物理销毁；宽限期同时按墙钟与单调时钟计算，墙钟跳变不会提前清除；上次运行（或未启用 GC 的旧版本）留下的隔离对象，至少在本次启动运行满 1 小时后才会清除；只读子卷以只读快照迁入隔离区后再删除原子卷，全程不会变为可写；池满时释放压舱文件重试一次。
 
@@ -172,7 +172,7 @@ pub struct Ephemeral<T> { inner: T, boot_id: u128 }
 1. **三层出网管控**：
    - **L1 显式网关（主路径）**：沙箱内通过本地代理端口经 `vsock` 转发至宿主 `aos-gw`（宿主凭物理绑定的 UDS 路径确认 `(world, epoch)` 身份），完成 Bearer Key 注入或 AWS SigV4 重签名，零证书兼容负担。
    - **L2 局部临时 CA MITM（兜底）**：仅对显式声明域名启用带 `NameConstraints` 的每 `World` 内存态临时 CA；仅在 `SNI == Host` 且指定请求头精确匹配占位符时注入；上游响应强制解压后经跨块滑动窗口 `Aho-Corasick` 扫描拦截任何真密钥及其编码变体反射。
-   - **L3 白名单 DNS 与受控直通**：非白名单域名一律返回 `NXDOMAIN`；`nftables` 封禁全部 UDP（含 QUIC 443）；严禁对多租户共享 CDN 开放盲直通。
+   - **L3 白名单 DNS 与受控直通**：非白名单域名一律返回 `NXDOMAIN`；`nftables` 封禁全部 UDP（含 QUIC 443）；共享平台分配给任何人的域名后缀（`*.github.io`、`*.cloudfront.net` 等）不得直通。由共享 CDN 承载的自有域名（如 `pypi.org`）允许直通，域名前置的剩余风险见第 9.8 节。
 2. **分段加密审计与诚实粉碎模型**：
    - 脱敏后的 I/O 记录经 `zstd` 压缩与 `XChaCha20-Poly1305` 哈希链写入池外独立目录 `audit/<world>/<seq>.aseg`。
    - **密钥存储边界**：为避免每段 DEK 存入 `redb` 后残留在 B-Tree 历史空闲页中导致“加密粉碎”不彻底，每 World 的主包裹密钥存放于独立权限管控的 `0600` 密钥槽文件中，销毁时执行显式覆写与 `fsync`（同时声明 SSD 物理闪存层磨损均衡残留依赖全盘 LUKS 加密兜底）。
@@ -231,9 +231,9 @@ pub struct Ephemeral<T> { inner: T, boot_id: u128 }
 
 ---
 
-## 九、Phase 2 落地记录（v2.3 补充：S1–S5 已实现部分）
+## 九、Phase 2 落地记录（v2.3 补充：S1–S5 与 L3 已实现部分）
 
-本节记录 Phase 2 已实现部分相对前文规划的具体取舍与理由。用户可见的接口、参数与实机验证见 `HANDOFF.md` 第二节第 9–13 项，本节不重复。
+本节记录 Phase 2 已实现部分相对前文规划的具体取舍与理由。用户可见的接口、参数与实机验证见 `HANDOFF.md` 第二节第 9–14 项，本节不重复。
 
 ### 9.1 分刀与进度
 
@@ -244,7 +244,7 @@ pub struct Ephemeral<T> { inner: T, boot_id: u128 }
 | S3 | `Volatile` Checkpoint（内存镜像在配额 tmpfs 中）、晋升、跨开机作废 | 已实现 |
 | S4 | Inspector VM 与 Firecracker 帧的 `ExportPatch`（第 3.4 节） | 已实现 |
 | S5 | `aos-gw` 的 `vsock` L1 身份绑定、凭证注入与加密审计 | 已实现 |
-| — | 网络槽位（tap + `nftables`）与白名单 DNS（L3） | 移出 S5，单独成批 |
+| L3 | 每个 World 的网卡（tap + `nftables`）、白名单 DNS 与按 SNI 的 TLS 直通 | 已实现 |
 | — | Working-set 预取器 | 移出 S2/S3，单独成批（需要裸金属实测数据） |
 
 ### 9.2 物化与 `BlockStore`（S1）
@@ -301,3 +301,12 @@ pub struct Ephemeral<T> { inner: T, boot_id: u128 }
 - **没有审计就没有出网**：写入失败、配额用尽或空间不足都停止出网，而不是停止记录。配额将满时让网关做完在途请求再退出，避免有人故意写满日志来隐藏最后几个请求。
 - **失败不自动重启**：否则恶意输入可以反复触发。World 继续运行，状态为 `FAILED`。
 - **策略不进帧**：克隆的用途可能不同，出网权限每次显式授予。凭证来自运维文件并绑定目标主机、端口、路径与方法，调用方只能引用标签，不能把密钥发往别处。
+
+### 9.8 网卡、白名单 DNS 与 TLS 直通（L3）
+- **宿主不转发任何客体报文**：tap 与规则在 World 自己的 netns 里，该 netns 没有通往外面的接口。客体唯一能到的地址是网关的监听（`198.18.0.1`），连接在那里终止，由 `agentd` 另建上游连接。因此没有 NAT、转发与连接跟踪，规则写错也不会让客体直接连到外部。
+- **网关进程不增加权限**：仍不能建套接字或发起连接；DNS 与 TLS 监听由 `agentd` 在 World 的 netns 里建好后交给它。DNS 只用 TCP，由 `aos-guest` 把客体内的 UDP 查询转成 TCP，网关因此不必放开 `sendto`。
+- **DNS 不转发**：放行的名字一律答网关自己的地址，其余 `NXDOMAIN`，不能用作外传隧道。真正的解析与地址检查（SSRF）仍由 `agentd` 完成，与 L1 相同。
+- **只看 SNI，不解密**：证书由客体自己验证，不需要给客体装 CA。带 ECH 的连接拒绝，否则看到的名字不可信。
+- **网关先自己限制，再去问 `agentd`**：`agentd` 把超速当作网关被攻破而停掉它，所以 L1 与 L3 共用的速率和在途名额必须在网关里先扣，不能让客体借频繁建连停掉自己的网关。两者的存活连接各有 64 个名额，长下载不会挡住 API 调用；速率与审计限速是共用的，客体能使自己的 L1 暂时被拒，不影响其他 World。
+- **网卡对所有 Firecracker World 一致**：有没有网卡属于快照指纹，若按路由决定，"联网装依赖、再分出不联网的克隆"就无法恢复。没有路由的 World 只有拒绝一切的规则，也没有网关进程。
+- **剩余风险**：放行域名等于允许向它发送任何数据；域名前置（外层 SNI 放行、内层 `Host` 指向同一 CDN 的另一网站）能否成功取决于该 CDN；HelloRetryRequest 之后的第二个 ClientHello 不再检查；客体的报文会进入宿主内核的网络协议栈，因此 `--fc-net` 默认关闭。
