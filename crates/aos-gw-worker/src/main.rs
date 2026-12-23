@@ -5,7 +5,7 @@
 //! `main` builds the runtime, installs the narrower allowlist and only then reads its first
 //! message from the control socket (fd 3).
 //!
-//! It cannot open a connection. It gets its listener with `Config`, and asks `agentd` for every
+//! It cannot open a connection. It gets its listeners with `Config`, and asks `agentd` for every
 //! upstream connection by the index of an approved route.
 
 #![deny(unsafe_code)]

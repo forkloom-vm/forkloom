@@ -10,15 +10,16 @@
 mod tls;
 
 use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::time::{Duration, Instant};
 
 use agentd::egress::{Egress, EgressSettings};
-use agentd::proto::{EgressRoute, EgressState};
+use agentd::proto::{EgressRoute, EgressState, TlsRoute};
 use aos_gw::{AuditOutcome, AuditStore};
-use aos_sandbox::egress::{EgressGuard, EgressListeners};
+use aos_sandbox::egress::{EgressGuard, EgressListeners, NetListeners};
 use aos_types::EpochId;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -61,22 +62,42 @@ struct GatewayVm {
     gateways: Mutex<HashMap<WorldId, Box<dyn EgressGuard>>>,
     /// Fail once the gateway runs, as a VM that does not boot would.
     fail_boot: AtomicBool,
+    /// Worlds have a network, and where the first TLS port of each is served.
+    net: AtomicBool,
+    tls: Mutex<HashMap<WorldId, SocketAddr>>,
 }
 
 impl SandboxBackend for GatewayVm {
     fn enabled_drivers(&self) -> Vec<String> {
         self.vm.enabled_drivers()
     }
+    fn network(&self) -> Result<(), String> {
+        let net = self.net.load(Ordering::SeqCst);
+        net.then_some(()).ok_or("no --fc-net".into())
+    }
     fn spawn_world(&self, spec: SpawnWorldSpec) -> Result<(), BackendError> {
         let id = spec.world_id;
         let gateway = spec.egress.as_ref().map(|egress| {
-            let listener = UnixListener::bind(self.dir.join(id.to_string())).unwrap();
+            let vsock = egress
+                .serves_http()
+                .then(|| UnixListener::bind(self.dir.join(id.to_string())).unwrap());
+            let tcp = || TcpListener::bind("127.0.0.1:0").unwrap();
+            let tls: Vec<_> = egress.tls_ports().iter().map(|_| tcp()).collect();
+            let first = tls.first().map(|l| (id, l.local_addr().unwrap()));
+            self.tls.lock().unwrap().extend(first);
+            let listeners = EgressListeners {
+                vsock: vsock.map(Into::into),
+                net: first.map(|_| NetListeners {
+                    dns: tcp().into(),
+                    tls: tls.into_iter().map(Into::into).collect(),
+                }),
+            };
             let runtime = tokio::runtime::Handle::current();
             // The gateway must outlive the thread that starts it.
             std::thread::scope(|s| {
                 let start = || {
                     let _in = runtime.enter();
-                    egress.launch(EgressListeners { vsock: listener.into(), net: None })
+                    egress.launch(listeners)
                 };
                 s.spawn(start).join().unwrap()
             })
@@ -480,4 +501,103 @@ async fn a_world_that_does_not_boot_leaves_no_gateway_and_a_free_key() {
 
     let w = create(&live.svc, &req).await.unwrap();
     assert!(live.get(&w.world_id, "/api.test/").await.ends_with("hello"));
+}
+
+fn with_tls(disk: &str, key: &str, routes: &[(&str, u32)]) -> CreateWorldRequest {
+    let route = |(host, port): &(&str, u32)| TlsRoute {
+        host: (*host).into(),
+        port: *port,
+    };
+    CreateWorldRequest {
+        tls_routes: routes.iter().map(route).collect(),
+        ..with_egress(disk, key, vec![])
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tls_routes_need_a_network_and_a_server_of_ones_own() {
+    let Some(live) = Live::new("tls-refused").await else {
+        return;
+    };
+    let ask = async |routes: &[(&str, u32)]| create(&live.svc, &with_tls(&live.disk, "k", routes)).await;
+    let err = ask(&[("api.test", 0)]).await.unwrap_err();
+    let unavailable = (tonic::Code::Unimplemented, ErrorCode::DriverUnavailable);
+    assert_refused(&err, unavailable.0, unavailable.1, "--fc-net");
+    let mut namespace = with_tls(&live.disk, "k", &[("api.test", 0)]);
+    namespace.driver = DriverKind::Namespace as i32;
+    let err = create(&live.svc, &namespace).await.unwrap_err();
+    assert_refused(&err, unavailable.0, unavailable.1, "FIRECRACKER");
+
+    live.vm.net.store(true, Ordering::SeqCst);
+    let ports: Vec<_> = (1..10).map(|p| ("a.test", p)).collect();
+    for (routes, says) in [
+        (&[("10.0.0.1", 0)][..], "TLS route 0"),
+        (&[("a.test", 0), ("x.github.io", 0)], "TLS route 1"),
+        (&[("a.test", 0), ("A.test.", 443)], "TLS route 1 is there twice"),
+        (&[("a.test", 53)], "port"),
+        (&[("a.test", 70_000)], "port 70000"),
+        (&ports, "8 different ports"),
+    ] {
+        let err = ask(routes).await.unwrap_err();
+        let invalid = (tonic::Code::InvalidArgument, ErrorCode::InvalidArgument);
+        assert_refused(&err, invalid.0, invalid.1, says);
+    }
+    live.assert_nothing_left();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tls_route_leads_to_the_upstream_itself() {
+    let Some(live) = Live::new("tls-live").await else {
+        return;
+    };
+    live.vm.net.store(true, Ordering::SeqCst);
+    let req = with_tls(&live.disk, "k", &[("api.test", 0)]);
+    let w = create(&live.svc, &req).await.unwrap();
+    assert_eq!(w.egress_state(), EgressState::Active);
+    let id: WorldId = w.world_id.parse().unwrap();
+    let gateway = live.vm.tls.lock().unwrap()[&id];
+
+    let ca = aos_gw::client_tls_config(Some(tls::CA)).unwrap();
+    let connector = tokio_rustls::TlsConnector::from(ca);
+    let tcp = tokio::net::TcpStream::connect(gateway).await.unwrap();
+    let name = "api.test".try_into().unwrap();
+    let mut s = connector.connect(name, tcp).await.unwrap();
+    s.write_all(b"GET /secret-path HTTP/1.1\r\n\r\n").await.unwrap();
+    let mut res = String::new();
+    s.read_to_string(&mut res).await.unwrap();
+    assert!(res.ends_with("hello"), "{res}");
+    drop(s);
+    // Nothing was added to the request.
+    let seen = live.seen.lock().unwrap().remove(0);
+    assert_eq!(seen, "GET /secret-path HTTP/1.1\r\n\r\n");
+
+    let tcp = tokio::net::TcpStream::connect(gateway).await.unwrap();
+    let name = "other.test".try_into().unwrap();
+    let err = connector.connect(name, tcp).await.unwrap_err();
+    assert!(err.to_string().to_lowercase().contains("alert"), "{err}");
+
+    until("three records", || {
+        live.audit.read_records(id).unwrap().len() == 3
+    });
+    let mut got: Vec<_> = live.audit.read_records(id).unwrap();
+    got.sort_by(|a, b| a.detail.cmp(&b.detail));
+    let got: Vec<_> = got
+        .iter()
+        .map(|r| (r.method.as_str(), r.host.as_str(), r.path.as_str(), r.detail.as_deref()))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("TLS", "other.test", "", Some("NoRoute")),
+            ("TLS", "api.test", "", Some("TunnelClosed")),
+            ("TLS", "api.test", "", Some("TunnelOpened")),
+        ]
+    );
+
+    // The routes are part of what the key stands for.
+    let other = with_tls(&live.disk, "k", &[("api.test", 0), ("b.test", 0)]);
+    let err = create(&live.svc, &other).await.unwrap_err();
+    assert_eq!(error_code(&err), ErrorCode::IdempotencyConflict as i32);
+    live.destroy(&w).await;
+    live.assert_nothing_left();
 }

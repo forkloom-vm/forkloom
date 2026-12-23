@@ -1,10 +1,10 @@
 //! Control channel between `agentd` and one World's `aos-gw-worker` (R-023 design, section 4).
 //!
 //! Frames are a 4-byte big-endian length followed by that many bytes of JSON, on an `AF_UNIX`
-//! `SOCK_STREAM` socketpair. `Config` carries the listener and each `Connected` carries the
-//! upstream socket, as one `SCM_RIGHTS` fd on the frame's first byte. A stream socket never
-//! merges two messages that both carry fds into one read, and it keeps their order, so a
-//! receiver may queue fds as they arrive and take one per such frame.
+//! `SOCK_STREAM` socketpair. `Config`, the first message, carries the listeners and each
+//! `Connected` carries the upstream socket, as `SCM_RIGHTS` fds on the frame's first byte. A
+//! stream socket never merges two messages that both carry fds into one read, and it keeps their
+//! order, so a receiver may queue fds as they arrive and take one per `Connected`.
 //!
 //! `agentd` treats everything the gateway sends as untrusted.
 
@@ -18,7 +18,9 @@ use zeroize::Zeroizing;
 
 use crate::audit::GatewayEvent;
 use crate::error::{GwError, Result};
-use crate::policy::{AllowedMethod, CapabilityPolicy, CredentialInjection, RouteRule, SecretValue};
+use crate::policy::{
+    AllowedMethod, CapabilityPolicy, CredentialInjection, RouteRule, SecretValue, dns_name,
+};
 use crate::upstream::ConnectFailure;
 
 /// Largest frame `agentd` sends (`Config`).
@@ -27,10 +29,17 @@ pub const MAX_TO_GATEWAY_FRAME: usize = 2 * 1024 * 1024;
 pub const MAX_FROM_GATEWAY_FRAME: usize = 64 * 1024;
 /// Most events in one `Audit` frame, and the length of the gateway's event queue.
 pub const MAX_EVENTS: usize = 256;
-/// Most `Connect` requests without an answer plus upstream connections still open.
+/// Most `Connect` requests without an answer. Also the most open upstream connections for HTTP
+/// routes, and the most for TLS routes.
 pub const MAX_CONNECTS: usize = 64;
-/// Most routes of one World.
+/// `Connect` requests per second, and at once. The gateway keeps to it by itself.
+pub const CONNECT_RATE: (u32, u32) = (100, 200);
+/// Most HTTP routes of one World, and most TLS routes.
 pub const MAX_ROUTES: usize = 64;
+/// Most different ports of one World's TLS routes. Each has a listener.
+pub const MAX_TLS_PORTS: usize = 8;
+/// Where the gateway answers DNS queries, so no TLS route can have it.
+pub const DNS_PORT: u16 = 53;
 /// Most bytes of distinct secrets of one World. The reflection scanner needs many times that
 /// much memory, and the gateway has 256 MiB in total.
 pub const MAX_TOTAL_SECRET_BYTES: usize = 64 * 1024;
@@ -38,7 +47,7 @@ pub const MAX_TOTAL_SECRET_BYTES: usize = 64 * 1024;
 /// `agentd` to gateway.
 #[derive(Serialize, Deserialize)]
 pub enum ToGateway {
-    /// First message, with the listener fd.
+    /// First message, with the listeners ([`GatewayConfig::listeners`]).
     Config(Box<GatewayConfig>),
     /// Answer to `Connect`, with the connected, non-blocking socket.
     Connected { req_id: u32 },
@@ -53,12 +62,19 @@ pub enum ToGateway {
 pub enum FromGateway {
     /// The configuration is valid and connections are being accepted.
     Ready,
-    /// Connect to the upstream of the route at this index.
-    Connect { req_id: u32, route: u32 },
+    /// Connect to the upstream of this route.
+    Connect { req_id: u32, route: RouteIndex },
     /// Audit events, oldest first.
     Audit { events: Vec<GatewayEvent> },
     /// Answer to a worker started with `--self-test`.
     Probes(Vec<(String, String)>),
+}
+
+/// A route by its place in [`GatewayConfig`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RouteIndex {
+    Http(u32),
+    Tls(u32),
 }
 
 /// Everything a gateway needs to know. No `Debug`: it holds secrets.
@@ -67,8 +83,30 @@ pub struct GatewayConfig {
     pub world_id: WorldId,
     pub epoch: EpochId,
     pub routes: Vec<RouteConfig>,
+    pub tls_routes: Vec<TlsRouteConfig>,
     /// PEM certificates trusted in addition to the built-in roots.
     pub extra_ca_pem: Option<String>,
+}
+
+/// A server whose TLS connections are passed through.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TlsRouteConfig {
+    /// Canonical DNS name.
+    pub host: String,
+    pub port: u16,
+}
+
+/// The ports of `routes`, each once, in the order of their first appearance. There is one TLS
+/// listener for each, in this order.
+#[must_use]
+pub fn tls_ports(routes: &[TlsRouteConfig]) -> Vec<u16> {
+    let mut ports = Vec::new();
+    for r in routes {
+        if !ports.contains(&r.port) {
+            ports.push(r.port);
+        }
+    }
+    ports
 }
 
 /// One approved route.
@@ -100,11 +138,39 @@ impl fmt::Debug for CredentialConfig {
 }
 
 impl GatewayConfig {
-    /// Validate the routes and build the policy the proxy enforces. Route indexes are kept.
+    /// How many listeners come with this configuration: one for the reverse proxy if there are
+    /// HTTP routes; if there are TLS routes, one for DNS and one for each of [`tls_ports`]. That
+    /// is also their order.
+    #[must_use]
+    pub fn listeners(&self) -> usize {
+        let net = match tls_ports(&self.tls_routes).len() {
+            0 => 0,
+            n => 1 + n,
+        };
+        usize::from(!self.routes.is_empty()) + net
+    }
+
+    /// Validate all routes and build the policy the proxy enforces. Route indexes are kept.
     pub fn policy(&self) -> Result<CapabilityPolicy> {
         let bad = |m: String| Err(GwError::InvalidPolicy(m));
-        if self.routes.is_empty() || self.routes.len() > MAX_ROUTES {
-            return bad(format!("a gateway needs 1..={MAX_ROUTES} routes"));
+        if self.listeners() == 0 {
+            return bad("a gateway needs a route".into());
+        }
+        if self.routes.len().max(self.tls_routes.len()) > MAX_ROUTES {
+            return bad(format!("a world has at most {MAX_ROUTES} routes of a kind"));
+        }
+        if tls_ports(&self.tls_routes).len() > MAX_TLS_PORTS {
+            return bad(format!(
+                "the TLS routes of a world have at most {MAX_TLS_PORTS} different ports"
+            ));
+        }
+        for (i, r) in self.tls_routes.iter().enumerate() {
+            if dns_name(&r.host).as_ref() != Some(&r.host) || matches!(r.port, 0 | DNS_PORT) {
+                return bad(format!("TLS route {i} has a bad host or port"));
+            }
+            if self.tls_routes[..i].contains(r) {
+                return bad(format!("TLS route {i} is there twice"));
+            }
         }
         let mut secrets: Vec<&str> = self
             .routes
@@ -226,8 +292,51 @@ mod tests {
                     }),
                 })
                 .collect(),
+            tls_routes: Vec::new(),
             extra_ca_pem: None,
         }
+    }
+
+    fn tls(host: &str, port: u16) -> TlsRouteConfig {
+        TlsRouteConfig {
+            host: host.into(),
+            port,
+        }
+    }
+
+    #[test]
+    fn tls_routes_are_checked_and_say_how_many_listeners_there_are() {
+        let with = |http: &[&str], tls_routes: &[TlsRouteConfig]| GatewayConfig {
+            tls_routes: tls_routes.to_vec(),
+            ..config(http)
+        };
+        let secret = ["0123456789abcdef"];
+        for (http, routes, listeners) in [
+            (&secret[..], vec![], 1),
+            (&[], vec![tls("a.test", 443)], 2),
+            (&[], vec![tls("a.test", 443), tls("b.test", 443)], 2),
+            (&secret, vec![tls("a.test", 8443), tls("a.test", 443)], 4),
+        ] {
+            let c = with(http, &routes);
+            c.policy().unwrap();
+            assert_eq!(c.listeners(), listeners);
+        }
+        let many = |n: u16| (1..=n).map(|p| tls("a.test", p)).collect::<Vec<_>>();
+        with(&[], &many(8)).policy().unwrap();
+        for routes in [
+            many(9),
+            vec![tls("a.test", 0)],
+            vec![tls("a.test", 53)],
+            vec![tls("A.test", 443)],
+            vec![tls("10.0.0.1", 443)],
+            vec![tls("a.test", 443), tls("a.test", 443)],
+            (0..65).map(|i| tls(&format!("h{i}.test"), 443)).collect(),
+        ] {
+            assert!(with(&secret, &routes).policy().is_err(), "{routes:?}");
+        }
+        // The order of the listeners.
+        let routes = [tls("a.test", 8443), tls("b.test", 443), tls("c.test", 8443)];
+        assert_eq!(tls_ports(&routes), [8443, 443]);
     }
 
     #[test]
@@ -236,7 +345,7 @@ mod tests {
         wire.extend_from_slice(
             &encode(&FromGateway::Connect {
                 req_id: 7,
-                route: 1,
+                route: RouteIndex::Tls(1),
             })
             .unwrap(),
         );
@@ -248,7 +357,7 @@ mod tests {
                 seen.push(format!("{m:?}"));
             }
         }
-        assert_eq!(seen, ["Ready", "Connect { req_id: 7, route: 1 }"]);
+        assert_eq!(seen, ["Ready", "Connect { req_id: 7, route: Tls(1) }"]);
 
         let mut buf = FrameBuf::default();
         buf.push(&(MAX_FROM_GATEWAY_FRAME as u32 + 1).to_be_bytes());

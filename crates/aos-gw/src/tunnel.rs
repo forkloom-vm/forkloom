@@ -1,0 +1,587 @@
+//! What a World's network leads to (R-030 design, section 6): DNS for the names of its TLS
+//! routes, and TLS connections to them, passed through without being decrypted.
+//!
+//! The listeners discard a connection that is closed (`SO_LINGER` of zero), so that a guest
+//! cannot keep the network namespace of a destroyed World alive. Whatever is to arrive must
+//! therefore be waited for: [`reply`] and [`Lingering`] do that for a limited time.
+//!
+//! As in the reverse proxy, a connection's future owns all it uses, and nothing is detached.
+
+use std::collections::VecDeque;
+use std::future::pending;
+use std::io;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::task::{JoinHandle, JoinSet};
+use tokio::time::{Instant, sleep, sleep_until, timeout};
+use tokio_util::sync::CancellationToken;
+
+use crate::audit::{AuditOutcome, EventDetail, EventKind, GatewayEvent};
+use crate::client_hello::{ClientHello, HelloError, MAX_CLIENT_HELLO};
+use crate::control::TlsRouteConfig;
+use crate::dns;
+use crate::report::Reporter;
+use crate::upstream::{ConnectFailure, Io, TunnelConnector};
+
+/// Pause after a failed `accept`, which is usually a lack of file descriptors.
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
+/// Buffer of each direction. The first of them holds the ClientHello.
+const BUFFER: usize = MAX_CLIENT_HELLO;
+
+/// TLS alerts: the name is not one of the routes', and everything else.
+const UNRECOGNIZED_NAME: u8 = 112;
+const INTERNAL_ERROR: u8 = 80;
+
+/// Limits on the connections from one World's network.
+#[derive(Debug, Clone, Copy)]
+pub struct TunnelLimits {
+    /// TLS connections at a time, on all ports together. Further ones are closed at once.
+    pub tunnels: usize,
+    /// Time for a complete ClientHello.
+    pub hello: Duration,
+    /// Time for the upstream connection.
+    pub connect: Duration,
+    /// Longest silence in both directions.
+    pub idle: Duration,
+    /// How long a connection that has ended may take to deliver its last bytes.
+    pub linger: Duration,
+    /// How many may do that at a time. The oldest makes room.
+    pub lingering: usize,
+    /// The same time for an alert or a DNS answer, whose connections keep their places.
+    pub reply: Duration,
+    /// DNS connections at a time.
+    pub queries: usize,
+    /// Time for a complete DNS query.
+    pub query: Duration,
+    /// How long connections may go on once the gateway drains.
+    pub drain: Duration,
+    /// How often refused connections are summed up in one audit event.
+    pub summary_interval: Duration,
+}
+
+impl Default for TunnelLimits {
+    fn default() -> Self {
+        Self {
+            tunnels: 64,
+            hello: Duration::from_secs(10),
+            connect: Duration::from_secs(10),
+            idle: Duration::from_secs(600),
+            linger: Duration::from_secs(10),
+            lingering: 64,
+            reply: Duration::from_secs(1),
+            queries: 16,
+            query: Duration::from_secs(5),
+            drain: Duration::from_secs(60),
+            summary_interval: Duration::from_secs(5),
+        }
+    }
+}
+
+/// Serves the listeners in one World's network.
+pub struct TunnelServer {
+    pub dns: TcpListener,
+    /// By port.
+    pub tls: Vec<(u16, TcpListener)>,
+    pub routes: Vec<TlsRouteConfig>,
+    /// What the names of the routes resolve to: where the listeners are.
+    pub address: [u8; 4],
+    pub connector: Arc<dyn TunnelConnector>,
+    pub audit: Arc<Reporter>,
+    pub limits: TunnelLimits,
+}
+
+/// A running [`TunnelServer`].
+#[derive(Debug)]
+pub struct TunnelHandle {
+    drain: CancellationToken,
+    join: JoinHandle<()>,
+}
+
+impl TunnelHandle {
+    /// Accept nothing more, and give open connections [`TunnelLimits::drain`] to end.
+    pub fn drain(&self) {
+        self.drain.cancel();
+    }
+
+    /// Wait until the server has ended, which it only does after [`Self::drain`].
+    pub async fn join(self) {
+        let _ = self.join.await;
+    }
+}
+
+struct Shared {
+    routes: Vec<TlsRouteConfig>,
+    address: [u8; 4],
+    connector: Arc<dyn TunnelConnector>,
+    audit: Arc<Reporter>,
+    limits: TunnelLimits,
+    lingering: Lingering,
+    drain: CancellationToken,
+    /// The time to drain is over.
+    cut: CancellationToken,
+}
+
+impl TunnelServer {
+    /// Start serving, on the current runtime.
+    #[must_use]
+    pub fn spawn(self) -> TunnelHandle {
+        let drain = CancellationToken::new();
+        let limits = self.limits;
+        let shared = Arc::new(Shared {
+            routes: self.routes,
+            address: self.address,
+            connector: self.connector,
+            audit: self.audit,
+            limits,
+            lingering: Lingering::default(),
+            drain: drain.clone(),
+            cut: CancellationToken::new(),
+        });
+        let join = tokio::spawn(run(shared, self.dns, self.tls));
+        TunnelHandle { drain, join }
+    }
+}
+
+async fn run(shared: Arc<Shared>, dns: TcpListener, tls: Vec<(u16, TcpListener)>) {
+    let limits = shared.limits;
+    let queries = Arc::new(Semaphore::new(limits.queries));
+    let tunnels = Arc::new(Semaphore::new(limits.tunnels));
+    let mut listeners = JoinSet::new();
+    listeners.spawn(accept(dns, None, queries, Arc::clone(&shared)));
+    for (port, l) in tls {
+        let tunnels = Arc::clone(&tunnels);
+        listeners.spawn(accept(l, Some(port), tunnels, Arc::clone(&shared)));
+    }
+    let serve = async { while listeners.join_next().await.is_some() {} };
+    let summaries = async {
+        loop {
+            sleep(limits.summary_interval).await;
+            shared.audit.send_summaries().await;
+        }
+    };
+    let cut = async {
+        shared.drain.cancelled().await;
+        sleep(limits.drain).await;
+        shared.cut.cancel();
+        pending::<()>().await;
+    };
+    tokio::select! {
+        () = serve => {}
+        () = summaries => {}
+        () = cut => {}
+    }
+    shared.audit.send_summaries().await;
+}
+
+/// Accept until drained, then wait for the connections. `port` is `None` for DNS.
+async fn accept(
+    listener: TcpListener,
+    port: Option<u16>,
+    places: Arc<Semaphore>,
+    shared: Arc<Shared>,
+) {
+    let mut conns = JoinSet::new();
+    loop {
+        let accepted = tokio::select! {
+            biased;
+            () = shared.drain.cancelled() => break,
+            Some(_) = conns.join_next() => continue,
+            a = listener.accept() => a,
+        };
+        let Ok((client, _)) = accepted else {
+            sleep(ACCEPT_BACKOFF).await;
+            continue;
+        };
+        let place = Arc::clone(&places).try_acquire_owned();
+        match (place, port) {
+            (Ok(place), Some(port)) => {
+                conns.spawn(tunnel(client, port, place, Arc::clone(&shared)));
+            }
+            (Ok(place), None) => {
+                conns.spawn(query(client, place, Arc::clone(&shared)));
+            }
+            (Err(_), port) => {
+                let kind = port.map_or(EventKind::Dns, |_| EventKind::Tls);
+                shared.audit.count(kind, EventDetail::Connections);
+            }
+        }
+    }
+    drop(listener);
+    while conns.join_next().await.is_some() {}
+}
+
+/// Answer one DNS query.
+async fn query(mut client: TcpStream, _place: OwnedSemaphorePermit, shared: Arc<Shared>) {
+    let read = async {
+        let len = usize::from(client.read_u16().await.ok()?);
+        let mut q = vec![0; len.min(dns::MAX_QUERY)];
+        if len > q.len() {
+            return None;
+        }
+        client.read_exact(&mut q).await.ok()?;
+        Some(q)
+    };
+    let query = timeout(shared.limits.query, read).await.ok().flatten();
+    let allowed = |name: &str| shared.routes.iter().any(|r| r.host == name);
+    let Some(answer) = query.and_then(|q| dns::answer(&q, shared.address, allowed)) else {
+        return shared.audit.count(EventKind::Dns, EventDetail::Malformed);
+    };
+    if let Some(name) = answer.denied {
+        let mut event = GatewayEvent::of(EventKind::Dns, &name);
+        event.outcome = AuditOutcome::Denied;
+        event.detail = Some(EventDetail::NoRoute);
+        shared.audit.refused(event);
+    }
+    // At most 512 bytes and 28 more.
+    let mut message = (answer.message.len() as u16).to_be_bytes().to_vec();
+    message.extend(answer.message);
+    reply(client, &message, shared.limits.reply).await;
+}
+
+/// Send `message` as the last thing and close, once the client has closed too or after `wait`.
+async fn reply(mut client: TcpStream, message: &[u8], wait: Duration) {
+    // A client that has already said it is done will not show when it has the message.
+    let done = matches!(client.try_read(&mut [0]), Ok(0));
+    let deliver = async {
+        if client.write_all(message).await.is_err() || client.shutdown().await.is_err() {
+            return;
+        }
+        if done {
+            pending::<()>().await;
+        }
+        let mut rest = [0; 1024];
+        while matches!(client.read(&mut rest).await, Ok(1..)) {}
+    };
+    let _ = timeout(wait, deliver).await;
+}
+
+async fn alert(client: TcpStream, what: u8, limits: &TunnelLimits) {
+    // A fatal alert in a TLS 1.2 record, which every version understands.
+    reply(client, &[21, 3, 3, 0, 2, 2, what], limits.reply).await;
+}
+
+/// Bytes a client has sent that nobody has read.
+struct Buffer {
+    bytes: Box<[u8]>,
+    len: usize,
+}
+
+impl Buffer {
+    fn new() -> Self {
+        Self {
+            bytes: vec![0; BUFFER].into(),
+            len: 0,
+        }
+    }
+}
+
+enum NoHello {
+    Closed,
+    Bad(HelloError),
+}
+
+/// Read until the ClientHello is complete, and perhaps a little further.
+async fn read_hello(client: &mut TcpStream, buf: &mut Buffer) -> Result<String, NoHello> {
+    let mut hello = ClientHello::default();
+    loop {
+        // Never without room: a hello that fills the buffer is complete or too long.
+        match client.read(&mut buf.bytes[buf.len..]).await {
+            Ok(n @ 1..) => buf.len += n,
+            _ => return Err(NoHello::Closed),
+        }
+        match hello.advance(&buf.bytes[..buf.len]) {
+            Ok(Some(name)) => return Ok(name),
+            Ok(None) if buf.len == buf.bytes.len() => {
+                return Err(NoHello::Bad(HelloError::TooLong));
+            }
+            Ok(None) => {}
+            Err(e) => return Err(NoHello::Bad(e)),
+        }
+    }
+}
+
+const fn hello_detail(e: HelloError) -> EventDetail {
+    match e {
+        HelloError::Malformed => EventDetail::HelloMalformed,
+        HelloError::TooLong => EventDetail::HelloTooLong,
+        HelloError::NoName => EventDetail::ServerNameMissing,
+        HelloError::BadName => EventDetail::ServerNameInvalid,
+        HelloError::Encrypted => EventDetail::ServerNameEncrypted,
+    }
+}
+
+/// Serve one TLS connection to `port`, from its ClientHello to its end.
+async fn tunnel(
+    mut client: TcpStream,
+    port: u16,
+    place: OwnedSemaphorePermit,
+    shared: Arc<Shared>,
+) {
+    let limits = &shared.limits;
+    let audit = &shared.audit;
+    let on_port = |host: &str| match port {
+        443 => host.to_owned(),
+        _ => format!("{host}:{port}"),
+    };
+    let refuse = |mut event: GatewayEvent, outcome, why| {
+        event.outcome = outcome;
+        event.detail = Some(why);
+        audit.refused(event);
+    };
+
+    let mut first = Buffer::new();
+    let nameless = || GatewayEvent::of(EventKind::Tls, &on_port(""));
+    let name = match timeout(limits.hello, read_hello(&mut client, &mut first)).await {
+        Ok(Ok(name)) => name,
+        Ok(Err(NoHello::Closed)) => {
+            let why = EventDetail::HelloMalformed;
+            return refuse(nameless(), AuditOutcome::ClientAborted, why);
+        }
+        Ok(Err(NoHello::Bad(e))) => {
+            refuse(nameless(), AuditOutcome::Denied, hello_detail(e));
+            return alert(client, UNRECOGNIZED_NAME, limits).await;
+        }
+        Err(_) => {
+            refuse(nameless(), AuditOutcome::Denied, EventDetail::HelloTimeout);
+            return alert(client, UNRECOGNIZED_NAME, limits).await;
+        }
+    };
+
+    let mut event = GatewayEvent::of(EventKind::Tls, &on_port(&name));
+    let wanted = TlsRouteConfig { host: name, port };
+    let Some(route) = shared.routes.iter().position(|r| *r == wanted) else {
+        refuse(event, AuditOutcome::Denied, EventDetail::NoRoute);
+        return alert(client, UNRECOGNIZED_NAME, limits).await;
+    };
+    event.route = u32::try_from(route).ok();
+    // Both events of a connection have their places before the upstream hears of it.
+    let (Some(opened), Some(closed)) = (audit.reserve(), audit.reserve()) else {
+        audit.count(EventKind::Tls, EventDetail::QueueFull);
+        return alert(client, INTERNAL_ERROR, limits).await;
+    };
+    let failure = match timeout(limits.connect, shared.connector.connect(route)).await {
+        Ok(Ok(upstream)) => Ok(upstream),
+        Ok(Err(e)) => Err(match e {
+            ConnectFailure::Busy => (None, EventDetail::Connections),
+            ConnectFailure::Audit => (None, EventDetail::AuditUnavailable),
+            ConnectFailure::Dns => (Some(AuditOutcome::UpstreamError), EventDetail::DnsFailed),
+            ConnectFailure::Ssrf => (
+                Some(AuditOutcome::SsrfBlocked),
+                EventDetail::ForbiddenAddress,
+            ),
+            ConnectFailure::Connect => (
+                Some(AuditOutcome::UpstreamError),
+                EventDetail::ConnectFailed,
+            ),
+        }),
+        Err(_) => Err((
+            Some(AuditOutcome::UpstreamError),
+            EventDetail::ConnectTimeout,
+        )),
+    };
+    let upstream = match failure {
+        Ok(upstream) => upstream,
+        Err((outcome, why)) => {
+            drop((opened, closed));
+            match outcome {
+                Some(outcome) => refuse(event, outcome, why),
+                None => audit.count(EventKind::Tls, why),
+            }
+            return alert(client, INTERNAL_ERROR, limits).await;
+        }
+    };
+
+    event.outcome = AuditOutcome::Allowed;
+    event.detail = Some(EventDetail::TunnelOpened);
+    opened.send(event.clone());
+    let mut end = EndEvent {
+        place: Some(closed),
+        event,
+        up: AtomicU64::new(0),
+        down: AtomicU64::new(0),
+    };
+    let how = pass_through(&mut client, upstream, first, &end, &shared).await;
+    // The upstream connection is closed by now.
+    end.finish(&how);
+    if let End::Complete { delivered: false } = how {
+        drop(place);
+        shared.lingering.wait(limits).await;
+    }
+}
+
+/// The last event of a connection and its reserved place. Exactly one event comes out, also when
+/// the connection is dropped.
+struct EndEvent {
+    place: Option<mpsc::OwnedPermit<GatewayEvent>>,
+    event: GatewayEvent,
+    /// Bytes to the upstream and to the client.
+    up: AtomicU64,
+    down: AtomicU64,
+}
+
+impl EndEvent {
+    fn finish(&mut self, how: &End) {
+        let Some(place) = self.place.take() else {
+            return;
+        };
+        let (outcome, why) = match how {
+            End::Complete { .. } => (AuditOutcome::Allowed, EventDetail::TunnelClosed),
+            End::Client => (AuditOutcome::ClientAborted, EventDetail::TunnelClosed),
+            End::Upstream => (AuditOutcome::UpstreamError, EventDetail::TunnelClosed),
+            End::Idle => (AuditOutcome::LimitExceeded, EventDetail::TunnelIdle),
+            End::Cut => (AuditOutcome::LimitExceeded, EventDetail::Draining),
+        };
+        self.event.timestamp_ms = crate::AuditRecord::now_ms();
+        self.event.outcome = outcome;
+        self.event.detail = Some(why);
+        self.event.bytes_in = self.up.load(Ordering::Relaxed);
+        self.event.bytes_out = self.down.load(Ordering::Relaxed);
+        place.send(self.event.clone());
+    }
+}
+
+impl Drop for EndEvent {
+    fn drop(&mut self) {
+        self.finish(&End::Cut);
+    }
+}
+
+/// How a connection ended.
+enum End {
+    /// Both sides have said all they had to. `delivered`: the client did so after it could see
+    /// the end of the upstream's data.
+    Complete {
+        delivered: bool,
+    },
+    /// This side broke off.
+    Client,
+    Upstream,
+    Idle,
+    /// The gateway is draining, or gone.
+    Cut,
+}
+
+/// Copy both ways until both ends are reached or something fails.
+async fn pass_through(
+    client: &mut TcpStream,
+    upstream: Box<dyn Io>,
+    first: Buffer,
+    end: &EndEvent,
+    shared: &Shared,
+) -> End {
+    let (mut from_client, mut to_client) = client.split();
+    let (mut from_upstream, mut to_upstream) = tokio::io::split(upstream);
+    let start = Instant::now();
+    // Milliseconds from `start` to the last progress.
+    let active = AtomicU64::new(0);
+    let progress = |count: &AtomicU64, n: usize| {
+        count.fetch_add(n as u64, Ordering::Relaxed);
+        active.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
+    };
+    let all_sent = AtomicBool::new(false);
+    let up = async {
+        copy(&mut from_client, &mut to_upstream, first, |n| {
+            progress(&end.up, n);
+        })
+        .await
+        .map_err(|side| match side {
+            Side::Reader => End::Client,
+            Side::Writer => End::Upstream,
+        })?;
+        Ok(all_sent.load(Ordering::Relaxed))
+    };
+    let down = async {
+        copy(&mut from_upstream, &mut to_client, Buffer::new(), |n| {
+            progress(&end.down, n);
+        })
+        .await
+        .map_err(|side| match side {
+            Side::Reader => End::Upstream,
+            Side::Writer => End::Client,
+        })?;
+        all_sent.store(true, Ordering::Relaxed);
+        Ok(())
+    };
+    let idle = async {
+        loop {
+            let last = start + Duration::from_millis(active.load(Ordering::Relaxed));
+            if last.elapsed() >= shared.limits.idle {
+                return;
+            }
+            sleep_until(last + shared.limits.idle).await;
+        }
+    };
+    tokio::select! {
+        r = async { tokio::try_join!(up, down) } => match r {
+            Ok((delivered, ())) => End::Complete { delivered },
+            Err(end) => end,
+        },
+        () = idle => End::Idle,
+        () = shared.cut.cancelled() => End::Cut,
+    }
+}
+
+enum Side {
+    Reader,
+    Writer,
+}
+
+/// Send what is in `buf`, then all that `from` has, then its end.
+async fn copy(
+    from: &mut (impl AsyncRead + Unpin),
+    to: &mut (impl AsyncWrite + Unpin),
+    mut buf: Buffer,
+    progress: impl Fn(usize),
+) -> Result<(), Side> {
+    loop {
+        let mut rest = &buf.bytes[..buf.len];
+        while !rest.is_empty() {
+            match to.write(rest).await {
+                Ok(n @ 1..) => {
+                    progress(n);
+                    rest = &rest[n..];
+                }
+                _ => return Err(Side::Writer),
+            }
+        }
+        buf.len = from
+            .read(&mut buf.bytes)
+            .await
+            .map_err(|_: io::Error| Side::Reader)?;
+        if buf.len == 0 {
+            return to.shutdown().await.map_err(|_| Side::Writer);
+        }
+    }
+}
+
+/// Connections that are over, but whose last bytes may still be on their way. The client was the
+/// first to say that it is done, so nothing shows when it has them.
+#[derive(Default)]
+struct Lingering(Mutex<VecDeque<Arc<CancellationToken>>>);
+
+impl Lingering {
+    /// Return when the connection may be closed.
+    async fn wait(&self, limits: &TunnelLimits) {
+        let me = Arc::new(CancellationToken::new());
+        {
+            let mut all = self.list();
+            all.push_back(Arc::clone(&me));
+            if all.len() > limits.lingering
+                && let Some(oldest) = all.pop_front()
+            {
+                oldest.cancel();
+            }
+        }
+        let _ = timeout(limits.linger, me.cancelled()).await;
+        self.list().retain(|t| !Arc::ptr_eq(t, &me));
+    }
+
+    fn list(&self) -> std::sync::MutexGuard<'_, VecDeque<Arc<CancellationToken>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}

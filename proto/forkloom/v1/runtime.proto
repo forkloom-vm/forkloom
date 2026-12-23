@@ -52,7 +52,7 @@ enum WorldStateKind {
   WORLD_STATE_LOST = 3;
 }
 
-// What a running world's egress gateway does. Ended worlds report NONE.
+// What a running world's egress gateway, which serves routes of both kinds, does. Ended worlds report NONE.
 enum EgressState {
   // The world was created without egress routes.
   EGRESS_STATE_NONE = 0;
@@ -416,6 +416,18 @@ message CreateWorldRequest {
   // What a FIRECRACKER world may reach through http://127.0.0.1:19080/<host>[:<port>]/<path>;
   // at most 64 routes. Empty: nothing. Never inherited from the base frame. Since api_minor 6.
   repeated EgressRoute egress = 7;
+  // TLS servers a FIRECRACKER world may connect to directly, by name; at most 64, with at most 8
+  // different ports. The daemon must run with --fc-net. The connections are passed through and
+  // not decrypted: whatever a listed server accepts can be sent to it. Empty: none. Never
+  // inherited from the base frame. Since api_minor 7.
+  repeated TlsRoute tls_routes = 8;
+}
+
+message TlsRoute {
+  // Exact DNS name; addresses, wildcards and domains of shared hosting platforms are refused.
+  string host = 1;
+  // 0 means 443. Not 53.
+  uint32 port = 2;
 }
 
 // HTTPS requests a world may send to one upstream.

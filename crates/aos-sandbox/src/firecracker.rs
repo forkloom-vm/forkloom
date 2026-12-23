@@ -690,6 +690,11 @@ mod linux_impl {
             self.net_error.as_deref()
         }
 
+        /// Whether Worlds have a network.
+        pub fn has_net(&self) -> bool {
+            self.cfg.net.is_some()
+        }
+
         /// Set up the network of a World once, with a listener, and remove it.
         fn try_net(&self) -> Result<(), SandboxError> {
             let path = self.cfg.jail_root.join("netns").join("probe");
@@ -1105,9 +1110,12 @@ mod linux_impl {
             let net = self.create_netns(&world.netns, h, tls_ports)?;
             if let Some(egress) = egress {
                 // Before the jailer: no process of H exists yet that could swap the socket.
-                let vsock = bind_egress_socket(&world.dir.join("root"), h)
+                let vsock = egress
+                    .serves_http()
+                    .then(|| bind_egress_socket(&world.dir.join("root"), h))
+                    .transpose()
                     .map_err(|e| SandboxError::spawn("bind_egress_socket", e))?
-                    .into();
+                    .map(Into::into);
                 world.egress = Some(egress.launch(EgressListeners { vsock, net })?);
             }
             let fsize = disk_size.max(cfg.mem_mib.saturating_mul(1 << 20));

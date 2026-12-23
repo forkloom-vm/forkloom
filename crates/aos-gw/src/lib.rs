@@ -8,6 +8,7 @@
 //! | [`policy`] | Fine-grained capability rules (`host + path_prefix + methods`), host-side credential injection, path smuggling guards, and SSRF IP blocklist |
 //! | [`l1_proxy`] | Async HTTP/1.1 reverse-proxy gateway to approved HTTPS upstreams (TCP / UDS / pre-bound listener fd) |
 //! | [`upstream`] | Who opens the upstream connection ([`Connector`]) and the TLS settings on top of it |
+//! | [`dns`], [`client_hello`], [`tunnel`] | DNS answers and TLS connections passed through by server name |
 //! | [`control`] | Messages between `agentd` and one world's `aos-gw-worker` |
 //! | [`l3_allowlist`] | Strict L3 domain allowlist (`NXDOMAIN` default), multi-tenant shared CDN rejection, and UDP / QUIC-443 denial |
 //! | [`reflection`] | Sliding-window multi-pattern anti-reflection scanner across arbitrary chunk boundaries (raw, Base64, URL-encoded, hex) |
@@ -16,7 +17,9 @@
 #![forbid(unsafe_code)]
 
 pub mod audit;
+pub mod client_hello;
 pub mod control;
+pub mod dns;
 pub mod epoch;
 pub mod error;
 mod guard;
@@ -24,11 +27,13 @@ pub mod l1_proxy;
 pub mod l3_allowlist;
 pub mod policy;
 pub mod reflection;
+mod report;
+pub mod tunnel;
 pub mod upstream;
 
 pub use audit::{
-    AuditOutcome, AuditRecord, AuditStore, ChainVerificationReport, EventDetail, GatewayEvent,
-    SegmentReceipt,
+    AuditOutcome, AuditRecord, AuditStore, ChainVerificationReport, EventDetail, EventKind,
+    GatewayEvent, SegmentReceipt,
 };
 pub use epoch::{
     ActiveConnectionGuard, BindingKey, EpochAdvanceReport, EpochFenceRegistry, SlotBinding, SlotId,
@@ -49,6 +54,9 @@ pub use reflection::{
     EncodingVariant, OwnedReflectionStream, REDACTION_MARKER, ReflectionMatch, ReflectionScanner,
     ReflectionStream,
 };
+pub use report::Reporter;
+pub use tunnel::{TunnelHandle, TunnelLimits, TunnelServer};
 pub use upstream::{
-    ConnectFailure, ConnectResult, Connector, DirectConnector, Io, client_tls_config,
+    ConnectFailure, ConnectResult, Connector, DirectConnector, Io, TunnelConnector,
+    client_tls_config,
 };

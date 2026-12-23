@@ -13,7 +13,7 @@ use std::time::Duration;
 use aos_gw::{
     AllowedMethod, AuditOutcome, BindingKey, CapabilityPolicy, ConnectFailure, ConnectResult,
     Connector, CredentialInjection, DirectConnector, EpochFenceRegistry, EventDetail, GatewayEvent,
-    GatewayListener, L1ProxyHandle, L1ProxyServer, ProxyLimits, ProxyServices, RouteRule,
+    GatewayListener, L1ProxyHandle, L1ProxyServer, ProxyLimits, ProxyServices, Reporter, RouteRule,
     SecretValue, SlotBinding, SlotId, SsrfPolicy, client_tls_config,
 };
 use aos_types::{EpochId, WorldId};
@@ -129,7 +129,7 @@ impl Gw {
         let services = ProxyServices {
             connector,
             tls: client_tls_config(Some(common::CA)).unwrap(),
-            audit: tx,
+            audit: Arc::new(Reporter::new(tx, &limits)),
         };
         let l = GatewayListener::bind_tcp("127.0.0.1:0".parse().unwrap())
             .await
@@ -921,7 +921,7 @@ async fn draining_finishes_what_runs_and_starts_nothing() {
     let services = ProxyServices {
         connector: loopback(),
         tls: client_tls_config(Some(common::CA)).unwrap(),
-        audit: tx,
+        audit: Arc::new(Reporter::new(tx, &limits)),
     };
     let l = GatewayListener::bind_tcp("127.0.0.1:0".parse().unwrap())
         .await

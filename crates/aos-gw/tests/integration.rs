@@ -23,8 +23,8 @@ use aos_gw::{
     AllowedMethod, AuditOutcome, AuditStore, BindingKey, CapabilityPolicy, CredentialInjection,
     DirectConnector, DnsDecision, DnsDenyReason, DnsRcode, DomainAllowlist, EgressDecision,
     EgressDenyReason, EpochFenceRegistry, GatewayListener, GwError, L1ProxyHandle, L1ProxyServer,
-    ProxyLimits, ProxyServices, ReflectionAction, RouteRule, SecretValue, SlotId, SsrfPolicy,
-    TransportProtocol, build_nxdomain_wire_response, client_tls_config,
+    ProxyLimits, ProxyServices, ReflectionAction, Reporter, RouteRule, SecretValue, SlotId,
+    SsrfPolicy, TransportProtocol, build_nxdomain_wire_response, client_tls_config,
 };
 use aos_types::{EpochId, WorldId};
 use base64::Engine;
@@ -124,12 +124,12 @@ impl Gateway {
                 ssrf: binding.policy().ssrf,
             }),
             tls: client_tls_config(Some(common::CA)).unwrap(),
-            audit: tx,
+            audit: Arc::new(Reporter::new(tx, &binding.policy().limits)),
         };
         let proxy = L1ProxyServer::spawn(listener, &key, registry, services).unwrap();
         let writer = tokio::spawn(async move {
             while let Some(ev) = rx.recv().await {
-                let rec = ev.into_record(&key, &binding.policy().routes).unwrap();
+                let rec = ev.into_record(&key, &binding.policy().routes, 0).unwrap();
                 if let Some(store) = &audit {
                     store.append_record(rec).unwrap();
                 }

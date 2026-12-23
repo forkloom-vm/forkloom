@@ -45,7 +45,7 @@ use crate::proto::{
     ImportTarRequest, ImportTarResponse, ListFramesRequest, ListFramesResponse,
     NegotiateVersionRequest, NegotiateVersionResponse, PatchEntry, PinFrameRequest,
     PinFrameResponse, RenewPinRequest, RenewPinResponse, RenewWorldLeaseRequest,
-    RenewWorldLeaseResponse, TimelineInfo, WorldInfo, WorldStateKind,
+    RenewWorldLeaseResponse, TimelineInfo, TlsRoute, WorldInfo, WorldStateKind,
 };
 use crate::{API_MAJOR, API_MINOR};
 
@@ -437,15 +437,22 @@ impl AgentdService {
         &self,
         driver: DriverKind,
         routes: &[EgressRoute],
+        tls_routes: &[TlsRoute],
     ) -> Result<Option<(Arc<Egress>, crate::egress::Approved)>, Status> {
-        if routes.is_empty() {
+        if routes.is_empty() && tls_routes.is_empty() {
             return Ok(None);
         }
         if driver != DriverKind::Firecracker {
             return Err(no_egress("only FIRECRACKER worlds can have egress routes"));
         }
         let egress = self.inner.egress.as_ref().map_err(|why| no_egress(why))?;
-        let approved = egress.approve(routes).map_err(|e| {
+        if !tls_routes.is_empty() {
+            self.inner
+                .sandbox
+                .network()
+                .map_err(|why| no_egress(&why))?;
+        }
+        let approved = egress.approve(routes, tls_routes).map_err(|e| {
             let (grpc, code, msg) = match e {
                 EgressError::Invalid(m) => (Code::InvalidArgument, ErrorCode::InvalidArgument, m),
                 EgressError::Config(m) => (Code::FailedPrecondition, ErrorCode::InvalidArgument, m),
@@ -1056,6 +1063,7 @@ fn create_world_request_digest(
     labels: &Labels,
     lease_ttl_ms: u64,
     egress: &[EgressRoute],
+    tls_routes: &[TlsRoute],
 ) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     hash_str(&mut h, "create_world");
@@ -1074,6 +1082,11 @@ fn create_world_request_digest(
             hash_str(&mut h, m);
         }
         hash_str(&mut h, &r.credential);
+    }
+    h.update(&(tls_routes.len() as u64).to_le_bytes());
+    for r in tls_routes {
+        hash_str(&mut h, &r.host);
+        h.update(&r.port.to_le_bytes());
     }
     *h.finalize().as_bytes()
 }
@@ -1566,6 +1579,7 @@ impl WorldService for AgentdService {
             &labels,
             lease_ttl_ms,
             &req.egress,
+            &req.tls_routes,
         );
         self.check_idem_digest(idem.as_ref(), &req.owner, "create_world", full_digest)?;
 
@@ -1609,9 +1623,9 @@ impl WorldService for AgentdService {
         }
 
         #[cfg(target_os = "linux")]
-        let approved = self.approve_egress(driver, &req.egress)?;
+        let approved = self.approve_egress(driver, &req.egress, &req.tls_routes)?;
         #[cfg(not(target_os = "linux"))]
-        if !req.egress.is_empty() {
+        if !req.egress.is_empty() || !req.tls_routes.is_empty() {
             return Err(no_egress("egress gateways need Linux"));
         }
 

@@ -14,8 +14,8 @@ mod tls;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
-use std::os::fd::AsRawFd;
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -24,11 +24,11 @@ use std::time::{Duration, Instant};
 
 use aos_gw::control::{
     CredentialConfig, FrameBuf, FromGateway, GatewayConfig, MAX_CONNECTS, MAX_FROM_GATEWAY_FRAME,
-    MAX_TOTAL_SECRET_BYTES, RouteConfig, ToGateway, encode,
+    MAX_TOTAL_SECRET_BYTES, RouteConfig, RouteIndex, TlsRouteConfig, ToGateway, encode,
 };
-use aos_gw::{AllowedMethod, AuditOutcome, ConnectFailure, GatewayEvent};
+use aos_gw::{AllowedMethod, AuditOutcome, ConnectFailure, EventDetail, EventKind, GatewayEvent};
 use aos_sandbox::gateway_worker::{DEFAULT_GATEWAY_MEMORY_MAX, GatewayWorker, GatewayWorkerConfig};
-use aos_sandbox::linux_sys::{self, ChildExit, WorkerLaunchPlan, send_with_fd};
+use aos_sandbox::linux_sys::{self, ChildExit, WorkerLaunchPlan, send_with_fd, send_with_fds};
 use aos_sandbox::{DEFAULT_CGROUP_SLICE_ROOT, DEFAULT_USERNS_HOST_BASE};
 use aos_types::{EpochId, WorldId};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -124,6 +124,7 @@ fn config(credentials: &[(&str, &str)]) -> GatewayConfig {
                 }),
             })
             .collect(),
+        tls_routes: Vec::new(),
         extra_ca_pem: Some(String::from_utf8(tls::CA.to_vec()).unwrap()),
     }
 }
@@ -134,21 +135,51 @@ struct Gateway {
     worker: GatewayWorker,
     control: UnixStream,
     socket: PathBuf,
+    /// Where DNS and the TLS routes' only port are served, if there are any.
+    net: Option<[SocketAddr; 2]>,
     /// Everything the gateway says, in order; ends with the channel.
     says: mpsc::Receiver<FromGateway>,
     _scratch: Scratch,
 }
 
 impl Gateway {
+    /// With the listeners `config` needs.
     fn spawn(tag: &str, config: GatewayConfig) -> Self {
+        let n = config.listeners();
+        Self::spawn_with(tag, config, n)
+    }
+
+    fn spawn_with(tag: &str, config: GatewayConfig, listeners: usize) -> Self {
         let scratch = Scratch::new(tag);
         let socket = scratch.dir.join("s");
-        let listener = UnixListener::bind(&socket).unwrap();
+        let mut fds: Vec<OwnedFd> = Vec::new();
+        if !config.routes.is_empty() {
+            fds.push(UnixListener::bind(&socket).unwrap().into());
+        }
+        // As in a World's network, but without its namespace.
+        let tcp = || {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            linux_sys::discard_on_close(l.as_raw_fd()).unwrap();
+            linux_sys::set_socket_buffers(l.as_raw_fd(), 128 * 1024).unwrap();
+            linux_sys::set_nodelay(l.as_raw_fd()).unwrap();
+            l
+        };
+        let net = (!config.tls_routes.is_empty()).then(|| [tcp(), tcp()]);
+        let addrs = net
+            .as_ref()
+            .map(|n| n.each_ref().map(|l| l.local_addr().unwrap()));
+        fds.extend(net.into_iter().flatten().map(OwnedFd::from));
+        while fds.len() < listeners {
+            fds.push(UnixStream::pair().unwrap().0.into());
+        }
+        fds.truncate(listeners);
+        let raw: Vec<_> = fds.iter().map(AsRawFd::as_raw_fd).collect();
         let mut worker =
             GatewayWorker::spawn(&scratch.cfg, &["--kill-on-unlisted-syscall"]).unwrap();
         let control = UnixStream::from(worker.take_control().unwrap());
         let frame = encode(&ToGateway::Config(Box::new(config))).unwrap();
-        send_with_fd(control.as_raw_fd(), &frame, listener.as_raw_fd()).unwrap();
+        send_with_fds(control.as_raw_fd(), &frame, &raw).unwrap();
+        drop(fds);
         let (tx, says) = mpsc::channel();
         let mut reader = control.try_clone().unwrap();
         std::thread::spawn(move || {
@@ -164,6 +195,7 @@ impl Gateway {
             worker,
             control,
             socket,
+            net: addrs,
             says,
             _scratch: scratch,
         }
@@ -182,7 +214,7 @@ impl Gateway {
         }
     }
 
-    fn hear_connect(&mut self) -> (u32, u32) {
+    fn hear_connect(&mut self) -> (u32, RouteIndex) {
         match self.hear() {
             FromGateway::Connect { req_id, route } => (req_id, route),
             other => panic!("expected Connect, got {other:?}"),
@@ -392,7 +424,7 @@ fn a_request_goes_through_and_the_process_is_isolated() {
 
     let client = gw.send(&get("/v1/x?q=1"));
     let (req_id, route) = gw.hear_connect();
-    assert_eq!(route, 0);
+    assert_eq!(route, RouteIndex::Http(0));
     gw.connected(req_id, up.addr);
     let resp = read_all(client);
     assert!(
@@ -563,8 +595,9 @@ fn clients_that_ask_and_leave_cannot_make_the_gateway_exceed_its_connects() {
 
     // Every place has come back.
     let clients: Vec<UnixStream> = (0..MAX_CONNECTS).map(|_| gw.send(&get("/"))).collect();
-    for _ in 0..MAX_CONNECTS {
-        let (req_id, _) = gw.hear_connect();
+    // All questions first: events come with the answers.
+    let asked: Vec<_> = (0..MAX_CONNECTS).map(|_| gw.hear_connect().0).collect();
+    for req_id in asked {
         gw.tell(&ToGateway::Failed {
             req_id,
             kind: ConnectFailure::Dns,
@@ -581,7 +614,10 @@ fn a_control_channel_that_makes_no_sense_ends_the_gateway() {
         return;
     }
     let good = || config(&[("/", SECRET)]);
-    Gateway::spawn("noroute", config(&[])).exits_with(4);
+    Gateway::spawn_with("noroute", config(&[]), 1).exits_with(4);
+    for n in [2, 4] {
+        Gateway::spawn_with("listeners", both(), n).exits_with(4);
+    }
     let mut gw = Gateway::ready("unasked", good());
     gw.tell(&ToGateway::Failed {
         req_id: 1,
@@ -668,5 +704,242 @@ fn full_load_with_the_largest_secrets_fits_into_the_memory_limit() {
         "not enough memory: {events}"
     );
     drop(clients);
+    assert_eq!(gw.worker.wait_exit(Duration::ZERO).unwrap(), None);
+}
+
+/// `tls.test:443`, passed through.
+fn tls_only() -> GatewayConfig {
+    GatewayConfig {
+        tls_routes: vec![TlsRouteConfig {
+            host: "tls.test".into(),
+            port: 443,
+        }],
+        ..config(&[])
+    }
+}
+
+fn both() -> GatewayConfig {
+    GatewayConfig {
+        tls_routes: tls_only().tls_routes,
+        ..config(&[("/", SECRET)])
+    }
+}
+
+/// What a TLS client sends first to reach `host`.
+fn hello(host: &str) -> Vec<u8> {
+    let name = rustls_pki_types::ServerName::try_from(host.to_owned()).unwrap();
+    let config = aos_gw::client_tls_config(None).unwrap();
+    let mut raw = Vec::new();
+    let mut client = rustls::ClientConnection::new(config, name).unwrap();
+    client.write_tls(&mut raw).unwrap();
+    raw
+}
+
+impl Gateway {
+    fn open(&self, i: usize, first: &[u8]) -> TcpStream {
+        let mut s = TcpStream::connect(self.net.unwrap()[i]).unwrap();
+        s.set_read_timeout(Some(SOON)).unwrap();
+        s.write_all(first).unwrap();
+        s
+    }
+
+    /// A connection to `tls.test` and its upstream.
+    fn tunnel(&mut self, up: &TcpListener) -> (TcpStream, TcpStream) {
+        let hello = hello("tls.test");
+        let client = self.open(1, &hello);
+        let (req_id, route) = self.hear_connect();
+        assert_eq!(route, RouteIndex::Tls(0));
+        self.connected(req_id, up.local_addr().unwrap());
+        let (mut upstream, _) = up.accept().unwrap();
+        upstream.set_read_timeout(Some(SOON)).unwrap();
+        let mut got = vec![0; hello.len()];
+        upstream.read_exact(&mut got).unwrap();
+        assert_eq!(got, hello, "passed on as it came");
+        (client, upstream)
+    }
+}
+
+/// Every call the gateway makes for DNS, alerts and both ways of ending is on its allowlist.
+#[test]
+fn dns_and_tls_pass_through_the_real_sandbox() {
+    if !can_run() {
+        return;
+    }
+    let up = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut gw = Gateway::ready("tunnel", tls_only());
+    let query = |name: &[u8]| {
+        let q = [
+            &[0, 26, 1, 2, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0][..],
+            name,
+            &[0, 0, 1, 0, 1],
+        ];
+        let mut answer = Vec::new();
+        let mut s = gw.open(0, &q.concat());
+        s.read_to_end(&mut answer).unwrap();
+        answer
+    };
+    let answer = query(b"\x03tls\x04test");
+    assert_eq!((answer[5], &answer[answer.len() - 4..]), (0x80, &[198, 18, 0, 1][..]));
+    assert_eq!(query(b"\x03xyz\x04test")[5], 0x83);
+    let ev = gw.hear_event();
+    assert_eq!((ev.kind, ev.host.as_str()), (EventKind::Dns, "xyz.test"));
+
+    let mut alert = Vec::new();
+    let mut s = gw.open(1, &hello("other.test"));
+    s.read_to_end(&mut alert).unwrap();
+    assert_eq!(alert, [21, 3, 3, 0, 2, 2, 112]);
+    assert_eq!(gw.hear_event().outcome, AuditOutcome::Denied);
+
+    // The client says it is done, then reads slowly.
+    let (mut client, mut upstream) = gw.tunnel(&up);
+    assert_eq!(gw.hear_event().detail, Some(EventDetail::TunnelOpened));
+    client.shutdown(std::net::Shutdown::Write).unwrap();
+    assert_eq!(upstream.read(&mut [0; 1]).unwrap(), 0);
+    let sender = std::thread::spawn(move || upstream.write_all(&vec![7; 1_000_000]).unwrap());
+    let (mut got, mut buf) = (0, vec![0; 100_000]);
+    loop {
+        std::thread::sleep(Duration::from_millis(20));
+        match client.read(&mut buf).expect("no reset") {
+            0 => break,
+            n => got += n,
+        }
+    }
+    sender.join().unwrap();
+    assert_eq!(got, 1_000_000);
+    let ev = gw.hear_event();
+    assert_eq!(
+        (ev.outcome, ev.detail, ev.bytes_out),
+        (AuditOutcome::Allowed, Some(EventDetail::TunnelClosed), 1_000_000)
+    );
+    assert_eq!(gw.worker.wait_exit(Duration::ZERO).unwrap(), None);
+}
+
+/// The process ends only when every holder of the audit queue has let go of it.
+#[test]
+fn drain_ends_the_process_whatever_it_serves() {
+    if !can_run() {
+        return;
+    }
+    for config in [config(&[("/", SECRET)]), tls_only(), both()] {
+        let mut gw = Gateway::ready("drains", config);
+        gw.tell(&ToGateway::Drain);
+        gw.exits_with(0);
+    }
+    // Also after a connection that was open meanwhile.
+    let up = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut gw = Gateway::ready("drains", both());
+    let (mut client, mut upstream) = gw.tunnel(&up);
+    gw.tell(&ToGateway::Drain);
+    upstream.write_all(b"x").unwrap();
+    client.read_exact(&mut [0; 1]).unwrap();
+    drop((client, upstream));
+    gw.exits_with(0);
+    let events = gw.says.iter().flat_map(|m| match m {
+        FromGateway::Audit { events } => events,
+        other => panic!("{other:?}"),
+    });
+    let details: Vec<_> = events.map(|e| e.detail.unwrap()).collect();
+    assert_eq!(details, [EventDetail::TunnelOpened, EventDetail::TunnelClosed]);
+}
+
+/// Guests that open connections as fast as they can, on both ways, and leave.
+#[test]
+fn a_flood_of_connections_stays_within_what_agentd_tolerates() {
+    if !can_run() {
+        return;
+    }
+    let mut gw = Gateway::ready("flood", both());
+    let first = hello("tls.test");
+    let end = Instant::now() + Duration::from_secs(4);
+    let (net, socket) = (gw.net.unwrap(), gw.socket.clone());
+    let mut floods = Vec::new();
+    for _ in 0..4 {
+        let first = first.clone();
+        floods.push(std::thread::spawn(move || {
+            while Instant::now() < end {
+                if let Ok(mut s) = TcpStream::connect(net[1]) {
+                    let _ = s.write_all(&first);
+                }
+            }
+        }));
+        let socket = socket.clone();
+        floods.push(std::thread::spawn(move || {
+            while Instant::now() < end {
+                if let Ok(mut s) = UnixStream::connect(&socket) {
+                    let _ = s.write_all(get("/").as_bytes());
+                }
+            }
+        }));
+    }
+    // The bucket of `agentd`, which must never be empty, but for a small disagreement.
+    let start = Instant::now();
+    let (mut asked, mut kinds) = (0, [0; 2]);
+    while Instant::now() < end {
+        match gw.says.recv_timeout(Duration::from_millis(100)) {
+            Ok(FromGateway::Connect { req_id, route }) => {
+                asked += 1;
+                kinds[usize::from(matches!(route, RouteIndex::Tls(_)))] += 1;
+                let most = 200.0 + start.elapsed().as_secs_f64() * 100.0;
+                assert!(f64::from(asked) <= most + 20.0, "{asked} requests, {most} allowed");
+                gw.tell(&ToGateway::Failed {
+                    req_id,
+                    kind: ConnectFailure::Dns,
+                });
+            }
+            Ok(FromGateway::Audit { .. }) | Err(_) => {}
+            Ok(other) => panic!("{other:?}"),
+        }
+    }
+    for f in floods {
+        f.join().unwrap();
+    }
+    assert!(asked > 200 && kinds[1] > 0, "{kinds:?}");
+    assert_eq!(gw.worker.wait_exit(Duration::ZERO).unwrap(), None);
+}
+
+/// Every connection of the World's network stuck in both directions.
+#[test]
+fn stuck_tunnels_fit_into_the_memory_limit() {
+    if !can_run() {
+        return;
+    }
+    let up = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut gw = Gateway::ready("stuck", tls_only());
+    let sock = |gw: &Gateway| -> u64 {
+        let stat = gw.cgroup_file("memory.stat");
+        let line = stat.lines().find_map(|l| l.strip_prefix("sock ")).unwrap();
+        line.parse().unwrap()
+    };
+    let before = sock(&gw);
+    let mut held = Vec::new();
+    for _ in 0..MAX_CONNECTS {
+        let (client, upstream) = gw.tunnel(&up);
+        assert_eq!(gw.hear_event().detail, Some(EventDetail::TunnelOpened));
+        for mut s in [&client, &upstream] {
+            s.set_nonblocking(true).unwrap();
+            let block = vec![0; 1 << 20];
+            let mut full = 0;
+            // Until nothing moves any more.
+            while full < 3 {
+                match s.write(&block) {
+                    Ok(_) => full = 0,
+                    Err(_) => {
+                        full += 1;
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+            }
+        }
+        held.push((client, upstream));
+    }
+    let events = gw.cgroup_file("memory.events");
+    for name in ["max", "oom", "oom_kill"] {
+        assert!(
+            events.lines().any(|l| l == format!("{name} 0")),
+            "not enough memory: {events}"
+        );
+    }
+    // The sockets the gateway accepted are charged to it, not to whoever made the listener.
+    assert!(sock(&gw) > before + (1 << 20), "{} {}", before, sock(&gw));
     assert_eq!(gw.worker.wait_exit(Duration::ZERO).unwrap(), None);
 }

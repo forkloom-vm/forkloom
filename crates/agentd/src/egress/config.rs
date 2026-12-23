@@ -6,13 +6,15 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::Read;
-use std::net::IpAddr;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-use aos_gw::control::{CredentialConfig, MAX_ROUTES, RouteConfig};
-use aos_gw::policy::path_matches_prefix;
-use aos_gw::{AllowedMethod, CredentialInjection, RouteRule, SecretValue, SsrfPolicy};
+use aos_gw::control::{CredentialConfig, MAX_ROUTES, RouteConfig, TlsRouteConfig};
+use aos_gw::policy::{dns_name, path_matches_prefix};
+use aos_gw::{
+    AllowedMethod, CredentialInjection, RouteRule, SecretValue, SsrfPolicy,
+    is_shared_multi_tenant_cdn,
+};
 use serde::Deserialize;
 use zeroize::Zeroizing;
 
@@ -129,6 +131,17 @@ impl OperatorConfig {
     }
 }
 
+impl OperatorConfig {
+    /// Which addresses a route to `target` may resolve to.
+    fn addresses(&self, target: &(String, u16)) -> SsrfPolicy {
+        if self.private_upstreams.contains(target) {
+            SsrfPolicy::allow_private()
+        } else {
+            SsrfPolicy::strict()
+        }
+    }
+}
+
 impl Credential {
     fn check(label: &str, c: RawCredential) -> Result<Self, String> {
         let bad = |e: aos_gw::GwError| e.to_string();
@@ -171,16 +184,6 @@ impl Credential {
             && path_matches_prefix(&route.path_prefix, &s.path_prefix)
             && route.allowed_methods.iter().all(|m| s.allows_method(*m))
     }
-}
-
-/// The canonical form of a DNS name; `None` for an address or anything a resolver may read as
-/// one, such as `127.1` or `0x7f000001`. No top-level domain starts with a digit.
-fn dns_name(raw: &str) -> Option<String> {
-    let host = aos_gw::policy::canonicalize_route_host(raw).ok()?;
-    let last = host.rsplit('.').next()?;
-    let is_name =
-        host.parse::<IpAddr>().is_err() && !last.starts_with(|c: char| c.is_ascii_digit());
-    is_name.then_some(host)
 }
 
 /// A regular file of root's without any of the `forbidden` permission bits.
@@ -227,10 +230,7 @@ impl Routes {
             let bad = |why: String| EgressError::Invalid(format!("egress route {i}: {why}"));
             let host = dns_name(&r.host)
                 .ok_or_else(|| bad(format!("host {:?} is not a DNS name", r.host)))?;
-            let port = match r.port {
-                0 => 443,
-                p => u16::try_from(p).map_err(|_| bad(format!("port {p} is out of range")))?,
-            };
+            let port = port(r.port).map_err(bad)?;
             let prefix = match r.path_prefix.as_str() {
                 "" => "/",
                 p => p,
@@ -277,11 +277,7 @@ impl Routes {
                 })
             };
             let target = (rule.host, rule.upstream_port);
-            let ssrf = if cfg.private_upstreams.contains(&target) {
-                SsrfPolicy::allow_private()
-            } else {
-                SsrfPolicy::strict()
-            };
+            let ssrf = cfg.addresses(&target);
             let route = RouteConfig {
                 host: target.0,
                 port: target.1,
@@ -293,6 +289,38 @@ impl Routes {
         }
         Ok(out)
     }
+}
+
+fn port(p: u32) -> Result<u16, String> {
+    match p {
+        0 => Ok(443),
+        p => u16::try_from(p).map_err(|_| format!("port {p} is out of range")),
+    }
+}
+
+/// The servers whose TLS connections are passed through, each with the addresses it may resolve
+/// to. Duplicates and numbers are left to [`aos_gw::control::GatewayConfig::policy`].
+pub(super) fn tls_routes(
+    routes: &[proto::TlsRoute],
+    cfg: &OperatorConfig,
+) -> Result<Vec<(TlsRouteConfig, SsrfPolicy)>, EgressError> {
+    let check = |(i, r): (usize, &proto::TlsRoute)| {
+        let bad = |why: String| EgressError::Invalid(format!("TLS route {i}: {why}"));
+        let host =
+            dns_name(&r.host).ok_or_else(|| bad(format!("host {:?} is not a DNS name", r.host)))?;
+        // Behind such a name the server chooses the tenant by what only it can read.
+        if is_shared_multi_tenant_cdn(&host) {
+            return Err(bad(format!(
+                "{host} belongs to a platform many customers share, so its name does not say \
+                 whom the world talks to; an egress route may reach it"
+            )));
+        }
+        let target = (host, port(r.port).map_err(bad)?);
+        let addresses = cfg.addresses(&target);
+        let (host, port) = target;
+        Ok((TlsRouteConfig { host, port }, addresses))
+    };
+    routes.iter().enumerate().map(check).collect()
 }
 
 #[cfg(test)]
@@ -451,6 +479,34 @@ mod tests {
         assert_eq!(at("llm.corp.internal", 8443), SsrfPolicy::allow_private());
         assert_eq!(at("llm.corp.internal", 443), SsrfPolicy::strict());
         assert_eq!(at("other.internal", 8443), SsrfPolicy::strict());
+    }
+
+    #[test]
+    fn tls_routes_name_a_server_of_ones_own() {
+        let parse = |host: &str, port| {
+            let host = host.into();
+            tls_routes(&[proto::TlsRoute { host, port }], &file()).map(|mut r| r.remove(0))
+        };
+        let (r, addresses) = parse("PyPI.org.", 0).unwrap();
+        assert_eq!((r.host.as_str(), r.port), ("pypi.org", 443));
+        assert_eq!(addresses, SsrfPolicy::strict());
+        let (_, addresses) = parse("llm.corp.internal", 8443).unwrap();
+        assert_eq!(addresses, SsrfPolicy::allow_private());
+        for (host, port) in [
+            ("", 0),
+            ("10.0.0.1", 0),
+            ("0x7f000001", 0),
+            ("*.a.test", 0),
+            ("a.test:443", 0),
+            ("a.test", 65_536),
+            ("x.cloudfront.net", 0),
+            ("me.GitHub.io.", 0),
+        ] {
+            assert!(
+                matches!(parse(host, port), Err(EgressError::Invalid(m)) if m.starts_with("TLS route 0: ")),
+                "{host}:{port}"
+            );
+        }
     }
 
     #[test]

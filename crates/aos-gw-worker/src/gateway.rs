@@ -1,4 +1,4 @@
-//! The control channel's worker side, and the proxy behind it.
+//! The control channel's worker side, and the servers behind it.
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -8,19 +8,21 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 
 use aos_gw::control::{
-    FrameBuf, FromGateway, GatewayConfig, MAX_CONNECTS, MAX_EVENTS, MAX_TO_GATEWAY_FRAME,
-    ToGateway, encode, encode_events,
+    CONNECT_RATE, FrameBuf, FromGateway, GatewayConfig, MAX_CONNECTS, MAX_EVENTS,
+    MAX_TO_GATEWAY_FRAME, RouteIndex, ToGateway, encode, encode_events, tls_ports,
 };
 use aos_gw::{
     BindingKey, ConnectFailure, ConnectResult, Connector, EpochFenceRegistry, GatewayListener, Io,
-    L1ProxyHandle, L1ProxyServer, ProxyServices, RouteRule, SlotId, client_tls_config,
+    L1ProxyHandle, L1ProxyServer, ProxyServices, Reporter, RouteRule, SlotId, TokenBucket,
+    TunnelConnector, TunnelHandle, TunnelLimits, TunnelServer, client_tls_config,
 };
 use aos_sandbox::linux_sys::{adopt_worker_fds, recv_with_fds, set_nonblocking, worker_lockdown};
 use aos_sandbox::seccomp::{
     SECCOMP_RET_ERRNO, SECCOMP_RET_KILL_PROCESS, build_x86_64_gateway_worker_filter,
 };
+use aos_sandbox::world_net::HOST_ADDR;
 use tokio::io::{AsyncRead, AsyncWrite, Interest, ReadBuf};
-use tokio::net::{TcpStream, UnixListener, UnixStream};
+use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use zeroize::Zeroizing;
 
@@ -74,26 +76,94 @@ fn unix_stream(fd: OwnedFd) -> io::Result<UnixStream> {
 /// Serve until `agentd` closes the channel, or until a drain is complete.
 async fn serve(stream: UnixStream) -> io::Result<()> {
     let mut control = Reader::new(&stream);
-    let (config, listener) = match control.next().await? {
+    let (config, listeners) = match control.next().await? {
         None => return Ok(()),
-        Some((ToGateway::Config(c), Some(fd))) => (c, fd),
-        Some(_) => return Err(protocol("the first message must be Config with a listener")),
+        Some((ToGateway::Config(c), fds)) if fds.len() == c.listeners() => (c, fds),
+        Some(_) => {
+            return Err(protocol(
+                "the first message must be Config with its listeners",
+            ));
+        }
     };
     let (events_tx, events) = mpsc::channel(MAX_EVENTS);
     let (connects_tx, connects) = mpsc::unbounded_channel();
     let broker = Arc::new(Broker {
         connects: connects_tx,
-        places: Arc::new(Semaphore::new(MAX_CONNECTS)),
+        http: Arc::new(Semaphore::new(MAX_CONNECTS)),
+        tls: Arc::new(Semaphore::new(MAX_CONNECTS)),
+        asking: Arc::new(Semaphore::new(MAX_CONNECTS)),
+        rate: Mutex::new(TokenBucket::new(CONNECT_RATE.0, CONNECT_RATE.1)),
         waiting: Mutex::default(),
     });
-    let proxy = start_proxy(*config, listener, Arc::clone(&broker), events_tx)?;
+    let servers = Servers::start(*config, listeners, &broker, events_tx)?;
     write_all(&stream, &encode(&FromGateway::Ready)?).await?;
 
     // Reading and writing go on independently: `agentd` may be slow to read audit events while
-    // its answers keep coming. The writer ends when the proxy has ended and every event is out.
+    // its answers keep coming. The writer ends when the servers have ended and every event is out.
     tokio::select! {
-        r = read_control(&mut control, &broker, &proxy) => r,
+        r = read_control(&mut control, &broker, &servers) => r,
         r = write_control(&stream, connects, events) => r,
+    }
+}
+
+/// What the gateway serves: HTTP over vsock, TLS and DNS in the World's network, or both.
+struct Servers {
+    proxy: Option<L1ProxyHandle>,
+    tunnels: Option<TunnelHandle>,
+}
+
+impl Servers {
+    /// `listeners` are those of [`GatewayConfig::listeners`].
+    fn start(
+        config: GatewayConfig,
+        listeners: Vec<OwnedFd>,
+        broker: &Arc<Broker>,
+        events: mpsc::Sender<aos_gw::GatewayEvent>,
+    ) -> io::Result<Self> {
+        let limits = config.policy().map_err(io::Error::other)?.limits;
+        // Only the servers may keep this: the events end when both have ended.
+        let audit = Arc::new(Reporter::new(events, &limits));
+        for l in &listeners {
+            set_nonblocking(l.as_raw_fd())?;
+        }
+        let mut listeners = listeners.into_iter();
+        let mut next = || {
+            listeners
+                .next()
+                .ok_or_else(|| protocol("a listener is missing"))
+        };
+        let vsock = (!config.routes.is_empty()).then(&mut next).transpose()?;
+        let tunnels = if config.tls_routes.is_empty() {
+            None
+        } else {
+            let mut tcp = || TcpListener::from_std(next()?.into());
+            let server = TunnelServer {
+                dns: tcp()?,
+                tls: tls_ports(&config.tls_routes)
+                    .into_iter()
+                    .map(|port| Ok((port, tcp()?)))
+                    .collect::<io::Result<_>>()?,
+                routes: config.tls_routes.clone(),
+                address: HOST_ADDR.octets(),
+                connector: Arc::clone(broker) as _,
+                audit: Arc::clone(&audit),
+                limits: TunnelLimits::default(),
+            };
+            Some(server.spawn())
+        };
+        let proxy = vsock
+            .map(|l| start_proxy(config, l, Arc::clone(broker), audit))
+            .transpose()?;
+        Ok(Self { proxy, tunnels })
+    }
+
+    fn drain(&self) {
+        if let Some(p) = &self.proxy {
+            p.drain();
+        }
+        if let Some(t) = &self.tunnels {
+            t.drain();
+        }
     }
 }
 
@@ -101,9 +171,8 @@ fn start_proxy(
     config: GatewayConfig,
     listener: OwnedFd,
     broker: Arc<Broker>,
-    audit: mpsc::Sender<aos_gw::GatewayEvent>,
+    audit: Arc<Reporter>,
 ) -> io::Result<L1ProxyHandle> {
-    set_nonblocking(listener.as_raw_fd())?;
     let listener = GatewayListener::Uds(UnixListener::from_std(listener.into())?);
     let registry = EpochFenceRegistry::new(config.epoch);
     let slot = SlotId::new("gateway").map_err(io::Error::other)?;
@@ -124,14 +193,17 @@ fn start_proxy(
 async fn read_control(
     control: &mut Reader<'_>,
     broker: &Broker,
-    proxy: &L1ProxyHandle,
+    servers: &Servers,
 ) -> io::Result<()> {
-    while let Some(msg) = control.next().await? {
+    while let Some((msg, mut fds)) = control.next().await? {
         match msg {
-            (ToGateway::Connected { req_id }, Some(fd)) => broker.answer(req_id, Ok(fd))?,
-            (ToGateway::Failed { req_id, kind }, None) => broker.answer(req_id, Err(kind))?,
-            (ToGateway::Drain, None) => proxy.drain(),
-            _ => return Err(protocol("unexpected message")),
+            ToGateway::Connected { req_id } => {
+                let fd = fds.pop().ok_or_else(|| protocol("no connection"))?;
+                broker.answer(req_id, Ok(fd))?;
+            }
+            ToGateway::Failed { req_id, kind } => broker.answer(req_id, Err(kind))?,
+            ToGateway::Drain => servers.drain(),
+            ToGateway::Config(_) => return Err(protocol("a second Config")),
         }
     }
     Ok(())
@@ -194,15 +266,17 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// The next message, with an fd if it is one that carries one. `None` at a clean end.
-    async fn next(&mut self) -> io::Result<Option<(ToGateway, Option<OwnedFd>)>> {
+    /// The next message with its fds. `None` at a clean end.
+    async fn next(&mut self) -> io::Result<Option<(ToGateway, Vec<OwnedFd>)>> {
         loop {
             if let Some(msg) = self.frames.next(MAX_TO_GATEWAY_FRAME)? {
-                let fd = match msg {
-                    ToGateway::Config(_) | ToGateway::Connected { .. } => self.fds.pop_front(),
-                    ToGateway::Failed { .. } | ToGateway::Drain => None,
+                let fds = match msg {
+                    // The first message, and nothing else is sent before it is answered.
+                    ToGateway::Config(_) => self.fds.drain(..).collect(),
+                    ToGateway::Connected { .. } => self.fds.pop_front().into_iter().collect(),
+                    ToGateway::Failed { .. } | ToGateway::Drain => Vec::new(),
                 };
-                return Ok(Some((msg, fd)));
+                return Ok(Some((msg, fds)));
             }
             self.stream.readable().await?;
             let (stream, chunk) = (self.stream, &mut self.chunk);
@@ -221,31 +295,52 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Asks `agentd` for upstream connections.
+/// Asks `agentd` for upstream connections, for both kinds of routes.
 ///
-/// A place among the [`MAX_CONNECTS`] is taken before the question is sent and is returned only
-/// when `agentd` has refused, or when the connection it handed over is closed. It does not
-/// depend on whether the client still waits: otherwise a client that keeps asking and leaving
-/// would make this gateway exceed what `agentd` tolerates.
+/// `agentd` ends a gateway that asks for too many at once or too fast, so the guest must not be
+/// able to make this one do that. Neither limit depends on whether the client still waits.
 struct Broker {
-    /// Holds at most [`MAX_CONNECTS`] messages, because each needs a place.
+    /// Holds at most [`MAX_CONNECTS`] messages, because each needs a place in `asking`.
     connects: mpsc::UnboundedSender<FromGateway>,
-    places: Arc<Semaphore>,
+    /// Places for open connections, taken before the question is sent. Separate, so that long
+    /// downloads over TLS routes do not keep HTTP requests out.
+    http: Arc<Semaphore>,
+    tls: Arc<Semaphore>,
+    /// Questions without an answer.
+    asking: Arc<Semaphore>,
+    rate: Mutex<TokenBucket>,
     waiting: Mutex<Waiting>,
 }
+
+/// A question to `agentd`: who waits for the answer, the place for the connection and that for
+/// the question itself.
+type Asked = (
+    oneshot::Sender<ConnectResult>,
+    OwnedSemaphorePermit,
+    OwnedSemaphorePermit,
+);
 
 #[derive(Default)]
 struct Waiting {
     last_id: u32,
-    by_id: HashMap<u32, (oneshot::Sender<ConnectResult>, OwnedSemaphorePermit)>,
+    by_id: HashMap<u32, Asked>,
 }
 
 impl Broker {
-    fn ask(&self, route: usize) -> Result<oneshot::Receiver<ConnectResult>, ConnectFailure> {
-        let place = Arc::clone(&self.places)
-            .try_acquire_owned()
-            .map_err(|_| ConnectFailure::Busy)?;
-        let route = u32::try_from(route).map_err(|_| ConnectFailure::Connect)?;
+    fn ask(&self, route: RouteIndex) -> Result<oneshot::Receiver<ConnectResult>, ConnectFailure> {
+        let places = match route {
+            RouteIndex::Http(_) => &self.http,
+            RouteIndex::Tls(_) => &self.tls,
+        };
+        let take = |s: &Arc<Semaphore>| Arc::clone(s).try_acquire_owned();
+        let place = take(places).map_err(|_| ConnectFailure::Busy)?;
+        let asking = take(&self.asking).map_err(|_| ConnectFailure::Busy)?;
+        // Last: a request that fails for want of a place must not use up the rate as well.
+        let mut rate = self.rate.lock().unwrap_or_else(PoisonError::into_inner);
+        if !rate.take() {
+            return Err(ConnectFailure::Busy);
+        }
+        drop(rate);
         let (tx, rx) = oneshot::channel();
         let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
         // `agentd` answers every request, but not in order, so after a wrap an old one may still
@@ -255,7 +350,7 @@ impl Broker {
             req_id = req_id.wrapping_add(1);
         }
         waiting.last_id = req_id;
-        waiting.by_id.insert(req_id, (tx, place));
+        waiting.by_id.insert(req_id, (tx, place, asking));
         drop(waiting);
         let _ = self.connects.send(FromGateway::Connect { req_id, route });
         Ok(rx)
@@ -263,11 +358,11 @@ impl Broker {
 
     fn answer(&self, req_id: u32, answer: Result<OwnedFd, ConnectFailure>) -> io::Result<()> {
         let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
-        let (tx, place) = waiting
+        let (tx, place, asking) = waiting
             .by_id
             .remove(&req_id)
             .ok_or_else(|| protocol("answer to a request that is not waiting"))?;
-        drop(waiting);
+        drop((waiting, asking));
         let answer = answer.and_then(|fd| {
             let stream = upstream(fd).map_err(|_| ConnectFailure::Connect)?;
             Ok(Box::new(Held {
@@ -279,6 +374,18 @@ impl Broker {
         let _ = tx.send(answer);
         Ok(())
     }
+
+    async fn connected(&self, route: RouteIndex) -> ConnectResult {
+        // The sender is only dropped with the whole gateway.
+        self.ask(route)?
+            .await
+            .unwrap_or(Err(ConnectFailure::Connect))
+    }
+}
+
+/// Routes are far fewer than this. `agentd` would refuse such an index.
+fn index(route: usize) -> u32 {
+    u32::try_from(route).unwrap_or(u32::MAX)
 }
 
 fn upstream(fd: OwnedFd) -> io::Result<TcpStream> {
@@ -292,12 +399,13 @@ impl Connector for Broker {
         route: usize,
         _rule: &'a RouteRule,
     ) -> Pin<Box<dyn Future<Output = ConnectResult> + Send + 'a>> {
-        Box::pin(async move {
-            // The sender is only dropped with the whole gateway.
-            self.ask(route)?
-                .await
-                .unwrap_or(Err(ConnectFailure::Connect))
-        })
+        Box::pin(self.connected(RouteIndex::Http(index(route))))
+    }
+}
+
+impl TunnelConnector for Broker {
+    fn connect(&self, route: usize) -> Pin<Box<dyn Future<Output = ConnectResult> + Send + '_>> {
+        Box::pin(self.connected(RouteIndex::Tls(index(route))))
     }
 }
 
@@ -345,5 +453,104 @@ impl AsyncWrite for Held {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn broker() -> (Broker, mpsc::UnboundedReceiver<FromGateway>) {
+        let (connects, asked) = mpsc::unbounded_channel();
+        let places = || Arc::new(Semaphore::new(MAX_CONNECTS));
+        let broker = Broker {
+            connects,
+            http: places(),
+            tls: places(),
+            asking: places(),
+            rate: Mutex::new(TokenBucket::new(CONNECT_RATE.0, CONNECT_RATE.1)),
+            waiting: Mutex::default(),
+        };
+        (broker, asked)
+    }
+
+    fn drain(asked: &mut mpsc::UnboundedReceiver<FromGateway>) -> Vec<u32> {
+        let mut ids = Vec::new();
+        while let Ok(FromGateway::Connect { req_id, .. }) = asked.try_recv() {
+            ids.push(req_id);
+        }
+        ids
+    }
+
+    /// Clients that ask while there is no place must not keep others out once there is.
+    #[tokio::test]
+    async fn a_request_without_a_place_does_not_use_up_the_rate() {
+        let (b, mut asked) = broker();
+        let mut sent = 0;
+        // 192 requests are within the 200 that may come at once.
+        for _ in 0..3 {
+            for _ in 0..MAX_CONNECTS {
+                assert!(b.ask(RouteIndex::Tls(0)).is_ok());
+            }
+            for i in 0..1000 {
+                let route = [RouteIndex::Tls(0), RouteIndex::Http(0)][i % 2];
+                assert!(matches!(b.ask(route), Err(ConnectFailure::Busy)));
+            }
+            let ids = drain(&mut asked);
+            assert_eq!(ids.len(), MAX_CONNECTS);
+            sent += ids.len();
+            for id in ids {
+                b.answer(id, Err(ConnectFailure::Dns)).unwrap();
+            }
+        }
+        // Then the rate is what ends it, for both kinds together, and nobody is asked any more.
+        while let Ok(_waiting) = b.ask(RouteIndex::Http(0)) {
+            for id in drain(&mut asked) {
+                b.answer(id, Err(ConnectFailure::Dns)).unwrap();
+            }
+            sent += 1;
+        }
+        assert!((200..230).contains(&sent), "{sent}");
+        assert!(matches!(
+            b.ask(RouteIndex::Tls(0)),
+            Err(ConnectFailure::Busy)
+        ));
+        assert!(drain(&mut asked).is_empty());
+    }
+
+    #[tokio::test]
+    async fn open_connections_of_one_kind_leave_room_for_the_other() {
+        let (b, mut asked) = broker();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut open = Vec::new();
+        for _ in 0..MAX_CONNECTS {
+            let waiting = b.ask(RouteIndex::Tls(0)).unwrap();
+            let id = drain(&mut asked)[0];
+            let s = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+            b.answer(id, Ok(s.into())).unwrap();
+            open.push(waiting.await.unwrap().ok().unwrap());
+        }
+        assert!(matches!(
+            b.ask(RouteIndex::Tls(0)),
+            Err(ConnectFailure::Busy)
+        ));
+        let http: Vec<_> = (0..MAX_CONNECTS)
+            .map(|_| b.ask(RouteIndex::Http(0)).unwrap())
+            .collect();
+        // Whoever asked is gone, but the questions are not answered.
+        drop(http);
+        assert!(matches!(
+            b.ask(RouteIndex::Http(0)),
+            Err(ConnectFailure::Busy)
+        ));
+        open.pop();
+        // A place for the connection, but none for the question.
+        assert!(matches!(
+            b.ask(RouteIndex::Tls(0)),
+            Err(ConnectFailure::Busy)
+        ));
+        b.answer(drain(&mut asked)[0], Err(ConnectFailure::Dns))
+            .unwrap();
+        assert!(b.ask(RouteIndex::Tls(0)).is_ok());
     }
 }

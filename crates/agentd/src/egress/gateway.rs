@@ -15,7 +15,8 @@ use std::sync::{Arc, Mutex, PoisonError, mpsc as std_mpsc};
 use std::time::Duration;
 
 use aos_gw::control::{
-    FrameBuf, FromGateway, MAX_CONNECTS, MAX_EVENTS, MAX_FROM_GATEWAY_FRAME, ToGateway, encode,
+    CONNECT_RATE, FrameBuf, FromGateway, MAX_CONNECTS, MAX_EVENTS, MAX_FROM_GATEWAY_FRAME,
+    RouteIndex, ToGateway, encode, tls_ports,
 };
 use aos_gw::{
     BindingKey, ConnectFailure, CredentialInjection, RouteRule, SecretValue, SlotId, SsrfPolicy,
@@ -24,10 +25,10 @@ use aos_gw::{
 use aos_sandbox::SandboxError;
 use aos_sandbox::egress::{EgressGuard, EgressLauncher, EgressListeners};
 use aos_sandbox::gateway_worker::{GatewayWorker, GatewayWorkerConfig};
-use aos_sandbox::linux_sys::send_with_fd;
+use aos_sandbox::linux_sys::{fix_socket_buffers, send_with_fd, send_with_fds};
 use aos_types::WorldId;
 use tokio::io::Interest;
-use tokio::net::{TcpStream, UnixStream};
+use tokio::net::{TcpSocket, TcpStream, UnixStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout, timeout_at};
@@ -45,12 +46,14 @@ const STORE_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 /// How long the gateway may leave a message to it unread.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
-/// `Connect` requests per second and at once. The gateway limits its own requests to the same
-/// rate, so its bucket and this one can only disagree by a little.
-const RATE: (u32, u32) = (100, 200);
-/// This many over the rate within [`OVER_RATE_WINDOW`] are no small disagreement.
+/// This many over [`CONNECT_RATE`] within [`OVER_RATE_WINDOW`] end a gateway. It keeps to the
+/// same rate by itself, so its bucket and the one here can only disagree by a little.
 const MAX_OVER_RATE: u32 = 200;
 const OVER_RATE_WINDOW: Duration = Duration::from_secs(10);
+
+/// `SO_RCVBUF` and `SO_SNDBUF` of an upstream connection that is passed through; the kernel
+/// doubles them. A guest that stops reading fills these, and they are not charged to its World.
+const TLS_BUFFERS: (i32, i32) = (512 * 1024, 128 * 1024);
 
 /// The gateway's process.
 trait Process: Send {
@@ -71,13 +74,30 @@ struct Upstream {
     addresses: SsrfPolicy,
 }
 
+/// The routes of one world, by [`RouteIndex`].
+struct Upstreams {
+    http: Vec<Upstream>,
+    tls: Vec<Upstream>,
+}
+
+impl Upstreams {
+    fn get(&self, route: RouteIndex) -> Option<&Upstream> {
+        let (table, i) = match route {
+            RouteIndex::Http(i) => (&self.http, i),
+            RouteIndex::Tls(i) => (&self.tls, i),
+        };
+        table.get(usize::try_from(i).ok()?)
+    }
+}
+
 /// What the driver needs to start one world's gateway.
 pub struct WorldEgress {
     egress: Arc<Egress>,
     world: WorldId,
-    upstreams: Arc<[Upstream]>,
-    /// The routes as audit records see them: labels, but no secrets.
+    upstreams: Arc<Upstreams>,
+    /// The HTTP routes as audit records see them: labels, but no secrets.
     labels: Arc<[RouteRule]>,
+    tls_ports: Vec<u16>,
     config: Zeroizing<Vec<u8>>,
     status: Arc<EgressStatus>,
 }
@@ -98,25 +118,33 @@ impl WorldEgress {
     ) -> aos_gw::Result<Self> {
         let config = approved.config(world, egress.settings.epoch);
         let mut labels = Vec::with_capacity(approved.routes.len());
-        let mut upstreams = Vec::with_capacity(approved.routes.len());
-        for (r, addresses) in approved.routes.into_iter().zip(approved.addresses) {
+        let mut http = Vec::with_capacity(approved.routes.len());
+        for (r, addresses) in approved.routes {
             let mut rule = RouteRule::new(&r.host, r.port, &r.path_prefix, r.methods)?;
             if let Some(c) = r.credential {
                 let hidden = SecretValue::new("not kept here")?;
                 rule = rule.with_credential(CredentialInjection::bearer(c.label, hidden)?);
             }
             labels.push(rule);
-            upstreams.push(Upstream {
+            http.push(Upstream {
                 host: r.host,
                 port: r.port,
                 addresses,
             });
         }
+        let tls = approved.tls_routes.into_iter();
+        let tls = tls.map(|(r, addresses)| Upstream {
+            host: r.host,
+            port: r.port,
+            addresses,
+        });
+        let tls = tls.collect();
         Ok(Self {
             egress: Arc::clone(egress),
             world,
-            upstreams: upstreams.into(),
+            upstreams: Arc::new(Upstreams { http, tls }),
             labels: labels.into(),
+            tls_ports: tls_ports(&config.tls_routes),
             config: encode(&ToGateway::Config(Box::new(config)))?,
             status: Arc::default(),
         })
@@ -128,14 +156,16 @@ impl WorldEgress {
         Arc::clone(&self.status)
     }
 
-    /// Hand over the configuration and the listener, and wait for `Ready`. Blocking, and before
+    /// Hand over the configuration and the listeners, and wait for `Ready`. Blocking, and before
     /// the gateway has seen a byte of anyone else's. Returns what it said after `Ready`.
-    fn greet(&self, control: &StdUnixStream, listener: OwnedFd) -> io::Result<FrameBuf> {
+    fn greet(&self, control: &StdUnixStream, listeners: Vec<OwnedFd>) -> io::Result<FrameBuf> {
         let limit = self.egress.settings.ready_timeout;
         let until = std::time::Instant::now() + limit;
         control.set_write_timeout(Some(limit))?;
-        send_with_fd(control.as_raw_fd(), &self.config, listener.as_raw_fd())?;
-        drop(listener);
+        let fds: Vec<_> = listeners.iter().map(AsRawFd::as_raw_fd).collect();
+        send_with_fds(control.as_raw_fd(), &self.config, &fds)?;
+        // From now on the gateway has the only copies, so they end with it.
+        drop(listeners);
         let (mut frames, mut chunk) = (FrameBuf::default(), [0; 4096]);
         loop {
             let left = until.saturating_duration_since(std::time::Instant::now());
@@ -167,9 +197,12 @@ fn failed(what: &str, e: impl fmt::Display) -> SandboxError {
 }
 
 impl EgressLauncher for WorldEgress {
-    /// No request can name a TLS route yet.
+    fn serves_http(&self) -> bool {
+        !self.upstreams.http.is_empty()
+    }
+
     fn tls_ports(&self) -> &[u16] {
-        &[]
+        &self.tls_ports
     }
 
     fn launch(&self, listeners: EgressListeners) -> Result<Box<dyn EgressGuard>, SandboxError> {
@@ -190,7 +223,11 @@ impl EgressLauncher for WorldEgress {
         let control = worker
             .take_control()
             .ok_or_else(|| failed("spawn", "no control socket"))?;
-        self.start(worker, control.into(), listeners.vsock)
+        // In the order of `GatewayConfig::listeners`.
+        let net = listeners.net.into_iter();
+        let net = net.flat_map(|n| std::iter::once(n.dns).chain(n.tls));
+        let all = listeners.vsock.into_iter().chain(net).collect();
+        self.start(worker, control.into(), all)
     }
 }
 
@@ -200,11 +237,11 @@ impl WorldEgress {
         &self,
         process: impl Process + 'static,
         control: StdUnixStream,
-        listener: OwnedFd,
+        listeners: Vec<OwnedFd>,
     ) -> Result<Box<dyn EgressGuard>, SandboxError> {
         // From here on an error drops, and so kills, the worker.
         let frames = self
-            .greet(&control, listener)
+            .greet(&control, listeners)
             .map_err(|e| failed("not ready", e))?;
 
         let runtime = tokio::runtime::Handle::try_current().map_err(|e| failed("no runtime", e))?;
@@ -295,7 +332,7 @@ enum Out {
 pub(super) struct Session {
     pub(super) egress: Arc<Egress>,
     pub(super) world: WorldId,
-    upstreams: Arc<[Upstream]>,
+    upstreams: Arc<Upstreams>,
     labels: Arc<[RouteRule]>,
     status: Arc<EgressStatus>,
     /// The only owner of the process, behind a lock because the tasks and the driver may both
@@ -389,7 +426,7 @@ impl Session {
     ) -> io::Result<()> {
         let slot = SlotId::new("gateway").map_err(io::Error::other)?;
         let key = BindingKey::new(slot, self.world, self.egress.settings.epoch);
-        let mut bucket = TokenBucket::new(RATE.0, RATE.1);
+        let mut bucket = TokenBucket::new(CONNECT_RATE.0, CONNECT_RATE.1);
         let mut over_rate = (Instant::now(), 0);
         let mut chunk = vec![0; 16 * 1024];
         loop {
@@ -397,10 +434,9 @@ impl Session {
                 match msg {
                     FromGateway::Connect { req_id, route } => {
                         while connects.try_join_next().is_some() {}
-                        let route = usize::try_from(route)
-                            .ok()
-                            .filter(|r| *r < self.upstreams.len())
-                            .ok_or_else(|| violation("it named a route it does not have"))?;
+                        if self.upstreams.get(route).is_none() {
+                            return Err(violation("it named a route it does not have"));
+                        }
                         {
                             let mut w = self.waiting();
                             if w.len() >= MAX_CONNECTS || !w.insert(req_id) {
@@ -426,7 +462,7 @@ impl Session {
                         }
                         let batch = events
                             .into_iter()
-                            .map(|e| e.into_record(&key, &self.labels))
+                            .map(|e| e.into_record(&key, &self.labels, self.upstreams.tls.len()))
                             .collect::<Result<Vec<_>, _>>()
                             .map_err(|_| violation("an audit record is malformed"))?;
                         // Waits while the queue is full, and the gateway with it.
@@ -461,7 +497,7 @@ impl Session {
         let _ = self.out.send(Out::Failed(req_id, kind));
     }
 
-    fn connect(self: &Arc<Self>, req_id: u32, route: usize, connects: &mut JoinSet<()>) {
+    fn connect(self: &Arc<Self>, req_id: u32, route: RouteIndex, connects: &mut JoinSet<()>) {
         if self.draining.load(Ordering::Acquire) || !self.egress.has_space() {
             return self.refuse(req_id, ConnectFailure::Audit);
         }
@@ -470,7 +506,7 @@ impl Session {
         };
         let s = Arc::clone(self);
         connects.spawn(async move {
-            match s.open(&s.upstreams[route]).await {
+            match s.open(route).await {
                 Ok(fd) => {
                     let _ = s.out.send(Out::Connected(req_id, fd, place));
                 }
@@ -479,7 +515,8 @@ impl Session {
         });
     }
 
-    async fn open(&self, to: &Upstream) -> Result<OwnedFd, ConnectFailure> {
+    async fn open(&self, route: RouteIndex) -> Result<OwnedFd, ConnectFailure> {
+        let to = self.upstreams.get(route).ok_or(ConnectFailure::Connect)?;
         let until = Instant::now() + CONNECT_TIMEOUT;
         let addrs = timeout_at(until, async {
             let place = Arc::clone(&self.resolving).acquire_owned().await.ok()?;
@@ -490,27 +527,45 @@ impl Session {
             addrs.await.ok()
         });
         let addrs = addrs.await.ok().flatten().ok_or(ConnectFailure::Dns)?;
-        let stream = timeout_at(until, dial(&addrs, to.addresses));
+        let stream = timeout_at(until, dial(&addrs, to.addresses, route));
         stream.await.unwrap_or(Err(ConnectFailure::Connect))
     }
 }
 
 /// Connect to the first address that answers, but to none if any is forbidden: a name that also
 /// points somewhere private is an attack or a mistake.
-async fn dial(addrs: &[SocketAddr], allowed: SsrfPolicy) -> Result<OwnedFd, ConnectFailure> {
+async fn dial(
+    addrs: &[SocketAddr],
+    allowed: SsrfPolicy,
+    route: RouteIndex,
+) -> Result<OwnedFd, ConnectFailure> {
     if addrs.is_empty() {
         return Err(ConnectFailure::Dns);
     }
     if addrs.iter().any(|a| allowed.check_ip(a.ip()).is_err()) {
         return Err(ConnectFailure::Ssrf);
     }
-    let fd = async {
-        let s = TcpStream::connect(addrs).await?;
-        // The gateway has no `setsockopt`.
-        s.set_nodelay(true)?;
-        Ok::<_, io::Error>(OwnedFd::from(s.into_std()?))
-    };
-    fd.await.map_err(|_| ConnectFailure::Connect)
+    for addr in addrs {
+        if let Ok(s) = open_socket(*addr, route).await {
+            return Ok(s);
+        }
+    }
+    Err(ConnectFailure::Connect)
+}
+
+async fn open_socket(addr: SocketAddr, route: RouteIndex) -> io::Result<OwnedFd> {
+    let s = match addr {
+        SocketAddr::V4(_) => TcpSocket::new_v4(),
+        SocketAddr::V6(_) => TcpSocket::new_v6(),
+    }?;
+    if matches!(route, RouteIndex::Tls(_)) {
+        // Before the connection, which settles how much the other side may send at once.
+        fix_socket_buffers(s.as_raw_fd(), TLS_BUFFERS.0, TLS_BUFFERS.1)?;
+    }
+    let s: TcpStream = s.connect(addr).await?;
+    // The gateway has no `setsockopt`.
+    s.set_nodelay(true)?;
+    Ok(s.into_std()?.into())
 }
 
 fn violation(what: &'static str) -> io::Error {
@@ -587,13 +642,13 @@ mod tests {
     use std::net::{Ipv4Addr, TcpListener};
     use std::sync::atomic::AtomicU64;
 
-    use aos_gw::{AuditRecord, AuditStore, GatewayEvent};
+    use aos_gw::{AuditRecord, AuditStore, EventKind, GatewayEvent};
     use aos_sandbox::linux_sys::recv_with_fds;
     use aos_types::EpochId;
 
     use super::super::{AuditLimits, EgressSettings, Resolve};
     use super::*;
-    use crate::proto::EgressRoute;
+    use crate::proto::{EgressRoute, TlsRoute};
 
     const SOON: Duration = Duration::from_secs(10);
 
@@ -654,7 +709,11 @@ mod tests {
             };
             let routes = [route("llm.test", "key"), route("a.test", "")];
             let world = WorldId::random();
-            let approved = self.egress.approve(&routes).unwrap();
+            let tls = [TlsRoute {
+                host: "llm.test".into(),
+                port: 0,
+            }];
+            let approved = self.egress.approve(&routes, &tls).unwrap();
             let launcher = self.egress.world(world, approved).unwrap();
             let (ours, theirs) = StdUnixStream::pair().unwrap();
             theirs.set_read_timeout(Some(SOON)).unwrap();
@@ -666,7 +725,9 @@ mod tests {
             let agentds_end = ours.try_clone().unwrap();
             let process = FakeProcess(theirs.try_clone().unwrap(), Arc::clone(&stopped));
             let _in = self.runtime.enter();
-            let guard = launcher.start(process, ours, listener.into()).unwrap();
+            let guard = launcher
+                .start(process, ours, vec![listener.into()])
+                .unwrap();
             let mut gw = Gateway {
                 world,
                 status: launcher.status(),
@@ -729,6 +790,12 @@ mod tests {
         }
 
         fn ask(&self, req_id: u32, route: u32) {
+            let route = RouteIndex::Http(route);
+            self.say(&FromGateway::Connect { req_id, route });
+        }
+
+        fn ask_tls(&self, req_id: u32, route: u32) {
+            let route = RouteIndex::Tls(route);
             self.say(&FromGateway::Connect { req_id, route });
         }
 
@@ -782,8 +849,14 @@ mod tests {
         let rig = Rig::new(AuditLimits::default(), loopback());
         let mut other = rig.gateway();
         type Act = fn(&Gateway);
-        let cases: [(&str, Act); 9] = [
+        let cases: [(&str, Act); 11] = [
             ("a route it does not have", |g| g.ask(1, 2)),
+            ("a TLS route it does not have", |g| g.ask_tls(1, 1)),
+            ("an event of such a route", |g| {
+                let mut ev = GatewayEvent::of(EventKind::Tls, "a.test");
+                ev.route = Some(1);
+                g.say(&FromGateway::Audit { events: vec![ev] });
+            }),
             ("a huge route", |g| g.ask(1, u32::MAX)),
             ("a second Ready", |g| g.say(&FromGateway::Ready)),
             ("probes", |g| g.say(&FromGateway::Probes(vec![]))),
@@ -847,6 +920,24 @@ mod tests {
         gw.assert_fine();
     }
 
+    /// The kernel lets a connection take megabytes, which no cgroup of the world's pays for.
+    #[test]
+    fn a_connection_that_is_passed_through_has_small_fixed_buffers() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let rig = Rig::new(AuditLimits::default(), Arc::new(move |_, _| Ok(vec![addr])));
+        let mut gw = rig.gateway();
+        gw.ask_tls(1, 0);
+        let (msg, mut fds) = gw.hear();
+        assert!(matches!(msg, ToGateway::Connected { req_id: 1 }));
+        let s = std::net::TcpStream::from(fds.remove(0));
+        assert!(s.nodelay().unwrap());
+        let s = TcpSocket::from_std_stream(s);
+        assert_eq!(s.recv_buffer_size().unwrap(), 1 << 20);
+        assert_eq!(s.send_buffer_size().unwrap(), 256 << 10);
+        gw.assert_fine();
+    }
+
     #[test]
     fn failures_to_connect_are_told_apart() {
         let answer = Arc::new(Mutex::new(Vec::<SocketAddr>::new()));
@@ -884,11 +975,13 @@ mod tests {
         std::thread::sleep(Duration::from_millis(1100));
         check(0, ConnectFailure::Audit);
         assert!(matches!(
-            rig.egress.approve(&[EgressRoute {
-                host: "a.test".into(),
-                methods: vec!["GET".into()],
-                ..Default::default()
-            }]),
+            rig.egress.approve(
+                &[],
+                &[TlsRoute {
+                    host: "a.test".into(),
+                    port: 0
+                }]
+            ),
             Err(super::super::EgressError::NoSpace(_))
         ));
         rig.free.store(u64::MAX, Ordering::SeqCst);
@@ -966,7 +1059,7 @@ mod tests {
         for i in 0..2000 {
             let msg = encode(&FromGateway::Connect {
                 req_id: i,
-                route: 1,
+                route: RouteIndex::Http(1),
             })
             .unwrap();
             if (&gw.control).write_all(&msg).is_err() {

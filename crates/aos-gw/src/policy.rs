@@ -436,6 +436,17 @@ pub fn canonicalize_route_host(raw: &str) -> Result<String> {
     Ok(stripped.to_owned())
 }
 
+/// The canonical form of a DNS name; `None` for an address or anything a resolver may read as
+/// one, such as `127.1` or `0x7f000001`. No top-level domain starts with a digit.
+#[must_use]
+pub fn dns_name(raw: &str) -> Option<String> {
+    let host = canonicalize_route_host(raw).ok()?;
+    let last = host.rsplit('.').next()?;
+    let is_name =
+        host.parse::<IpAddr>().is_err() && !last.starts_with(|c: char| c.is_ascii_digit());
+    is_name.then_some(host)
+}
+
 /// Parse an incoming HTTP `Host` header value into `(canonical_host, optional_port)`.
 pub fn parse_http_host_header(raw: &str) -> Result<(String, Option<u16>)> {
     let trimmed = raw.trim();

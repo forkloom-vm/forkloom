@@ -29,8 +29,7 @@ use std::future::poll_fn;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
@@ -52,15 +51,16 @@ use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 use tokio_util::sync::CancellationToken;
 
-use crate::audit::{AuditOutcome, EventDetail, GatewayEvent, MAX_EVENT_HOST};
+use crate::audit::{AuditOutcome, EventDetail, EventKind, GatewayEvent, MAX_EVENT_HOST};
 use crate::epoch::{BindingKey, EpochFenceRegistry, SlotBinding};
 use crate::error::{GwError, Result};
-use crate::guard::{BudgetedBuf, StallGuard, TokenBucket};
+use crate::guard::{BudgetedBuf, StallGuard};
 use crate::policy::{
     AllowedMethod, CLIENT_CREDENTIAL_HEADERS, CredentialInjection, HOP_BY_HOP_HEADERS, ProxyLimits,
     RouteMatch, RouteRule, parse_http_host_header, split_target, validate_request_path,
 };
 use crate::reflection::{EncodingVariant, OwnedReflectionStream, ReflectionScanner};
+use crate::report::Reporter;
 use crate::upstream::{ConnectFailure, Connector, Io};
 
 /// Pause after a failed `accept`, which is usually a lack of file descriptors.
@@ -161,8 +161,9 @@ pub struct ProxyServices {
     pub connector: Arc<dyn Connector>,
     /// TLS settings for every upstream ([`crate::client_tls_config`]).
     pub tls: Arc<ClientConfig>,
-    /// Where audit events go. A request is served only after it has reserved a place here.
-    pub audit: mpsc::Sender<GatewayEvent>,
+    /// Where audit events go. A request is served only within its rate, and only after it has
+    /// reserved a place in its queue.
+    pub audit: Arc<Reporter>,
 }
 
 /// Running handle for an [`L1ProxyServer`] bound to a single `(slot_id, world_id, epoch)`.
@@ -226,11 +227,6 @@ impl L1ProxyServer {
             limits,
             connections: Arc::new(Semaphore::new(limits.max_connections)),
             body_budget: Arc::new(Semaphore::new(limits.request_body_budget)),
-            bucket: Mutex::new(TokenBucket::new(
-                limits.requests_per_second,
-                limits.request_burst,
-            )),
-            refused: Default::default(),
             drain: CancellationToken::new(),
         });
         let local_tcp_addr = listener.local_tcp_addr();
@@ -246,45 +242,18 @@ impl L1ProxyServer {
     }
 }
 
-/// Reasons for refusing a request that are counted instead of recorded one by one.
-const SUMMED_UP: [EventDetail; 6] = [
-    EventDetail::Connections,
-    EventDetail::RateLimited,
-    EventDetail::QueueFull,
-    EventDetail::AuditUnavailable,
-    EventDetail::Malformed,
-    EventDetail::Draining,
-];
-
 struct Shared {
     binding: Arc<SlotBinding>,
     services: ProxyServices,
     limits: ProxyLimits,
     connections: Arc<Semaphore>,
     body_budget: Arc<Semaphore>,
-    bucket: Mutex<TokenBucket>,
-    /// Refused requests since the last summary, by index in [`SUMMED_UP`].
-    refused: [AtomicU64; SUMMED_UP.len()],
     drain: CancellationToken,
 }
 
 impl Shared {
     fn count_refused(&self, why: EventDetail) {
-        if let Some(i) = SUMMED_UP.iter().position(|d| *d == why) {
-            self.refused[i].fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    async fn send_summaries(&self) {
-        for (why, n) in SUMMED_UP.iter().zip(&self.refused) {
-            if n.load(Ordering::Relaxed) == 0 {
-                continue;
-            }
-            let Ok(slot) = self.services.audit.reserve().await else {
-                return;
-            };
-            slot.send(GatewayEvent::summary(*why, n.swap(0, Ordering::Relaxed)));
-        }
+        self.services.audit.count(EventKind::Http, why);
     }
 }
 
@@ -296,12 +265,12 @@ async fn run(listener: GatewayListener, shared: Arc<Shared>, shutdown: Cancellat
     let serve = async {
         accept_until_drained(listener, &shared, &mut conns).await;
         while conns.join_next().await.is_some() {}
-        shared.send_summaries().await;
+        shared.services.audit.send_summaries().await;
     };
     let summaries = async {
         loop {
             tokio::time::sleep(shared.limits.summary_interval).await;
-            shared.send_summaries().await;
+            shared.services.audit.send_summaries().await;
         }
     };
     tokio::select! {
@@ -528,19 +497,14 @@ async fn handle_request(req: Request<Incoming>, shared: &Shared) -> Response<Pro
             EventDetail::Draining,
         );
     }
-    if !shared
-        .bucket
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .take()
-    {
+    if !shared.services.audit.admit() {
         return refuse(
             StatusCode::TOO_MANY_REQUESTS,
             "too many requests",
             EventDetail::RateLimited,
         );
     }
-    let Ok(slot) = shared.services.audit.clone().try_reserve_owned() else {
+    let Some(slot) = shared.services.audit.reserve() else {
         return refuse(
             StatusCode::SERVICE_UNAVAILABLE,
             "audit queue is full",

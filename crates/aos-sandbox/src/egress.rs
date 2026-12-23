@@ -17,6 +17,9 @@ pub const EGRESS_VSOCK_PORT: u32 = 1080;
 
 /// Starts a World's gateway.
 pub trait EgressLauncher: Send + Sync + fmt::Debug {
+    /// Whether the World has HTTP routes, so that `launch` gets [`EgressListeners::vsock`].
+    fn serves_http(&self) -> bool;
+
     /// Ports of the World's TLS routes, each once and none of them 53. With any, the World needs
     /// a network, and `launch` gets [`EgressListeners::net`].
     fn tls_ports(&self) -> &[u16];
@@ -29,8 +32,8 @@ pub trait EgressLauncher: Send + Sync + fmt::Debug {
 /// The sockets a World's connections arrive at. Nobody else holds them.
 #[derive(Debug)]
 pub struct EgressListeners {
-    /// `v.sock_1080`: connections through [`EGRESS_VSOCK_PORT`].
-    pub vsock: OwnedFd,
+    /// `v.sock_1080`: connections through [`EGRESS_VSOCK_PORT`], if the World has HTTP routes.
+    pub vsock: Option<OwnedFd>,
     /// Those in the World's network namespace, if it has TLS routes.
     pub net: Option<NetListeners>,
 }

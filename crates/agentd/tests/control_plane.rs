@@ -268,6 +268,7 @@ async fn full_phase1_control_plane_lifecycle_and_fencing() {
     let created_world = svc
         .create_world(Request::new(CreateWorldRequest {
             egress: Vec::new(),
+            tls_routes: Vec::new(),
             owner: "alice".into(),
             base_frame_id: base_frame_id.clone(),
             driver: DriverKind::Namespace as i32,
@@ -586,6 +587,7 @@ async fn daemon_restart_returns_explicit_world_lost_and_outcome_unknown() {
     let w = svc1
         .create_world(Request::new(CreateWorldRequest {
             egress: Vec::new(),
+            tls_routes: Vec::new(),
             owner: "bob".into(),
             base_frame_id: fid,
             driver: DriverKind::Namespace as i32,
@@ -753,6 +755,7 @@ async fn idempotency_conflict_and_rollback_safety_across_import_checkpoint_world
     let fc_err = svc
         .create_world(Request::new(CreateWorldRequest {
             egress: Vec::new(),
+            tls_routes: Vec::new(),
             owner: "alice".into(),
             base_frame_id: base_fid.clone(),
             driver: DriverKind::Firecracker as i32,
@@ -771,6 +774,7 @@ async fn idempotency_conflict_and_rollback_safety_across_import_checkpoint_world
     let w = svc
         .create_world(Request::new(CreateWorldRequest {
             egress: Vec::new(),
+            tls_routes: Vec::new(),
             owner: "alice".into(),
             base_frame_id: base_fid.clone(),
             driver: DriverKind::Namespace as i32,
@@ -791,6 +795,7 @@ async fn idempotency_conflict_and_rollback_safety_across_import_checkpoint_world
     let cw_driver_conflict = svc
         .create_world(Request::new(CreateWorldRequest {
             egress: Vec::new(),
+            tls_routes: Vec::new(),
             owner: "alice".into(),
             base_frame_id: base_fid.clone(),
             driver: DriverKind::Firecracker as i32,
@@ -945,6 +950,7 @@ async fn tree_store_backend_and_production_recovery_hooks_roundtrip() {
     let w = svc
         .create_world(Request::new(CreateWorldRequest {
             egress: Vec::new(),
+            tls_routes: Vec::new(),
             owner: "prod".into(),
             base_frame_id: base_fid.clone(),
             driver: DriverKind::Namespace as i32,
@@ -2335,7 +2341,7 @@ async fn materialize_block_rejects_a_size_whose_byte_count_overflows() {
 /// `MaterializeBlock` (and covers `ImportOci`, which was added under 1); 4 is `Volatile`
 /// checkpoints of Firecracker worlds (R-016 design §十).
 #[tokio::test]
-async fn negotiate_version_reports_api_1_5() {
+async fn negotiate_version_reports_api_1_7() {
     let env = TestEnv::new("api-minor");
     let svc = env.boot_service();
     let resp = svc
@@ -2343,7 +2349,7 @@ async fn negotiate_version_reports_api_1_5() {
         .await
         .unwrap()
         .into_inner();
-    assert_eq!((resp.api_major, resp.api_minor), (1, 6));
+    assert_eq!((resp.api_major, resp.api_minor), (1, 7));
 }
 
 // ---- Firecracker worlds on the dev backend (R-012 §4.1, §4.5, C9) ----

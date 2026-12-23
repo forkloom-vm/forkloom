@@ -1574,11 +1574,18 @@ pub fn idmap_mount_locked_down(mnt_fd: RawFd, userns_fd: RawFd) -> io::Result<()
     )
 }
 
-/// `sendmsg` `bytes` with one `SCM_RIGHTS` fd attached to the first byte.
+/// [`send_with_fds`] with one fd.
 pub fn send_with_fd(sock: RawFd, bytes: &[u8], fd: RawFd) -> io::Result<()> {
-    let mut cbuf = [0u8; 64];
-    let space = unsafe { libc::CMSG_SPACE(mem::size_of::<RawFd>() as u32) } as usize;
-    assert!(space <= cbuf.len());
+    send_with_fds(sock, bytes, &[fd])
+}
+
+/// `sendmsg` `bytes` with `fds` (1 to 32) attached to the first byte as one `SCM_RIGHTS`
+/// message.
+pub fn send_with_fds(sock: RawFd, bytes: &[u8], fds: &[RawFd]) -> io::Result<()> {
+    let mut cbuf = [0u8; 160];
+    let len = mem::size_of_val(fds);
+    let space = unsafe { libc::CMSG_SPACE(len as u32) } as usize;
+    assert!(!fds.is_empty() && space <= cbuf.len());
     let mut iov = libc::iovec {
         iov_base: bytes.as_ptr() as *mut libc::c_void,
         iov_len: bytes.len(),
@@ -1594,8 +1601,8 @@ pub fn send_with_fd(sock: RawFd, bytes: &[u8], fd: RawFd) -> io::Result<()> {
         let cm = libc::CMSG_FIRSTHDR(&msg);
         (*cm).cmsg_level = libc::SOL_SOCKET;
         (*cm).cmsg_type = libc::SCM_RIGHTS;
-        (*cm).cmsg_len = libc::CMSG_LEN(mem::size_of::<RawFd>() as u32) as _;
-        ptr::copy_nonoverlapping((&fd as *const RawFd).cast::<u8>(), libc::CMSG_DATA(cm), mem::size_of::<RawFd>());
+        (*cm).cmsg_len = libc::CMSG_LEN(len as u32) as _;
+        ptr::copy_nonoverlapping(fds.as_ptr().cast::<u8>(), libc::CMSG_DATA(cm), len);
         let mut sent = 0usize;
         while sent == 0 {
             let n = libc::sendmsg(sock, &msg, libc::MSG_NOSIGNAL);
@@ -1608,7 +1615,7 @@ pub fn send_with_fd(sock: RawFd, bytes: &[u8], fd: RawFd) -> io::Result<()> {
             }
             sent = n as usize;
         }
-        // The fd rides on the first byte; any rest is plain data.
+        // The fds ride on the first byte; any rest is plain data.
         if sent < bytes.len() {
             let mut rest = &bytes[sent..];
             while !rest.is_empty() {
@@ -2401,12 +2408,17 @@ fn ipv4_sockaddr(addr: std::net::Ipv4Addr) -> libc::sockaddr {
     unsafe { mem::transmute::<libc::sockaddr_in, libc::sockaddr>(sin) }
 }
 
-fn set_socket_option<T>(sock: RawFd, option: libc::c_int, value: &T) -> io::Result<()> {
+fn set_socket_option<T>(
+    sock: RawFd,
+    level: libc::c_int,
+    option: libc::c_int,
+    value: &T,
+) -> io::Result<()> {
     // SAFETY: `value` is a live `T` and its size is given.
     let rc = unsafe {
         libc::setsockopt(
             sock,
-            libc::SOL_SOCKET,
+            level,
             option,
             ptr::from_ref(value).cast(),
             mem::size_of::<T>() as libc::socklen_t,
@@ -2425,13 +2437,32 @@ pub fn discard_on_close(sock: RawFd) -> io::Result<()> {
         l_onoff: 1,
         l_linger: 0,
     };
-    set_socket_option(sock, libc::SO_LINGER, &linger)
+    set_socket_option(sock, libc::SOL_SOCKET, libc::SO_LINGER, &linger)
 }
 
 /// `SO_RCVBUF` and `SO_SNDBUF`. Accepted connections inherit them from their listener.
 pub fn set_socket_buffers(sock: RawFd, bytes: libc::c_int) -> io::Result<()> {
-    set_socket_option(sock, libc::SO_RCVBUF, &bytes)?;
-    set_socket_option(sock, libc::SO_SNDBUF, &bytes)
+    set_socket_option(sock, libc::SOL_SOCKET, libc::SO_RCVBUF, &bytes)?;
+    set_socket_option(sock, libc::SOL_SOCKET, libc::SO_SNDBUF, &bytes)
+}
+
+/// `SO_RCVBUF` and `SO_SNDBUF` beyond the host's limits for them, which needs `CAP_NET_ADMIN`.
+/// Without it the limits apply. The kernel doubles both numbers and stops adjusting them.
+pub fn fix_socket_buffers(sock: RawFd, receive: libc::c_int, send: libc::c_int) -> io::Result<()> {
+    for (force, plain, bytes) in [
+        (libc::SO_RCVBUFFORCE, libc::SO_RCVBUF, receive),
+        (libc::SO_SNDBUFFORCE, libc::SO_SNDBUF, send),
+    ] {
+        set_socket_option(sock, libc::SOL_SOCKET, force, &bytes)
+            .or_else(|_| set_socket_option(sock, libc::SOL_SOCKET, plain, &bytes))?;
+    }
+    Ok(())
+}
+
+/// `TCP_NODELAY`. Accepted connections inherit it from their listener.
+pub fn set_nodelay(sock: RawFd) -> io::Result<()> {
+    let on: libc::c_int = 1;
+    set_socket_option(sock, libc::IPPROTO_TCP, libc::TCP_NODELAY, &on)
 }
 
 /// Have the kernel kill the child of `cmd` when the thread that spawns it ends, and so also when

@@ -131,6 +131,8 @@ fn listen(port: u16) -> io::Result<OwnedFd> {
         let l = TcpListener::bind((HOST_ADDR, port))?;
         linux_sys::discard_on_close(l.as_raw_fd())?;
         linux_sys::set_socket_buffers(l.as_raw_fd(), SOCKET_BUFFER)?;
+        // The gateway passes on what others wrote, and has no `setsockopt`.
+        linux_sys::set_nodelay(l.as_raw_fd())?;
         linux_sys::set_backlog(l.as_raw_fd(), BACKLOG)?;
         Ok(l.into())
     };

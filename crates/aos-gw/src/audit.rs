@@ -96,6 +96,17 @@ pub const MAX_EVENT_HOST: usize = 253;
 /// Longest `path` in a [`GatewayEvent`]; longer ones are cut and flagged.
 pub const MAX_EVENT_PATH: usize = 512;
 
+/// What an event is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EventKind {
+    /// A request to the reverse proxy.
+    Http,
+    /// A TLS connection passed through.
+    Tls,
+    /// A DNS query.
+    Dns,
+}
+
 /// Fixed notes on an event. The gateway cannot put text of its own into the audit log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EventDetail {
@@ -132,6 +143,17 @@ pub enum EventDetail {
     Compressed,
     HeaderReflection(EncodingVariant),
     BodyReflection(EncodingVariant),
+    /// A TLS connection is passed through from now on; another event follows when it ends.
+    TunnelOpened,
+    TunnelClosed,
+    TunnelIdle,
+    /// A TLS connection did not start with a complete ClientHello.
+    HelloMalformed,
+    HelloTooLong,
+    HelloTimeout,
+    ServerNameMissing,
+    ServerNameInvalid,
+    ServerNameEncrypted,
     /// Summary: requests over the rate limit.
     RateLimited,
     /// Summary: requests refused because the event queue was full.
@@ -140,23 +162,24 @@ pub enum EventDetail {
     AuditUnavailable,
     /// Summary: input that is not HTTP/1.1.
     Malformed,
-    /// Summary: requests that arrived while the gateway was draining.
+    /// The gateway was draining; in a summary, requests that arrived meanwhile.
     Draining,
 }
 
-/// One request (or a summary of refused ones), as the gateway reports it to `agentd`.
+/// One request, connection or query (or a summary of refused ones), as the gateway reports it to `agentd`.
 ///
 /// It names no world: `agentd` knows which gateway it is talking to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GatewayEvent {
     pub timestamp_ms: u64,
-    /// `None` for a method the gateway never forwards.
+    pub kind: EventKind,
+    /// `None` for a method the gateway never forwards, and for what is no HTTP request.
     pub method: Option<AllowedMethod>,
     pub host: String,
     /// Without the query string.
     pub path: String,
     pub path_truncated: bool,
-    /// Index of the matched route.
+    /// Index of the matched route among those of its kind.
     pub route: Option<u32>,
     pub status_code: Option<u16>,
     pub outcome: AuditOutcome,
@@ -173,6 +196,7 @@ impl GatewayEvent {
     pub fn new(method: Option<AllowedMethod>, host: &str, path: &str) -> Self {
         let mut ev = Self {
             timestamp_ms: AuditRecord::now_ms(),
+            kind: EventKind::Http,
             method,
             host: cut(host, MAX_EVENT_HOST).to_owned(),
             path: String::new(),
@@ -189,10 +213,20 @@ impl GatewayEvent {
         ev
     }
 
+    /// An event for one connection or query for `host`, with nothing decided yet.
+    #[must_use]
+    pub fn of(kind: EventKind, host: &str) -> Self {
+        Self {
+            kind,
+            ..Self::new(None, host, "")
+        }
+    }
+
     /// A summary of `count` requests refused for the same reason.
     #[must_use]
-    pub fn summary(detail: EventDetail, count: u64) -> Self {
+    pub fn summary(kind: EventKind, detail: EventDetail, count: u64) -> Self {
         Self {
+            kind,
             outcome: AuditOutcome::LimitExceeded,
             detail: Some(detail),
             count,
@@ -207,21 +241,29 @@ impl GatewayEvent {
     }
 
     /// Check the limits a well-behaved gateway keeps, and turn the event into a record of the
-    /// world that owns the gateway. `routes` is the table the gateway was given.
-    pub fn into_record(self, key: &BindingKey, routes: &[RouteRule]) -> Result<AuditRecord> {
+    /// world that owns the gateway. `routes` is the table of HTTP routes the gateway was given,
+    /// `tls_routes` the number of its TLS routes.
+    pub fn into_record(
+        self,
+        key: &BindingKey,
+        routes: &[RouteRule],
+        tls_routes: usize,
+    ) -> Result<AuditRecord> {
         let bad = |m: &str| GwError::InvalidPolicy(format!("gateway event: {m}"));
         if self.host.len() > MAX_EVENT_HOST || self.path.len() > MAX_EVENT_PATH {
             return Err(bad("field too long"));
         }
-        let label = match self.route {
-            None => None,
-            Some(i) => {
-                let rule = usize::try_from(i).ok().and_then(|i| routes.get(i));
-                rule.ok_or_else(|| bad("no such route"))?
-                    .credential
-                    .as_ref()
-                    .map(|c| c.label.as_str())
-            }
+        let route = self.route.map(usize::try_from).transpose();
+        let label = match (self.kind, route.map_err(|_| bad("no such route"))?) {
+            (_, None) => None,
+            (EventKind::Http, Some(i)) => routes
+                .get(i)
+                .ok_or_else(|| bad("no such route"))?
+                .credential
+                .as_ref()
+                .map(|c| c.label.as_str()),
+            (EventKind::Tls, Some(i)) if i < tls_routes => None,
+            (EventKind::Tls | EventKind::Dns, Some(_)) => return Err(bad("no such route")),
         };
         let detail = match (self.detail, label) {
             (None, None) => None,
@@ -234,10 +276,12 @@ impl GatewayEvent {
             world_id: key.world_id,
             epoch: key.epoch,
             slot_id: key.slot_id.to_string(),
-            method: self
-                .method
-                .map_or("OTHER", AllowedMethod::as_str)
-                .to_owned(),
+            method: match self.kind {
+                EventKind::Http => self.method.map_or("OTHER", AllowedMethod::as_str),
+                EventKind::Tls => "TLS",
+                EventKind::Dns => "DNS",
+            }
+            .to_owned(),
             host: self.host,
             path: self.path,
             path_truncated: self.path_truncated,
@@ -273,7 +317,8 @@ pub struct AuditRecord {
     pub epoch: EpochId,
     /// Network slot identifier.
     pub slot_id: String,
-    /// HTTP method (e.g. `"GET"`, `"POST"`).
+    /// HTTP method (e.g. `"GET"`, `"POST"`), `"TLS"` for a connection passed through, or
+    /// `"DNS"` for a query.
     pub method: String,
     /// Target canonical host.
     pub host: String,
@@ -1265,7 +1310,7 @@ mod tests {
         assert!(ev.path_truncated && ev.path.len() <= MAX_EVENT_PATH && ev.path.ends_with('é'));
         ev.route = Some(0);
         ev.detail = Some(EventDetail::ConnectFailed);
-        let rec = ev.clone().into_record(&key, &routes).unwrap();
+        let rec = ev.clone().into_record(&key, &routes, 2).unwrap();
         assert_eq!(rec.world_id, key.world_id);
         assert_eq!(
             rec.detail.as_deref(),
@@ -1276,17 +1321,30 @@ mod tests {
             route: Some(1),
             ..ev.clone()
         };
-        assert!(bad_route.into_record(&key, &routes).is_err());
+        assert!(bad_route.into_record(&key, &routes, 2).is_err());
         let long_path = GatewayEvent {
             path: "x".repeat(MAX_EVENT_PATH + 1),
             ..ev.clone()
         };
-        assert!(long_path.into_record(&key, &routes).is_err());
+        assert!(long_path.into_record(&key, &routes, 2).is_err());
         let long_host = GatewayEvent {
             host: "x".repeat(MAX_EVENT_HOST + 1),
             ..ev
         };
-        assert!(long_host.into_record(&key, &routes).is_err());
+        assert!(long_host.into_record(&key, &routes, 2).is_err());
+
+        // A TLS route's index means nothing among the HTTP routes.
+        let mut tls = GatewayEvent::of(EventKind::Tls, "a.test");
+        tls.route = Some(1);
+        let rec = tls.clone().into_record(&key, &routes, 2).unwrap();
+        assert_eq!((rec.method.as_str(), rec.detail), ("TLS", None));
+        tls.route = Some(2);
+        assert!(tls.into_record(&key, &routes, 2).is_err());
+        let mut dns = GatewayEvent::of(EventKind::Dns, "a.test");
+        let rec = dns.clone().into_record(&key, &routes, 2).unwrap();
+        assert_eq!(rec.method, "DNS");
+        dns.route = Some(0);
+        assert!(dns.into_record(&key, &routes, 2).is_err());
     }
 
     #[test]

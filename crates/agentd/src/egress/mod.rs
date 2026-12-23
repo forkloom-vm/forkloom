@@ -1,5 +1,5 @@
 //! Egress of Firecracker worlds: `agentd`'s side of the per-world gateway (R-023 design,
-//! sections 3 to 6).
+//! sections 3 to 6; R-030 design, section 6).
 //!
 //! | module | purpose |
 //! | --- | --- |
@@ -21,7 +21,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use aos_gw::control::{GatewayConfig, MAX_TO_GATEWAY_FRAME, RouteConfig, ToGateway, encode};
+use aos_gw::control::{
+    GatewayConfig, MAX_TO_GATEWAY_FRAME, RouteConfig, TlsRouteConfig, ToGateway, encode,
+};
 use aos_gw::{AuditStore, SsrfPolicy};
 use aos_sandbox::gateway_worker::{DEFAULT_GATEWAY_MEMORY_MAX, gateway_worker_unavailable};
 use aos_types::{EpochId, WorldId};
@@ -144,8 +146,8 @@ pub struct Egress {
 
 /// Egress a world may have: checked, and ready to be told to its gateway.
 pub struct Approved {
-    routes: Vec<RouteConfig>,
-    addresses: Vec<SsrfPolicy>,
+    routes: Vec<(RouteConfig, SsrfPolicy)>,
+    tls_routes: Vec<(TlsRouteConfig, SsrfPolicy)>,
     extra_ca_pem: Option<String>,
 }
 
@@ -179,16 +181,19 @@ impl Egress {
 
     /// Check a request's routes against the operator's configuration, read anew, before
     /// anything of the world exists.
-    pub fn approve(&self, routes: &[proto::EgressRoute]) -> Result<Approved, EgressError> {
+    pub fn approve(
+        &self,
+        routes: &[proto::EgressRoute],
+        tls_routes: &[proto::TlsRoute],
+    ) -> Result<Approved, EgressError> {
         let routes = config::Routes::parse(routes)?;
         let cfg = match &self.settings.config_file {
             Some(path) => config::OperatorConfig::load(path)?,
             None => config::OperatorConfig::default(),
         };
-        let (routes, addresses) = routes.resolve(&cfg)?.into_iter().unzip();
         let approved = Approved {
-            routes,
-            addresses,
+            routes: routes.resolve(&cfg)?,
+            tls_routes: config::tls_routes(tls_routes, &cfg)?,
             extra_ca_pem: cfg.extra_ca_pem,
         };
         // Whatever the gateway would refuse must be found here, where it can be explained. The
@@ -254,7 +259,8 @@ impl Approved {
         GatewayConfig {
             world_id,
             epoch,
-            routes: self.routes.clone(),
+            routes: self.routes.iter().map(|(r, _)| r.clone()).collect(),
+            tls_routes: self.tls_routes.iter().map(|(r, _)| r.clone()).collect(),
             extra_ca_pem: self.extra_ca_pem.clone(),
         }
     }

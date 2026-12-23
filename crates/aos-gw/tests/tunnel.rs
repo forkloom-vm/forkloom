@@ -1,0 +1,464 @@
+//! TLS connections passed through, and DNS, over real sockets (R-030 design, section 6). The
+//! listeners discard closed connections as those in a World's network do.
+
+#![forbid(unsafe_code)]
+
+mod common;
+
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use aos_gw::control::TlsRouteConfig;
+use aos_gw::{
+    AuditOutcome, ConnectFailure, ConnectResult, EventDetail, EventKind, GatewayEvent, ProxyLimits,
+    Reporter, TunnelConnector, TunnelHandle, TunnelLimits, TunnelServer, client_tls_config,
+};
+use rustls_pki_types::ServerName;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tokio::sync::mpsc;
+use tokio::time::timeout;
+
+const SOON: Duration = Duration::from_secs(5);
+const UNRECOGNIZED_NAME: [u8; 7] = [21, 3, 3, 0, 2, 2, 112];
+const INTERNAL_ERROR: [u8; 7] = [21, 3, 3, 0, 2, 2, 80];
+
+/// Connects every route to one address, or fails in the same way every time.
+struct Upstream {
+    to: Result<SocketAddr, ConnectFailure>,
+    asked: Mutex<Vec<usize>>,
+}
+
+impl TunnelConnector for Upstream {
+    fn connect(&self, route: usize) -> Pin<Box<dyn Future<Output = ConnectResult> + Send + '_>> {
+        self.asked.lock().unwrap().push(route);
+        Box::pin(async move { Ok(Box::new(TcpStream::connect(self.to?).await.unwrap()) as _) })
+    }
+}
+
+fn listen() -> TcpListener {
+    let s = TcpSocket::new_v4().unwrap();
+    #[allow(deprecated)]
+    s.set_linger(Some(Duration::ZERO)).unwrap();
+    s.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    s.listen(64).unwrap()
+}
+
+struct Gw {
+    server: TunnelHandle,
+    dns: SocketAddr,
+    /// Ports 443 and 8443.
+    tls: [SocketAddr; 2],
+    upstream: Arc<Upstream>,
+    events: mpsc::Receiver<GatewayEvent>,
+}
+
+/// `a.test:8443` and `api.test:443` lead to `to`.
+fn gateway(to: Result<SocketAddr, ConnectFailure>, limits: TunnelLimits, queue: usize) -> Gw {
+    let route = |host: &str, port| TlsRouteConfig {
+        host: host.into(),
+        port,
+    };
+    let upstream = Arc::new(Upstream {
+        to,
+        asked: Mutex::default(),
+    });
+    let (tx, events) = mpsc::channel(queue);
+    let (dns, standard, other) = (listen(), listen(), listen());
+    let addr = |l: &TcpListener| l.local_addr().unwrap();
+    let (dns_at, tls) = (addr(&dns), [addr(&standard), addr(&other)]);
+    let server = TunnelServer {
+        dns,
+        tls: vec![(8443, other), (443, standard)],
+        routes: vec![route("a.test", 8443), route("api.test", 443)],
+        address: [198, 18, 0, 1],
+        connector: Arc::clone(&upstream) as _,
+        audit: Arc::new(Reporter::new(tx, &ProxyLimits::default())),
+        limits,
+    };
+    Gw {
+        server: server.spawn(),
+        dns: dns_at,
+        tls,
+        upstream,
+        events,
+    }
+}
+
+impl Gw {
+    async fn event(&mut self) -> (EventKind, String, AuditOutcome, Option<EventDetail>) {
+        let e = timeout(SOON, self.events.recv()).await.unwrap().unwrap();
+        (e.kind, e.host, e.outcome, e.detail)
+    }
+
+    fn asked(&self) -> Vec<usize> {
+        self.upstream.asked.lock().unwrap().clone()
+    }
+}
+
+/// What a client sends first to reach `host`.
+fn hello(host: &str) -> Vec<u8> {
+    let name = ServerName::try_from(host.to_owned()).unwrap();
+    let config = client_tls_config(None).unwrap();
+    let mut raw = Vec::new();
+    let mut client = rustls::ClientConnection::new(config, name).unwrap();
+    client.write_tls(&mut raw).unwrap();
+    raw
+}
+
+async fn connect(to: SocketAddr, first: &[u8]) -> TcpStream {
+    let mut s = TcpStream::connect(to).await.unwrap();
+    s.write_all(first).await.unwrap();
+    s
+}
+
+/// Everything up to a clean end.
+async fn rest(mut s: impl tokio::io::AsyncRead + Unpin) -> Vec<u8> {
+    let mut out = Vec::new();
+    let read = timeout(SOON, s.read_to_end(&mut out)).await;
+    read.expect("an end").expect("a clean end");
+    out
+}
+
+/// Whether nothing comes and the connection stays open.
+async fn stays_open(s: &mut TcpStream) -> bool {
+    timeout(Duration::from_millis(200), s.read(&mut [0]))
+        .await
+        .is_err()
+}
+
+fn dns_query(name: &str) -> Vec<u8> {
+    let mut q = vec![1, 2, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+    for l in name.split('.') {
+        q.push(l.len() as u8);
+        q.extend(l.as_bytes());
+    }
+    q.extend([0, 0, 1, 0, 1]);
+    let mut m = (q.len() as u16).to_be_bytes().to_vec();
+    m.extend(q);
+    m
+}
+
+#[tokio::test]
+async fn tls_goes_through_to_the_real_server_and_is_recorded_twice() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut gw = gateway(Ok(l.local_addr().unwrap()), TunnelLimits::default(), 64);
+    let server = tokio::spawn(async move {
+        let tls = common::acceptor(common::GOOD);
+        let mut s = tls.accept(l.accept().await.unwrap().0).await.unwrap();
+        let mut b = [0; 4];
+        s.read_exact(&mut b).await.unwrap();
+        assert_eq!(&b, b"ping");
+        s.write_all(&vec![7; 300_000]).await.unwrap();
+        s.shutdown().await.unwrap();
+        // Until the client has gone too.
+        let _ = s.read(&mut b).await;
+    });
+    let tls = tokio_rustls::TlsConnector::from(client_tls_config(Some(common::CA)).unwrap());
+    let tcp = TcpStream::connect(gw.tls[0]).await.unwrap();
+    // The certificate is checked against the test CA: nothing in between could have made it.
+    let mut s = tls
+        .connect("api.test".try_into().unwrap(), tcp)
+        .await
+        .unwrap();
+    s.write_all(b"ping").await.unwrap();
+    let api = |d| {
+        (
+            EventKind::Tls,
+            "api.test".to_owned(),
+            AuditOutcome::Allowed,
+            Some(d),
+        )
+    };
+    assert_eq!(gw.event().await, api(EventDetail::TunnelOpened));
+    assert_eq!(rest(&mut s).await, vec![7; 300_000]);
+    drop(s);
+    server.await.unwrap();
+    let e = timeout(SOON, gw.events.recv()).await.unwrap().unwrap();
+    assert_eq!(
+        (e.host.as_str(), e.detail),
+        ("api.test", Some(EventDetail::TunnelClosed))
+    );
+    assert!(
+        e.bytes_out > 300_000 && (200..10_000).contains(&e.bytes_in),
+        "{e:?}"
+    );
+    assert_eq!(e.route, Some(1));
+    assert_eq!(gw.asked(), [1]);
+}
+
+#[tokio::test]
+async fn what_leads_to_no_route_gets_an_alert_and_reaches_nobody() {
+    let limits = TunnelLimits {
+        hello: Duration::from_millis(300),
+        ..TunnelLimits::default()
+    };
+    let mut gw = gateway(Err(ConnectFailure::Connect), limits, 64);
+    let whole = hello("api.test");
+    for (port, first, host, why) in [
+        (0, hello("a.test"), "a.test", EventDetail::NoRoute),
+        (1, whole.clone(), "api.test:8443", EventDetail::NoRoute),
+        (0, hello("x.api.test"), "x.api.test", EventDetail::NoRoute),
+        (0, hello("192.0.2.1"), "", EventDetail::ServerNameMissing),
+        (
+            1,
+            b"GET / HTTP/1.1\r\n\r\n".to_vec(),
+            ":8443",
+            EventDetail::HelloMalformed,
+        ),
+        (0, whole[..100].to_vec(), "", EventDetail::HelloTimeout),
+        (0, Vec::new(), "", EventDetail::HelloTimeout),
+        (0, vec![22, 3, 1, 0x40, 0], "", EventDetail::HelloTooLong),
+    ] {
+        let s = connect(gw.tls[port], &first).await;
+        assert_eq!(rest(s).await, UNRECOGNIZED_NAME, "{host} {why:?}");
+        let want = (
+            EventKind::Tls,
+            host.to_owned(),
+            AuditOutcome::Denied,
+            Some(why),
+        );
+        assert_eq!(gw.event().await, want);
+    }
+    drop(connect(gw.tls[0], &whole[..100]).await);
+    assert_eq!(gw.event().await.2, AuditOutcome::ClientAborted);
+    assert_eq!(gw.asked(), Vec::<usize>::new());
+}
+
+#[tokio::test]
+async fn a_failed_connection_is_told_apart_in_the_log_and_not_to_the_client() {
+    for (failure, outcome, why) in [
+        (
+            ConnectFailure::Dns,
+            AuditOutcome::UpstreamError,
+            EventDetail::DnsFailed,
+        ),
+        (
+            ConnectFailure::Ssrf,
+            AuditOutcome::SsrfBlocked,
+            EventDetail::ForbiddenAddress,
+        ),
+        (
+            ConnectFailure::Connect,
+            AuditOutcome::UpstreamError,
+            EventDetail::ConnectFailed,
+        ),
+        // These two only as a number.
+        (
+            ConnectFailure::Busy,
+            AuditOutcome::LimitExceeded,
+            EventDetail::Connections,
+        ),
+        (
+            ConnectFailure::Audit,
+            AuditOutcome::LimitExceeded,
+            EventDetail::AuditUnavailable,
+        ),
+    ] {
+        let limits = TunnelLimits {
+            summary_interval: Duration::from_millis(100),
+            ..TunnelLimits::default()
+        };
+        let mut gw = gateway(Err(failure), limits, 64);
+        let s = connect(gw.tls[1], &hello("a.test")).await;
+        assert_eq!(rest(s).await, INTERNAL_ERROR);
+        let e = gw.event().await;
+        assert_eq!((e.0, e.2, e.3), (EventKind::Tls, outcome, Some(why)));
+        assert_eq!(gw.asked(), [0]);
+    }
+}
+
+#[tokio::test]
+async fn without_room_for_both_events_nothing_is_opened() {
+    let mut gw = gateway(Err(ConnectFailure::Connect), TunnelLimits::default(), 1);
+    let s = connect(gw.tls[0], &hello("api.test")).await;
+    assert_eq!(rest(s).await, INTERNAL_ERROR);
+    assert_eq!(gw.asked(), Vec::<usize>::new());
+    gw.server.drain();
+    assert_eq!(gw.event().await.3, Some(EventDetail::QueueFull));
+}
+
+/// An upstream that waits for the client's end and then sends `n` bytes.
+async fn answers_after_the_end(n: usize) -> SocketAddr {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            tokio::spawn(async move {
+                let mut all = Vec::new();
+                s.read_to_end(&mut all).await.unwrap();
+                s.write_all(&vec![7; n]).await.unwrap();
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn a_client_that_ends_first_and_reads_slowly_gets_everything() {
+    let up = answers_after_the_end(1_000_000).await;
+    let limits = TunnelLimits {
+        tunnels: 1,
+        linger: Duration::from_secs(2),
+        ..TunnelLimits::default()
+    };
+    let mut gw = gateway(Ok(up), limits, 64);
+    let mut s = connect(gw.tls[0], &hello("api.test")).await;
+    s.shutdown().await.unwrap();
+    let mut got = 0;
+    let mut b = vec![0; 100_000];
+    while got < 1_000_000 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let n = timeout(SOON, s.read(&mut b)).await.unwrap().unwrap();
+        assert!(n > 0, "ended after {got} bytes");
+        got += n;
+    }
+    assert_eq!(rest(&mut s).await, b"");
+    assert_eq!(gw.event().await.3, Some(EventDetail::TunnelOpened));
+    assert_eq!(gw.event().await.3, Some(EventDetail::TunnelClosed));
+    // While that connection lingers, its place is free for another.
+    let mut s = connect(gw.tls[0], &hello("api.test")).await;
+    assert_eq!(gw.event().await.3, Some(EventDetail::TunnelOpened));
+    assert!(stays_open(&mut s).await);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_oldest_lingering_connection_makes_room() {
+    let limits = TunnelLimits {
+        lingering: 1,
+        linger: Duration::from_secs(60),
+        ..TunnelLimits::default()
+    };
+    let mut gw = gateway(Ok(answers_after_the_end(100_000).await), limits, 64);
+    let mut over = Vec::new();
+    for _ in 0..2 {
+        // It takes little without being read, so most of the answer waits at the gateway.
+        let s = TcpSocket::new_v4().unwrap();
+        s.set_recv_buffer_size(4096).unwrap();
+        let mut s = s.connect(gw.tls[0]).await.unwrap();
+        s.write_all(&hello("api.test")).await.unwrap();
+        s.shutdown().await.unwrap();
+        for want in [EventDetail::TunnelOpened, EventDetail::TunnelClosed] {
+            assert_eq!(gw.event().await.3, Some(want));
+        }
+        over.push(s);
+    }
+    assert_eq!(rest(over.pop().unwrap()).await.len(), 100_000);
+    let mut lost = Vec::new();
+    let end = timeout(SOON, over.pop().unwrap().read_to_end(&mut lost)).await;
+    assert!(end.unwrap().is_err() && lost.len() < 100_000);
+}
+
+#[tokio::test]
+async fn silence_ends_a_connection_and_traffic_in_one_direction_does_not() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let limits = TunnelLimits {
+        idle: Duration::from_millis(400),
+        ..TunnelLimits::default()
+    };
+    let mut gw = gateway(Ok(l.local_addr().unwrap()), limits, 64);
+    let mut s = connect(gw.tls[0], &hello("api.test")).await;
+    let (mut up, _) = l.accept().await.unwrap();
+    for _ in 0..10 {
+        up.write_all(b"x").await.unwrap();
+        s.read_exact(&mut [0]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(gw.event().await.3, Some(EventDetail::TunnelOpened));
+    assert!(gw.events.try_recv().is_err());
+    let e = gw.event().await;
+    assert_eq!(
+        (e.2, e.3),
+        (AuditOutcome::LimitExceeded, Some(EventDetail::TunnelIdle))
+    );
+    // Cut short, not ended.
+    let end = timeout(SOON, s.read(&mut [0])).await.unwrap();
+    assert!(cfg!(windows) || end.is_err(), "{end:?}");
+}
+
+#[tokio::test]
+async fn draining_ends_the_server_and_its_reports() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let limits = TunnelLimits {
+        drain: Duration::from_millis(500),
+        ..TunnelLimits::default()
+    };
+    let mut gw = gateway(Ok(l.local_addr().unwrap()), limits, 64);
+    let mut s = connect(gw.tls[0], &hello("api.test")).await;
+    let (mut up, _) = l.accept().await.unwrap();
+    gw.server.drain();
+    // The open connection still works; new ones do not.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(TcpStream::connect(gw.tls[0]).await.is_err());
+    assert!(TcpStream::connect(gw.dns).await.is_err());
+    up.write_all(b"x").await.unwrap();
+    s.read_exact(&mut [0]).await.unwrap();
+    timeout(SOON, gw.server.join()).await.unwrap();
+    let mut seen = Vec::new();
+    while let Some(e) = timeout(SOON, gw.events.recv()).await.unwrap() {
+        seen.push((e.outcome, e.detail.unwrap()));
+    }
+    assert_eq!(
+        seen,
+        [
+            (AuditOutcome::Allowed, EventDetail::TunnelOpened),
+            (AuditOutcome::LimitExceeded, EventDetail::Draining)
+        ]
+    );
+}
+
+#[tokio::test]
+async fn the_number_of_connections_is_limited() {
+    let limits = TunnelLimits {
+        tunnels: 2,
+        queries: 1,
+        summary_interval: Duration::from_millis(100),
+        ..TunnelLimits::default()
+    };
+    let mut gw = gateway(Err(ConnectFailure::Connect), limits, 64);
+    // On both ports together.
+    let mut held = Vec::new();
+    for to in [gw.tls[0], gw.tls[1], gw.dns] {
+        held.push(TcpStream::connect(to).await.unwrap());
+        assert!(stays_open(held.last_mut().unwrap()).await);
+    }
+    for (to, kind) in [(gw.tls[0], EventKind::Tls), (gw.dns, EventKind::Dns)] {
+        let mut s = TcpStream::connect(to).await.unwrap();
+        let end = timeout(SOON, s.read(&mut [0])).await.unwrap();
+        assert!(matches!(end, Ok(0) | Err(_)));
+        let e = gw.event().await;
+        assert_eq!((e.0, e.3), (kind, Some(EventDetail::Connections)));
+    }
+}
+
+#[tokio::test]
+async fn dns_answers_arrive_and_only_refusals_are_recorded() {
+    let mut gw = gateway(Err(ConnectFailure::Connect), TunnelLimits::default(), 64);
+    let s = connect(gw.dns, &dns_query("API.test")).await;
+    let a = rest(s).await;
+    assert_eq!((a[5], &a[a.len() - 4..]), (0x80, &[198, 18, 0, 1][..]));
+    // From a client that has nothing more to say.
+    let mut s = connect(gw.dns, &dns_query("evil.test")).await;
+    s.shutdown().await.unwrap();
+    assert_eq!(rest(s).await[5], 0x83);
+    let want = (
+        EventKind::Dns,
+        "evil.test".to_owned(),
+        AuditOutcome::Denied,
+        Some(EventDetail::NoRoute),
+    );
+    assert_eq!(gw.event().await, want);
+    for bad in [&[0, 5, 1, 2, 3, 4, 5][..], &[2, 1], &[0xff, 0xff, 0]] {
+        let mut s = connect(gw.dns, bad).await;
+        let end = timeout(SOON, s.read(&mut [0])).await.unwrap();
+        assert!(matches!(end, Ok(0) | Err(_)), "{bad:?}");
+    }
+    gw.server.drain();
+    timeout(SOON, gw.server.join()).await.unwrap();
+    let e = gw.events.recv().await.unwrap();
+    assert_eq!((e.detail, e.count), (Some(EventDetail::Malformed), 3));
+    assert!(gw.events.recv().await.is_none());
+}

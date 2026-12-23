@@ -407,6 +407,12 @@ pub trait SandboxBackend: Send + Sync {
     /// Deterministically destroy the sandbox (`cgroup.kill` + `netns` teardown; idempotent).
     fn destroy_world(&self, world_id: WorldId) -> Result<(), BackendError>;
 
+    /// Whether Firecracker worlds have a network, or why not.
+    #[cfg(target_os = "linux")]
+    fn network(&self) -> Result<(), String> {
+        Err("this sandbox backend has no networks".to_owned())
+    }
+
     /// What a Firecracker snapshot taken here records, and what a restore here must match
     /// (R-014 D3).
     fn vm_fingerprint(&self) -> Result<aos_meta::VmSnapshotMeta, BackendError> {
@@ -1975,6 +1981,18 @@ impl SandboxBackend for NamespaceSandboxBackend {
         };
         let reply = handle.freeze_and_sync(opts).map_err(|e| map_sandbox_error(world_id, e))?;
         Ok(reply.disk_clean)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn network(&self) -> Result<(), String> {
+        match &self.firecracker {
+            Some(d) if d.has_net() => Ok(()),
+            Some(d) => Err(match d.net_error() {
+                Some(why) => format!("worlds have no network on this host: {why}"),
+                None => "worlds have no network: agentd runs without --fc-net".to_owned(),
+            }),
+            None => Err("FIRECRACKER worlds are not enabled".to_owned()),
+        }
     }
 
     fn vm_fingerprint(&self) -> Result<aos_meta::VmSnapshotMeta, BackendError> {

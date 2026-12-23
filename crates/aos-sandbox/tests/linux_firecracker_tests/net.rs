@@ -83,11 +83,16 @@ impl EgressGuard for Running {
 }
 
 impl EgressLauncher for Gateway {
+    fn serves_http(&self) -> bool {
+        false
+    }
+
     fn tls_ports(&self) -> &[u16] {
         &[443, 8443]
     }
 
     fn launch(&self, listeners: EgressListeners) -> Result<Box<dyn EgressGuard>, SandboxError> {
+        assert!(listeners.vsock.is_none());
         let net = listeners.net.expect("a World with TLS ports has a network");
         assert_eq!(net.tls.len(), 2);
         let mut threads = Vec::new();
