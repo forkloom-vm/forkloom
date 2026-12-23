@@ -353,8 +353,9 @@ fn live_tls_connections_without_end_leave_the_world_its_other_ways() {
 fn live_tls_a_flood_of_connections_does_not_end_the_gateway() {
     let Some(rig) = Rig::with_net() else { return };
     let https = rig.up.addr.port();
-    let api = [rig.up.target("api.test")];
-    let w = rig.create_with(&rig.python_block(), &[rig.route("api.test", "key")], &api);
+    let api = rig.up.target("api.test");
+    let routes = [rig.route("api.test", "key")];
+    let w = rig.create_with(&rig.python_block(), &routes, std::slice::from_ref(&api));
     let said = rig.py(
         &w,
         &format!(
@@ -367,7 +368,7 @@ def tunnels():
 def requests():
     while time.monotonic() < end:
         try:
-            s = dial('127.0.0.1', 19080, b'GET /{} HTTP/1.1\r\nHost: x\r\n\r\n')
+            s = dial('127.0.0.1', 19080, b'GET /{api}/ok HTTP/1.1\r\nHost: x\r\n\r\n')
             s.recv(1); s.close(); done[1] += 1
         except OSError: pass
 all = [threading.Thread(target=f) for f in [tunnels] * 6 + [requests] * 6]
@@ -375,7 +376,6 @@ for t in all: t.start()
 for t in all: t.join()
 print(*done)
 ",
-            format!("{}/ok", api[0])
         ),
     );
     assert_eq!(rig.state(&w), ACTIVE, "{}", rig.log());

@@ -519,7 +519,8 @@ async fn tls_routes_need_a_network_and_a_server_of_ones_own() {
     let Some(live) = Live::new("tls-refused").await else {
         return;
     };
-    let ask = async |routes: &[(&str, u32)]| create(&live.svc, &with_tls(&live.disk, "k", routes)).await;
+    let ask =
+        async |routes: &[(&str, u32)]| create(&live.svc, &with_tls(&live.disk, "k", routes)).await;
     let err = ask(&[("api.test", 0)]).await.unwrap_err();
     let unavailable = (tonic::Code::Unimplemented, ErrorCode::DriverUnavailable);
     assert_refused(&err, unavailable.0, unavailable.1, "--fc-net");
@@ -533,7 +534,10 @@ async fn tls_routes_need_a_network_and_a_server_of_ones_own() {
     for (routes, says) in [
         (&[("10.0.0.1", 0)][..], "TLS route 0"),
         (&[("a.test", 0), ("x.github.io", 0)], "TLS route 1"),
-        (&[("a.test", 0), ("A.test.", 443)], "TLS route 1 is there twice"),
+        (
+            &[("a.test", 0), ("A.test.", 443)],
+            "TLS route 1 is there twice",
+        ),
         (&[("a.test", 53)], "port"),
         (&[("a.test", 70_000)], "port 70000"),
         (&ports, "8 different ports"),
@@ -562,7 +566,9 @@ async fn a_tls_route_leads_to_the_upstream_itself() {
     let tcp = tokio::net::TcpStream::connect(gateway).await.unwrap();
     let name = "api.test".try_into().unwrap();
     let mut s = connector.connect(name, tcp).await.unwrap();
-    s.write_all(b"GET /secret-path HTTP/1.1\r\n\r\n").await.unwrap();
+    s.write_all(b"GET /secret-path HTTP/1.1\r\n\r\n")
+        .await
+        .unwrap();
     let mut res = String::new();
     s.read_to_string(&mut res).await.unwrap();
     assert!(res.ends_with("hello"), "{res}");
@@ -583,7 +589,14 @@ async fn a_tls_route_leads_to_the_upstream_itself() {
     got.sort_by(|a, b| a.detail.cmp(&b.detail));
     let got: Vec<_> = got
         .iter()
-        .map(|r| (r.method.as_str(), r.host.as_str(), r.path.as_str(), r.detail.as_deref()))
+        .map(|r| {
+            (
+                r.method.as_str(),
+                r.host.as_str(),
+                r.path.as_str(),
+                r.detail.as_deref(),
+            )
+        })
         .collect();
     assert_eq!(
         got,

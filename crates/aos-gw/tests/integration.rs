@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use aos_gw::{
     AllowedMethod, AuditOutcome, AuditStore, BindingKey, CapabilityPolicy, CredentialInjection,
-    DirectConnector,     EpochFenceRegistry, GatewayListener, GwError, L1ProxyHandle, L1ProxyServer,
+    DirectConnector, EpochFenceRegistry, GatewayListener, GwError, L1ProxyHandle, L1ProxyServer,
     ProxyLimits, ProxyServices, ReflectionAction, Reporter, RouteRule, SecretValue, SlotId,
     SsrfPolicy, client_tls_config,
 };

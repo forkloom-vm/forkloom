@@ -779,7 +779,10 @@ fn dns_and_tls_pass_through_the_real_sandbox() {
         answer
     };
     let answer = query(b"\x03tls\x04test");
-    assert_eq!((answer[5], &answer[answer.len() - 4..]), (0x80, &[198, 18, 0, 1][..]));
+    assert_eq!(
+        (answer[5], &answer[answer.len() - 4..]),
+        (0x80, &[198, 18, 0, 1][..])
+    );
     assert_eq!(query(b"\x03xyz\x04test")[5], 0x83);
     let ev = gw.hear_event();
     assert_eq!((ev.kind, ev.host.as_str()), (EventKind::Dns, "xyz.test"));
@@ -809,7 +812,11 @@ fn dns_and_tls_pass_through_the_real_sandbox() {
     let ev = gw.hear_event();
     assert_eq!(
         (ev.outcome, ev.detail, ev.bytes_out),
-        (AuditOutcome::Allowed, Some(EventDetail::TunnelClosed), 1_000_000)
+        (
+            AuditOutcome::Allowed,
+            Some(EventDetail::TunnelClosed),
+            1_000_000
+        )
     );
     assert_eq!(gw.worker.wait_exit(Duration::ZERO).unwrap(), None);
 }
@@ -839,7 +846,10 @@ fn drain_ends_the_process_whatever_it_serves() {
         other => panic!("{other:?}"),
     });
     let details: Vec<_> = events.map(|e| e.detail.unwrap()).collect();
-    assert_eq!(details, [EventDetail::TunnelOpened, EventDetail::TunnelClosed]);
+    assert_eq!(
+        details,
+        [EventDetail::TunnelOpened, EventDetail::TunnelClosed]
+    );
 }
 
 /// Guests that open connections as fast as they can, on both ways, and leave.
@@ -880,7 +890,10 @@ fn a_flood_of_connections_stays_within_what_agentd_tolerates() {
                 asked += 1;
                 kinds[usize::from(matches!(route, RouteIndex::Tls(_)))] += 1;
                 let most = 200.0 + start.elapsed().as_secs_f64() * 100.0;
-                assert!(f64::from(asked) <= most + 20.0, "{asked} requests, {most} allowed");
+                assert!(
+                    f64::from(asked) <= most + 20.0,
+                    "{asked} requests, {most} allowed"
+                );
                 gw.tell(&ToGateway::Failed {
                     req_id,
                     kind: ConnectFailure::Dns,
@@ -922,8 +935,8 @@ fn stuck_tunnels_fit_into_the_memory_limit() {
             // Until nothing moves any more.
             while full < 3 {
                 match s.write(&block) {
-                    Ok(_) => full = 0,
-                    Err(_) => {
+                    Ok(n) if n > 0 => full = 0,
+                    _ => {
                         full += 1;
                         std::thread::sleep(Duration::from_millis(5));
                     }
