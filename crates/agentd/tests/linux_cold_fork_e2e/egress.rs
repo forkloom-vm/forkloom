@@ -2,11 +2,14 @@
 //! gateway in its sandbox, and a local HTTPS upstream. Needs what the other Firecracker tests
 //! here need and the static `aos-gw-worker` (or `FORKLOOM_GATEWAY_WORKER`).
 //!
-//! agentd runs in a mount namespace of its own, where `api.test` and `other.test` lead to the
-//! loopback and every other name to a server that never answers.
+//! agentd runs in a mount namespace of its own, where `api.test`, `other.test`, `raw.test` and
+//! `inner.test` lead to the loopback, `meta.test` to the metadata address and every other name to
+//! a server that never answers. Its operator approved the first three.
 
 #[path = "../../../aos-gw/tests/common/mod.rs"]
 mod tls;
+#[path = "tunnel.rs"]
+mod tunnel;
 
 use std::net::{SocketAddr, UdpSocket};
 use std::os::unix::fs::PermissionsExt;
@@ -22,14 +25,16 @@ const SECRET: &str = "sk-e2e-0123456789abcdef-only-the-gateway";
 const ACTIVE: u64 = 1;
 const FAILED: u64 = 2;
 
-/// An HTTPS server: `/stream` sends a line every 50 ms until the client goes away, anything else
-/// answers `hello`.
+/// An HTTPS server: `/stream` sends a line every 50 ms until the client goes away, `/lines` 200 of
+/// them, anything else answers `hello`.
 struct Upstream {
     addr: SocketAddr,
     heads: Arc<Mutex<Vec<String>>>,
     conns: Arc<Mutex<Vec<Arc<Conn>>>>,
     /// The most connections there were at once.
     most: Arc<AtomicUsize>,
+    /// All connections there ever were.
+    total: Arc<AtomicUsize>,
     _runtime: tokio::runtime::Runtime,
 }
 
@@ -57,11 +62,13 @@ impl Upstream {
         let heads = Arc::<Mutex<Vec<String>>>::default();
         let conns = Arc::<Mutex<Vec<Arc<Conn>>>>::default();
         let most = Arc::<AtomicUsize>::default();
-        let (h, c, m) = (heads.clone(), conns.clone(), most.clone());
+        let total = Arc::<AtomicUsize>::default();
+        let (h, c, m, t) = (heads.clone(), conns.clone(), most.clone(), total.clone());
         runtime.spawn(async move {
             let acceptor = tls::acceptor(tls::GOOD);
             loop {
                 let (sock, _) = listener.accept().await.unwrap();
+                t.fetch_add(1, Ordering::SeqCst);
                 let sock = sock.into_std().unwrap();
                 let conn = Arc::new(Conn {
                     sock: sock.try_clone().unwrap(),
@@ -86,6 +93,7 @@ impl Upstream {
             heads,
             conns,
             most,
+            total,
             _runtime: runtime,
         }
     }
@@ -117,9 +125,13 @@ async fn answer(
     }
     asked.store(true, Ordering::SeqCst);
     let head = String::from_utf8(head).unwrap();
-    let stream = head.starts_with("GET /stream ");
+    let lines = match head.split(' ').nth(1) {
+        Some("/stream") => usize::MAX,
+        Some("/lines") => 200,
+        _ => 0,
+    };
     heads.lock().unwrap().push(head);
-    if !stream {
+    if lines == 0 {
         let res = b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nhello\n";
         sock.write_all(res).await?;
         return sock.shutdown().await;
@@ -128,11 +140,13 @@ async fn answer(
         .await?;
     let (mut rd, mut wr) = tokio::io::split(sock);
     let send = async {
-        loop {
+        for _ in 0..lines {
             wr.write_all(b"5\r\ntick\n\r\n").await?;
             wr.flush().await?;
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        wr.write_all(b"0\r\n\r\n").await?;
+        wr.shutdown().await
     };
     let mut one = [0];
     tokio::select! {
@@ -152,11 +166,16 @@ struct Rig {
     worker: PathBuf,
     /// Takes the queries for unknown names and never answers.
     dead_dns: UdpSocket,
+    /// Where `raw.test` is; served by the tests that use it.
+    raw: std::net::TcpListener,
 }
 
 impl Rig {
     fn new() -> Option<Self> {
-        let mut flags = firecracker_flags()?;
+        Self::with(firecracker_flags()?)
+    }
+
+    fn with(mut flags: Vec<String>) -> Option<Self> {
         let mut h = E2eHarness::new()?;
         let built = std::env::var_os("FORKLOOM_GATEWAY_WORKER").map_or_else(
             || {
@@ -174,7 +193,10 @@ impl Rig {
         let dead_dns = (1..255)
             .find_map(|i| UdpSocket::bind((format!("127.9.9.{i}"), 53)).ok())
             .expect("a free loopback address");
-        fs::write(&hosts, "127.0.0.1 api.test other.test\n").unwrap();
+        let raw = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let names =
+            "127.0.0.1 api.test other.test raw.test inner.test\n169.254.169.254 meta.test\n";
+        fs::write(&hosts, names).unwrap();
         let ns = dead_dns.local_addr().unwrap().ip();
         fs::write(
             &resolv,
@@ -196,7 +218,11 @@ impl Rig {
             "credentials": {"key": {
                 "kind": "bearer", "value": SECRET, "host": "api.test", "port": up.addr.port(),
             }},
-            "private_upstreams": [up.target("api.test"), up.target("other.test")],
+            "private_upstreams": [
+                up.target("api.test"),
+                up.target("other.test"),
+                format!("raw.test:{}", raw.local_addr().unwrap().port()),
+            ],
             "extra_ca_file": ca,
         });
         fs::write(&config, json.to_string()).unwrap();
@@ -218,6 +244,7 @@ impl Rig {
             flags,
             worker,
             dead_dns,
+            raw,
         })
     }
 
@@ -231,6 +258,7 @@ impl Rig {
         &self,
         base: &str,
         routes: &[serde_json::Value],
+        tls: &[String],
     ) -> Result<(String, String), String> {
         let file = self.h.base_dir.join("egress.json");
         fs::write(&file, serde_json::to_string(routes).unwrap()).unwrap();
@@ -243,7 +271,11 @@ impl Rig {
             "--driver",
             "firecracker",
         ];
-        let args = [&args[..], &["--egress-file", file.to_str().unwrap()]].concat();
+        let mut args = args.to_vec();
+        if !routes.is_empty() {
+            args.extend(["--egress-file", file.to_str().unwrap()]);
+        }
+        args.extend(tls.iter().flat_map(|name| ["--allow-tls", name]));
         let (ok, out, err) = run_aos(&self.aos, &self.h.sock_path, &args);
         if !ok {
             return Err(err);
@@ -254,7 +286,16 @@ impl Rig {
     }
 
     fn create(&self, base: &str, routes: &[serde_json::Value]) -> (String, String) {
-        self.try_create(base, routes)
+        self.create_with(base, routes, &[])
+    }
+
+    fn create_with(
+        &self,
+        base: &str,
+        routes: &[serde_json::Value],
+        tls: &[String],
+    ) -> (String, String) {
+        self.try_create(base, routes, tls)
             .unwrap_or_else(|e| panic!("create: {e}\n{}", self.log()))
     }
 
@@ -555,7 +596,7 @@ fn live_egress_a_world_that_does_not_start_leaves_nothing() {
     fs::rename(&rig.worker, &real).unwrap();
     fs::copy("/bin/false", &broken).unwrap();
     fs::rename(&broken, &rig.worker).unwrap();
-    let err = rig.try_create(&rig.block, &routes).unwrap_err();
+    let err = rig.try_create(&rig.block, &routes, &[]).unwrap_err();
     assert!(err.contains("egress_gateway"), "{err}");
     rig.assert_nothing_left("after a gateway that did not start");
     fs::rename(&real, &rig.worker).unwrap();
@@ -563,7 +604,7 @@ fn live_egress_a_world_that_does_not_start_leaves_nothing() {
     // The gateway runs, the VM does not come up.
     let epoch = rig.h.cgroup_root.join("epoch-1");
     let err = std::thread::scope(|s| {
-        let create = s.spawn(|| rig.try_create(&rig.block, &routes));
+        let create = s.spawn(|| rig.try_create(&rig.block, &routes, &[]));
         let mut vm = None;
         wait_until("the VM's process", 30, || {
             vm = dir_entries(&epoch).into_iter().find(|n| {
