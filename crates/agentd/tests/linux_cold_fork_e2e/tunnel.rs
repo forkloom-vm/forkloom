@@ -378,13 +378,13 @@ print(*done)
             format!("{}/ok", api[0])
         ),
     );
+    assert_eq!(rig.state(&w), ACTIVE, "{}", rig.log());
     let done: Vec<u32> = said
         .split_whitespace()
         .map(|n| n.parse().unwrap())
         .collect();
     // More than agentd would have borne: a burst of 200 and 100 a second.
     assert!(done[0] > 2000 && done[1] > 100, "{done:?}");
-    assert_eq!(rig.state(&w), ACTIVE, "{}", rig.log());
     let get = format!(
         "print(answer('api.test', {https}, hello('other.test')), \
          dial('api.test', {https}, hello('api.test')).recv(1))"
