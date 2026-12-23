@@ -10,7 +10,7 @@
 use std::collections::VecDeque;
 use std::future::pending;
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -408,7 +408,7 @@ async fn tunnel(
     let how = pass_through(&mut client, upstream, first, &end, &shared).await;
     // The upstream connection is closed by now.
     end.finish(&how);
-    if let End::Complete { delivered: false } = how {
+    if let End::Complete = how {
         drop(place);
         shared.lingering.wait(limits).await;
     }
@@ -430,7 +430,7 @@ impl EndEvent {
             return;
         };
         let (outcome, why) = match how {
-            End::Complete { .. } => (AuditOutcome::Allowed, EventDetail::TunnelClosed),
+            End::Complete => (AuditOutcome::Allowed, EventDetail::TunnelClosed),
             End::Client => (AuditOutcome::ClientAborted, EventDetail::TunnelClosed),
             End::Upstream => (AuditOutcome::UpstreamError, EventDetail::TunnelClosed),
             End::Idle => (AuditOutcome::LimitExceeded, EventDetail::TunnelIdle),
@@ -453,11 +453,8 @@ impl Drop for EndEvent {
 
 /// How a connection ended.
 enum End {
-    /// Both sides have said all they had to. `delivered`: the client did so after it could see
-    /// the end of the upstream's data.
-    Complete {
-        delivered: bool,
-    },
+    /// Both sides have said all they had to.
+    Complete,
     /// This side broke off.
     Client,
     Upstream,
@@ -483,7 +480,6 @@ async fn pass_through(
         count.fetch_add(n as u64, Ordering::Relaxed);
         active.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
     };
-    let all_sent = AtomicBool::new(false);
     let up = async {
         copy(&mut from_client, &mut to_upstream, first, |n| {
             progress(&end.up, n);
@@ -492,8 +488,7 @@ async fn pass_through(
         .map_err(|side| match side {
             Side::Reader => End::Client,
             Side::Writer => End::Upstream,
-        })?;
-        Ok(all_sent.load(Ordering::Relaxed))
+        })
     };
     let down = async {
         copy(&mut from_upstream, &mut to_client, Buffer::new(), |n| {
@@ -503,9 +498,7 @@ async fn pass_through(
         .map_err(|side| match side {
             Side::Reader => End::Upstream,
             Side::Writer => End::Client,
-        })?;
-        all_sent.store(true, Ordering::Relaxed);
-        Ok(())
+        })
     };
     let idle = async {
         loop {
@@ -518,7 +511,7 @@ async fn pass_through(
     };
     tokio::select! {
         r = async { tokio::try_join!(up, down) } => match r {
-            Ok((delivered, ())) => End::Complete { delivered },
+            Ok(_) => End::Complete,
             Err(end) => end,
         },
         () = idle => End::Idle,
@@ -559,8 +552,8 @@ async fn copy(
     }
 }
 
-/// Connections that are over, but whose last bytes may still be on their way. The client was the
-/// first to say that it is done, so nothing shows when it has them.
+/// Connections that are over, but whose last bytes may still be on their way. That the client is
+/// done too does not show that it has them: it may have said so at any time.
 #[derive(Default)]
 struct Lingering(Mutex<VecDeque<Arc<CancellationToken>>>);
 

@@ -324,6 +324,36 @@ async fn a_client_that_ends_first_and_reads_slowly_gets_everything() {
     assert!(stays_open(&mut s).await);
 }
 
+/// The client's end does not show that it has everything, wherever in the exchange it comes.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_upstream_that_ends_first_is_heard_to_its_end() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw = gateway(Ok(l.local_addr().unwrap()), TunnelLimits::default(), 64);
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            tokio::spawn(async move {
+                s.write_all(&[7; 100_000]).await.unwrap();
+                s.shutdown().await.unwrap();
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let _ = s.read_to_end(&mut Vec::new()).await;
+            });
+        }
+    });
+    // Ends long after the upstream, or with an end that waits behind what nobody has read yet.
+    for (upload, pause) in [(0, 200), (4_000_000, 0)] {
+        let s = TcpSocket::new_v4().unwrap();
+        s.set_recv_buffer_size(4096).unwrap();
+        let mut s = s.connect(gw.tls[0]).await.unwrap();
+        s.write_all(&hello("api.test")).await.unwrap();
+        s.write_all(&vec![1; upload]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(pause)).await;
+        s.shutdown().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert_eq!(rest(s).await.len(), 100_000, "{upload}");
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn the_oldest_lingering_connection_makes_room() {
