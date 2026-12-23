@@ -401,7 +401,7 @@ python3 -m venv ~/work/forkloom-vm/venv
      - 每个 World 至多 64 条同时存在的 TLS 连接（与 L1 的 64 条分开），新连接与 L1 合计每秒 100 个（突发 200），审计的限速也是合计的：沙箱内大量发起被拒绝的查询或连接时，它自己的 L1 请求会收到 429；
      - 双向空闲 600 s 的连接被关闭；双方都结束后，读得很慢的客体有 10 s 读完剩余数据，超过则连接被复位（同时收尾的连接超过 64 条时，最早的先被复位）；
      - Checkpoint 不中断源 World 的 TLS 连接（L1 会中断）；克隆里的旧连接被结束，克隆只有自己的请求里写明的路由。
-   - **验证**：`linux_cold_fork_e2e` 的 `live_tls_*` 与 `live_fc_net_*`，`aos-sandbox` 的 `linux_firecracker_tests/net.rs`，`aos-gw-worker` 的 `live.rs`，`aos-gw` 的 `tunnel.rs`。另在真实沙箱里手工试过公网（2026-12-23，不在自动测试里）：`pip install dulwich`，用 `dulwich` 经 HTTPS 克隆 GitHub 的公开仓库，用 Python 从 npm registry 下载一个包并核对摘要；没有放行的域名与明文 HTTP 被拒绝。`npm` 与 `git` 程序本身没有试过；低于约 6.12 的宿主内核没有测试过。
+   - **验证**：`linux_cold_fork_e2e` 的 `live_tls_*` 与 `live_fc_net_*`，`aos-sandbox` 的 `linux_firecracker_tests/net.rs`，`aos-gw-worker` 的 `live.rs`，`aos-gw` 的 `tunnel.rs`。另在真实沙箱里手工试过公网（2026-12-23，不在自动测试里；开发机的 DNS 是 fake-IP，所以上游地址取自公共 DNS，写进测试用 `agentd` 的 hosts 文件）：`pip install dulwich`，用 `dulwich` 经 HTTPS 克隆 GitHub 的公开仓库，用 Python 从 npm registry 下载一个包并核对摘要；没有放行的域名与明文 HTTP 被拒绝。`npm` 与 `git` 程序本身没有试过；低于约 6.12 的宿主内核没有测试过。
 
 ## 三、下一阶段任务清单（Next：Phase 2 — Firecracker Live Hot-Fork Engine `v0.5`）
 
