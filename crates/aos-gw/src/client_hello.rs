@@ -200,7 +200,8 @@ fn host_name(m: &mut Bytes<'_>, len: usize) -> Option<Option<String>> {
     while name.len() < n {
         name.extend_from_slice(m.some(n - name.len())?);
     }
-    Some(wire_name(&name))
+    // RFC 6066, section 3: without the final dot.
+    Some(wire_name(&name).filter(|_| !name.ends_with(b".")))
 }
 
 /// The canonical form of a name a guest sent; `None` if no route can have it.
@@ -310,6 +311,7 @@ mod tests {
             ("empty", vec![sni(&[(0, b"")])]),
             ("an address", vec![sni(&[(0, b"127.0.0.1")])]),
             ("a number", vec![sni(&[(0, b"2130706433")])]),
+            ("a final dot", vec![sni(&[(0, b"a.test.")])]),
             ("spaces", vec![sni(&[(0, b" a.test")])]),
             ("a zero", vec![sni(&[(0, b"a.test\0")])]),
             ("not ASCII", vec![sni(&[(0, "ä.test".as_bytes())])]),
