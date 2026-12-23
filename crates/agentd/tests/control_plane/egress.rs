@@ -531,6 +531,8 @@ async fn tls_routes_need_a_network_and_a_server_of_ones_own() {
 
     live.vm.net.store(true, Ordering::SeqCst);
     let ports: Vec<_> = (1..10).map(|p| ("a.test", p)).collect();
+    let names: Vec<_> = (0..65).map(|i| format!("n{i}.test")).collect();
+    let many: Vec<_> = names.iter().map(|n| (n.as_str(), 0)).collect();
     for (routes, says) in [
         (&[("10.0.0.1", 0)][..], "TLS route 0"),
         (&[("a.test", 0), ("x.github.io", 0)], "TLS route 1"),
@@ -541,6 +543,7 @@ async fn tls_routes_need_a_network_and_a_server_of_ones_own() {
         (&[("a.test", 53)], "port"),
         (&[("a.test", 70_000)], "port 70000"),
         (&ports, "8 different ports"),
+        (&many, "64"),
     ] {
         let err = ask(routes).await.unwrap_err();
         let invalid = (tonic::Code::InvalidArgument, ErrorCode::InvalidArgument);
@@ -611,6 +614,37 @@ async fn a_tls_route_leads_to_the_upstream_itself() {
     let other = with_tls(&live.disk, "k", &[("api.test", 0), ("b.test", 0)]);
     let err = create(&live.svc, &other).await.unwrap_err();
     assert_eq!(error_code(&err), ErrorCode::IdempotencyConflict as i32);
+    live.destroy(&w).await;
+    live.assert_nothing_left();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_world_may_have_the_most_routes_of_both_kinds() {
+    let Some(live) = Live::new("tls-most").await else {
+        return;
+    };
+    live.vm.net.store(true, Ordering::SeqCst);
+    let long = "x".repeat(60);
+    let names: Vec<_> = (0..64)
+        .map(|i| format!("{long}.{long}.{long}.n{i}.test"))
+        .collect();
+    let tls: Vec<_> = names
+        .iter()
+        .zip(0..)
+        .map(|(n, i)| (n.as_str(), 1000 + i % 8))
+        .collect();
+    let http = |n: &String| EgressRoute {
+        host: n.clone(),
+        path_prefix: format!("/{}", "p".repeat(200)),
+        methods: vec!["GET".into()],
+        ..EgressRoute::default()
+    };
+    let req = CreateWorldRequest {
+        egress: names.iter().map(http).collect(),
+        ..with_tls(&live.disk, "k", &tls)
+    };
+    let w = create(&live.svc, &req).await.unwrap();
+    assert_eq!(w.egress_state(), EgressState::Active);
     live.destroy(&w).await;
     live.assert_nothing_left();
 }

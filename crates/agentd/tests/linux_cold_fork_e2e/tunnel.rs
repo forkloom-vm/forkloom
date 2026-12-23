@@ -387,9 +387,12 @@ print(*done)
     assert!(done[0] > 2000 && done[1] > 100, "{done:?}");
     let get = format!(
         "print(answer('api.test', {https}, hello('other.test')), \
-         dial('api.test', {https}, hello('api.test')).recv(1))"
+         dial('api.test', {https}, hello('api.test')).recv(1), \
+         dial('127.0.0.1', 19080, b'GET /{api}/ok HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n').recv(12))"
     );
-    wait_until("a connection", 20, || rig.py(&w, &get) == "112 b'\\x16'\n");
+    wait_until("a connection", 20, || {
+        rig.py(&w, &get) == "112 b'\\x16' b'HTTP/1.1 200'\n"
+    });
     assert_eq!(rig.state(&w), ACTIVE);
 }
 
