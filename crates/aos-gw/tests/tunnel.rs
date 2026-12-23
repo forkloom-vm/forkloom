@@ -442,6 +442,23 @@ async fn draining_ends_the_server_and_its_reports() {
 }
 
 #[tokio::test]
+async fn draining_does_not_wait_for_lingering_connections() {
+    let limits = TunnelLimits {
+        linger: Duration::from_secs(60),
+        drain: Duration::from_millis(500),
+        ..TunnelLimits::default()
+    };
+    let mut gw = gateway(Ok(answers_after_the_end(1).await), limits, 64);
+    let mut s = connect(gw.tls[0], &hello("api.test")).await;
+    s.shutdown().await.unwrap();
+    for want in [EventDetail::TunnelOpened, EventDetail::TunnelClosed] {
+        assert_eq!(gw.event().await.3, Some(want));
+    }
+    gw.server.drain();
+    timeout(SOON, gw.server.join()).await.unwrap();
+}
+
+#[tokio::test]
 async fn the_number_of_connections_is_limited() {
     let limits = TunnelLimits {
         tunnels: 2,

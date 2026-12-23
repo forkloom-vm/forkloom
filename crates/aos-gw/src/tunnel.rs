@@ -410,7 +410,7 @@ async fn tunnel(
     end.finish(&how);
     if let End::Complete = how {
         drop(place);
-        shared.lingering.wait(limits).await;
+        shared.lingering.wait(limits, &shared.cut).await;
     }
 }
 
@@ -558,9 +558,9 @@ async fn copy(
 struct Lingering(Mutex<VecDeque<Arc<CancellationToken>>>);
 
 impl Lingering {
-    /// Return when the connection may be closed.
-    async fn wait(&self, limits: &TunnelLimits) {
-        let me = Arc::new(CancellationToken::new());
+    /// Return when the connection may be closed, which is at once when `cut` is cancelled.
+    async fn wait(&self, limits: &TunnelLimits, cut: &CancellationToken) {
+        let me = Arc::new(cut.child_token());
         {
             let mut all = self.list();
             all.push_back(Arc::clone(&me));
