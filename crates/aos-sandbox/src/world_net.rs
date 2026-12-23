@@ -47,17 +47,20 @@ const POLL: Duration = Duration::from_millis(2);
 const MAX_NFT_STDERR: u64 = 1024;
 
 /// The same for every World. Ports are not listed: nothing but the listeners below uses the
-/// address, and the kernel refuses other ports at once. Fragments are dropped before the kernel
-/// collects them. The kernel may have one limit on its ICMP errors for the whole host, so a guest
-/// gets few of them.
+/// address, and the kernel refuses other ports at once.
+///
+/// The kernel may have one limit on its ICMP errors for the whole host, so a guest gets few of
+/// them. Some come before the later hooks: for bad IP options or a lifetime that is over. So
+/// whatever is not a plain packet for the gateway is dropped as it arrives, and fragments with it,
+/// before the kernel collects them.
 ///
 /// ARP is only taken from the guest's address: the kernel remembers who asks, in one table for all
 /// namespaces, which a guest that asks from many addresses could fill for the whole host.
 const RULES: &str = "\
 table inet forkloom {
-  chain fragments {
-    type filter hook prerouting priority 0; policy accept;
-    ip frag-off & 0x3fff != 0 drop
+  chain arriving {
+    type filter hook prerouting priority 0; policy drop;
+    iifname \"tap0\" ip saddr 198.18.0.2 ip daddr 198.18.0.1 ip hdrlength 5 ip frag-off & 0x3fff == 0 accept
   }
   chain incoming {
     type filter hook input priority 0; policy drop;
@@ -178,4 +181,92 @@ fn load_rules(nft: &Path) -> io::Result<()> {
         "{status}: {}",
         String::from_utf8_lossy(&why).trim()
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An Ethernet frame from the guest with an IPv4 packet, behind the tap's empty offload header.
+    fn frame(dst: [u8; 4], ttl: u8, options: &[u8], protocol: u8, payload: &[u8]) -> Vec<u8> {
+        let header = 20 + options.len();
+        let len = u16::try_from(header + payload.len()).unwrap().to_be_bytes();
+        let mut ip = vec![0x40 | (header / 4) as u8, 0, len[0], len[1], 0, 0, 0, 0];
+        ip.extend([ttl, protocol, 0, 0, 198, 18, 0, 2]);
+        ip.extend(dst);
+        ip.extend(options);
+        let sum: u32 = ip
+            .chunks(2)
+            .map(|b| u32::from(u16::from_be_bytes([b[0], b[1]])))
+            .sum();
+        let sum = !(((sum & 0xffff) + (sum >> 16)) as u16);
+        ip[10..12].copy_from_slice(&sum.to_be_bytes());
+        let mut f = vec![0; 10];
+        f.extend(HOST_MAC);
+        f.extend([6, 0, 0xc6, 0x12, 0, 2, 8, 0]);
+        f.extend(ip);
+        f.extend(payload);
+        f
+    }
+
+    /// Some of the kernel's ICMP errors come before the `input` and `forward` hooks. None may be
+    /// a guest's to cause but the limited one for UDP. Needs root, `/dev/net/tun` and `nft`.
+    #[test]
+    fn live_the_kernel_answers_nothing_but_udp_with_an_icmp_error() {
+        if std::env::var_os("FORKLOOM_FC_LIVE").is_none() {
+            eprintln!("skipped: FORKLOOM_FC_LIVE is not set");
+            return;
+        }
+        let netns = std::env::temp_dir().join(format!("world-net-{}", std::process::id()));
+        std::fs::write(&netns, "").unwrap();
+        let run = || {
+            linux_sys::move_to_new_netns(&netns).unwrap();
+            load_rules(Path::new("nft")).unwrap();
+            linux_sys::create_tap(TAP, 0, HOST_MAC, HOST_ADDR, NETMASK).unwrap();
+            // As on a host that forwards, for example for containers; and no limit of the kernel.
+            for (name, value) in [
+                ("ip_forward", "1"),
+                ("icmp_ratelimit", "0"),
+                ("conf/all/rp_filter", "0"),
+            ] {
+                std::fs::write(format!("/proc/sys/net/ipv4/{name}"), value).unwrap();
+            }
+            let mut tap = linux_sys::open_tap(TAP).unwrap();
+            let errors = || {
+                let all = std::fs::read_to_string("/proc/thread-self/net/snmp").unwrap();
+                let mut rows = all.lines().filter(|l| l.starts_with("Icmp:"));
+                let (names, values) = (rows.next().unwrap(), rows.next().unwrap());
+                let mut all = names.split(' ').zip(values.split(' '));
+                let sent = all.find(|(n, _)| *n == "OutMsgs").unwrap().1;
+                sent.parse::<u32>().unwrap()
+            };
+            let udp = [0x30, 0x39, 0, 9, 0, 8, 0, 0];
+            let gateway = HOST_ADDR.octets();
+            let mut wrong = Vec::new();
+            for (what, f) in [
+                // "Record route" with an impossible length.
+                ("options", frame(gateway, 64, &[7, 2, 0, 0], 17, &udp)),
+                ("no route", frame([1, 1, 1, 1], 64, &[], 17, &udp)),
+                ("lifetime", frame([198, 18, 0, 2], 1, &[], 17, &udp)),
+                ("protocol", frame(gateway, 64, &[], 99, &udp)),
+            ] {
+                let before = errors();
+                tap.write_all(&f).unwrap();
+                thread::sleep(Duration::from_millis(100));
+                if errors() != before {
+                    wrong.push(what);
+                }
+            }
+            assert_eq!(wrong, Vec::<&str>::new());
+            // The frames do arrive.
+            let before = errors();
+            tap.write_all(&frame(gateway, 64, &[], 17, &udp)).unwrap();
+            thread::sleep(Duration::from_millis(100));
+            assert_eq!(errors() - before, 1);
+        };
+        let res = thread::scope(|s| s.spawn(run).join());
+        crate::jail_mounts::unmount_all_at_or_below(&netns).unwrap();
+        std::fs::remove_file(&netns).unwrap();
+        res.unwrap();
+    }
 }

@@ -672,7 +672,9 @@ mod linux_impl {
                 inspector_initrd: inspector_initrd.map(|(name, _)| name),
                 net_error: None,
             };
-            if let Err(e) = driver.try_net() {
+            if driver.cfg.net.is_some()
+                && let Err(e) = driver.try_net()
+            {
                 driver.net_error = Some(e.to_string());
                 driver.cfg.net = None;
             }
@@ -1806,12 +1808,14 @@ mod linux_impl {
                 linux_sys::wait_child(pid, false)?;
             }
             remove_cgroup_tree(&self.cgroup).map_err(|e| SandboxError::cgroup(&self.cgroup, e))?;
+            // On its own, so that the network goes even when the chroot does not.
+            let netns = remove_netns(&self.netns);
             unmount_all_at_or_below(&self.dir)?;
             match fs::remove_dir_all(&self.dir) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
                 _ => {}
             }
-            remove_netns(&self.netns)?;
+            netns?;
             // Back to root before H's id range is released: the caller deletes the files later,
             // and a failure there must not leave a file owned by an id that gets reused. Every
             // file is tried; the first error is returned.
@@ -2616,6 +2620,30 @@ mod linux_impl {
             assert!(world.teardown().is_err());
             assert_eq!(*seen.lock().unwrap(), [true]);
             assert!(!dir.join("w").exists());
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn the_network_goes_even_when_the_chroot_cannot_be_deleted() {
+            let dir = std::env::temp_dir().join(format!("fc-nsstop-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            // Not a directory, so deleting it as one fails.
+            fs::write(dir.join("w"), "").unwrap();
+            fs::write(dir.join("netns"), "").unwrap();
+            let mut world = WorldPaths {
+                cgroup: dir.join("no-cgroup"),
+                dir: dir.join("w"),
+                netns: dir.join("netns"),
+                disks: Vec::new(),
+                staging: Vec::new(),
+                vmem: None,
+                disk_size: 0,
+                jailer: None,
+                egress: None,
+            };
+            assert!(world.teardown().is_err());
+            assert!(!dir.join("netns").exists());
             fs::remove_dir_all(&dir).unwrap();
         }
 

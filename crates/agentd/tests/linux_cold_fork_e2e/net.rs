@@ -79,7 +79,12 @@ fn live_fc_net_is_part_of_a_snapshot_and_a_crash_leaves_no_network() {
     assert!(probe.exists());
 
     // kill -9 with two worlds running, and a restart without the option.
+    let said = log(&h).len();
     h.start_agentd_with(&agentd, &without);
+    assert!(
+        !log(&h)[said..].contains("have no network"),
+        "not asked for"
+    );
     assert_eq!(dir_entries(&netns), Vec::<String>::new());
     wait_until("the namespace is gone", 5, || !probe.exists());
     let err = restore(&h, &aos, &net_frame).unwrap_err();

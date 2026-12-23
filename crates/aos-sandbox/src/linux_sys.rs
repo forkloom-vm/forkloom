@@ -2305,6 +2305,35 @@ pub fn move_to_new_netns(target: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Open the tap `name` in the calling thread's network namespace; it is made if it is not there.
+pub(crate) fn open_tap(name: &str) -> io::Result<std::fs::File> {
+    let mut ifr = named_ifreq(name)?;
+    ifr.ifr_ifru.ifru_flags =
+        (libc::IFF_TAP | libc::IFF_NO_PI | libc::IFF_VNET_HDR) as libc::c_short;
+    let tun = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/net/tun")?;
+    // SAFETY: `tun` is open and `ifr` a valid `ifreq`.
+    if unsafe { libc::ioctl(tun.as_raw_fd(), TUNSETIFF as _, &mut ifr) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(tun)
+}
+
+fn named_ifreq(name: &str) -> io::Result<libc::ifreq> {
+    // SAFETY: `ifreq` is a plain C struct; all zeroes is valid.
+    let mut ifr: libc::ifreq = unsafe { mem::zeroed() };
+    // The last byte stays zero.
+    if name.len() >= ifr.ifr_name.len() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    for (to, from) in ifr.ifr_name.iter_mut().zip(name.bytes()) {
+        *to = from as libc::c_char;
+    }
+    Ok(ifr)
+}
+
 /// Create the tap `name` in the calling thread's network namespace, let the uid `owner` open it,
 /// and bring it up with `mac` and `addr`. It stays until the namespace ends.
 pub fn create_tap(
@@ -2314,30 +2343,15 @@ pub fn create_tap(
     addr: std::net::Ipv4Addr,
     netmask: std::net::Ipv4Addr,
 ) -> io::Result<()> {
-    // SAFETY: `ifreq` is a plain C struct; all zeroes is valid.
-    let mut named: libc::ifreq = unsafe { mem::zeroed() };
-    // The last byte stays zero.
-    if name.len() >= named.ifr_name.len() {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    for (to, from) in named.ifr_name.iter_mut().zip(name.bytes()) {
-        *to = from as libc::c_char;
-    }
+    let named = named_ifreq(name)?;
     let check = |rc: libc::c_int| match rc {
         0.. => Ok(()),
         _ => Err(io::Error::last_os_error()),
     };
 
-    let tun = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/net/tun")?;
-    let mut ifr = named;
-    ifr.ifr_ifru.ifru_flags =
-        (libc::IFF_TAP | libc::IFF_NO_PI | libc::IFF_VNET_HDR) as libc::c_short;
-    // SAFETY: `tun` is open and `ifr` a valid `ifreq`; the other two take a number.
+    let tun = open_tap(name)?;
+    // SAFETY: `tun` is open, and both take a number.
     unsafe {
-        check(libc::ioctl(tun.as_raw_fd(), TUNSETIFF as _, &mut ifr))?;
         check(libc::ioctl(
             tun.as_raw_fd(),
             TUNSETOWNER as _,
