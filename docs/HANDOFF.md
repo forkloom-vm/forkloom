@@ -395,9 +395,10 @@ python3 -m venv ~/work/forkloom-vm/venv
      - 放行的名字解析为 `198.18.0.1`，其余 `NXDOMAIN`；`/etc/resolv.conf` 只在内存里被遮盖，不进入磁盘与补丁；镜像里的程序不能再监听 `127.0.0.1:53`；
      - 不支持明文 HTTP（`apt` 的默认源须改为 HTTPS）、直接连接 IP、SSH 形式的 `git`、QUIC 与其他 UDP；带 ECH 扩展的连接被拒绝；
      - 重定向到的域名也要逐一放行；
+     - `--gateway-config` 的 `private_upstreams` 对 `tls_routes` 同样有效：为 L1 列出的内网 `host:port`，写进 `tls_routes` 后沙箱可以在 TLS 里对它做任何事。`extra_ca_file` 只用于 L1；证书由客体自己验证，私有 CA 要装进镜像；
      - 没有放行的名字、ECH 等收到 TLS `unrecognized_name` 警报，连不上上游收到 `internal_error`，具体原因记在审计里；
      - 每个 World 至多 64 条同时存在的 TLS 连接（与 L1 的 64 条分开），新连接与 L1 合计每秒 100 个（突发 200），审计的限速也是合计的：沙箱内大量发起被拒绝的查询或连接时，它自己的 L1 请求会收到 429；
-     - 双向空闲 600 s 的连接被关闭；读得很慢的客体在上游结束后有 10 s 读完剩余数据，超过则连接被复位；
+     - 双向空闲 600 s 的连接被关闭；双方都结束后，读得很慢的客体有 10 s 读完剩余数据，超过则连接被复位（同时收尾的连接超过 64 条时，最早的先被复位）；
      - Checkpoint 不中断源 World 的 TLS 连接（L1 会中断）；克隆里的旧连接被结束，克隆只有自己的请求里写明的路由。
    - **验证**：`linux_cold_fork_e2e` 的 `live_tls_*` 与 `live_fc_net_*`，`aos-sandbox` 的 `linux_firecracker_tests/net.rs`，`aos-gw-worker` 的 `live.rs`，`aos-gw` 的 `tunnel.rs`。没有对真实的 PyPI、npm 或 GitHub 测试过；低于约 6.12 的宿主内核没有测试过。
 
