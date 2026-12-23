@@ -248,8 +248,9 @@ impl Gateway {
     }
 
     fn exits_with(&mut self, code: i32) {
+        // A TLS connection that has ended may linger for as long as `SOON`.
         assert_eq!(
-            self.worker.wait_exit(SOON).unwrap(),
+            self.worker.wait_exit(2 * SOON).unwrap(),
             Some(ChildExit::Exited(code))
         );
     }
