@@ -26,7 +26,7 @@ use aos_cli::proto::{
     ExportPatchRequest, FencingToken, FrameDurability, GetFrameRequest, GetWorldRequest,
     IdempotencyKey, ImportOciHeader, ImportOciRequest, ImportTarHeader, ImportTarRequest,
     ListFramesRequest, MaterializeBlockRequest, NegotiateVersionRequest, OutputStreamKind,
-    PinFrameRequest, PinSpec, RenewPinRequest, RenewWorldLeaseRequest,
+    PinFrameRequest, PinSpec, RenewPinRequest, RenewWorldLeaseRequest, TlsRoute,
 };
 use aos_cli::{DEFAULT_SOCKET_PATH, SUPPORTED_API_MAJOR};
 
@@ -242,6 +242,11 @@ enum WorldCmd {
         /// optionally `port` and `path_prefix`.
         #[arg(long)]
         egress_file: Option<PathBuf>,
+        /// Let a Firecracker World connect to this TLS server directly, as `host` (port 443) or
+        /// `host:port`; may be repeated. The connection is not decrypted: whatever that server
+        /// accepts can be sent to it. Needs an agentd with `--fc-net`.
+        #[arg(long = "allow-tls", value_name = "HOST[:PORT]", value_parser = parse_tls_route)]
+        allow_tls: Vec<TlsRoute>,
         #[arg(long)]
         request_id: Option<String>,
     },
@@ -394,6 +399,20 @@ fn read_egress_file(path: &std::path::Path) -> Result<Vec<EgressRoute>> {
         credential: r.credential,
     };
     Ok(routes.into_iter().map(to_proto).collect())
+}
+
+fn parse_tls_route(s: &str) -> Result<TlsRoute, String> {
+    let (host, port) = match s.rsplit_once(':') {
+        None => (s, 443),
+        Some((host, port)) => match port.parse::<u16>() {
+            Ok(p) if p != 0 => (host, p),
+            _ => return Err(format!("{port:?} is not a port")),
+        },
+    };
+    Ok(TlsRoute {
+        host: host.to_owned(),
+        port: port.into(),
+    })
 }
 
 /// Refuse to use an option that the daemon would ignore.
@@ -940,14 +959,17 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     lease_ttl_ms,
                     labels,
                     egress_file,
+                    allow_tls,
                     request_id,
                 } => {
                     let egress = match egress_file {
                         Some(path) => read_egress_file(&path)?,
                         None => Vec::new(),
                     };
-                    if !egress.is_empty() {
-                        // Older daemons ignore the field and would create a World without egress.
+                    // Older daemons ignore the fields and would create a World without egress.
+                    if !allow_tls.is_empty() {
+                        require_api_minor(channel, 7, "--allow-tls").await?;
+                    } else if !egress.is_empty() {
                         require_api_minor(channel, 6, "--egress-file").await?;
                     }
                     let resp = c
@@ -959,6 +981,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                             lease_ttl_ms,
                             idempotency_key: make_idem(&cli.owner, request_id),
                             egress,
+                            tls_routes: allow_tls,
                         })
                         .await
                         .map_err(|s| anyhow!("{}", format_status(&s)))?
@@ -1306,6 +1329,10 @@ mod tests {
                 "00000000000000000000000000",
                 "--egress-file",
                 "e.json",
+                "--allow-tls",
+                "pypi.org",
+                "--allow-tls",
+                "a.test:8443",
             ],
             &["aos", "world", "get", "00000000000000000000000000"],
             &["aos", "world", "acquire-fence", "00000000000000000000000000"],
@@ -1345,6 +1372,16 @@ mod tests {
         assert!(read("[]").is_err());
         std::fs::remove_file(&path).unwrap();
         assert!(read_egress_file(&path).is_err());
+    }
+
+    #[test]
+    fn a_tls_route_is_a_host_and_perhaps_a_port() {
+        let ok = |s| parse_tls_route(s).map(|r| (r.host, r.port)).unwrap();
+        assert_eq!(ok("pypi.org"), ("pypi.org".into(), 443));
+        assert_eq!(ok("a.test:8443"), ("a.test".into(), 8443));
+        for bad in ["a.test:", "a.test:0", "a.test:65536", "a.test:https"] {
+            assert!(parse_tls_route(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
