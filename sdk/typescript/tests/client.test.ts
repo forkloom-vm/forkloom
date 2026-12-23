@@ -792,6 +792,12 @@ describe("@forkloom-vm/sdk", () => {
       const { world } = await client.createWorld(req);
       assert.equal(world.egressState, EgressState.NONE);
       assert.deepEqual({ ...state.lastCreateWorld.egress[0] }, { ...req.egress[0], port: 0 });
+      const tls = { ...req, egress: [], tlsRoutes: [{ host: "pypi.org", port: 8443 }] };
+      await assert.rejects(() => client.createWorld(tls), /apiMinor/);
+      state.apiMinor = 7;
+      await client.negotiateVersion();
+      await client.createWorld(tls);
+      assert.deepEqual({ ...state.lastCreateWorld.tlsRoutes[0] }, tls.tlsRoutes[0]);
     } finally {
       state.apiMinor = 0;
       client.close();

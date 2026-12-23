@@ -152,6 +152,14 @@ export interface EgressRoute {
   credential?: string;
 }
 
+/** A host that a Firecracker World may open TLS connections to by itself. */
+export interface TlsRoute {
+  /** DNS name. */
+  host: string;
+  /** Default 443. */
+  port?: number;
+}
+
 export interface BoundedOutput {
   head: Uint8Array;
   tail: Uint8Array;
@@ -325,8 +333,10 @@ export interface CreateWorldRequest {
   driver?: DriverKind;
   labels?: Record<string, string>;
   leaseTtlMs?: Uint64Input;
-  /** What a Firecracker World may reach; without it the World has no network. */
+  /** HTTPS upstreams a Firecracker World may use through the gateway's proxy. */
   egress?: EgressRoute[];
+  /** Hosts it may open TLS connections to by itself, and so send anything to. */
+  tlsRoutes?: TlsRoute[];
   idempotencyKey?: IdempotencyKey;
 }
 

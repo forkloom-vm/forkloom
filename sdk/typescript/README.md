@@ -158,8 +158,8 @@ with `--fc-inspector-initrd` (and its `--fc-inspector-initrd-sha256`); otherwise
 `UNIMPLEMENTED` and `DRIVER_UNAVAILABLE`. At most `--max-concurrent-inspections` (2) run at
 once; more fail with `RESOURCE_EXHAUSTED`.
 
-A Firecracker world has no network unless it is created with `egress`: the HTTPS upstreams it may
-use, each with an optional credential that agentd's operator configured (`--gateway-config`). The
+A Firecracker world has no network unless its request asks for it. `egress` lists HTTPS upstreams
+it may use, each with an optional credential that agentd's operator configured (`--gateway-config`). The
 world never sees the credential. Inside the world the upstream is the first part of the path:
 
 ```ts
@@ -172,10 +172,29 @@ const { world } = await client.createWorld({
 // In the world: OPENAI_BASE_URL=http://127.0.0.1:19080/api.openai.com/v1
 ```
 
-Routes are not part of a Checkpoint: a world created from one has only the `egress` of its own
-request. A Checkpoint cuts requests in progress. `world.egressState` turns to
+Routes are not part of a Checkpoint: a world created from one has only what its own request
+lists. A Checkpoint cuts requests in progress. `world.egressState` turns to
 `EgressState.FAILED` when the gateway is lost; the world runs on without egress. This needs a
 daemon with `apiMinor` 6 or later.
+
+Tools that open their own TLS connections (`pip`, `npm`, `git` over HTTPS) need `tlsRoutes`: the
+names, each with a port (443 by default), that the world may connect to. **The world can send
+anything it has to a host allowed this way**; the gateway sees only the name.
+
+```ts
+await client.createWorld({
+  owner: "alice",
+  baseFrameId: block.frame.frameId,
+  driver: DriverKind.FIRECRACKER,
+  tlsRoutes: [{ host: "pypi.org" }, { host: "files.pythonhosted.org" }],
+});
+```
+
+There is no plain HTTP, SSH, QUIC or other UDP, no connection to a bare IP address, and no
+Encrypted Client Hello. Each name that a download is redirected to needs its own route. Domains
+that shared platforms hand out to anybody (`*.github.io`, `*.cloudfront.net`, ...) are refused.
+agentd offers this only when started with `--fc-net` (otherwise `UNIMPLEMENTED` and
+`DRIVER_UNAVAILABLE`); it needs a daemon with `apiMinor` 7 or later.
 
 Every Firecracker world gets the vCPUs and memory set by agentd's `--fc-vcpus` and
 `--fc-mem-mib`. agentd enables the driver only when it runs as root on x86_64 with cgroup v2

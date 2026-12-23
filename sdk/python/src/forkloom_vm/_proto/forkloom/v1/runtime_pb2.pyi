@@ -591,7 +591,7 @@ class ExportPatchResponse(_message.Message):
     def __init__(self, base_frame_id: _Optional[str] = ..., target_frame_id: _Optional[str] = ..., unified_diff: _Optional[bytes] = ..., entries: _Optional[_Iterable[_Union[PatchEntry, _Mapping]]] = ..., blake3_hex: _Optional[str] = ...) -> None: ...
 
 class CreateWorldRequest(_message.Message):
-    __slots__ = ("owner", "base_frame_id", "driver", "labels", "lease_ttl_ms", "idempotency_key", "egress")
+    __slots__ = ("owner", "base_frame_id", "driver", "labels", "lease_ttl_ms", "idempotency_key", "egress", "tls_routes")
     class LabelsEntry(_message.Message):
         __slots__ = ("key", "value")
         KEY_FIELD_NUMBER: _ClassVar[int]
@@ -606,6 +606,7 @@ class CreateWorldRequest(_message.Message):
     LEASE_TTL_MS_FIELD_NUMBER: _ClassVar[int]
     IDEMPOTENCY_KEY_FIELD_NUMBER: _ClassVar[int]
     EGRESS_FIELD_NUMBER: _ClassVar[int]
+    TLS_ROUTES_FIELD_NUMBER: _ClassVar[int]
     owner: str
     base_frame_id: str
     driver: DriverKind
@@ -613,7 +614,16 @@ class CreateWorldRequest(_message.Message):
     lease_ttl_ms: int
     idempotency_key: IdempotencyKey
     egress: _containers.RepeatedCompositeFieldContainer[EgressRoute]
-    def __init__(self, owner: _Optional[str] = ..., base_frame_id: _Optional[str] = ..., driver: _Optional[_Union[DriverKind, str]] = ..., labels: _Optional[_Mapping[str, str]] = ..., lease_ttl_ms: _Optional[int] = ..., idempotency_key: _Optional[_Union[IdempotencyKey, _Mapping]] = ..., egress: _Optional[_Iterable[_Union[EgressRoute, _Mapping]]] = ...) -> None: ...
+    tls_routes: _containers.RepeatedCompositeFieldContainer[TlsRoute]
+    def __init__(self, owner: _Optional[str] = ..., base_frame_id: _Optional[str] = ..., driver: _Optional[_Union[DriverKind, str]] = ..., labels: _Optional[_Mapping[str, str]] = ..., lease_ttl_ms: _Optional[int] = ..., idempotency_key: _Optional[_Union[IdempotencyKey, _Mapping]] = ..., egress: _Optional[_Iterable[_Union[EgressRoute, _Mapping]]] = ..., tls_routes: _Optional[_Iterable[_Union[TlsRoute, _Mapping]]] = ...) -> None: ...
+
+class TlsRoute(_message.Message):
+    __slots__ = ("host", "port")
+    HOST_FIELD_NUMBER: _ClassVar[int]
+    PORT_FIELD_NUMBER: _ClassVar[int]
+    host: str
+    port: int
+    def __init__(self, host: _Optional[str] = ..., port: _Optional[int] = ...) -> None: ...
 
 class EgressRoute(_message.Message):
     __slots__ = ("host", "port", "path_prefix", "methods", "credential")

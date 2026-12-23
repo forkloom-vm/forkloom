@@ -31,6 +31,7 @@ WorldStateKind = pb.WorldStateKind
 DriverKind = pb.DriverKind
 EgressRoute = pb.EgressRoute
 EgressState = pb.EgressState
+TlsRoute = pb.TlsRoute
 OutputStreamKind = pb.OutputStreamKind
 ErrorCode = pb.ErrorCode
 

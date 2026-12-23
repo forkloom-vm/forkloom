@@ -36,6 +36,7 @@ from forkloom_vm import (
     OutputStreamKind,
     SnapshotIncompatibleError,
     TimelineCasMismatchError,
+    TlsRoute,
     UnsafePatchError,
     VersionSkewError,
     WorldLostError,
@@ -607,6 +608,13 @@ def test_all_17_rpcs_and_streaming(mock_server: tuple[str, MockState]) -> None:
         client.create_world("alice", "frm_01", egress=iter([route]))
         assert state.last_create_world is not None
         assert list(state.last_create_world.egress) == [route]
+        tls = TlsRoute(host="pypi.org")
+        with pytest.raises(ForkloomError, match="api_minor"):
+            client.create_world("alice", "frm_01", tls_routes=[tls])
+        state.api_minor = 7
+        client.negotiate_version()
+        client.create_world("alice", "frm_01", tls_routes=iter([tls]))
+        assert list(state.last_create_world.tls_routes) == [tls]
 
         # 16. Checkpoint
         ck = client.checkpoint(

@@ -722,6 +722,9 @@ export class ForkloomClient {
       // Older daemons ignore the field and would create a World without egress.
       throw new ForkloomError("egress requires a daemon with apiMinor >= 6");
     }
+    if (req.tlsRoutes?.length && (this.negotiatedInfo?.apiMinor ?? 0) < 7) {
+      throw new ForkloomError("tlsRoutes requires a daemon with apiMinor >= 7");
+    }
     const raw = await this.unary<any>(
       this.worldClient,
       "CreateWorld",
@@ -733,6 +736,7 @@ export class ForkloomClient {
         leaseTtlMs: toUint64String(req.leaseTtlMs),
         idempotencyKey: encodeIdem(req.idempotencyKey),
         egress: req.egress ?? [],
+        tlsRoutes: req.tlsRoutes ?? [],
       },
       opts,
     );

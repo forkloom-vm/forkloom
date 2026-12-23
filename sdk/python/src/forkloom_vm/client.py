@@ -516,19 +516,24 @@ class ForkloomClient:
         labels: Mapping[str, str] | None = None,
         lease_ttl_ms: int = 0,
         egress: Iterable[pb.EgressRoute] = (),
+        tls_routes: Iterable[pb.TlsRoute] = (),
         idempotency_key: pb.IdempotencyKey | None = None,
         timeout: float | None = None,
     ) -> pb.CreateWorldResponse:
         """Create a stateful sandbox World from a Base Frame (`WorldService.CreateWorld`).
 
-        ``egress`` lists the HTTPS upstreams a Firecracker World may use; without it the World
-        has no network.
+        ``egress`` lists the HTTPS upstreams a Firecracker World may use through the gateway's
+        proxy, ``tls_routes`` the names it may open TLS connections to by itself; without both the
+        World has no network. The World can send anything to a host in ``tls_routes``.
         """
         self._ensure_negotiated(timeout=timeout)
         egress = list(egress)
         if egress and (self._server_info is None or self._server_info.api_minor < 6):
             # Older daemons ignore the field and would create a World without egress.
             raise ForkloomError("egress requires a daemon with api_minor >= 6")
+        tls_routes = list(tls_routes)
+        if tls_routes and (self._server_info is None or self._server_info.api_minor < 7):
+            raise ForkloomError("tls_routes requires a daemon with api_minor >= 7")
         req = pb.CreateWorldRequest(
             owner=owner,
             base_frame_id=base_frame_id,
@@ -537,6 +542,7 @@ class ForkloomClient:
             lease_ttl_ms=lease_ttl_ms,
             idempotency_key=idempotency_key,
             egress=egress,
+            tls_routes=tls_routes,
         )
         try:
             return self._worlds.CreateWorld(req, timeout=self._effective_timeout(timeout))
