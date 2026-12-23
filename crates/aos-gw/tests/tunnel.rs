@@ -420,12 +420,13 @@ async fn draining_ends_the_server_and_its_reports() {
     let mut s = connect(gw.tls[0], &hello("api.test")).await;
     let (mut up, _) = l.accept().await.unwrap();
     gw.server.drain();
-    // The open connection still works; new ones do not.
+    // The open connection still works; new ones do not. In this order, because a refusal takes
+    // longer than the drain on Windows.
     tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(TcpStream::connect(gw.tls[0]).await.is_err());
-    assert!(TcpStream::connect(gw.dns).await.is_err());
     up.write_all(b"x").await.unwrap();
     s.read_exact(&mut [0]).await.unwrap();
+    assert!(TcpStream::connect(gw.tls[0]).await.is_err());
+    assert!(TcpStream::connect(gw.dns).await.is_err());
     timeout(SOON, gw.server.join()).await.unwrap();
     let mut seen = Vec::new();
     while let Some(e) = timeout(SOON, gw.events.recv()).await.unwrap() {
