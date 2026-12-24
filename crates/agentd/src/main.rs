@@ -67,7 +67,7 @@ enum BackendMode {
 #[command(
     name = "agentd",
     version,
-    about = "Forkloom control-plane daemon (gRPC over 0600 Unix Domain Socket only)"
+    about = "Forkloom control-plane daemon (gRPC over Unix Domain Sockets only)"
 )]
 struct Cli {
     /// Unix Domain Socket path (created with 0600 permissions inside a 0700 directory).

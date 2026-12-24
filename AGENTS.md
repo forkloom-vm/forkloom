@@ -17,7 +17,7 @@
    - 以 `redb` 单写者事务作为全系统唯一原子提交点，强制执行 `Preparing(意图先行) -> Committed`；崩溃恢复时**凡非 `Committed` 状态一律回滚销毁（严禁对稀疏内存文件做猜测性前滚）**。
    - 严格隔离 `Durable` 落盘帧与绑定 `boot_id`、受 `tmpfs` 硬配额限制的 `Volatile` 易失帧；跨重启自动作废旧 `boot_id` 的 `Volatile` 帧；孤儿清理必须带数量熔断阈值与 `quarantine/` 隔离宽限期，池非空时严禁自动重建空 `redb`。
 5. **纪元围栏与零信任凭证网关**：
-   - `agentd` 默认仅监听受限 Unix Domain Socket（不默认开本地 TCP 端口）；所有沙箱子进程通过 `CLONE_INTO_CGROUP` 归入 `epoch-<n>` 并在重启时执行 `cgroup.kill` + `aos-gw` 纪元围栏作废旧凭证绑定。
+   - `agentd` 默认仅监听受限 Unix Domain Socket（不默认开本地 TCP 端口）：管理套接字 `0600`、父目录 `0700`；属主套接字为 `0666`，只放在该属主自己的目录里，由"谁能看到这个目录"决定谁能连接，且只能以该属主的身份操作；所有沙箱子进程通过 `CLONE_INTO_CGROUP` 归入 `epoch-<n>` 并在重启时执行 `cgroup.kill` + `aos-gw` 纪元围栏作废旧凭证绑定。
    - 热分叉捕获严格遵循 `Guest 冻结并 syncfs -> VMM Paused -> Snapshot Create -> Disk FICLONE -> fsync` 串行顺序。
 
 ---

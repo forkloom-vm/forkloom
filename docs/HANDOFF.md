@@ -152,7 +152,7 @@ python3 -m venv ~/work/forkloom-vm/venv
      - `AuditStore` 独立 `0600` 密钥槽（存于 `redb` 之外）+ `XChaCha20-Poly1305` 与 `blake3` 哈希链加密审计段（`.aseg`）+ 双遍覆写 `crypto_shred`。
    - **`proto/forkloom/v1` + `crates/agentd` + `crates/aos-cli`（控制面与生产全链路闭环，`#63 / #74 / #87 PASS`）**：
      - 完整 17 项 gRPC 接口（之后新增的 `ImportOci` 见第 8 项。`SystemService::NegotiateVersion`、`FrameService` 9 项含流式 `ImportTar`、`WorldService` 7 项含流式 `Exec` 与 `Checkpoint`），携带 `x-forkloom-error-bin` 结构化 `ErrorDetail`（`WorldLost` / `OutcomeUnknown` / `FencedOut`）及全参数长度前缀 BLAKE3 幂等摘要与 per-key 并发锁；
-     - 严格仅监听 `0600` Unix Domain Socket（`0700` 父目录 + 符号链接拒绝，**零 TCP 监听端口**）；
+     - 严格仅监听 `0600` Unix Domain Socket（属主套接字见第 15 项；`0700` 父目录 + 符号链接拒绝，**零 TCP 监听端口**）；
      - `--backend production` 全量接入 `TreeStoreBackend`、`NamespaceSandboxBackend`、`ProductionRecoveryHooks`（R2 推进 `aos-gw` 纪元围栏 + 强杀旧纪元 cgroup + 回收残留世界子卷，R3–R6 Btrfs 子卷清理）及 `DestroyWorld` 自动解绑网关槽位与 `AuditStore::crypto_shred`（含 `linux_cold_fork_e2e.rs` 与 `gateway_integration_tests.rs` 实机测试全绿）。
    - **`sdk/python` & `sdk/typescript`（双语薄 gRPC-over-UDS SDK 与并发冷分叉 E2E，`#78 / #91 PASS`）**：
      - Python `forkloom-vm`（`0.1.0a0`）与 TypeScript `@forkloom-vm/sdk`（`0.1.0-alpha.0`）完整覆盖 17 项 RPC、强制 `NegotiateVersion` 握手、自动规范化 `unix://` `:authority` 头及 20 类结构化异常解码；
@@ -403,6 +403,19 @@ python3 -m venv ~/work/forkloom-vm/venv
      - Checkpoint 不中断源 World 的 TLS 连接（L1 会中断）；克隆里的旧连接被结束，克隆只有自己的请求里写明的路由。
    - **验证**：`linux_cold_fork_e2e` 的 `live_tls_*` 与 `live_fc_net_*`，`aos-sandbox` 的 `linux_firecracker_tests/net.rs`，`aos-gw-worker` 的 `live.rs`，`aos-gw` 的 `tunnel.rs`。另在真实沙箱里手工试过公网（2026-12-23，不在自动测试里；开发机的 DNS 是 fake-IP，所以上游地址取自公共 DNS，写进测试用 `agentd` 的 hosts 文件）：`pip install dulwich`，用 `dulwich` 经 HTTPS 克隆 GitHub 的公开仓库，用 Python 从 npm registry 下载一个包并核对摘要；没有放行的域名与明文 HTTP 被拒绝。`npm` 与 `git` 程序本身没有试过；低于约 6.12 的宿主内核没有测试过。
 
+15. **每个属主一个套接字（R-036 设计，R-037 实现）**：
+   - **用法**：`agentd --owners-file owners.json`，内容为 `{"owners": ["team-a", "team-b"]}`，每 5 秒重读一次；格式错误时保留原名单并记日志。每个属主得到 `<运行目录>/owners/<属主>/agentd.sock`。把**这个目录**（不是套接字文件）只读挂载进该属主的容器，客户端设 `FORKLOOM_SOCKET` 即可，`owner` 字段可以全部留空。从名单里删除属主会断开它的连接、删除套接字，但不删除它的帧与 World。
+   - **属主能做什么**：只能看到和操作自己的帧、World、`Pin` 与时间线；两个属主可以各有一条同名时间线。管理套接字（`0600`）的行为不变。
+   - **升级**：首次启动把元数据升到版本 2，**不能降级**：`v0.2.0` 会拒绝打开并原样保留。升级前请备份 `--meta-dir`。
+   - **每个属主的上限**（超过返回 `RESOURCE_EXHAUSTED`，请求消息过大除外）：
+     - 16 个连接、64 个进行中的请求；全部属主合计 256 个连接、192 个请求；一条请求消息 1 MiB；
+     - `Exec` 的 stdout、stderr 各保留 256 KiB；可重放的输出 16 MiB（合计 64 MiB），超出后较早的结果被丢弃，重试得到 `OUTCOME_UNKNOWN`，不会再执行一次；
+     - 4096 个帧、1024 个 `Pin`、1024 条时间线；一次 `ListFrames` 的答复 1 MiB；
+     - 同时一个 `ExportPatch`：变更文件内容与 diff 各 64 MiB，两棵树各 30 万个条目，答复须在 60 秒内读完。
+   - **其他变化**：补丁超过大小限制，对所有调用者都返回 `RESOURCE_EXHAUSTED`（以前是 `INTERNAL`）；`api_minor` 为 8。
+   - **内存**：所有上限同时打满时，`agentd` 自身的内存低于为它保留的 1024 MiB（`live_owners_at_every_limit_fit_into_the_memory_kept_for_agentd`）。
+   - **尚未做**：每个属主的 World 数量没有上限，K8s 部署清单与准入策略在 R-038。
+
 ## 三、下一阶段任务清单（Next：Phase 2 — Firecracker Live Hot-Fork Engine `v0.5`）
 
 1. **`crates/aos-store` `BlockStore` 与 `Inspector VM` 块级补丁提取（`Forge` 负责）**：
@@ -421,7 +434,7 @@ python3 -m venv ~/work/forkloom-vm/venv
    - `sdk/typescript`：`live_e2e.test.ts` 在外部传入 `FORKLOOM_LIVE_SOCKET` 模式下使用独立临时目录初始化 `baseDir` 并显式关闭临时文件描述符；`sync-proto` 在仓库之外跳过同步，使 `sdk/typescript` 可单独打包。
    - `aos-sandbox`：启用 `CLONE_NEWCGROUP`；`aos-guest` 与工作负载分属不同 cgroup（`w-<id>/agent` 与 `workload`）。
    - `agentd`：`CreateWorld` 的克隆与启动、`DestroyWorld` 的拆除（R-013-N3）以及 `Checkpoint`（R-014 D6）已移到阻塞线程；`ExportPatch` 的扫描与比较也已移出（R-027）；`CreateWorld` 中其余的同步 I/O 仍在 tokio 工作线程上，待移出。
-   - `agentd`：`API_MINOR` 随各刀提升，当前为 7，`control_plane.rs` 断言握手返回 `(1, 7)`（R-011-C1 已关闭）。
+   - `agentd`：`API_MINOR` 随各刀提升，当前为 8，`control_plane.rs` 断言握手返回 `(1, 8)`（R-011-C1 已关闭）。
    - Inspector：各上限默认值、256 MiB 客体内存与 600 s 时限在真实大镜像上的余量待裸金属实测。
    - `aos-meta` / `aos-store`：隔离宽限期跨重启保持单调计时；清理文件名非 UTF-8 或含 `\` 的隔离对象。
    - `aos-store` 测试：R6 满池实机测试的前半段没有真正走到"池满时释放压舱文件再重试"的分支，需要另行构造元数据空间耗尽的场景（R-006-N1）。
