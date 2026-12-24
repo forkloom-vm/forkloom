@@ -37,6 +37,8 @@ use aos_sandbox::firecracker::{
 use aos_sandbox::materialize_worker::MaterializeConfig;
 #[cfg(target_os = "linux")]
 use agentd::service::VolatileResources;
+#[cfg(target_os = "linux")]
+use agentd::service::limits::DEFAULT_MAX_WORLDS_PER_OWNER;
 use agentd::service::{
     AgentdService, DEFAULT_MAX_CONCURRENT_INSPECTIONS, DEFAULT_MAX_CONCURRENT_TAR_IMPORTS,
 };
@@ -82,6 +84,11 @@ struct Cli {
     #[cfg(target_os = "linux")]
     #[arg(long)]
     owners_file: Option<PathBuf>,
+    /// Running worlds of one owner of `--owners-file` (`0` = as many as fit). Those made through
+    /// the admin socket are not counted.
+    #[cfg(target_os = "linux")]
+    #[arg(long, default_value_t = DEFAULT_MAX_WORLDS_PER_OWNER)]
+    max_worlds_per_owner: usize,
     /// Execution & storage backend mode (`dev` or `production`).
     #[arg(long, value_enum, env = "FORKLOOM_BACKEND", default_value_t = BackendMode::Dev)]
     backend: BackendMode,
@@ -562,6 +569,7 @@ async fn run(cli: Cli) -> Result<()> {
     .with_max_disk_size_mib(cli.max_disk_size_mib);
     #[cfg(target_os = "linux")]
     let service = service
+        .with_max_worlds_per_owner(cli.max_worlds_per_owner)
         .with_volatile(volatile)
         .with_egress(egress.clone());
 

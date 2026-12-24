@@ -658,6 +658,50 @@ async fn imports_that_stall_keep_nobody_else_out() {
 }
 
 #[tokio::test]
+async fn an_owner_has_so_many_worlds_at_a_time() {
+    let d = Daemon::start(r#"{"owners":["a","b"]}"#, |_| {}).await;
+    until("the sockets", || d.socket("b").exists()).await;
+    let (mut a, first) = world(&d, "a").await;
+    let base = a
+        .get_world(GetWorldRequest {
+            world_id: first.world_id.clone(),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .world
+        .unwrap()
+        .base_frame_id;
+    let create = |id: &str| CreateWorldRequest {
+        base_frame_id: base.clone(),
+        owner: "a".into(),
+        idempotency_key: key("a", id),
+        ..Default::default()
+    };
+    for i in 1..DEFAULT_MAX_WORLDS_PER_OWNER {
+        a.create_world(create(&format!("w{i}"))).await.unwrap();
+    }
+    let e = a.create_world(create("more")).await.unwrap_err();
+    assert_eq!(code(&e), ErrorCode::ResourceExhausted);
+    // Neither a repeated request, nor the administrator, nor another owner needs a place.
+    a.create_world(create("w1")).await.unwrap();
+    let mut admin = WorldServiceClient::new(connect(d.admin()).await.unwrap());
+    admin.create_world(create("admin")).await.unwrap();
+    world(&d, "b").await;
+
+    a.destroy_world(DestroyWorldRequest {
+        world_id: first.world_id,
+        fencing_token: first.fencing_token,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    // The refused request may be sent again as it was.
+    a.create_world(create("more")).await.unwrap();
+    a.create_world(create("too many")).await.unwrap_err();
+}
+
+#[tokio::test]
 async fn one_patch_at_a_time_until_it_was_read() {
     let d = Daemon::start(r#"{"owners":["a","b"]}"#, |_| {}).await;
     until("the sockets", || d.socket("b").exists()).await;

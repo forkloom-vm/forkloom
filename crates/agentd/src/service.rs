@@ -95,6 +95,8 @@ struct LiveWorldMeta {
     vmem: bool,
     /// One `Checkpoint` of the world at a time (R-016 design §四, D14).
     checkpoint_lock: Arc<AsyncMutex<()>>,
+    /// Its place among the worlds of its owner, if it was made through the owner's socket.
+    _slot: Option<Arc<Slot>>,
     /// Present when the world was created with egress routes.
     #[cfg(target_os = "linux")]
     egress: Option<Arc<EgressStatus>>,
@@ -136,6 +138,8 @@ struct AgentdInner {
     owner_oci_slots: Slots,
     owner_tar_slots: Slots,
     owner_import_deadline: Duration,
+    /// Worlds made through the owners' sockets, until they are gone.
+    owner_worlds: Slots,
     /// Concurrent Inspector VMs (`ExportPatch` of `DiskImage` frames).
     inspect_permits: Arc<tokio::sync::Semaphore>,
     /// Concurrent `ExportPatch`es of trees.
@@ -170,7 +174,15 @@ struct AgentdInner {
 
 /// `n` for all owners together, of which one gets half.
 fn owner_tar_slots(n: usize) -> Slots {
-    Slots::new("imports and materializations", n.div_ceil(2), n)
+    Slots::new("imports and materializations in progress", n.div_ceil(2), n)
+}
+
+fn owner_worlds(max_per_owner: usize) -> Slots {
+    Slots::new(
+        "running worlds",
+        max_per_owner,
+        tokio::sync::Semaphore::MAX_PERMITS,
+    )
 }
 
 /// Keeps the lease reaper away from a world while an operation on it is in flight.
@@ -239,12 +251,13 @@ impl AgentdService {
                 oci_permits: Arc::new(tokio::sync::Semaphore::new(1)),
                 tar_permits: Arc::new(tokio::sync::Semaphore::new(DEFAULT_MAX_CONCURRENT_TAR_IMPORTS)),
                 owner_oci_slots: Slots::new(
-                    "ImportOci requests",
+                    "ImportOci requests in progress",
                     limits::MAX_OCI_IMPORTS_PER_OWNER,
                     limits::MAX_OCI_IMPORTS,
                 ),
                 owner_tar_slots: owner_tar_slots(DEFAULT_MAX_CONCURRENT_TAR_IMPORTS),
                 owner_import_deadline: limits::IMPORT_RECEIVE_DEADLINE,
+                owner_worlds: owner_worlds(limits::DEFAULT_MAX_WORLDS_PER_OWNER),
                 inspect_permits: Arc::new(tokio::sync::Semaphore::new(
                     DEFAULT_MAX_CONCURRENT_INSPECTIONS,
                 )),
@@ -259,7 +272,7 @@ impl AgentdService {
                 busy_worlds: Mutex::new(HashMap::new()),
                 exec_cache: Mutex::default(),
                 slots: Slots::new(
-                    "requests",
+                    "requests in progress",
                     limits::MAX_REQUESTS_PER_OWNER,
                     limits::MAX_REQUESTS,
                 ),
@@ -313,6 +326,20 @@ impl AgentdService {
             .expect("AgentdService::with_max_concurrent_tar_imports must be called before cloning the service");
         inner.tar_permits = Arc::new(tokio::sync::Semaphore::new(n));
         inner.owner_tar_slots = owner_tar_slots(n);
+        self
+    }
+
+    /// Set how many worlds one owner may have at a time; `0` is as many as fit.
+    #[must_use]
+    pub fn with_max_worlds_per_owner(mut self, n: usize) -> Self {
+        let inner = Arc::get_mut(&mut self.inner).expect(
+            "AgentdService::with_max_worlds_per_owner must be called before cloning the service",
+        );
+        inner.owner_worlds = owner_worlds(if n == 0 {
+            tokio::sync::Semaphore::MAX_PERMITS
+        } else {
+            n
+        });
         self
     }
 
@@ -1695,6 +1722,16 @@ impl WorldService for AgentdService {
             }
         }
 
+        let slot = match &self.caller {
+            Caller::Admin => None,
+            Caller::Bound(owner) => Some(Arc::new(
+                self.inner
+                    .owner_worlds
+                    .take(owner)
+                    .map_err(limits::exhausted)?,
+            )),
+        };
+
         // Validate driver is enabled BEFORE calling meta.create_world.
         if !self
             .inner
@@ -1856,6 +1893,7 @@ impl WorldService for AgentdService {
                     lease_ttl_ms,
                     vmem,
                     checkpoint_lock: Arc::default(),
+                    _slot: slot,
                     #[cfg(target_os = "linux")]
                     egress: egress_status,
                 },

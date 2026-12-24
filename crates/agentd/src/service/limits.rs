@@ -19,6 +19,8 @@ pub const MAX_OCI_IMPORTS_PER_OWNER: usize = 1;
 pub const MAX_OCI_IMPORTS: usize = 2;
 /// How long an owner may take to send an import.
 pub const IMPORT_RECEIVE_DEADLINE: Duration = Duration::from_secs(600);
+/// Running worlds of one owner, unless `agentd` is told otherwise.
+pub const DEFAULT_MAX_WORLDS_PER_OWNER: usize = 16;
 /// One request message of an owner.
 pub const MAX_REQUEST_MESSAGE_BYTES: usize = 1024 * 1024;
 /// Most that an owner's `Exec` may ask to retain of each output stream.
@@ -60,8 +62,8 @@ impl ExportPermit {
     }
 }
 
-/// A request or an import of an owner in progress. Whatever goes on for a request after its
-/// handler is gone holds a clone.
+/// A request, an import or a world of an owner. Whatever goes on for a request after its handler
+/// is gone holds a clone.
 #[derive(Debug)]
 pub(crate) struct Slot {
     _own: OwnedSemaphorePermit,
@@ -97,7 +99,7 @@ impl Slots {
         }
     }
 
-    fn take(&self, owner: &Arc<str>) -> Result<Slot, String> {
+    pub(super) fn take(&self, owner: &Arc<str>) -> Result<Slot, String> {
         let own = self
             .owners
             .lock()
@@ -108,11 +110,11 @@ impl Slots {
         let (what, max, each) = (self.what, self.max, self.max_per_owner);
         let own = own
             .try_acquire_owned()
-            .map_err(|_| format!("{each} {what} of owner {owner:?} are in progress"))?;
+            .map_err(|_| format!("owner {owner:?} has {each} {what}"))?;
         let total = self.total.clone().try_acquire_owned();
         Ok(Slot {
             _own: own,
-            _total: total.map_err(|_| format!("{max} {what} of all owners are in progress"))?,
+            _total: total.map_err(|_| format!("all owners together have {max} {what}"))?,
         })
     }
 }
