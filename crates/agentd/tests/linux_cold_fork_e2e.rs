@@ -33,6 +33,8 @@
 mod egress;
 #[path = "linux_cold_fork_e2e/net.rs"]
 mod net;
+#[path = "linux_cold_fork_e2e/owner_limits.rs"]
+mod owner_limits;
 mod unpack_support;
 
 use std::fs;

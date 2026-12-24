@@ -551,7 +551,7 @@ impl AgentdService {
             ));
         }
         let guard = self.inner.idem_digests.lock().unwrap();
-        if let Some((prev_op, prev_digest)) = guard.get(&(k.owner.clone(), k.request_id.clone()))
+        if let Some((prev_op, prev_digest)) = guard.get(k)
             && (*prev_op != op || *prev_digest != digest)
         {
             return Err(simple_status(
@@ -579,7 +579,7 @@ impl AgentdService {
                 .lock()
                 .unwrap()
                 .insert(
-                    (k.owner.clone(), k.request_id.clone()),
+                    k,
                     op,
                     digest,
                     self.bound().is_some(),
@@ -589,11 +589,7 @@ impl AgentdService {
 
     fn clear_idem_digest(&self, idem: Option<&MetaIdempotencyKey>) {
         if let Some(k) = idem {
-            self.inner
-                .idem_digests
-                .lock()
-                .unwrap()
-                .remove(&(k.owner.clone(), k.request_id.clone()));
+            self.inner.idem_digests.lock().unwrap().remove(k);
         }
     }
 
@@ -2004,10 +2000,9 @@ impl WorldService for AgentdService {
                     wid.to_string(),
                 ));
             }
-            let cache_key = (wid, k.owner.clone(), k.request_id.clone());
             let cached = {
                 let cache = self.inner.exec_cache.lock().unwrap();
-                let cached = cache.get(&cache_key).cloned();
+                let cached = cache.get(wid, k).cloned();
                 if cached.is_none() && bounded {
                     cache.room_for(&k.owner).map_err(limits::exhausted)?;
                 }
@@ -2108,7 +2103,8 @@ impl WorldService for AgentdService {
                         let mut cache = inner.exec_cache.lock().unwrap();
                         if inner.live_worlds.lock().unwrap().contains_key(&wid) {
                             cache.insert(
-                                (wid, k.owner, k.request_id),
+                                wid,
+                                &k,
                                 digest,
                                 proto_res.clone(),
                                 bounded,

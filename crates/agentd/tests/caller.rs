@@ -1,6 +1,8 @@
 //! Owners against each other (R-036 design §3.4): what a request through one owner's socket gets
 //! when it names another owner, or something that belongs to one.
 
+#![allow(clippy::result_large_err)] // `tonic::Status`
+
 mod common;
 
 use std::collections::BTreeSet;

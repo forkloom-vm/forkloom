@@ -1,6 +1,8 @@
 //! In front of the services of an owner's socket: a request is counted before its message is
 //! read, and until the last byte of its reply was sent (R-036 design §3.6).
 
+#![allow(clippy::result_large_err)] // `tonic::Status`, as in `service`
+
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::future::poll_fn;

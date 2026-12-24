@@ -255,15 +255,25 @@ pub(super) fn clamp_output(out: &mut proto::BoundedOutput, max: usize) {
         .saturating_add((before - kept(out)) as u64);
 }
 
-/// World, owner, request id.
-pub(super) type ExecKey = (WorldId, String, String);
+/// Owner and request id, which can be 190 bytes long, in the tables that hold many of them.
+type KeyHash = [u8; 32];
+
+fn key_hash(key: &MetaIdempotencyKey) -> KeyHash {
+    let mut h = blake3::Hasher::new();
+    hash_str(&mut h, &key.owner);
+    hash_str(&mut h, &key.request_id);
+    *h.finalize().as_bytes()
+}
+
+type ExecKey = (WorldId, KeyHash);
 
 #[derive(Debug, Clone)]
 pub(super) struct CachedExec {
     pub(super) request_digest: [u8; 32],
     /// `None` once its output had to make room: the command ran, and must not run again.
     pub(super) result: Option<ExecResult>,
-    bounded: bool,
+    /// Whose limits it counts against; `None` if it came through the admin socket.
+    owner: Option<Arc<str>>,
 }
 
 /// Results of `Exec`s with a request id, for the life of their world (ARCHITECTURE_V2 §7.2).
@@ -271,7 +281,7 @@ pub(super) struct CachedExec {
 pub(super) struct ExecCache {
     entries: HashMap<ExecKey, CachedExec>,
     /// Entries made through owners' sockets.
-    owners: HashMap<String, Usage>,
+    owners: HashMap<Arc<str>, Usage>,
     count: usize,
     bytes: usize,
 }
@@ -297,8 +307,8 @@ impl ExecCache {
         self.entries.len()
     }
 
-    pub(super) fn get(&self, key: &ExecKey) -> Option<&CachedExec> {
-        self.entries.get(key)
+    pub(super) fn get(&self, world: WorldId, key: &MetaIdempotencyKey) -> Option<&CachedExec> {
+        self.entries.get(&(world, key_hash(key)))
     }
 
     /// Whether `owner` may start another `Exec` that has to be remembered. Those already running
@@ -321,25 +331,25 @@ impl ExecCache {
 
     pub(super) fn insert(
         &mut self,
-        key: ExecKey,
+        world: WorldId,
+        key: &MetaIdempotencyKey,
         request_digest: [u8; 32],
         result: ExecResult,
         bounded: bool,
     ) {
         let bytes = output_bytes(&result);
+        let owner: Option<Arc<str>> = bounded.then(|| key.owner.as_str().into());
+        let key = (world, key_hash(key));
         self.forget(&key);
         self.entries.insert(
-            key.clone(),
+            key,
             CachedExec {
                 request_digest,
                 result: Some(result),
-                bounded,
+                owner: owner.clone(),
             },
         );
-        if !bounded {
-            return;
-        }
-        let owner = key.1.clone();
+        let Some(owner) = owner else { return };
         let usage = self.owners.entry(owner.clone()).or_default();
         usage.count += 1;
         self.count += 1;
@@ -373,9 +383,9 @@ impl ExecCache {
         let Some(old) = self.entries.remove(key) else {
             return;
         };
-        if old.bounded {
+        if let Some(owner) = &old.owner {
             let freed = old.result.as_ref().map_or(0, output_bytes);
-            let usage = self.owners.get_mut(&key.1).expect("counted");
+            let usage = self.owners.get_mut(owner).expect("counted");
             usage.count -= 1;
             usage.bytes -= freed;
             usage.with_output.retain(|k| k != key);
@@ -385,7 +395,7 @@ impl ExecCache {
     }
 
     pub(super) fn forget_world(&mut self, world: WorldId) {
-        for (_, u) in &mut self.owners {
+        for u in self.owners.values_mut() {
             u.with_output.retain(|k| k.0 != world);
         }
         let (owners, count, bytes) = (&mut self.owners, &mut self.count, &mut self.bytes);
@@ -393,9 +403,9 @@ impl ExecCache {
             if key.0 != world {
                 return true;
             }
-            if e.bounded {
+            if let Some(owner) = &e.owner {
                 let freed = e.result.as_ref().map_or(0, output_bytes);
-                let usage = owners.get_mut(&key.1).expect("counted");
+                let usage = owners.get_mut(owner).expect("counted");
                 usage.count -= 1;
                 usage.bytes -= freed;
                 *count -= 1;
@@ -411,41 +421,42 @@ impl ExecCache {
 /// after a restart, or once one was evicted, the records of `aos-meta` decide alone.
 #[derive(Debug, Default)]
 pub(super) struct IdemDigests {
-    map: HashMap<IdemKey, (&'static str, [u8; 32])>,
+    map: HashMap<KeyHash, (&'static str, [u8; 32])>,
     /// Request ids stored through owners' sockets, oldest first.
-    order: HashMap<String, VecDeque<String>>,
+    order: HashMap<String, VecDeque<KeyHash>>,
 }
 
 impl IdemDigests {
-    pub(super) fn get(&self, key: &IdemKey) -> Option<&(&'static str, [u8; 32])> {
-        self.map.get(key)
+    pub(super) fn get(&self, key: &MetaIdempotencyKey) -> Option<&(&'static str, [u8; 32])> {
+        self.map.get(&key_hash(key))
     }
 
     pub(super) fn insert(
         &mut self,
-        key: IdemKey,
+        key: &MetaIdempotencyKey,
         op: &'static str,
         digest: [u8; 32],
         bounded: bool,
     ) {
-        let (owner, id) = key.clone();
-        let new = self.map.insert(key, (op, digest)).is_none();
+        let id = key_hash(key);
+        let new = self.map.insert(id, (op, digest)).is_none();
         if !(new && bounded) {
             return;
         }
-        let order = self.order.entry(owner.clone()).or_default();
+        let order = self.order.entry(key.owner.clone()).or_default();
         order.push_back(id);
         if order.len() > MAX_DIGESTS_PER_OWNER
             && let Some(oldest) = order.pop_front()
         {
-            self.map.remove(&(owner, oldest));
+            self.map.remove(&oldest);
         }
     }
 
-    pub(super) fn remove(&mut self, key: &IdemKey) {
-        self.map.remove(key);
-        if let Some(order) = self.order.get_mut(&key.0) {
-            order.retain(|id| *id != key.1);
+    pub(super) fn remove(&mut self, key: &MetaIdempotencyKey) {
+        let gone = key_hash(key);
+        self.map.remove(&gone);
+        if let Some(order) = self.order.get_mut(&key.owner) {
+            order.retain(|id| *id != gone);
         }
     }
 }
@@ -509,6 +520,13 @@ impl AgentdService {
 mod tests {
     use super::*;
 
+    fn key(owner: &str, i: usize) -> MetaIdempotencyKey {
+        MetaIdempotencyKey {
+            owner: owner.into(),
+            request_id: format!("r{i}"),
+        }
+    }
+
     fn result(bytes: usize) -> ExecResult {
         ExecResult {
             stdout: Some(proto::BoundedOutput {
@@ -521,12 +539,12 @@ mod tests {
 
     /// The counters say what the entries hold.
     fn check(c: &ExecCache) {
-        let bounded = || c.entries.iter().filter(|(_, e)| e.bounded);
+        let bounded = || c.entries.iter().filter(|(_, e)| e.owner.is_some());
         let size = |e: &CachedExec| e.result.as_ref().map_or(0, output_bytes);
         assert_eq!(c.count, bounded().count());
         assert_eq!(c.bytes, bounded().map(|(_, e)| size(e)).sum::<usize>());
         for (o, u) in &c.owners {
-            let own = || bounded().filter(|(k, _)| k.1 == *o);
+            let own = || bounded().filter(|(_, e)| e.owner.as_ref() == Some(o));
             assert_eq!(u.count, own().count(), "{o}");
             assert_eq!(u.bytes, own().map(|(_, e)| size(e)).sum::<usize>(), "{o}");
             assert_eq!(
@@ -542,35 +560,35 @@ mod tests {
         const OUT: usize = 512 * 1024;
         let fits = MAX_CACHED_OUTPUT_PER_OWNER / OUT;
         let (w, w2) = (WorldId::random(), WorldId::random());
-        let key = |w, o: &str, i: usize| (w, o.to_owned(), format!("r{i}"));
-        let kept = |c: &ExecCache, k: &ExecKey| c.get(k).unwrap().result.is_some();
+        let kept = |c: &ExecCache, w, o, i| c.get(w, &key(o, i)).unwrap().result.is_some();
 
         let mut c = ExecCache::default();
         c.insert(
-            key(w, "admin", 0),
+            w,
+            &key("admin", 0),
             [0; 32],
             result(4 * MAX_CACHED_OUTPUT_PER_OWNER),
             false,
         );
         for i in 0..=fits {
-            c.insert(key(w, "a", i), [0; 32], result(OUT), true);
+            c.insert(w, &key("a", i), [0; 32], result(OUT), true);
             check(&c);
         }
-        assert!(!kept(&c, &key(w, "a", 0)) && kept(&c, &key(w, "a", 1)));
-        assert!(kept(&c, &key(w, "admin", 0)));
+        assert!(!kept(&c, w, "a", 0) && kept(&c, w, "a", 1));
+        assert!(kept(&c, w, "admin", 0));
 
         for o in ["b", "c"] {
             for i in 0..fits {
-                c.insert(key(w2, o, i), [0; 32], result(OUT), true);
+                c.insert(w2, &key(o, i), [0; 32], result(OUT), true);
             }
         }
-        c.insert(key(w2, "small", 0), [0; 32], result(OUT), true);
+        c.insert(w2, &key("small", 0), [0; 32], result(OUT), true);
         for i in 0..fits {
-            c.insert(key(w2, "d", i), [0; 32], result(OUT), true);
+            c.insert(w2, &key("d", i), [0; 32], result(OUT), true);
         }
         check(&c);
         assert_eq!(c.bytes, MAX_CACHED_OUTPUT);
-        assert!(kept(&c, &key(w2, "small", 0)), "the smallest user paid");
+        assert!(kept(&c, w2, "small", 0), "the smallest user paid");
 
         c.forget_world(w2);
         check(&c);
@@ -585,18 +603,13 @@ mod tests {
         let w = WorldId::random();
         for i in 0..MAX_CACHED_EXECS_PER_OWNER {
             c.room_for("a").unwrap();
-            c.insert((w, "a".into(), format!("{i}")), [0; 32], result(0), true);
+            c.insert(w, &key("a", i), [0; 32], result(0), true);
         }
         c.room_for("a").unwrap_err();
         c.room_for("b").unwrap();
         for o in 0..MAX_CACHED_EXECS / MAX_CACHED_EXECS_PER_OWNER - 1 {
             for i in 0..MAX_CACHED_EXECS_PER_OWNER {
-                c.insert(
-                    (w, format!("o{o}"), format!("{i}")),
-                    [0; 32],
-                    result(0),
-                    true,
-                );
+                c.insert(w, &key(&format!("o{o}"), i), [0; 32], result(0), true);
             }
         }
         c.room_for("b").unwrap_err();
@@ -607,12 +620,11 @@ mod tests {
     #[test]
     fn digests_push_out_the_oldest_of_their_own_owner() {
         let mut d = IdemDigests::default();
-        let key = |o: &str, i: usize| (o.to_owned(), format!("{i}"));
-        d.insert(key("b", 0), "op", [0; 32], true);
-        d.insert(key("a", 9999), "op", [0; 32], false);
+        d.insert(&key("b", 0), "op", [0; 32], true);
+        d.insert(&key("a", 9999), "op", [0; 32], false);
         for i in 0..=MAX_DIGESTS_PER_OWNER {
-            d.insert(key("a", i), "op", [0; 32], true);
-            d.insert(key("a", i), "op", [0; 32], true);
+            d.insert(&key("a", i), "op", [0; 32], true);
+            d.insert(&key("a", i), "op", [0; 32], true);
         }
         assert!(d.get(&key("a", 0)).is_none() && d.get(&key("a", 1)).is_some());
         assert!(d.get(&key("b", 0)).is_some() && d.get(&key("a", 9999)).is_some());

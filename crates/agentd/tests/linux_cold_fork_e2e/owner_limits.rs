@@ -1,0 +1,365 @@
+//! Every limit of owners reached at once, with `agentd` in a cgroup of the size it is meant to
+//! have for itself (R-036 design §3.6).
+
+use std::sync::Arc;
+
+use agentd::proto::frame_service_client::FrameServiceClient;
+use agentd::proto::system_service_client::SystemServiceClient;
+use agentd::proto::world_service_client::WorldServiceClient;
+use agentd::proto::*;
+use agentd::service::limits::*;
+use http_body_util::StreamBody;
+use hyper_util::rt::TokioIo;
+use tokio::net::UnixStream;
+use tokio_stream::StreamExt as _;
+use tonic::codegen::{Bytes, Service as _, http};
+use tonic::transport::{Channel, Endpoint, Uri};
+
+use super::*;
+
+/// The 1024 MiB that are kept for `agentd`, less 80 MiB for 64 owners' remembered request ids:
+/// making those takes hundreds of thousands of requests.
+const MEMORY_MIB: u64 = 1024 - 80;
+/// Files in both trees of the patch, close to the limits of entries and path bytes.
+const FILES: usize = 190_000;
+/// More than an import may bring, so these are made in the world.
+const MORE_FILES: usize = 90_000;
+const CONTENT: usize = 62 * 1024 * 1024;
+
+/// A cgroup for `agentd` alone; its worlds are in the harness's.
+struct Reserve(PathBuf);
+
+impl Reserve {
+    fn new() -> Self {
+        for dir in ["/sys/fs/cgroup", "/sys/fs/cgroup/forkloom.slice"] {
+            fs::write(Path::new(dir).join("cgroup.subtree_control"), "+memory").unwrap();
+        }
+        let dir = format!(
+            "/sys/fs/cgroup/forkloom.slice/reserve-{}",
+            std::process::id()
+        );
+        fs::create_dir(&dir).unwrap();
+        let mib =
+            std::env::var("FORKLOOM_TEST_RESERVE_MIB").map_or(MEMORY_MIB, |v| v.parse().unwrap());
+        fs::write(format!("{dir}/memory.max"), (mib << 20).to_string()).unwrap();
+        let _ = fs::write(format!("{dir}/memory.swap.max"), "0");
+        Self(dir.into())
+    }
+
+    fn wrapper(&self) -> Vec<String> {
+        let join = format!("echo $$ > {}/cgroup.procs && exec \"$@\"", self.0.display());
+        ["sh", "-c", &join, "sh"].map(str::to_owned).to_vec()
+    }
+}
+
+impl Drop for Reserve {
+    fn drop(&mut self) {
+        let _ = fs::write(self.0.join("cgroup.kill"), "1");
+        for _ in 0..50 {
+            if fs::remove_dir(&self.0).is_ok() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+/// A connection whose client takes in next to nothing it does not ask for.
+async fn connect(socket: PathBuf) -> Channel {
+    Endpoint::try_from("http://[::]:1")
+        .unwrap()
+        .initial_stream_window_size(65_535)
+        .initial_connection_window_size(65_535)
+        .connect_with_connector(tower::service_fn(move |_: Uri| {
+            let socket = socket.clone();
+            async move { UnixStream::connect(socket).await.map(TokioIo::new) }
+        }))
+        .await
+        .unwrap()
+}
+
+/// 16 connections, as many as one owner gets.
+async fn connections(socket: &Path) -> Vec<Channel> {
+    let mut all = Vec::new();
+    for _ in 0..16 {
+        all.push(connect(socket.to_owned()).await);
+    }
+    all
+}
+
+async fn import(c: &Channel, tar: Vec<u8>) -> String {
+    let mut msgs = vec![ImportTarRequest {
+        chunk: Some(import_tar_request::Chunk::Header(ImportTarHeader::default())),
+    }];
+    msgs.extend(tar.chunks(64 * 1024).map(|c| ImportTarRequest {
+        chunk: Some(import_tar_request::Chunk::Data(c.to_vec())),
+    }));
+    FrameServiceClient::new(c.clone())
+        .import_tar(tokio_stream::iter(msgs))
+        .await
+        .unwrap()
+        .into_inner()
+        .frame
+        .unwrap()
+        .frame_id
+}
+
+async fn world(c: &Channel, base: &str) -> ExecRequest {
+    let w = WorldServiceClient::new(c.clone())
+        .create_world(CreateWorldRequest {
+            base_frame_id: base.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .world
+        .unwrap();
+    ExecRequest {
+        world_id: w.world_id,
+        fencing_token: w.fencing_token,
+        max_output_bytes: MAX_EXEC_OUTPUT_BYTES as u32,
+        ..Default::default()
+    }
+}
+
+async fn checkpoint(c: &Channel, w: &ExecRequest) -> String {
+    WorldServiceClient::new(c.clone())
+        .checkpoint(CheckpointRequest {
+            world_id: w.world_id.clone(),
+            fencing_token: w.fencing_token,
+            perform_syncfs: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .frame
+        .unwrap()
+        .frame_id
+}
+
+fn sh(req: &ExecRequest, script: &str) -> ExecRequest {
+    ExecRequest {
+        argv: ["/bin/busybox", "sh", "-c", script]
+            .map(str::to_owned)
+            .to_vec(),
+        ..req.clone()
+    }
+}
+
+async fn done(c: &Channel, req: ExecRequest) {
+    let mut events = WorldServiceClient::new(c.clone())
+        .exec(req)
+        .await
+        .unwrap()
+        .into_inner();
+    let mut last = None;
+    while let Some(e) = events.message().await.unwrap() {
+        last = e.event;
+    }
+    match last {
+        Some(exec_event::Event::Result(r)) => assert_eq!(r.exit_code, 0, "{r:?}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A request that announces a message of the largest size and never sends its last byte.
+#[allow(clippy::result_large_err)] // `tonic::Status`
+async fn unfinished(mut c: Channel) {
+    let mut head = vec![0];
+    head.extend_from_slice(&(MAX_REQUEST_MESSAGE_BYTES as u32).to_be_bytes());
+    let rest = vec![Bytes::from(vec![0; 16 * 1024]); MAX_REQUEST_MESSAGE_BYTES / (16 * 1024) - 1];
+    let data = tokio_stream::iter(std::iter::once(Bytes::from(head)).chain(rest))
+        .map(|b| Ok::<_, tonic::Status>(http_body::Frame::data(b)))
+        .chain(tokio_stream::pending());
+    let req = http::Request::post("http://localhost/forkloom.v1.FrameService/ImportTar")
+        .header("content-type", "application/grpc")
+        .header("te", "trailers")
+        .body(tonic::body::boxed(StreamBody::new(data)))
+        .unwrap();
+    std::future::poll_fn(|cx| c.poll_ready(cx)).await.unwrap();
+    let reply = c.call(req).await;
+    panic!("an unfinished message was answered: {reply:?}");
+}
+
+/// `small` with `files` more files.
+fn with_files(h: &E2eHarness, small: &Path, files: usize) -> Vec<u8> {
+    let dir = h.base_dir.join("many");
+    fs::create_dir_all(&dir).unwrap();
+    let long = "n".repeat(80);
+    for i in 0..files {
+        let sub = dir.join(format!("d{}", i / 1000));
+        if i % 1000 == 0 {
+            fs::create_dir(&sub).unwrap();
+        }
+        fs::write(sub.join(format!("{long}{i:06}")), "").unwrap();
+    }
+    let tar = h.base_dir.join("large.tar");
+    fs::copy(small, &tar).unwrap();
+    let st = Command::new("tar")
+        .args(["--format=gnu", "--owner=0", "--group=0", "-rf"])
+        .arg(&tar)
+        .arg("-C")
+        .arg(&h.base_dir)
+        .arg("many")
+        .status()
+        .unwrap();
+    assert!(st.success());
+    fs::remove_dir_all(&dir).unwrap();
+    fs::read(&tar).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn live_owners_at_every_limit_fit_into_the_memory_kept_for_agentd() {
+    let Some(mut h) = E2eHarness::new() else {
+        return;
+    };
+    let reserve = Reserve::new();
+    h.agentd_wrapper = reserve.wrapper();
+    let owners = h.base_dir.join("owners.json");
+    fs::write(&owners, r#"{"owners":["a","b","c","d"]}"#).unwrap();
+    let agentd = PathBuf::from(env!("CARGO_BIN_EXE_agentd"));
+    h.start_agentd_with(&agentd, &["--owners-file", owners.to_str().unwrap()]);
+    let socket = |o: &str| {
+        h.sock_path
+            .with_file_name("owners")
+            .join(o)
+            .join("agentd.sock")
+    };
+    wait_until("the sockets", 10, || socket("d").exists());
+
+    // The highest use of memory that cannot be given back.
+    let stat = reserve.0.join("memory.stat");
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stopped = stop.clone();
+    let peak = std::thread::spawn(move || {
+        let mut peak = (0, String::new());
+        while !stopped.load(std::sync::atomic::Ordering::SeqCst) {
+            // Gone if the test failed.
+            let Ok(stat) = fs::read_to_string(&stat) else {
+                break;
+            };
+            let of = |name: &str| {
+                let line = stat.lines().find_map(|l| l.strip_prefix(name)).unwrap();
+                line.trim().parse::<u64>().unwrap()
+            };
+            let now =
+                of("anon ") + of("kernel ") + of("shmem ") + of("sock ") - of("slab_reclaimable ");
+            if now > peak.0 {
+                peak = (now, stat);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        peak
+    });
+
+    let small = prepare_clean_rootfs_tar(&h.base_dir);
+    let large = with_files(&h, &small, FILES);
+    let small = fs::read(small).unwrap();
+    let conns = {
+        let mut m = std::collections::BTreeMap::new();
+        for o in ["a", "b", "c", "d"] {
+            m.insert(o, connections(&socket(o)).await);
+        }
+        m
+    };
+    let noise = "/bin/busybox head -c 262144 /dev/zero; /bin/busybox head -c 262144 /dev/zero >&2";
+
+    // Remembered output: 16 MiB for each of four owners.
+    let mut worlds = std::collections::BTreeMap::new();
+    for o in ["a", "b", "c", "d"] {
+        let c = &conns[o][0];
+        let w = world(c, &import(c, small.clone()).await).await;
+        for i in 0..MAX_CACHED_OUTPUT_PER_OWNER / (2 * MAX_EXEC_OUTPUT_BYTES) {
+            let mut req = sh(&w, noise);
+            req.idempotency_key = Some(IdempotencyKey {
+                owner: String::new(),
+                request_id: format!("{i}"),
+            });
+            done(c, req).await;
+        }
+        worlds.insert(o, w);
+    }
+
+    // The two frames of the patch.
+    let c = &conns["c"][0];
+    let w = world(c, &import(c, large).await).await;
+    let more = format!(
+        "i=0; while [ $i -lt {} ]; do /bin/mkdir -p /more/$i; j=0; while [ $j -lt 1000 ]; do \
+         : > /more/$i/{}$j; j=$((j+1)); done; i=$((i+1)); done",
+        MORE_FILES / 1000,
+        "n".repeat(80)
+    );
+    done(c, sh(&w, &more)).await;
+    let base = checkpoint(c, &w).await;
+    let write =
+        format!("/bin/busybox head -c {CONTENT} /dev/zero | /bin/busybox tr '\\0' x > /big");
+    done(c, sh(&w, &write)).await;
+    let target = checkpoint(c, &w).await;
+
+    // a: commands that wait for their turn, each with a request of almost the largest size.
+    let mut held = tokio::task::JoinSet::new();
+    let exec = |c: &Channel, req: ExecRequest| {
+        let mut c = WorldServiceClient::new(c.clone());
+        async move { c.exec(req).await.unwrap() }
+    };
+    let mut unread = Vec::new();
+    unread.push(exec(&conns["a"][0], sh(&worlds["a"], "/bin/busybox sleep 600")).await);
+    for i in 1..MAX_REQUESTS_PER_OWNER {
+        let mut req = sh(&worlds["a"], "true");
+        let big = "x".repeat(MAX_REQUEST_MESSAGE_BYTES - 1024);
+        req.env.insert("BIG".into(), big);
+        unread.push(exec(&conns["a"][i % 16], req).await);
+    }
+    // c: messages that never end, and one patch.
+    for i in 1..MAX_REQUESTS_PER_OWNER {
+        held.spawn(unfinished(conns["c"][i % 16].clone()));
+    }
+    // b: output nobody reads, both streamed and in the result.
+    for i in 0..MAX_REQUESTS_PER_OWNER {
+        let mut req = sh(&worlds["b"], noise);
+        req.stream = true;
+        unread.push(exec(&conns["b"][i % 16], req).await);
+    }
+    let mut grpc = tonic::client::Grpc::new(conns["c"][0].clone());
+    grpc.ready().await.unwrap();
+    let patch = grpc
+        .server_streaming(
+            tonic::Request::new(ExportPatchRequest {
+                base_frame_id: base,
+                target_frame_id: target,
+                ..Default::default()
+            }),
+            "/forkloom.v1.FrameService/ExportPatch".parse().unwrap(),
+            tonic::codec::ProstCodec::<ExportPatchRequest, ExportPatchResponse>::default(),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    // All 192 are in progress, and agentd is there.
+    let e = SystemServiceClient::new(conns["d"][0].clone())
+        .negotiate_version(NegotiateVersionRequest::default())
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), tonic::Code::ResourceExhausted, "{e:?}");
+    SystemServiceClient::new(connect(h.sock_path.clone()).await)
+        .negotiate_version(NegotiateVersionRequest::default())
+        .await
+        .unwrap();
+    assert!(held.try_join_next().is_none());
+    let events = fs::read_to_string(reserve.0.join("memory.events")).unwrap();
+    assert!(events.contains("oom_kill 0"), "{events}");
+
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let peak = peak.join().unwrap();
+    if std::env::var_os("FORKLOOM_TEST_SHOW_MEMORY").is_some() {
+        eprintln!(
+            "peak of unreclaimable memory: {} MiB\n{}",
+            peak.0 >> 20,
+            peak.1
+        );
+    }
+    drop((patch, unread, held));
+}

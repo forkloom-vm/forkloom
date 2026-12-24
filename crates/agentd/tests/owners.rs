@@ -1,5 +1,6 @@
 //! Owners' sockets as the file system and a client see them (R-036 design §3.1–3.3).
 #![cfg(target_os = "linux")]
+#![allow(clippy::result_large_err)] // `tonic::Status`
 
 mod common;
 
