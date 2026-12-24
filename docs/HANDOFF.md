@@ -1,6 +1,6 @@
 # 跨设备研发交接与进度基线（Handoff & Progress State）
 
-> **最新同步状态**：当前版本 **`v0.2.0`**（Rust crate `0.2.0-alpha.0`，Python `forkloom-vm` `0.2.0a0`，TypeScript `@forkloom-vm/sdk` `0.2.0-alpha.0`；接口版本 `api_minor = 6`）。`v0.2.0` 首次发布 Firecracker World，包含 Phase 2 的 S1–S5：块镜像物化与冷启动（第二节第 9 项）、Durable 快照与恢复（第 10 项）、Volatile 快照与恢复（第 11 项）、Inspector VM 与盘帧的 `ExportPatch`（第 12 项）、经 `vsock` 的 L1 出网网关（第 13 项）。**它不是 `v0.5` 里程碑**：tap 网卡、`nftables` 与白名单 DNS（L3）、预取器与裸金属校准尚未完成。**从 `v0.1.2` 升级的注意事项**：生产后端每台主机只能运行一个 `agentd`（`--host-lock`）；上次运行留下的 cgroup 在 `--stale-kill-timeout-secs` 内清不空时，`agentd` 拒绝启动；生产后端不再创建 `--tmpfs-dir`，由运维挂载，未通过校验时只禁用 Volatile 快照；树帧的 `ExportPatch` 要求两帧属于同一属主，并对条目数、路径字节与符号链接展开设了上限（第 12 项末尾）；Firecracker World 另需固定摘要的客体内核、initramfs、`mke2fs` 与 Firecracker/jailer v1.18.0（第 9 项）。**请勿再使用 `v0.1.0`**，它有已知的隔离与控制面问题，包括 P0，`v0.1.1` 起已修复（第二节第 7 项）。各批代码经外部评审通过后合入，并在 WSL2（`wsl -d Forkloom-Dev`，Ubuntu 24.04，Linux `6.18.58.1-WSL2`）完成实机验证。`main` 上在 `v0.2.0` 之后增加了 L3 网络（`--fc-net` 与按域名放行 TLS，`api_minor = 7`，第二节第 14 项），尚未发布；里程碑仍是 **Phase 2 — Firecracker Live Hot-Fork Engine（`v0.5`）**，设计取舍见 `ARCHITECTURE_V2.md` 第九节。
+> **最新同步状态**：当前版本 **`v0.2.0`**（Rust crate `0.2.0-alpha.0`，Python `forkloom-vm` `0.2.0a0`，TypeScript `@forkloom-vm/sdk` `0.2.0-alpha.0`；接口版本 `api_minor = 6`）。`v0.2.0` 首次发布 Firecracker World，包含 Phase 2 的 S1–S5：块镜像物化与冷启动（第二节第 9 项）、Durable 快照与恢复（第 10 项）、Volatile 快照与恢复（第 11 项）、Inspector VM 与盘帧的 `ExportPatch`（第 12 项）、经 `vsock` 的 L1 出网网关（第 13 项）。**它不是 `v0.5` 里程碑**：tap 网卡、`nftables` 与白名单 DNS（L3）、预取器与裸金属校准尚未完成。**从 `v0.1.2` 升级的注意事项**：生产后端每台主机只能运行一个 `agentd`（`--host-lock`）；上次运行留下的 cgroup 在 `--stale-kill-timeout-secs` 内清不空时，`agentd` 拒绝启动；生产后端不再创建 `--tmpfs-dir`，由运维挂载，未通过校验时只禁用 Volatile 快照；树帧的 `ExportPatch` 要求两帧属于同一属主，并对条目数、路径字节与符号链接展开设了上限（第 12 项末尾）；Firecracker World 另需固定摘要的客体内核、initramfs、`mke2fs` 与 Firecracker/jailer v1.18.0（第 9 项）。**请勿再使用 `v0.1.0`**，它有已知的隔离与控制面问题，包括 P0，`v0.1.1` 起已修复（第二节第 7 项）。各批代码经外部评审通过后合入，并在 WSL2（`wsl -d Forkloom-Dev`，Ubuntu 24.04，Linux `6.18.58.1-WSL2`）完成实机验证。`main` 上在 `v0.2.0` 之后增加了三项，均未发布：L3 网络（`--fc-net` 与按域名放行 TLS，第二节第 14 项）、每个属主一个套接字（第 15 项，`api_minor = 8`，**元数据升为版本 2，不能降级**）、在 Kubernetes 上部署（第 16 项，只支持 Namespace World）；里程碑仍是 **Phase 2 — Firecracker Live Hot-Fork Engine（`v0.5`）**，设计取舍见 `ARCHITECTURE_V2.md` 第九节。
 
 ---
 
@@ -175,9 +175,9 @@ python3 -m venv ~/work/forkloom-vm/venv
    - **丢弃或跳过**：setuid/setgid 位与扩展属性丢弃；设备节点与 FIFO 跳过并计数。
    - **镜像配置**：Env、Entrypoint、Cmd、WorkingDir、User 随响应返回，由客户端使用；Exec 仍以 root 运行，`User` 不生效。
    - **Frame 标签**：带 `oci.manifest-digest` 与 `oci.config-digest`。客户端不能使用 `oci.` 前缀，`ImportTar` 同样如此。
-   - **隔离解包**：生产后端的 `ImportTar` 与 `ImportOci` 都在独立 worker `aos-unpack` 中解析与写入（`ARCHITECTURE_V2.md` 第 3.2 节）；需要 root、x86_64、cgroup v2 与 worker 二进制，否则返回 `FailedPrecondition`。参数：`--unpack-worker-bin`、`--unpack-memory-max-mib`（1024）、`--unpack-timeout-secs`（3600）、`--max-concurrent-tar-imports`（4）。`ImportTar` 的流收进 `memfd`，并发数超限返回 `ResourceExhausted`；客户端断开或超时即杀掉 worker。
+   - **隔离解包**：生产后端的 `ImportTar` 与 `ImportOci` 都在独立 worker `aos-unpack` 中解析与写入（`ARCHITECTURE_V2.md` 第 3.2 节）；需要 root、x86_64、cgroup v2 与 worker 二进制，否则返回 `FailedPrecondition`。参数：`--unpack-worker-bin`、`--unpack-memory-max-mib`（1024）、`--unpack-timeout-secs`（3600）、`--max-concurrent-tar-imports`（4）。`ImportTar` 的流收进 `memfd`（`--container-cgroup` 下收进池里的临时文件），并发数超限返回 `ResourceExhausted`；客户端断开或超时即杀掉 worker。
    - **限制**：
-     - 同一时刻只运行一个 `ImportOci`；
+     - 同一时刻只运行一个 `ImportOci`（经属主套接字的另计，见第 15 项）；
      - 暂存与解压字节、条目数、层数、扩展头都有上限；
      - 路径最长 3072 字节、最深 256 级。
    - **沙箱**：给了 `--guest-agent-host-bin` 时，`aos-guest` 默认挂到沙箱自己的 `/dev` tmpfs（`/dev/.forkloom-guest`），镜像里无需 `/sbin/init`。
@@ -411,11 +411,23 @@ python3 -m venv ~/work/forkloom-vm/venv
      - 16 个连接、64 个进行中的请求；全部属主合计 256 个连接、192 个请求；一条请求消息 1 MiB（超过由 gRPC 层拒绝）；多出的连接直接被关闭；
      - `Exec` 的 stdout、stderr 各至多保留 256 KiB，要求更多返回 `INVALID_ARGUMENT`；可重放的输出 16 MiB（合计 64 MiB），超出后较早的结果被丢弃，重试得到 `OUTCOME_UNKNOWN`，不会再执行一次；
      - 4096 个帧、1024 个 `Pin`、1024 条时间线；一次 `ListFrames` 的答复 1 MiB；
+     - 16 个运行中的 World（`--max-worlds-per-owner`，`0` 为不限），从创建到确实清理完都算；
+     - `ImportTar` 与 `MaterializeBlock` 合计：全部属主同时 `--max-concurrent-tar-imports`（4）个，一个属主至多占一半；`ImportOci`：全部属主 2 个，每个属主 1 个。数据须在 600 秒内发完，超过返回 `DEADLINE_EXCEEDED`。管理套接字另有自己的名额；
+     - `ListFrames` 全部属主轮流执行，每个属主至多一个在排队；
      - 全部属主合计同时一个 `ExportPatch`：变更文件内容与 diff 各 64 MiB，两棵树各 30 万个条目，答复须在 60 秒内读完。
    - **经管理套接字也能看到的变化**：不同属主的同名时间线不再冲突（以前是 `OWNER_MISMATCH`），用错属主删除时间线得到"不存在"；补丁超过大小限制，对所有调用者都返回 `RESOURCE_EXHAUSTED`（以前是 `INTERNAL`）；`api_minor` 为 8。
-   - **内存**：所有上限同时打满时，`agentd` 自身的内存低于为它保留的 1024 MiB；没有计入被攻破的沙箱发回超大回复的情形，每个运行中的 `Exec` 可因此多占 4 MiB（`live_owners_at_every_limit_fit_into_the_memory_kept_for_agentd`）。
-   - **属主之间仍会互相影响**：`ImportTar` 与 `MaterializeBlock` 合计 4 个、`ImportOci` 1 个名额由所有人（含管理套接字）共用，接收数据期间一直占用；一个属主发得很慢时，别人暂时不能导入。
-   - **尚未做**：每个属主的 World 数量没有上限，K8s 部署清单与准入策略在 R-038。
+   - **内存**：所有上限同时打满时，`agentd` 自身的内存低于为它保留的 1024 MiB；（`live_owners_at_every_limit_fit_into_the_memory_kept_for_agentd`）。被攻破的沙箱发回超大回复也已计入：超过该请求应有大小的回复会被拒收。管理套接字的请求不在其内。
+   - **属主之间仍会互相影响**：连接、请求、导入与导出的总名额由全部属主共用，几个属主合起来可以占满，其他属主会收到 `RESOURCE_EXHAUSTED`，稍后重试即可；导入的名额最多被占 600 秒加上处理时间。
+
+16. **在 Kubernetes 上部署（R-036 设计，R-038 实现）**：
+   - **用法**：清单、镜像的构建方法与说明都在 `deploy/k8s/`，以其中的 `README.md` 为准（面向集群管理员）。没有发布镜像，须自行构建。每个业务命名空间是一个属主（第 15 项），其 Pod 不需要特权。
+   - **只有 Namespace World**：与节点共用内核、没有网络，Checkpoint 只保存文件。`FIRECRACKER`、`Volatile` 与 `MaterializeBlock` 不可用。
+   - **新参数 `--container-cgroup`**：`agentd` 作为容器的第一个进程运行时使用。它把自己移进容器 cgroup 的 `init` 子组，World 与 worker 放进 `forkloom` 子组，并挂载一份完整的 `/proc`（内核要求，World 看不到它）；需要 cgroup v2 命名空间、内存上限与 `CAP_SYS_ADMIN`。不在这样的容器里时拒绝启动，且不改动任何东西。
+   - **内存按承诺分配**：容器上限减去 `--agentd-memory-reserve-mib`（1024），其余按每个 World 与 worker 的 `memory.max` 整份分配，不够就返回 `RESOURCE_EXHAUSTED`；cgroup 确实删除后才归还。因此一个属主用满自己的内存，不会让别的属主或 `agentd` 被杀。`--allow-memory-overcommit` 关闭这项检查。
+   - **每个节点要装一个 systemd 设置**（`50-forkloom.conf`）：较新的 runc（实测 1.6.0；1.4.4 与 1.5.2 也含同一改动）与 systemd 253–258 搭配时有一个上游缺陷（`opencontainers/cgroups#112`，2026-12-24 时未修复）：任何一个沙箱超出内存，整个 `agentd` 容器都会被停止。缺少该文件的节点上 `agentd` 的 Pod 不会启动；对节点上其他容器的影响见 `deploy/k8s/README.md`。
+   - **停止**：`agentd` 收到 SIGTERM 或 SIGINT 后，立即关闭各属主的套接字，管理套接字的请求最多再执行 `--shutdown-grace-secs`（10）秒，之后至多 5 秒退出。不用 `--container-cgroup` 时同样如此。
+   - **更新或重启节点会结束该节点上的全部 World**，帧保留。客户端不用重新挂载，等新套接字出现后从帧继续。
+   - **验证**：`linux_cold_fork_e2e` 的 `container` 模块（用 `unshare` 模拟容器）。另在两套单节点 K3s 上手工实测（2026-12-24，Ubuntu 24.04，Linux 6.8，systemd 255；Kubernetes 1.30.8 与 1.37.4）：安装、隔离、冒充、内存用尽、准入策略、更新与重启节点。未测：多节点、CRI-O、SELinux enforcing。
 
 ## 三、下一阶段任务清单（Next：Phase 2 — Firecracker Live Hot-Fork Engine `v0.5`）
 
