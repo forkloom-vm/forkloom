@@ -441,6 +441,75 @@ async fn an_owner_imports_through_a_spool_and_exports_within_limits() {
     conn.close().await;
 }
 
+/// An owner who stops sending does not keep a permit for ever, and has only one for images.
+#[tokio::test]
+async fn an_owner_who_stops_sending_is_cut_off() {
+    let Some(env) = Env::new("stalls") else { return };
+    let svc = env
+        .service(worker_bin(), 256 * MIB, Duration::from_secs(120))
+        .with_owner_import_deadline(Duration::from_secs(2));
+    let mut tar = RawTar::default();
+    tar.file("a", b"a");
+    let tar = tar.finish();
+    let image = Image::new(vec![Layer::gzip(tar.clone())]).build().archive;
+    let admin = connect(&svc).await;
+    let (a, b, c) = (svc.bound_to("a"), svc.bound_to("b"), svc.bound_to("c"));
+    let (mut a, mut b, mut c) = (connect(&a).await, connect(&b).await, connect(&c).await);
+
+    // Something comes all the time, but never the end.
+    let stall = |client: &FrameServiceClient<Channel>, bytes: &[u8]| {
+        let mut client = client.clone();
+        let first = oci_msgs("", &bytes[..512]);
+        let more = empty_chunks();
+        tokio::spawn(async move {
+            client
+                .import_oci(tokio_stream::StreamExt::chain(tokio_stream::iter(first), more))
+                .await
+                .map(drop)
+        })
+    };
+    let began = Instant::now();
+    let of_a = stall(&a.client, &image);
+    let of_b = stall(&b.client, &image);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    for conn in [&mut a, &mut c] {
+        let e = import_oci(&mut conn.client, "", &image).await.unwrap_err();
+        assert_eq!(e.code(), Code::ResourceExhausted, "{e:?}");
+    }
+    import_oci(&mut admin.client.clone(), "c", &image).await.unwrap();
+    for call in [of_a, of_b] {
+        let e = call.await.unwrap().unwrap_err();
+        assert_eq!(e.code(), Code::DeadlineExceeded, "{e:?}");
+    }
+    assert!(began.elapsed() >= Duration::from_secs(2));
+    for conn in [&mut a, &mut b] {
+        import_oci(&mut conn.client, "", &image).await.unwrap();
+    }
+
+    let (tx, rx) = tokio::sync::mpsc::channel(8);
+    for m in tar_msgs("", &tar[..512]) {
+        tx.try_send(m).unwrap();
+    }
+    let e = a
+        .client
+        .import_tar(tokio_stream::wrappers::ReceiverStream::new(rx))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), Code::DeadlineExceeded, "{e:?}");
+    import_tar(&mut a.client, "", &tar).await.unwrap();
+    for conn in [admin, a, b, c] {
+        conn.close().await;
+    }
+}
+
+/// Empty chunks, for as long as somebody asks.
+fn empty_chunks() -> impl tokio_stream::Stream<Item = ImportOciRequest> {
+    let ticks = tokio_stream::wrappers::IntervalStream::new(tokio::time::interval(Duration::from_millis(50)));
+    tokio_stream::StreamExt::map(ticks, |_| ImportOciRequest {
+        chunk: Some(proto::import_oci_request::Chunk::Data(Vec::new())),
+    })
+}
+
 #[tokio::test]
 async fn import_tar_permits_run_out_and_come_back() {
     let Some(env) = Env::new("permits") else { return };

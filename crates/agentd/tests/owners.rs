@@ -22,8 +22,9 @@ use agentd::service::limits::*;
 use common::{Unruly, code, key, open_with};
 use hyper_util::rt::TokioIo;
 use tokio::net::UnixStream;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
+use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::{Channel, Endpoint, Uri};
 
 const RELOAD: Duration = Duration::from_millis(20);
@@ -577,6 +578,83 @@ async fn idempotency_locks_go_when_nobody_needs_them() {
     assert_eq!(replayed, 57, "a lock was given out twice");
     let svc = d.svc.as_ref().unwrap();
     until("the end of the locks", || svc.idem_lock_count() == 0).await;
+}
+
+/// An import that sent its header and then nothing more.
+async fn stalled_import(
+    socket: PathBuf,
+) -> (
+    mpsc::Sender<ImportTarRequest>,
+    JoinHandle<Result<(), tonic::Status>>,
+) {
+    let (tx, rx) = mpsc::channel(4);
+    let header = import_tar_request::Chunk::Header(ImportTarHeader {
+        durability: FrameDurability::Durable as i32,
+        ..Default::default()
+    });
+    let msg = ImportTarRequest {
+        chunk: Some(header),
+    };
+    tx.send(msg).await.unwrap();
+    let mut c = FrameServiceClient::new(connect(socket).await.unwrap());
+    let call = async move { c.import_tar(ReceiverStream::new(rx)).await.map(drop) };
+    (tx, tokio::spawn(call))
+}
+
+/// Try a small import until its outcome is as `wanted`.
+async fn import_settles(socket: PathBuf, owner: &str, wanted: Result<(), ErrorCode>) {
+    let mut c = FrameServiceClient::new(connect(socket).await.unwrap());
+    let mut last = Ok(());
+    for _ in 0..500 {
+        let msgs = [
+            import_tar_request::Chunk::Header(ImportTarHeader {
+                owner: owner.into(),
+                durability: FrameDurability::Durable as i32,
+                ..Default::default()
+            }),
+            import_tar_request::Chunk::Data(build_ustar_archive(&[("f", b"x".as_slice())])),
+        ]
+        .map(|c| ImportTarRequest { chunk: Some(c) });
+        last = c
+            .import_tar(tokio_stream::iter(msgs))
+            .await
+            .map(drop)
+            .map_err(|e| code(&e));
+        if last == wanted {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("an import of {owner} ends with {last:?}, not {wanted:?}");
+}
+
+/// Two of the four imports that owners may run at once are the most one of them gets, and the
+/// administrator needs none of them.
+#[tokio::test]
+async fn imports_that_stall_keep_nobody_else_out() {
+    let d = Daemon::start(r#"{"owners":["a","b","c"]}"#, |_| {}).await;
+    until("the sockets", || d.socket("c").exists()).await;
+    let refused = Err(ErrorCode::ResourceExhausted);
+    let mut of_a = Vec::new();
+    for _ in 0..2 {
+        of_a.push(stalled_import(d.socket("a")).await);
+    }
+    import_settles(d.socket("a"), "a", refused).await;
+    import_settles(d.socket("b"), "b", Ok(())).await;
+
+    let mut of_b = Vec::new();
+    for _ in 0..2 {
+        of_b.push(stalled_import(d.socket("b")).await);
+    }
+    import_settles(d.socket("c"), "c", refused).await;
+    import_settles(d.admin(), "c", Ok(())).await;
+
+    drop(of_a);
+    import_settles(d.socket("c"), "c", Ok(())).await;
+    for (tx, call) in of_b {
+        assert!(!call.is_finished());
+        drop(tx);
+    }
 }
 
 #[tokio::test]

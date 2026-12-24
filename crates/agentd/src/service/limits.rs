@@ -13,6 +13,12 @@ use crate::backend::PatchLimits;
 pub const MAX_REQUESTS_PER_OWNER: usize = 64;
 /// Requests of all owners together.
 pub const MAX_REQUESTS: usize = 192;
+/// `ImportOci`s of one owner at a time.
+pub const MAX_OCI_IMPORTS_PER_OWNER: usize = 1;
+/// `ImportOci`s of all owners together.
+pub const MAX_OCI_IMPORTS: usize = 2;
+/// How long an owner may take to send an import.
+pub const IMPORT_RECEIVE_DEADLINE: Duration = Duration::from_secs(600);
 /// One request message of an owner.
 pub const MAX_REQUEST_MESSAGE_BYTES: usize = 1024 * 1024;
 /// Most that an owner's `Exec` may ask to retain of each output stream.
@@ -54,24 +60,39 @@ impl ExportPermit {
     }
 }
 
-/// A request in progress. Whatever goes on for it after its handler is gone holds a clone.
+/// A request or an import of an owner in progress. Whatever goes on for a request after its
+/// handler is gone holds a clone.
 #[derive(Debug)]
 pub(crate) struct Slot {
     _own: OwnedSemaphorePermit,
     _total: OwnedSemaphorePermit,
 }
 
+/// An import in progress.
+#[allow(dead_code)]
+pub(super) enum ImportPermit {
+    Admin(OwnedSemaphorePermit),
+    Owner(Slot),
+}
+
+/// What the owners share, and one of them never gets all of.
 #[derive(Debug)]
 pub(super) struct Slots {
+    what: &'static str,
+    max: usize,
+    max_per_owner: usize,
     total: Arc<Semaphore>,
     /// An owner that is removed and comes back finds what it left running still counted.
     owners: Mutex<HashMap<Arc<str>, Arc<Semaphore>>>,
 }
 
 impl Slots {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(what: &'static str, max_per_owner: usize, max: usize) -> Self {
         Self {
-            total: Arc::new(Semaphore::new(MAX_REQUESTS)),
+            what,
+            max,
+            max_per_owner,
+            total: Arc::new(Semaphore::new(max)),
             owners: Mutex::default(),
         }
     }
@@ -82,16 +103,16 @@ impl Slots {
             .lock()
             .unwrap()
             .entry(owner.clone())
-            .or_insert_with(|| Arc::new(Semaphore::new(MAX_REQUESTS_PER_OWNER)))
+            .or_insert_with(|| Arc::new(Semaphore::new(self.max_per_owner)))
             .clone();
-        let own = own.try_acquire_owned().map_err(|_| {
-            format!("{MAX_REQUESTS_PER_OWNER} requests of owner {owner:?} are in progress")
-        })?;
+        let (what, max, each) = (self.what, self.max, self.max_per_owner);
+        let own = own
+            .try_acquire_owned()
+            .map_err(|_| format!("{each} {what} of owner {owner:?} are in progress"))?;
         let total = self.total.clone().try_acquire_owned();
         Ok(Slot {
             _own: own,
-            _total: total
-                .map_err(|_| format!("{MAX_REQUESTS} requests of all owners are in progress"))?,
+            _total: total.map_err(|_| format!("{max} {what} of all owners are in progress"))?,
         })
     }
 }
@@ -117,6 +138,45 @@ impl AgentdService {
 
     pub(crate) fn slot(&self) -> Option<Arc<Slot>> {
         self.slot.clone()
+    }
+
+    /// The right to run one more import: one of `admins`, or of the owners' `slots`.
+    pub(super) fn import_permit(
+        &self,
+        admins: &Arc<Semaphore>,
+        slots: &Slots,
+        busy: &str,
+    ) -> Result<ImportPermit, Status> {
+        match &self.caller {
+            Caller::Admin => admins.clone().try_acquire_owned().map(ImportPermit::Admin),
+            Caller::Bound(owner) => {
+                return slots
+                    .take(owner)
+                    .map(ImportPermit::Owner)
+                    .map_err(exhausted);
+            }
+        }
+        .map_err(|_| exhausted(busy))
+    }
+
+    /// Run `receive`, which takes in the stream of an import. An owner must be done in time: the
+    /// import holds a permit of all owners. What is slow after that has a limit of its own.
+    pub(super) async fn receive_import(
+        &self,
+        receive: impl Future<Output = Result<(), Status>>,
+    ) -> Result<(), Status> {
+        if self.bound().is_none() {
+            return receive.await;
+        }
+        let limit = self.inner.owner_import_deadline;
+        match tokio::time::timeout(limit, receive).await {
+            Ok(r) => r,
+            Err(_) => Err(BackendError::DeadlineExceeded(format!(
+                "the import was not sent within {} s",
+                limit.as_secs()
+            ))
+            .into()),
+        }
     }
 
     /// `None` for the admin, who needs no permit.

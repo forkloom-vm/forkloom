@@ -100,19 +100,11 @@ impl AgentdService {
         // Wait for the idempotency lock before taking a permit, so an RPC holding the same key
         // never keeps a permit idle.
         let idem_guard = self.lock_idem(req.idem.as_ref()).await;
-        let permit = self
-            .inner
-            .tar_permits
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| {
-                simple_status(
-                    Code::ResourceExhausted,
-                    ErrorCode::ResourceExhausted,
-                    "too many ImportTar requests are in progress",
-                    "",
-                )
-            })?;
+        let permit = self.import_permit(
+            &self.inner.tar_permits,
+            &self.inner.owner_tar_slots,
+            "too many ImportTar requests are in progress",
+        )?;
         let input = self.inner.tree.new_tar_input(self.bound().is_some())?;
 
         let cancel = Arc::new(AtomicBool::new(false));
@@ -127,7 +119,7 @@ impl AgentdService {
             svc.run_tar_import(&req, input, rx, &cancel)
         });
 
-        let fed: Result<(), Status> = async move {
+        let feed = async move {
             while let Some(msg) = stream.next().await.transpose()? {
                 match msg.chunk {
                     Some(Chunk::Data(data)) => {
@@ -142,10 +134,9 @@ impl AgentdService {
             }
             let _ = tx.send(SpoolMsg::End).await;
             Ok(())
-        }
-        .await;
+        };
         // On a stream error the channel closes without `End` and the task gives up by itself.
-        fed?;
+        self.receive_import(feed).await?;
         job.await
             .map_err(|e| Status::internal(format!("ImportTar task failed: {e}")))?
     }

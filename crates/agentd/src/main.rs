@@ -147,7 +147,8 @@ struct Cli {
     /// Wall-clock limit in seconds on each unpack worker.
     #[arg(long, default_value_t = 3600)]
     unpack_timeout_secs: u64,
-    /// How many `ImportTar` requests may run at once; more are refused.
+    /// How many `ImportTar` and `MaterializeBlock` requests may run at once; more are refused.
+    /// Requests through owners' sockets have as many of their own, half of them per owner.
     #[arg(long, default_value_t = DEFAULT_MAX_CONCURRENT_TAR_IMPORTS)]
     max_concurrent_tar_imports: usize,
     /// Host-wide lock taken in `production` mode before the pool is opened: one `agentd` per

@@ -168,19 +168,11 @@ impl AgentdService {
         // Wait for the idempotency lock before taking the import permit, so a slow RPC holding
         // the same key never keeps every other ImportOci out.
         let idem_guard = self.lock_idem(req.idem.as_ref()).await;
-        let permit = self
-            .inner
-            .oci_permits
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| {
-                simple_status(
-                    Code::ResourceExhausted,
-                    ErrorCode::ResourceExhausted,
-                    "another ImportOci is in progress",
-                    "",
-                )
-            })?;
+        let permit = self.import_permit(
+            &self.inner.oci_permits,
+            &self.inner.owner_oci_slots,
+            "another ImportOci is in progress",
+        )?;
         let spool = self.inner.tree.create_oci_spool()?;
 
         let cancel = Arc::new(AtomicBool::new(false));
@@ -195,7 +187,7 @@ impl AgentdService {
             svc.run_oci_import(&req, spool, rx, &cancel)
         });
 
-        let fed: Result<(), Status> = async move {
+        let feed = async move {
             while let Some(msg) = stream.next().await.transpose()? {
                 match msg.chunk {
                     Some(Chunk::Data(data)) => {
@@ -210,10 +202,9 @@ impl AgentdService {
             }
             let _ = tx.send(SpoolMsg::End).await;
             Ok(())
-        }
-        .await;
+        };
         // On a stream error the channel closes without `End` and the task gives up by itself.
-        fed?;
+        self.receive_import(feed).await?;
         job.await
             .map_err(|e| Status::internal(format!("ImportOci task failed: {e}")))?
     }

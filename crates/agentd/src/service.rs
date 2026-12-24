@@ -128,10 +128,14 @@ struct AgentdInner {
     tree: Arc<dyn TreeBackend>,
     sandbox: Arc<dyn SandboxBackend>,
     max_import_bytes: usize,
-    /// One `ImportOci` at a time.
+    /// One `ImportOci` at a time, apart from the owners'.
     oci_permits: Arc<tokio::sync::Semaphore>,
-    /// Concurrent `ImportTar`s.
+    /// Concurrent `ImportTar`s and `MaterializeBlock`s, apart from the owners'.
     tar_permits: Arc<tokio::sync::Semaphore>,
+    /// The same for the owners' sockets.
+    owner_oci_slots: Slots,
+    owner_tar_slots: Slots,
+    owner_import_deadline: Duration,
     /// Concurrent Inspector VMs (`ExportPatch` of `DiskImage` frames).
     inspect_permits: Arc<tokio::sync::Semaphore>,
     /// Concurrent `ExportPatch`es of trees.
@@ -162,6 +166,11 @@ struct AgentdInner {
     /// `Volatile` checkpoints of Firecracker worlds, or why they are off.
     #[cfg(target_os = "linux")]
     volatile: Result<VolatileResources, String>,
+}
+
+/// `n` for all owners together, of which one gets half.
+fn owner_tar_slots(n: usize) -> Slots {
+    Slots::new("imports and materializations", n.div_ceil(2), n)
 }
 
 /// Keeps the lease reaper away from a world while an operation on it is in flight.
@@ -229,6 +238,13 @@ impl AgentdService {
                 max_import_bytes,
                 oci_permits: Arc::new(tokio::sync::Semaphore::new(1)),
                 tar_permits: Arc::new(tokio::sync::Semaphore::new(DEFAULT_MAX_CONCURRENT_TAR_IMPORTS)),
+                owner_oci_slots: Slots::new(
+                    "ImportOci requests",
+                    limits::MAX_OCI_IMPORTS_PER_OWNER,
+                    limits::MAX_OCI_IMPORTS,
+                ),
+                owner_tar_slots: owner_tar_slots(DEFAULT_MAX_CONCURRENT_TAR_IMPORTS),
+                owner_import_deadline: limits::IMPORT_RECEIVE_DEADLINE,
                 inspect_permits: Arc::new(tokio::sync::Semaphore::new(
                     DEFAULT_MAX_CONCURRENT_INSPECTIONS,
                 )),
@@ -242,7 +258,11 @@ impl AgentdService {
                 idem_digests: Mutex::default(),
                 busy_worlds: Mutex::new(HashMap::new()),
                 exec_cache: Mutex::default(),
-                slots: Slots::new(),
+                slots: Slots::new(
+                    "requests",
+                    limits::MAX_REQUESTS_PER_OWNER,
+                    limits::MAX_REQUESTS,
+                ),
                 teardowns: Mutex::new(HashMap::new()),
                 exec_seq: AtomicU64::new(1),
                 #[cfg(target_os = "linux")]
@@ -292,6 +312,17 @@ impl AgentdService {
         let inner = Arc::get_mut(&mut self.inner)
             .expect("AgentdService::with_max_concurrent_tar_imports must be called before cloning the service");
         inner.tar_permits = Arc::new(tokio::sync::Semaphore::new(n));
+        inner.owner_tar_slots = owner_tar_slots(n);
+        self
+    }
+
+    /// Set how long an owner may take to send an import.
+    #[must_use]
+    pub fn with_owner_import_deadline(mut self, limit: Duration) -> Self {
+        let inner = Arc::get_mut(&mut self.inner).expect(
+            "AgentdService::with_owner_import_deadline must be called before cloning the service",
+        );
+        inner.owner_import_deadline = limit;
         self
     }
 

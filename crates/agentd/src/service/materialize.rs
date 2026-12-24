@@ -113,19 +113,11 @@ impl AgentdService {
             .map_err(map_meta_error)?;
         self.inner.tree.materialize_precheck()?;
         let idem_guard = self.lock_idem(req.idem.as_ref()).await;
-        let permit = self
-            .inner
-            .tar_permits
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| {
-                simple_status(
-                    Code::ResourceExhausted,
-                    ErrorCode::ResourceExhausted,
-                    "too many imports or materializations in progress",
-                    "",
-                )
-            })?;
+        let permit = self.import_permit(
+            &self.inner.tar_permits,
+            &self.inner.owner_tar_slots,
+            "too many imports or materializations in progress",
+        )?;
 
         let cancel = Arc::new(AtomicBool::new(false));
         let _cancel_on_drop = CancelOnDrop(cancel.clone());
