@@ -52,6 +52,7 @@ use crate::{API_MAJOR, API_MINOR};
 mod caller;
 #[cfg(target_os = "linux")]
 mod inspect;
+pub mod limits;
 mod materialize;
 mod oci;
 mod tar;
@@ -61,6 +62,8 @@ pub const DEFAULT_MAX_CONCURRENT_INSPECTIONS: usize = 2;
 /// `ExportPatch`es of trees that run at once; more wait their turn.
 const MAX_CONCURRENT_TREE_EXPORTS: usize = 4;
 pub use caller::Caller;
+pub(crate) use limits::Slot;
+use limits::{ExecCache, IdemDigests, Slots};
 pub use oci::{DEFAULT_MAX_OCI_SPOOL_BYTES, LABEL_CONFIG_DIGEST, LABEL_MANIFEST_DIGEST};
 pub use tar::DEFAULT_MAX_CONCURRENT_TAR_IMPORTS;
 
@@ -82,12 +85,6 @@ const GC_MAX_BATCHES: usize = 64;
 const GC_BATCH_PAUSE: Duration = Duration::from_millis(5);
 /// Default `Exec` max retained bytes per stream (64 KiB).
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 64 * 1024;
-
-#[derive(Debug, Clone)]
-struct CachedExec {
-    request_digest: [u8; 32],
-    result: ExecResult,
-}
 
 #[derive(Debug, Clone)]
 struct LiveWorldMeta {
@@ -147,11 +144,13 @@ struct AgentdInner {
     /// Per-`(owner, request_id)` async locks serializing in-flight idempotent RPCs.
     idem_locks: Mutex<HashMap<IdemKey, Arc<AsyncMutex<()>>>>,
     /// Full RPC request digests keyed by `(owner, request_id)` -> `(op_name, blake3_digest)`.
-    idem_digests: Mutex<HashMap<IdemKey, (&'static str, [u8; 32])>>,
+    idem_digests: Mutex<IdemDigests>,
     /// Number of in-flight operations per world; see [`WorldOp`].
     busy_worlds: Mutex<HashMap<WorldId, usize>>,
     /// World-lifetime Exec dedup cache keyed by `(world_id, owner, request_id)` (ARCHITECTURE_V2 §7.2).
-    exec_cache: Mutex<HashMap<(WorldId, String, String), CachedExec>>,
+    exec_cache: Mutex<ExecCache>,
+    /// Requests of owners in progress.
+    slots: Slots,
     /// Held while a world is torn down, so a second teardown waits instead of skipping ahead.
     teardowns: Mutex<HashMap<WorldId, Arc<Mutex<()>>>>,
     exec_seq: AtomicU64,
@@ -199,6 +198,8 @@ impl Drop for WorldOp {
 pub struct AgentdService {
     inner: Arc<AgentdInner>,
     caller: Caller,
+    /// The request this clone works for, if it counts.
+    slot: Option<Arc<Slot>>,
 }
 
 impl AgentdService {
@@ -235,9 +236,10 @@ impl AgentdService {
                 max_disk_size_mib: crate::materialize::DEFAULT_MAX_DISK_SIZE_MIB,
                 live_worlds: Mutex::new(HashMap::new()),
                 idem_locks: Mutex::new(HashMap::new()),
-                idem_digests: Mutex::new(HashMap::new()),
+                idem_digests: Mutex::default(),
                 busy_worlds: Mutex::new(HashMap::new()),
-                exec_cache: Mutex::new(HashMap::new()),
+                exec_cache: Mutex::default(),
+                slots: Slots::new(),
                 teardowns: Mutex::new(HashMap::new()),
                 exec_seq: AtomicU64::new(1),
                 #[cfg(target_os = "linux")]
@@ -246,6 +248,7 @@ impl AgentdService {
                 volatile: Err("Volatile checkpoints of Firecracker worlds are not set up".into()),
             }),
             caller: Caller::Admin,
+            slot: None,
         }
     }
 
@@ -521,20 +524,9 @@ impl AgentdService {
             .exec_cache
             .lock()
             .unwrap()
-            .retain(|(w, _, _), _| *w != wid);
+            .forget_world(wid);
         // Later teardowns of this world find nothing left to release.
         self.inner.teardowns.lock().unwrap().remove(&wid);
-    }
-
-    async fn lock_idem(&self, idem: Option<&MetaIdempotencyKey>) -> Option<OwnedMutexGuard<()>> {
-        let k = idem?;
-        let arc = {
-            let mut map = self.inner.idem_locks.lock().unwrap();
-            map.entry((k.owner.clone(), k.request_id.clone()))
-                .or_insert_with(|| Arc::new(AsyncMutex::new(())))
-                .clone()
-        };
-        Some(arc.lock_owned().await)
     }
 
     fn check_idem_digest(
@@ -583,7 +575,12 @@ impl AgentdService {
                 .idem_digests
                 .lock()
                 .unwrap()
-                .insert((k.owner.clone(), k.request_id.clone()), (op, digest));
+                .insert(
+                    (k.owner.clone(), k.request_id.clone()),
+                    op,
+                    digest,
+                    self.bound().is_some(),
+                );
         }
     }
 
@@ -1166,7 +1163,9 @@ impl AgentdService {
         let cancel = Arc::new(AtomicBool::new(false));
         let _cancel_on_drop = oci::CancelOnDrop(cancel.clone());
         let tree = self.inner.tree.clone();
+        let slot = self.slot();
         tokio::task::spawn_blocking(move || {
+            let _slot = slot;
             let _permit = permit;
             tree.export_patch(&base, &target, &cancel)
         })
@@ -1929,6 +1928,23 @@ impl WorldService for AgentdService {
             ));
         }
 
+        let bounded = self.bound().is_some();
+        let max_output_bytes = match req.max_output_bytes as usize {
+            0 => DEFAULT_MAX_OUTPUT_BYTES,
+            n if bounded && n > limits::MAX_EXEC_OUTPUT_BYTES => {
+                return Err(simple_status(
+                    Code::InvalidArgument,
+                    ErrorCode::InvalidArgument,
+                    format!(
+                        "Exec max_output_bytes must not exceed {}",
+                        limits::MAX_EXEC_OUTPUT_BYTES
+                    ),
+                    wid.to_string(),
+                ));
+            }
+            n => n,
+        };
+
         let idem = parse_idem(req.idempotency_key.clone());
         let has_idem = idem.is_some();
 
@@ -1953,13 +1969,14 @@ impl WorldService for AgentdService {
                 ));
             }
             let cache_key = (wid, k.owner.clone(), k.request_id.clone());
-            let cached = self
-                .inner
-                .exec_cache
-                .lock()
-                .unwrap()
-                .get(&cache_key)
-                .cloned();
+            let cached = {
+                let cache = self.inner.exec_cache.lock().unwrap();
+                let cached = cache.get(&cache_key).cloned();
+                if cached.is_none() && bounded {
+                    cache.room_for(&k.owner).map_err(limits::exhausted)?;
+                }
+                cached
+            };
             if let Some(cached) = cached {
                 if cached.request_digest != digest {
                     return Err(simple_status(
@@ -1969,7 +1986,18 @@ impl WorldService for AgentdService {
                         k.request_id.clone(),
                     ));
                 }
-                let mut replayed = cached.result;
+                let Some(mut replayed) = cached.result else {
+                    return Err(simple_status(
+                        Code::FailedPrecondition,
+                        ErrorCode::OutcomeUnknown,
+                        format!(
+                            "Exec request_id {:?} ran, but its result is no longer kept; it will \
+                             not run again",
+                            k.request_id
+                        ),
+                        k.request_id.clone(),
+                    ));
+                };
                 replayed.replayed_from_cache = true;
                 let (tx, rx) = mpsc::channel(2);
                 let _ = tx
@@ -1995,11 +2023,7 @@ impl WorldService for AgentdService {
             } else {
                 req.timeout_ms
             },
-            max_output_bytes: if req.max_output_bytes == 0 {
-                DEFAULT_MAX_OUTPUT_BYTES
-            } else {
-                req.max_output_bytes as usize
-            },
+            max_output_bytes,
             stream: req.stream && !req.detached,
             detached: req.detached,
         };
@@ -2007,8 +2031,11 @@ impl WorldService for AgentdService {
         let (tx, rx) = mpsc::channel::<Result<ExecEvent, Status>>(32);
         let (chunk_tx, mut chunk_rx) = mpsc::channel::<SandboxOutputChunk>(32);
         let inner = self.inner.clone();
+        let slot = self.slot();
 
         tokio::spawn(async move {
+            // It runs on when the caller goes away.
+            let _slot = slot;
             let _hold_idem_guard = idem_guard;
             let _op = op;
             let fwd_tx = tx.clone();
@@ -2033,7 +2060,11 @@ impl WorldService for AgentdService {
             let _ = forwarder.await;
 
             match exec_out {
-                Ok(Ok(res)) => {
+                Ok(Ok(mut res)) => {
+                    if bounded {
+                        limits::clamp_output(&mut res.stdout, max_output_bytes);
+                        limits::clamp_output(&mut res.stderr, max_output_bytes);
+                    }
                     let proto_res = sandbox_exec_to_proto(res);
                     if let Some(k) = idem {
                         // Checked under the cache lock: teardown drops the world from
@@ -2042,10 +2073,9 @@ impl WorldService for AgentdService {
                         if inner.live_worlds.lock().unwrap().contains_key(&wid) {
                             cache.insert(
                                 (wid, k.owner, k.request_id),
-                                CachedExec {
-                                    request_digest: digest,
-                                    result: proto_res.clone(),
-                                },
+                                digest,
+                                proto_res.clone(),
+                                bounded,
                             );
                         }
                     }

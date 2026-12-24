@@ -32,7 +32,11 @@ use crate::proto::frame_service_server::FrameServiceServer;
 use crate::proto::system_service_server::SystemServiceServer;
 use crate::proto::world_service_server::WorldServiceServer;
 use crate::service::AgentdService;
+use crate::service::limits::MAX_REQUEST_MESSAGE_BYTES;
 use crate::transport;
+
+mod guard;
+use guard::Guarded;
 
 /// How often the owners file is read again.
 pub const RELOAD_INTERVAL: Duration = Duration::from_secs(5);
@@ -40,6 +44,13 @@ pub const RELOAD_INTERVAL: Duration = Duration::from_secs(5);
 pub const MAX_OWNERS: usize = 64;
 /// Connections of one owner; more are closed as they come.
 pub const MAX_CONNECTIONS_PER_OWNER: usize = 16;
+/// Connections of all owners together.
+pub const MAX_CONNECTIONS: usize = 256;
+const MAX_STREAMS_PER_CONNECTION: u32 = 64;
+/// What a connection may send ahead of the handlers. Together the connections of all owners fill
+/// 64 MiB with it.
+const CONNECTION_WINDOW: u32 = 256 * 1024;
+const STREAM_WINDOW: u32 = 128 * 1024;
 /// [`MAX_OWNERS`] names of 63 bytes are far below it.
 const MAX_FILE_BYTES: u64 = 64 * 1024;
 const SOCKET_NAME: &str = "agentd.sock";
@@ -166,6 +177,7 @@ struct Sockets {
     file: OwnersFile,
     service: AgentdService,
     running: BTreeMap<String, OwnerSocket>,
+    connections: Arc<Semaphore>,
     /// The last warning about the file (`None`) or an owner, so that each is printed once.
     warned: BTreeMap<Option<String>, String>,
 }
@@ -182,6 +194,7 @@ impl Sockets {
             file,
             service,
             running: BTreeMap::new(),
+            connections: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
             warned: BTreeMap::new(),
         })
     }
@@ -208,7 +221,7 @@ impl Sockets {
             if self.running.contains_key(&owner) {
                 continue;
             }
-            let r = OwnerSocket::start(&self.staging, &self.owners_dir, &owner, &self.service);
+            let r = self.start(&owner);
             let failed = match r {
                 Ok(s) => {
                     eprintln!("agentd: serving owner {owner}");
@@ -219,6 +232,11 @@ impl Sockets {
             };
             self.report(Some(owner), failed);
         }
+    }
+
+    fn start(&self, owner: &str) -> Result<OwnerSocket> {
+        let all = self.connections.clone();
+        OwnerSocket::start(&self.staging, &self.owners_dir, owner, &self.service, all)
     }
 
     fn report(&mut self, what: Option<String>, failed: Option<anyhow::Error>) {
@@ -267,7 +285,13 @@ struct OwnerSocket {
 }
 
 impl OwnerSocket {
-    fn start(staging: &Path, owners: &Path, owner: &str, service: &AgentdService) -> Result<Self> {
+    fn start(
+        staging: &Path,
+        owners: &Path,
+        owner: &str,
+        service: &AgentdService,
+        connections: Arc<Semaphore>,
+    ) -> Result<Self> {
         let dir = own_dir(&owners.join(owner), 0o755)?;
         let tmp = staging.join(owner);
         match fs::remove_file(&tmp) {
@@ -286,7 +310,7 @@ impl OwnerSocket {
         renameat(None, &tmp, Some(dir.as_raw_fd()), SOCKET_NAME)
             .with_context(|| format!("put {SOCKET_NAME} into the directory of {owner}"))?;
         let (open, closed) = watch::channel(());
-        tokio::spawn(run(listener, service.bound_to(owner), closed));
+        tokio::spawn(run(listener, service.bound_to(owner), connections, closed));
         Ok(Self {
             dir,
             id: (md.dev(), md.ino()),
@@ -307,22 +331,38 @@ impl Drop for OwnerSocket {
 }
 
 /// Accept for one owner until `closed` loses its sender.
-async fn run(listener: UnixListener, service: AgentdService, mut closed: watch::Receiver<()>) {
+async fn run(
+    listener: UnixListener,
+    service: AgentdService,
+    all: Arc<Semaphore>,
+    mut closed: watch::Receiver<()>,
+) {
     let (tx, rx) = mpsc::channel::<io::Result<OwnerIo>>(1);
     let server = Server::builder()
-        .add_service(SystemServiceServer::new(service.clone()))
-        .add_service(FrameServiceServer::new(service.clone()))
-        .add_service(WorldServiceServer::new(service))
+        .initial_connection_window_size(CONNECTION_WINDOW)
+        .initial_stream_window_size(STREAM_WINDOW)
+        .max_concurrent_streams(MAX_STREAMS_PER_CONNECTION)
+        .add_service(Guarded::new(service.clone(), |s| {
+            SystemServiceServer::new(s).max_decoding_message_size(MAX_REQUEST_MESSAGE_BYTES)
+        }))
+        .add_service(Guarded::new(service.clone(), |s| {
+            FrameServiceServer::new(s).max_decoding_message_size(MAX_REQUEST_MESSAGE_BYTES)
+        }))
+        .add_service(Guarded::new(service, |s| {
+            WorldServiceServer::new(s).max_decoding_message_size(MAX_REQUEST_MESSAGE_BYTES)
+        }))
         .serve_with_incoming(ReceiverStream::new(rx));
-    let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS_PER_OWNER));
+    let own = Arc::new(Semaphore::new(MAX_CONNECTIONS_PER_OWNER));
     let gone = closed.clone();
     let accept = async move {
         loop {
             match listener.accept().await {
                 Ok((io, _)) => {
                     // Over the limit it is dropped, which closes it.
-                    if let Ok(permit) = connections.clone().try_acquire_owned() {
-                        let io = OwnerIo::new(io, gone.clone(), permit);
+                    if let Ok(own) = own.clone().try_acquire_owned()
+                        && let Ok(all) = all.clone().try_acquire_owned()
+                    {
+                        let io = OwnerIo::new(io, gone.clone(), [own, all]);
                         if tx.send(Ok(io)).await.is_err() {
                             return;
                         }
@@ -351,17 +391,21 @@ async fn run(listener: UnixListener, service: AgentdService, mut closed: watch::
 struct OwnerIo {
     io: UnixStream,
     gone: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
-    _permit: OwnedSemaphorePermit,
+    _permits: [OwnedSemaphorePermit; 2],
 }
 
 impl OwnerIo {
-    fn new(io: UnixStream, mut closed: watch::Receiver<()>, permit: OwnedSemaphorePermit) -> Self {
+    fn new(
+        io: UnixStream,
+        mut closed: watch::Receiver<()>,
+        permits: [OwnedSemaphorePermit; 2],
+    ) -> Self {
         Self {
             io,
             gone: Some(Box::pin(async move {
                 let _ = closed.changed().await;
             })),
-            _permit: permit,
+            _permits: permits,
         }
     }
 

@@ -1940,6 +1940,11 @@ impl SandboxBackend for NamespaceSandboxBackend {
                         OutputStream::Stdout => OutputStreamKind::OutputStreamStdout,
                         OutputStream::Stderr => OutputStreamKind::OutputStreamStderr,
                     };
+                    // The queue is counted in chunks, so a larger one than the guest agent makes
+                    // is dropped like one that finds the queue full.
+                    if chunk.data.len() > aos_guest::protocol::DEFAULT_STREAM_CHUNK_BYTES {
+                        return;
+                    }
                     let _ = chunk_tx.try_send(SandboxOutputChunk {
                         stream,
                         seq: chunk.seq,

@@ -2,18 +2,27 @@
 #![allow(dead_code)]
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 
-use agentd::backend::{InMemorySandboxBackend, LocalDevTreeBackend};
-use agentd::error::decode_error_detail;
+use agentd::backend::{
+    InMemorySandboxBackend, LocalDevTreeBackend, SandboxBackend, SandboxExecRequest,
+    SandboxExecResult, SandboxOutputChunk, SpawnWorldSpec,
+};
+use agentd::error::{BackendError, decode_error_detail};
 use agentd::proto::{ErrorCode, IdempotencyKey};
 use agentd::service::AgentdService;
 use aos_meta::{FsArtifactBackend, ManualClock, MetaConfig, MetaEngine};
-use aos_types::BootId;
+use aos_types::{BootId, WorldId};
+use tokio::sync::mpsc;
 use tonic::Status;
 
 /// The dev backend on `root`.
 pub fn open(root: &Path) -> AgentdService {
+    open_with(root, Arc::new(InMemorySandboxBackend::new()))
+}
+
+pub fn open_with(root: &Path, sandbox: Arc<dyn SandboxBackend>) -> AgentdService {
     let tmpfs = root.join("tmpfs");
     std::fs::create_dir_all(&tmpfs).unwrap();
     let mut cfg = MetaConfig::new(root.join("meta"), root.join("pool"));
@@ -28,7 +37,7 @@ pub fn open(root: &Path) -> AgentdService {
     AgentdService::new(
         engine,
         Arc::new(LocalDevTreeBackend::new(root.join("worlds"))),
-        Arc::new(InMemorySandboxBackend::new()),
+        sandbox,
     )
 }
 
@@ -43,4 +52,71 @@ pub fn key(owner: &str, id: &str) -> Option<IdempotencyKey> {
         owner: owner.into(),
         request_id: id.into(),
     })
+}
+
+/// The dev sandbox with a guest that does not keep to what it was asked:
+/// * `flood` returns 1 MiB of each stream, whatever the limit;
+/// * `wait` runs until [`Unruly::release`], whatever the timeout.
+#[derive(Default)]
+pub struct Unruly {
+    inner: InMemorySandboxBackend,
+    waiting: AtomicUsize,
+    released: (Mutex<bool>, Condvar),
+}
+
+impl Unruly {
+    pub fn release(&self) {
+        *self.released.0.lock().unwrap() = true;
+        self.released.1.notify_all();
+    }
+
+    pub fn waiting(&self) -> usize {
+        self.waiting.load(Ordering::SeqCst)
+    }
+}
+
+impl SandboxBackend for Unruly {
+    fn enabled_drivers(&self) -> Vec<String> {
+        self.inner.enabled_drivers()
+    }
+
+    fn spawn_world(&self, spec: SpawnWorldSpec) -> Result<(), BackendError> {
+        self.inner.spawn_world(spec)
+    }
+
+    fn exec(
+        &self,
+        world: WorldId,
+        mut req: SandboxExecRequest,
+        chunks: mpsc::Sender<SandboxOutputChunk>,
+    ) -> Result<SandboxExecResult, BackendError> {
+        let command = req.argv[0].clone();
+        if command == "wait" {
+            self.waiting.fetch_add(1, Ordering::SeqCst);
+            let open = self.released.0.lock().unwrap();
+            drop(self.released.1.wait_while(open, |open| !*open).unwrap());
+            self.waiting.fetch_sub(1, Ordering::SeqCst);
+        }
+        if command == "flood" {
+            req.argv = vec!["echo".into()];
+        }
+        let mut r = self.inner.exec(world, req, chunks)?;
+        if command == "flood" {
+            r.stdout.head = vec![b'x'; 1024 * 1024];
+            r.stderr.tail = vec![b'x'; 1024 * 1024];
+        }
+        Ok(r)
+    }
+
+    fn freeze_and_sync(&self, world: WorldId, sync: bool) -> Result<bool, BackendError> {
+        self.inner.freeze_and_sync(world, sync)
+    }
+
+    fn unfreeze(&self, world: WorldId) -> Result<(), BackendError> {
+        self.inner.unfreeze(world)
+    }
+
+    fn destroy_world(&self, world: WorldId) -> Result<(), BackendError> {
+        self.inner.destroy_world(world)
+    }
 }

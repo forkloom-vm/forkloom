@@ -26,6 +26,7 @@ aos-store = { path = "../aos-store" }
 aos-types = { path = "../aos-types", features = ["serde"] }
 blake3.workspace = true
 clap = { workspace = true, features = ["env"] }
+http-body = "1"
 prost.workspace = true
 serde.workspace = true
 serde_json.workspace = true

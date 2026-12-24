@@ -1,0 +1,550 @@
+//! What one owner may make `agentd` hold on to (R-036 design §3.6).
+//!
+//! Requests through the admin socket have none of these limits and use up none of them.
+
+use std::collections::VecDeque;
+
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+use super::*;
+
+/// Requests of one owner in progress, streams included.
+pub const MAX_REQUESTS_PER_OWNER: usize = 64;
+/// Requests of all owners together.
+pub const MAX_REQUESTS: usize = 192;
+/// One request message of an owner.
+pub const MAX_REQUEST_MESSAGE_BYTES: usize = 1024 * 1024;
+/// Most that an owner's `Exec` may ask to retain of each output stream.
+pub const MAX_EXEC_OUTPUT_BYTES: usize = 256 * 1024;
+/// Output kept to answer a repeated `Exec`, per owner and for all of them.
+pub const MAX_CACHED_OUTPUT_PER_OWNER: usize = 16 * 1024 * 1024;
+/// See [`MAX_CACHED_OUTPUT_PER_OWNER`].
+pub const MAX_CACHED_OUTPUT: usize = 64 * 1024 * 1024;
+/// `Exec`s with a request id remembered until their world ends, per owner and for all of them.
+pub const MAX_CACHED_EXECS_PER_OWNER: usize = 8192;
+/// See [`MAX_CACHED_EXECS_PER_OWNER`].
+pub const MAX_CACHED_EXECS: usize = 65536;
+/// Digests of requests with a request id, per owner.
+pub const MAX_DIGESTS_PER_OWNER: usize = 4096;
+
+/// A request in progress. Whatever goes on for it after its handler is gone holds a clone.
+#[derive(Debug)]
+pub(crate) struct Slot {
+    _own: OwnedSemaphorePermit,
+    _total: OwnedSemaphorePermit,
+}
+
+#[derive(Debug)]
+pub(super) struct Slots {
+    total: Arc<Semaphore>,
+    /// An owner that is removed and comes back finds what it left running still counted.
+    owners: Mutex<HashMap<Arc<str>, Arc<Semaphore>>>,
+}
+
+impl Slots {
+    pub(super) fn new() -> Self {
+        Self {
+            total: Arc::new(Semaphore::new(MAX_REQUESTS)),
+            owners: Mutex::default(),
+        }
+    }
+
+    fn take(&self, owner: &Arc<str>) -> Result<Slot, String> {
+        let own = self
+            .owners
+            .lock()
+            .unwrap()
+            .entry(owner.clone())
+            .or_insert_with(|| Arc::new(Semaphore::new(MAX_REQUESTS_PER_OWNER)))
+            .clone();
+        let own = own.try_acquire_owned().map_err(|_| {
+            format!("{MAX_REQUESTS_PER_OWNER} requests of owner {owner:?} are in progress")
+        })?;
+        let total = self.total.clone().try_acquire_owned();
+        Ok(Slot {
+            _own: own,
+            _total: total
+                .map_err(|_| format!("{MAX_REQUESTS} requests of all owners are in progress"))?,
+        })
+    }
+}
+
+pub(super) fn exhausted(why: impl Into<String>) -> Status {
+    simple_status(
+        Code::ResourceExhausted,
+        ErrorCode::ResourceExhausted,
+        why,
+        "",
+    )
+}
+
+impl AgentdService {
+    /// The service for one request of an owner, which counts until the last clone is gone.
+    pub(crate) fn admit(&self) -> Result<Self, Status> {
+        let mut svc = self.clone();
+        if let Caller::Bound(owner) = &self.caller {
+            svc.slot = Some(Arc::new(self.inner.slots.take(owner).map_err(exhausted)?));
+        }
+        Ok(svc)
+    }
+
+    pub(crate) fn slot(&self) -> Option<Arc<Slot>> {
+        self.slot.clone()
+    }
+}
+
+/// `out` as a guest that keeps to `max` bytes sends it. The guest's word is not taken for it.
+pub(super) fn clamp_output(out: &mut proto::BoundedOutput, max: usize) {
+    let kept = |o: &proto::BoundedOutput| o.head.len() + o.tail.len();
+    let before = kept(out);
+    if before <= max {
+        return;
+    }
+    let tail = (max / 2).min(out.tail.len());
+    out.tail.drain(..out.tail.len() - tail);
+    out.head.truncate(max - tail);
+    out.head.shrink_to_fit();
+    out.tail.shrink_to_fit();
+    out.truncated = true;
+    out.omitted_bytes = out
+        .omitted_bytes
+        .saturating_add((before - kept(out)) as u64);
+}
+
+/// World, owner, request id.
+pub(super) type ExecKey = (WorldId, String, String);
+
+#[derive(Debug, Clone)]
+pub(super) struct CachedExec {
+    pub(super) request_digest: [u8; 32],
+    /// `None` once its output had to make room: the command ran, and must not run again.
+    pub(super) result: Option<ExecResult>,
+    bounded: bool,
+}
+
+/// Results of `Exec`s with a request id, for the life of their world (ARCHITECTURE_V2 §7.2).
+#[derive(Debug, Default)]
+pub(super) struct ExecCache {
+    entries: HashMap<ExecKey, CachedExec>,
+    /// Entries made through owners' sockets.
+    owners: HashMap<String, Usage>,
+    count: usize,
+    bytes: usize,
+}
+
+#[derive(Debug, Default)]
+struct Usage {
+    count: usize,
+    bytes: usize,
+    /// Entries that still have output, oldest first.
+    with_output: VecDeque<ExecKey>,
+}
+
+fn output_bytes(r: &ExecResult) -> usize {
+    [&r.stdout, &r.stderr]
+        .into_iter()
+        .flatten()
+        .map(|o| o.head.len() + o.tail.len())
+        .sum()
+}
+
+impl ExecCache {
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(super) fn get(&self, key: &ExecKey) -> Option<&CachedExec> {
+        self.entries.get(key)
+    }
+
+    /// Whether `owner` may start another `Exec` that has to be remembered. Those already running
+    /// are not counted, so the limit may be passed by [`MAX_REQUESTS_PER_OWNER`].
+    pub(super) fn room_for(&self, owner: &str) -> Result<(), String> {
+        let own = self.owners.get(owner).map_or(0, |u| u.count);
+        if own >= MAX_CACHED_EXECS_PER_OWNER {
+            return Err(format!(
+                "{own} Exec request ids of owner {owner:?} are remembered; end a world to free them"
+            ));
+        }
+        if self.count >= MAX_CACHED_EXECS {
+            return Err(format!(
+                "{} Exec request ids of all owners are remembered",
+                self.count
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn insert(
+        &mut self,
+        key: ExecKey,
+        request_digest: [u8; 32],
+        result: ExecResult,
+        bounded: bool,
+    ) {
+        let bytes = output_bytes(&result);
+        self.forget(&key);
+        self.entries.insert(
+            key.clone(),
+            CachedExec {
+                request_digest,
+                result: Some(result),
+                bounded,
+            },
+        );
+        if !bounded {
+            return;
+        }
+        let owner = key.1.clone();
+        let usage = self.owners.entry(owner.clone()).or_default();
+        usage.count += 1;
+        self.count += 1;
+        if bytes == 0 {
+            return;
+        }
+        usage.bytes += bytes;
+        self.bytes += bytes;
+        usage.with_output.push_back(key);
+        while self.owners[&owner].bytes > MAX_CACHED_OUTPUT_PER_OWNER {
+            self.drop_oldest_output(&owner);
+        }
+        while self.bytes > MAX_CACHED_OUTPUT {
+            // Not the one who came last pays, but the one who holds most.
+            let most = self.owners.iter().max_by_key(|(_, u)| u.bytes);
+            let most = most.expect("somebody holds the bytes").0.clone();
+            self.drop_oldest_output(&most);
+        }
+    }
+
+    fn drop_oldest_output(&mut self, owner: &str) {
+        let usage = self.owners.get_mut(owner).expect("has output");
+        let key = usage.with_output.pop_front().expect("has output");
+        let entry = self.entries.get_mut(&key).expect("queued entries exist");
+        let freed = entry.result.take().as_ref().map_or(0, output_bytes);
+        usage.bytes -= freed;
+        self.bytes -= freed;
+    }
+
+    fn forget(&mut self, key: &ExecKey) {
+        let Some(old) = self.entries.remove(key) else {
+            return;
+        };
+        if old.bounded {
+            let freed = old.result.as_ref().map_or(0, output_bytes);
+            let usage = self.owners.get_mut(&key.1).expect("counted");
+            usage.count -= 1;
+            usage.bytes -= freed;
+            usage.with_output.retain(|k| k != key);
+            self.count -= 1;
+            self.bytes -= freed;
+        }
+    }
+
+    pub(super) fn forget_world(&mut self, world: WorldId) {
+        for (_, u) in &mut self.owners {
+            u.with_output.retain(|k| k.0 != world);
+        }
+        let (owners, count, bytes) = (&mut self.owners, &mut self.count, &mut self.bytes);
+        self.entries.retain(|key, e| {
+            if key.0 != world {
+                return true;
+            }
+            if e.bounded {
+                let freed = e.result.as_ref().map_or(0, output_bytes);
+                let usage = owners.get_mut(&key.1).expect("counted");
+                usage.count -= 1;
+                usage.bytes -= freed;
+                *count -= 1;
+                *bytes -= freed;
+            }
+            false
+        });
+        self.owners.retain(|_, u| u.count > 0);
+    }
+}
+
+/// Digests of whole requests by owner and request id. They only make a conflict show earlier:
+/// after a restart, or once one was evicted, the records of `aos-meta` decide alone.
+#[derive(Debug, Default)]
+pub(super) struct IdemDigests {
+    map: HashMap<IdemKey, (&'static str, [u8; 32])>,
+    /// Request ids stored through owners' sockets, oldest first.
+    order: HashMap<String, VecDeque<String>>,
+}
+
+impl IdemDigests {
+    pub(super) fn get(&self, key: &IdemKey) -> Option<&(&'static str, [u8; 32])> {
+        self.map.get(key)
+    }
+
+    pub(super) fn insert(
+        &mut self,
+        key: IdemKey,
+        op: &'static str,
+        digest: [u8; 32],
+        bounded: bool,
+    ) {
+        let (owner, id) = key.clone();
+        let new = self.map.insert(key, (op, digest)).is_none();
+        if !(new && bounded) {
+            return;
+        }
+        let order = self.order.entry(owner.clone()).or_default();
+        order.push_back(id);
+        if order.len() > MAX_DIGESTS_PER_OWNER
+            && let Some(oldest) = order.pop_front()
+        {
+            self.map.remove(&(owner, oldest));
+        }
+    }
+
+    pub(super) fn remove(&mut self, key: &IdemKey) {
+        self.map.remove(key);
+        if let Some(order) = self.order.get_mut(&key.0) {
+            order.retain(|id| *id != key.1);
+        }
+    }
+}
+
+/// The lock of one idempotency key, held.
+pub(super) struct IdemGuard {
+    _held: OwnedMutexGuard<()>,
+    /// Dropped after the lock.
+    _ticket: IdemTicket,
+}
+
+/// Holding or waiting for the lock of a key. The last one takes the lock out of the table.
+struct IdemTicket {
+    inner: Arc<AgentdInner>,
+    key: IdemKey,
+    lock: Arc<AsyncMutex<()>>,
+}
+
+impl Drop for IdemTicket {
+    fn drop(&mut self) {
+        let mut locks = self
+            .inner
+            .idem_locks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        // The table's and this one's. Another ticket is only made under the table's lock.
+        if Arc::strong_count(&self.lock) == 2 {
+            locks.remove(&self.key);
+        }
+    }
+}
+
+impl AgentdService {
+    pub(super) async fn lock_idem(&self, idem: Option<&MetaIdempotencyKey>) -> Option<IdemGuard> {
+        let k = idem?;
+        let key = (k.owner.clone(), k.request_id.clone());
+        let lock = {
+            let mut locks = self.inner.idem_locks.lock().unwrap();
+            locks.entry(key.clone()).or_default().clone()
+        };
+        let ticket = IdemTicket {
+            inner: self.inner.clone(),
+            key,
+            lock: lock.clone(),
+        };
+        Some(IdemGuard {
+            _held: lock.lock_owned().await,
+            _ticket: ticket,
+        })
+    }
+
+    /// Idempotency locks in the table (for tests).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn idem_lock_count(&self) -> usize {
+        self.inner.idem_locks.lock().unwrap().len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn result(bytes: usize) -> ExecResult {
+        ExecResult {
+            stdout: Some(proto::BoundedOutput {
+                head: vec![b'x'; bytes],
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// The counters say what the entries hold.
+    fn check(c: &ExecCache) {
+        let bounded = || c.entries.iter().filter(|(_, e)| e.bounded);
+        let size = |e: &CachedExec| e.result.as_ref().map_or(0, output_bytes);
+        assert_eq!(c.count, bounded().count());
+        assert_eq!(c.bytes, bounded().map(|(_, e)| size(e)).sum::<usize>());
+        for (o, u) in &c.owners {
+            let own = || bounded().filter(|(k, _)| k.1 == *o);
+            assert_eq!(u.count, own().count(), "{o}");
+            assert_eq!(u.bytes, own().map(|(_, e)| size(e)).sum::<usize>(), "{o}");
+            assert_eq!(
+                u.with_output.len(),
+                own().filter(|(_, e)| size(e) > 0).count(),
+                "{o}"
+            );
+        }
+    }
+
+    #[test]
+    fn cached_output_gives_way_oldest_first_and_from_whoever_holds_most() {
+        const OUT: usize = 512 * 1024;
+        let fits = MAX_CACHED_OUTPUT_PER_OWNER / OUT;
+        let (w, w2) = (WorldId::random(), WorldId::random());
+        let key = |w, o: &str, i: usize| (w, o.to_owned(), format!("r{i}"));
+        let kept = |c: &ExecCache, k: &ExecKey| c.get(k).unwrap().result.is_some();
+
+        let mut c = ExecCache::default();
+        c.insert(
+            key(w, "admin", 0),
+            [0; 32],
+            result(4 * MAX_CACHED_OUTPUT_PER_OWNER),
+            false,
+        );
+        for i in 0..=fits {
+            c.insert(key(w, "a", i), [0; 32], result(OUT), true);
+            check(&c);
+        }
+        assert!(!kept(&c, &key(w, "a", 0)) && kept(&c, &key(w, "a", 1)));
+        assert!(kept(&c, &key(w, "admin", 0)));
+
+        for o in ["b", "c"] {
+            for i in 0..fits {
+                c.insert(key(w2, o, i), [0; 32], result(OUT), true);
+            }
+        }
+        c.insert(key(w2, "small", 0), [0; 32], result(OUT), true);
+        for i in 0..fits {
+            c.insert(key(w2, "d", i), [0; 32], result(OUT), true);
+        }
+        check(&c);
+        assert_eq!(c.bytes, MAX_CACHED_OUTPUT);
+        assert!(kept(&c, &key(w2, "small", 0)), "the smallest user paid");
+
+        c.forget_world(w2);
+        check(&c);
+        assert_eq!((c.count, c.owners.len()), (fits + 1, 1));
+        c.forget_world(w);
+        assert_eq!((c.len(), c.count, c.bytes), (0, 0, 0));
+    }
+
+    #[test]
+    fn remembered_execs_are_counted() {
+        let mut c = ExecCache::default();
+        let w = WorldId::random();
+        for i in 0..MAX_CACHED_EXECS_PER_OWNER {
+            c.room_for("a").unwrap();
+            c.insert((w, "a".into(), format!("{i}")), [0; 32], result(0), true);
+        }
+        c.room_for("a").unwrap_err();
+        c.room_for("b").unwrap();
+        for o in 0..MAX_CACHED_EXECS / MAX_CACHED_EXECS_PER_OWNER - 1 {
+            for i in 0..MAX_CACHED_EXECS_PER_OWNER {
+                c.insert(
+                    (w, format!("o{o}"), format!("{i}")),
+                    [0; 32],
+                    result(0),
+                    true,
+                );
+            }
+        }
+        c.room_for("b").unwrap_err();
+        c.forget_world(w);
+        c.room_for("a").unwrap();
+    }
+
+    #[test]
+    fn digests_push_out_the_oldest_of_their_own_owner() {
+        let mut d = IdemDigests::default();
+        let key = |o: &str, i: usize| (o.to_owned(), format!("{i}"));
+        d.insert(key("b", 0), "op", [0; 32], true);
+        d.insert(key("a", 9999), "op", [0; 32], false);
+        for i in 0..=MAX_DIGESTS_PER_OWNER {
+            d.insert(key("a", i), "op", [0; 32], true);
+            d.insert(key("a", i), "op", [0; 32], true);
+        }
+        assert!(d.get(&key("a", 0)).is_none() && d.get(&key("a", 1)).is_some());
+        assert!(d.get(&key("b", 0)).is_some() && d.get(&key("a", 9999)).is_some());
+        d.remove(&key("a", 1));
+        assert_eq!(d.order["a"].len(), MAX_DIGESTS_PER_OWNER - 1);
+    }
+
+    #[test]
+    fn output_is_cut_to_what_was_asked_for() {
+        let out = |h: usize, t: usize| proto::BoundedOutput {
+            head: vec![b'h'; h],
+            tail: [vec![b'-'; t.saturating_sub(1)], vec![b'E'; t.min(1)]].concat(),
+            total_bytes: (h + t) as u64,
+            ..Default::default()
+        };
+        for (h, t, max) in [
+            (10, 0, 4),
+            (0, 10, 4),
+            (10, 10, 5),
+            (3, 2, 5),
+            (1, 9, 4),
+            (5, 5, 0),
+        ] {
+            let mut o = out(h, t);
+            clamp_output(&mut o, max);
+            assert!(o.head.len() + o.tail.len() <= max, "{h} {t} {max}");
+            assert_eq!(o.truncated, h + t > max);
+            let kept = (o.head.len() + o.tail.len()) as u64;
+            assert_eq!(o.omitted_bytes + kept, o.total_bytes, "{h} {t} {max}");
+            if t > 0 && max > 1 {
+                assert_eq!(o.tail.last(), Some(&b'E'), "the end is kept");
+            }
+        }
+    }
+
+    /// While somebody waits for a key, everybody who comes later waits for the same lock.
+    #[tokio::test]
+    async fn a_lock_stays_in_the_table_while_somebody_waits_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = aos_meta::MetaConfig::new(dir.path().join("meta"), dir.path().join("pool"));
+        cfg.allow_same_fs_for_testing = true;
+        std::fs::create_dir(dir.path().join("tmpfs")).unwrap();
+        let (meta, _) = MetaEngine::open_and_recover(
+            cfg,
+            aos_types::BootId::parse("33333333-3333-4333-8333-333333333333").unwrap(),
+            Box::new(aos_meta::FsArtifactBackend::new(dir.path().join("tmpfs"))),
+            Arc::new(aos_meta::SystemClock),
+        )
+        .unwrap();
+        let svc = AgentdService::new(
+            meta,
+            Arc::new(crate::backend::LocalDevTreeBackend::new(
+                dir.path().join("worlds"),
+            )),
+            Arc::new(crate::backend::InMemorySandboxBackend::new()),
+        );
+        let key = MetaIdempotencyKey {
+            owner: "a".into(),
+            request_id: "r".into(),
+        };
+        let first = svc.lock_idem(Some(&key)).await;
+        let mut second = Box::pin(svc.lock_idem(Some(&key)));
+        assert!(
+            tokio::time::timeout(Duration::ZERO, &mut second)
+                .await
+                .is_err()
+        );
+        drop(first);
+        let second = second.await;
+        let mut third = Box::pin(svc.lock_idem(Some(&key)));
+        let early = tokio::time::timeout(Duration::from_millis(20), &mut third).await;
+        assert!(early.is_err(), "two holders of one key");
+        // One who gives up waiting takes nothing away either.
+        drop(third);
+        assert_eq!(svc.idem_lock_count(), 1);
+        drop(second);
+        assert_eq!(svc.idem_lock_count(), 0);
+    }
+}

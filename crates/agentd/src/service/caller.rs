@@ -22,6 +22,7 @@ impl AgentdService {
     pub fn bound_to(&self, owner: &str) -> Self {
         Self {
             caller: Caller::Bound(owner.into()),
+            slot: None,
             ..self.clone()
         }
     }
