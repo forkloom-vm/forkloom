@@ -96,7 +96,7 @@ kubectl -n forkloom-system delete pod -l app.kubernetes.io/name=forkloom-agentd 
 - `policy.yaml` holds for namespaces with the label `forkloom.dev/owner=true`. Whoever can change the labels of namespaces can switch it off: give no one but cluster administrators `update` or `patch` on `namespaces`.
 - **All other namespaces must enforce the Baseline Pod Security Standard or a stricter one.** A Pod that may mount any `hostPath` can mount any owner's directory.
 - The policy looks at Pods, not at volumes behind a claim. A PersistentVolume of type `hostPath` or `local` reaches the node as well; only cluster administrators may create PersistentVolumes.
-- An owner's namespace cannot enforce Baseline because of its `hostPath`. The policy covers the part of Baseline that keeps owners apart: volumes, privileges, capabilities and host namespaces. It does not cover host ports, sysctls, or seccomp, AppArmor and SELinux options.
+- An owner's namespace cannot enforce Baseline because of its `hostPath`. The policy covers the part of Baseline that keeps owners apart: volumes, privileges, capabilities and host namespaces. It does not cover host ports, sysctls, `procMount`, or seccomp, AppArmor and SELinux options.
 
 ## When something is wrong
 
