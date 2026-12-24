@@ -8,9 +8,10 @@
 use std::io::{Read, Write};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use aos_guest::protocol::{DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_STREAM_CHUNK_BYTES};
 use aos_guest::{
-    BytesPayload, FrameCodec, GuestRequest, GuestResponse, PROTOCOL_VERSION, RESEED_ENTROPY_LEN,
-    RequestEnvelope, ResponseEnvelope,
+    BytesPayload, CodecError, ErrorCode, FrameCodec, GuestRequest, GuestResponse, PROTOCOL_VERSION,
+    RESEED_ENTROPY_LEN, RequestEnvelope, ResponseEnvelope,
 };
 
 use crate::config::{
@@ -18,6 +19,39 @@ use crate::config::{
     ReseedReply,
 };
 use crate::error::SandboxError;
+
+/// Longest reply without output: a few numbers, or an error that names a program.
+const MAX_PLAIN_REPLY_BYTES: usize = 64 * 1024;
+/// Values in a reply. An `ExecResult` has about twenty.
+const MAX_REPLY_VALUES: usize = 256;
+/// `PATH_MAX`. No longer name can be executed, and the guest would repeat it in its error.
+const MAX_PROGRAM_BYTES: usize = 4096;
+
+/// Longest reply to an `Exec`: its output in Base64 (four pieces, each with padding).
+fn max_exec_reply(req: &ExecRequest) -> usize {
+    let out = req.max_output_bytes.unwrap_or(DEFAULT_MAX_OUTPUT_BYTES);
+    let chunk = req.stream_chunk_bytes.unwrap_or(DEFAULT_STREAM_CHUNK_BYTES);
+    let chunk = if req.stream { chunk } else { 0 };
+    let raw = out.saturating_mul(2).max(chunk);
+    (raw / 3 + 4)
+        .saturating_mul(4)
+        .saturating_add(MAX_PLAIN_REPLY_BYTES)
+}
+
+/// At least as many as there are values in the JSON text `json`.
+fn count_values(json: &[u8]) -> usize {
+    let (mut n, mut in_string, mut escaped) = (1, false, false);
+    for b in json {
+        match b {
+            _ if escaped => escaped = false,
+            b'\\' if in_string => escaped = true,
+            b'"' => in_string = !in_string,
+            b',' | b':' | b'[' | b'{' if !in_string => n += 1,
+            _ => {}
+        }
+    }
+    n
+}
 
 /// Synchronous host-to-guest RPC client speaking `aos-guest` protocol v1.
 pub struct GuestRpcClient<R, W> {
@@ -53,11 +87,31 @@ impl<R: Read, W: Write> GuestRpcClient<R, W> {
         Ok(())
     }
 
-    fn read_response(&mut self, expected_req_id: u64) -> Result<GuestResponse, SandboxError> {
-        let Some(env) = self
-            .codec
-            .read_frame::<R, ResponseEnvelope>(&mut self.reader)?
-        else {
+    /// The reply to anything but `Inspect`. The guest may be anybody's program: what its reply
+    /// takes to read is bounded by what was asked for.
+    fn read_response(
+        &mut self,
+        expected_req_id: u64,
+        max_bytes: usize,
+    ) -> Result<GuestResponse, SandboxError> {
+        let codec = FrameCodec::new(max_bytes.min(self.codec.max_frame_bytes()));
+        let payload = codec.read_payload(&mut self.reader)?;
+        // A tagged enum is parsed into a tree of all its values first, each far larger than the
+        // two bytes it may be in the text.
+        if payload.as_deref().map_or(0, count_values) > MAX_REPLY_VALUES {
+            return Err(SandboxError::ProtocolViolation(format!(
+                "a guest reply of more than {MAX_REPLY_VALUES} values"
+            )));
+        }
+        let env = payload.map(|p| serde_json::from_slice(&p).map_err(CodecError::from));
+        Self::check(env.transpose()?, expected_req_id)
+    }
+
+    fn check(
+        env: Option<ResponseEnvelope>,
+        expected_req_id: u64,
+    ) -> Result<GuestResponse, SandboxError> {
+        let Some(env) = env else {
             // A transport error, not something the guest said (R-015-C1).
             return Err(SandboxError::Io(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
@@ -83,7 +137,7 @@ impl<R: Read, W: Write> GuestRpcClient<R, W> {
     pub fn ping(&mut self, nonce: u64) -> Result<PingReply, SandboxError> {
         let req_id = self.alloc_req_id();
         self.send_request(req_id, GuestRequest::Ping { nonce })?;
-        match self.read_response(req_id)? {
+        match self.read_response(req_id, MAX_PLAIN_REPLY_BYTES)? {
             GuestResponse::Pong {
                 nonce: got_nonce,
                 state,
@@ -133,7 +187,8 @@ impl<R: Read, W: Write> GuestRpcClient<R, W> {
     /// the caller enforces the frame order and every limit (R-020 design §六 2). A guest
     /// `Error` is returned as [`SandboxError::GuestError`].
     pub fn read_inspect_frame(&mut self, req_id: u64) -> Result<GuestResponse, SandboxError> {
-        match self.read_response(req_id)? {
+        let env = self.codec.read_frame(&mut self.reader)?;
+        match Self::check(env, req_id)? {
             GuestResponse::Error { code, message } => {
                 Err(SandboxError::GuestError { code, message })
             }
@@ -151,6 +206,15 @@ impl<R: Read, W: Write> GuestRpcClient<R, W> {
     where
         F: FnMut(ExecOutputChunk),
     {
+        if let Some(program) = req.argv.first()
+            && program.len() > MAX_PROGRAM_BYTES
+        {
+            return Err(SandboxError::GuestError {
+                code: ErrorCode::ExecFailed,
+                message: format!("the program's name is longer than {MAX_PROGRAM_BYTES} bytes"),
+            });
+        }
+        let max_reply = max_exec_reply(&req);
         let req_id = self.alloc_req_id();
         let expected_exec_id = req.exec_id.clone();
 
@@ -170,7 +234,7 @@ impl<R: Read, W: Write> GuestRpcClient<R, W> {
         )?;
 
         loop {
-            match self.read_response(req_id)? {
+            match self.read_response(req_id, max_reply)? {
                 GuestResponse::OutputChunk {
                     exec_id,
                     stream,
@@ -245,7 +309,7 @@ impl<R: Read, W: Write> GuestRpcClient<R, W> {
                 perform_syncfs: opts.perform_syncfs,
             },
         )?;
-        match self.read_response(req_id)? {
+        match self.read_response(req_id, MAX_PLAIN_REPLY_BYTES)? {
             GuestResponse::FrozenAck {
                 disk_clean,
                 frozen_elapsed_ms,
@@ -290,7 +354,7 @@ impl<R: Read, W: Write> GuestRpcClient<R, W> {
                 world_id,
             },
         )?;
-        match self.read_response(req_id)? {
+        match self.read_response(req_id, MAX_PLAIN_REPLY_BYTES)? {
             GuestResponse::ReseedAck {
                 crng_reseeded,
                 clock_synced,
@@ -318,8 +382,6 @@ impl<R: Read, W: Write> GuestRpcClient<R, W> {
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
-
-    use aos_guest::ErrorCode;
 
     use super::*;
 
@@ -352,6 +414,111 @@ mod tests {
             unfrozen,
             epoch_generation: 7,
         }
+    }
+
+    /// What the client makes of `frame` when it is the reply to an `Exec` for `max` bytes.
+    fn exec_reply(frame: &[u8], max: usize) -> Result<ExecReply, SandboxError> {
+        let mut wire = u32::try_from(frame.len()).unwrap().to_be_bytes().to_vec();
+        wire.extend_from_slice(frame);
+        let mut req = ExecRequest::new("e", vec!["true".into()]);
+        req.max_output_bytes = Some(max);
+        GuestRpcClient::new(wire.as_slice(), Vec::new()).exec(req)
+    }
+
+    /// A guest that keeps to what it was asked for never runs into the limits.
+    #[test]
+    fn the_longest_replies_fit() {
+        for max in [0, 1, 2, 3, 256 * 1024, 1024 * 1024] {
+            let out = |byte: u8| aos_guest::BoundedOutput {
+                head: BytesPayload::new(vec![byte; max - max / 2]),
+                tail: BytesPayload::new(vec![byte; max / 2]),
+                total_bytes: u64::MAX,
+                omitted_bytes: u64::MAX,
+                truncated: true,
+            };
+            let reply = GuestResponse::ExecResult {
+                exec_id: "e".into(),
+                exit_code: Some(i32::MIN),
+                signal: Some(i32::MIN),
+                timed_out: true,
+                cgroup_killed: true,
+                duration_ms: u64::MAX,
+                stdout: out(0xff),
+                stderr: out(0),
+            };
+            let frame = serde_json::to_vec(&ResponseEnvelope::new(1, reply)).unwrap();
+            let r = exec_reply(&frame, max).unwrap();
+            assert_eq!(r.stdout.head.len() + r.stdout.tail.len(), max);
+        }
+        let reply = GuestResponse::Error {
+            code: ErrorCode::ExecFailed,
+            message: format!("spawn '{}' failed", "\u{1}".repeat(MAX_PROGRAM_BYTES)),
+        };
+        let frame = serde_json::to_vec(&ResponseEnvelope::new(1, reply)).unwrap();
+        let r = exec_reply(&frame, 0);
+        assert!(matches!(r, Err(SandboxError::GuestError { .. })), "{r:?}");
+    }
+
+    #[test]
+    fn a_reply_longer_than_was_asked_for_is_refused_unread() {
+        // Only the length: whoever read on would find the end of the stream instead.
+        let wire = |len: u32| len.to_be_bytes().to_vec();
+        let exec = |len: u32, stream: bool| {
+            let mut req = ExecRequest::new("e", vec!["true".into()]);
+            req.max_output_bytes = Some(1024);
+            req.stream_chunk_bytes = Some(32 * 1024);
+            req.stream = stream;
+            GuestRpcClient::new(wire(len).as_slice(), Vec::new()).exec_streaming(req, |_| {})
+        };
+        let too_large = |r: Result<ExecReply, SandboxError>| {
+            matches!(
+                r,
+                Err(SandboxError::Codec(CodecError::FrameTooLarge { .. }))
+            )
+        };
+        assert!(!too_large(exec(64 * 1024, false)));
+        assert!(too_large(exec(80 * 1024, false)));
+        assert!(!too_large(exec(80 * 1024, true)), "a chunk of the stream");
+        assert!(too_large(exec(4 * 1024 * 1024, true)));
+        let w = wire(100 * 1024);
+        let r = GuestRpcClient::new(w.as_slice(), Vec::new()).ping(1);
+        assert!(
+            matches!(
+                r,
+                Err(SandboxError::Codec(CodecError::FrameTooLarge { .. }))
+            ),
+            "{r:?}"
+        );
+    }
+
+    /// serde keeps every value of a tagged message until it knows the type, 32 bytes for a zero.
+    #[test]
+    fn a_reply_of_many_small_values_is_refused_before_it_is_parsed() {
+        let frame = |inner: &str| {
+            format!(
+                r#"{{"req_id":1,"protocol_version":1,"payload":{{"x":{inner},"type":"error","code":"internal","message":"m"}}}}"#
+            )
+        };
+        let ok = exec_reply(frame(r#""[{,,,,\",[[[""#).as_bytes(), 0);
+        assert!(matches!(ok, Err(SandboxError::GuestError { .. })), "{ok:?}");
+        for part in ["0,", "[],", "{},", r#""","#] {
+            let many = part.repeat(MAX_REPLY_VALUES);
+            let inner = format!("[{}]", many.trim_end_matches(','));
+            let r = exec_reply(frame(&inner).as_bytes(), 0);
+            assert!(
+                matches!(r, Err(SandboxError::ProtocolViolation(_))),
+                "{r:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_program_name_longer_than_a_path_is_not_sent() {
+        let mut sent = Vec::new();
+        let req = ExecRequest::new("e", vec!["x".repeat(MAX_PROGRAM_BYTES + 1)]);
+        let r = GuestRpcClient::new([].as_slice(), &mut sent).exec(req);
+        assert!(matches!(r, Err(SandboxError::GuestError { .. })), "{r:?}");
+        assert!(sent.is_empty());
     }
 
     #[test]

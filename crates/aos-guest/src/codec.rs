@@ -85,6 +85,14 @@ impl FrameCodec {
         &self,
         reader: &mut R,
     ) -> Result<Option<T>, CodecError> {
+        let Some(payload) = self.read_payload(reader)? else {
+            return Ok(None);
+        };
+        Ok(Some(serde_json::from_slice(&payload)?))
+    }
+
+    /// [`Self::read_frame`] without decoding the payload.
+    pub fn read_payload<R: Read>(&self, reader: &mut R) -> Result<Option<Vec<u8>>, CodecError> {
         let mut header = [0u8; 4];
         let mut header_read = 0usize;
 
@@ -132,7 +140,6 @@ impl FrameCodec {
             }
         }
 
-        let decoded = serde_json::from_slice(&payload)?;
-        Ok(Some(decoded))
+        Ok(Some(payload))
     }
 }
