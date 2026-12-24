@@ -226,6 +226,54 @@ fn socket_of(h: &E2eHarness, owner: &str) -> PathBuf {
     dir.join(owner).join("agentd.sock")
 }
 
+/// SIGTERM is how Kubernetes stops a container. Neither a command nor a client may delay the end.
+#[tokio::test(flavor = "multi_thread")]
+async fn live_sigterm_ends_agentd_while_commands_run() {
+    let Some(mut h) = E2eHarness::new() else {
+        return;
+    };
+    let agentd = PathBuf::from(env!("CARGO_BIN_EXE_agentd"));
+    let file = h.base_dir.join("owners.json");
+    fs::write(&file, r#"{"owners":["alice"]}"#).unwrap();
+    let file = file.to_str().unwrap();
+    let args = ["--owners-file", file, "--shutdown-grace-secs", "1"];
+    h.start_agentd_with(&agentd, &args);
+    let tar = fs::read(prepare_clean_rootfs_tar(&h.base_dir)).unwrap();
+    let alice = connect(socket_of(&h, "alice")).await;
+    let base = import(&alice, tar).await;
+    let mut running = Vec::new();
+    for c in [connect(h.sock_path.clone()).await, alice.clone()] {
+        let w = ExecRequest {
+            owner: "alice".into(),
+            stream: true,
+            ..world(&alice, &base).await
+        };
+        let mut events = WorldServiceClient::new(c)
+            .exec(sh(&w, "echo started; exec /bin/busybox sleep 600"))
+            .await
+            .unwrap()
+            .into_inner();
+        events.message().await.unwrap().unwrap();
+        running.push(events);
+    }
+
+    let mut daemon = h.daemon.take().unwrap();
+    let term = Command::new("kill").arg(daemon.id().to_string()).status();
+    assert!(term.unwrap().success());
+    let mut status = None;
+    wait_until("the end of agentd", 15, || {
+        status = daemon.try_wait().unwrap();
+        status.is_some()
+    });
+    assert!(status.unwrap().success(), "{status:?}");
+    for mut events in running {
+        while let Ok(Some(e)) = events.message().await {
+            assert!(!matches!(e.event, Some(exec_event::Event::Result(_))));
+        }
+    }
+    h.start_agentd_with(&agentd, &args);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn live_an_owner_reaches_nothing_of_another() {
     let Some(mut h) = E2eHarness::new() else {

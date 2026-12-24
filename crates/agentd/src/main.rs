@@ -46,6 +46,8 @@ use agentd::transport::{serve_uds, DEFAULT_SOCKET_PATH};
 
 /// How often expired world leases are looked for (pure memory unless one is due).
 const LEASE_REAP_INTERVAL: Duration = Duration::from_secs(1);
+/// How long the end of the process waits for work that no longer has a client.
+const BLOCKING_GRACE: Duration = Duration::from_secs(5);
 /// How often expired pins, deferred deletions, quarantine and old records are collected.
 const GC_INTERVAL: Duration = Duration::from_secs(30);
 /// How long an unpack worker may take from `clone3` to `execve`.
@@ -256,11 +258,39 @@ struct Cli {
     /// `<meta-dir>/audit`). What an earlier run left there is deleted at the start.
     #[arg(long)]
     audit_dir: Option<PathBuf>,
+    /// How long, in seconds, requests through the admin socket may go on after SIGTERM or SIGINT.
+    /// Owners' sockets close at once. `agentd` ends at most 5 seconds later.
+    #[arg(long, default_value_t = 10)]
+    shutdown_grace_secs: u64,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let cli = Cli::parse();
+    let runtime = tokio::runtime::Runtime::new()?;
+    let served = runtime.block_on(run(cli));
+    // A command that runs for an hour holds a thread for as long. Recovery takes care of its world.
+    runtime.shutdown_timeout(BLOCKING_GRACE);
+    served
+}
+
+/// Wait for SIGTERM or SIGINT. As the first process of a container `agentd` would ignore a SIGTERM
+/// nobody waits for.
+async fn stop_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let Ok(mut term) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = term.recv() => {}
+                _ = tokio::signal::ctrl_c() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+async fn run(cli: Cli) -> Result<()> {
     if cli.max_concurrent_inspections == 0 {
         return Err(anyhow!("--max-concurrent-inspections must be at least 1"));
     }
@@ -589,16 +619,27 @@ async fn main() -> Result<()> {
         cli.socket.display(),
         service.daemon_epoch()
     );
+    let grace = Duration::from_secs(cli.shutdown_grace_secs);
+    let (stopping, stopped) = tokio::sync::oneshot::channel();
     let shutdown = async {
-        let _ = tokio::signal::ctrl_c().await;
+        stop_signal().await;
+        eprintln!("agentd: stopping");
+        let _ = stopping.send(());
     };
-    #[cfg(target_os = "linux")]
-    let served = match owners {
-        Some(file) => owners::serve(&cli.socket, file, RELOAD_INTERVAL, service, shutdown).await,
-        None => serve_uds(&cli.socket, service, shutdown).await,
+    let serving = async {
+        #[cfg(target_os = "linux")]
+        if let Some(file) = owners {
+            return owners::serve(&cli.socket, file, RELOAD_INTERVAL, service, shutdown).await;
+        }
+        serve_uds(&cli.socket, service, shutdown).await
     };
-    #[cfg(not(target_os = "linux"))]
-    let served = serve_uds(&cli.socket, service, shutdown).await;
+    let served = tokio::select! {
+        r = serving => r,
+        Ok(()) = async { stopped.await?; tokio::time::sleep(grace).await; anyhow::Ok(()) } => {
+            eprintln!("agentd: warning: requests were cut off after {} s", grace.as_secs());
+            Ok(())
+        }
+    };
     #[cfg(target_os = "linux")]
     if let Ok(egress) = &egress {
         egress.close();
