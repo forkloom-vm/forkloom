@@ -99,16 +99,16 @@ impl Slots {
         }
     }
 
+    fn of(&self, owner: &Arc<str>) -> Arc<Semaphore> {
+        let mut owners = self.owners.lock().unwrap();
+        let new = || Arc::new(Semaphore::new(self.max_per_owner));
+        owners.entry(owner.clone()).or_insert_with(new).clone()
+    }
+
     pub(super) fn take(&self, owner: &Arc<str>) -> Result<Slot, String> {
-        let own = self
-            .owners
-            .lock()
-            .unwrap()
-            .entry(owner.clone())
-            .or_insert_with(|| Arc::new(Semaphore::new(self.max_per_owner)))
-            .clone();
         let (what, max, each) = (self.what, self.max, self.max_per_owner);
-        let own = own
+        let own = self
+            .of(owner)
             .try_acquire_owned()
             .map_err(|_| format!("owner {owner:?} has {each} {what}"))?;
         let total = self.total.clone().try_acquire_owned();
@@ -116,6 +116,16 @@ impl Slots {
             _own: own,
             _total: total.map_err(|_| format!("all owners together have {max} {what}"))?,
         })
+    }
+
+    /// Wait for a slot. Only as many requests of an owner as may have one stand in the line of all
+    /// owners; its others wait behind them.
+    pub(super) async fn wait(&self, owner: &Arc<str>) -> Slot {
+        let open = "the semaphores are never closed";
+        Slot {
+            _own: self.of(owner).acquire_owned().await.expect(open),
+            _total: self.total.clone().acquire_owned().await.expect(open),
+        }
     }
 }
 
@@ -764,5 +774,27 @@ mod tests {
         assert_eq!(svc.idem_lock_count(), 1);
         drop(second);
         assert_eq!(svc.idem_lock_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn no_owner_stands_in_line_twice() {
+        let slots = Slots::new("lists", 1, 1);
+        let (a, b): (Arc<str>, Arc<str>) = ("a".into(), "b".into());
+        let first = slots.wait(&a).await;
+        let mut second = Box::pin(slots.wait(&a));
+        let mut other = Box::pin(slots.wait(&b));
+        tokio::select! {
+            biased;
+            _ = &mut second => panic!("two at a time"),
+            _ = &mut other => panic!("two at a time"),
+            () = std::future::ready(()) => {}
+        }
+        drop(first);
+        tokio::select! {
+            biased;
+            _ = &mut second => panic!("the other owner came first"),
+            _ = &mut other => {}
+        }
+        second.await;
     }
 }

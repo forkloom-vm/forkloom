@@ -138,6 +138,8 @@ struct AgentdInner {
     owner_oci_slots: Slots,
     owner_tar_slots: Slots,
     owner_import_deadline: Duration,
+    /// `ListFrames` of the owners.
+    owner_lists: Slots,
     /// Worlds made through the owners' sockets, until they are gone.
     owner_worlds: Slots,
     /// Concurrent Inspector VMs (`ExportPatch` of `DiskImage` frames).
@@ -257,6 +259,7 @@ impl AgentdService {
                 ),
                 owner_tar_slots: owner_tar_slots(DEFAULT_MAX_CONCURRENT_TAR_IMPORTS),
                 owner_import_deadline: limits::IMPORT_RECEIVE_DEADLINE,
+                owner_lists: Slots::new("ListFrames requests in progress", 1, 1),
                 owner_worlds: owner_worlds(limits::DEFAULT_MAX_WORLDS_PER_OWNER),
                 inspect_permits: Arc::new(tokio::sync::Semaphore::new(
                     DEFAULT_MAX_CONCURRENT_INSPECTIONS,
@@ -1283,6 +1286,11 @@ impl FrameService for AgentdService {
         let mut req = request.into_inner();
         self.own(&mut req.owner)?;
         let selector = parse_labels(req.label_selector);
+        // It reads the whole table with `meta` locked, which everyone else waits for.
+        let _slot = match &self.caller {
+            Caller::Admin => None,
+            Caller::Bound(owner) => Some(self.inner.owner_lists.wait(owner).await),
+        };
         let meta = self.inner.meta.lock().unwrap();
         // One frame at a time: the table and its labels may be far larger than the reply.
         let mut ids = Vec::new();
