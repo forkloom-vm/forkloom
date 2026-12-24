@@ -154,3 +154,80 @@ fn two_owners_have_their_own_timeline_of_one_name() {
         Err(MetaError::TimelineNotFound(n)) if n == "main"
     ));
 }
+
+/// Set for the process that [`a_killed_migration_leaves_the_old_or_the_new_schema`] kills.
+const VICTIM: &str = "FORKLOOM_TEST_MIGRATE_IN";
+
+#[test]
+fn a_killed_migration_leaves_the_old_or_the_new_schema() {
+    const NAMES: usize = 400;
+    if let Some(root) = std::env::var_os(VICTIM) {
+        let root = std::path::Path::new(&root);
+        let mut h = Harness::new("v1-victim");
+        (h.cfg.meta_dir, h.cfg.pool_root) = (root.join("meta"), root.join("pool"));
+        h.open(boot_a());
+        return;
+    }
+    let mut rows = v1_rows();
+    let head = rows["timelines"]["main"].clone();
+    let frame = head["head"].as_str().unwrap().to_owned();
+    for i in 0..NAMES {
+        let name = format!("t{i:04}");
+        rows.get_mut("holds").unwrap().insert(
+            format!("{frame}/timeline:{name}"),
+            json!({"TimelineHead": {"timeline_name": name}}),
+        );
+        rows.get_mut("timelines")
+            .unwrap()
+            .insert(name, head.clone());
+    }
+    let old: Vec<String> = rows["timelines"].keys().cloned().collect();
+    let mut new: Vec<String> = rows["timelines"]
+        .iter()
+        .map(|(name, r)| format!("{}\u{1f}{name}", r["owner"].as_str().unwrap()))
+        .collect();
+    new.sort();
+
+    let h = Harness::new("v1-killed");
+    let (alice, bob) = write_pool(&h, &rows);
+    let before = std::fs::read(h.cfg.db_path()).unwrap();
+    let mut killed_with = [0, 0];
+    // Later in each round, until the process ends before it is killed.
+    for round in 0.. {
+        assert!(round < 1000, "the migration never ends");
+        std::fs::write(h.cfg.db_path(), &before).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "a_killed_migration_leaves_the_old_or_the_new_schema",
+            ])
+            .env(VICTIM, &h.root)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(4 * round));
+        let ended = child.try_wait().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+
+        let (keys, schema) = on_disk(&h);
+        if schema == json!(1) {
+            assert!(keys == old, "round {round}: schema 1 with other keys");
+        } else {
+            assert_eq!(schema, json!(2));
+            assert!(keys == new, "round {round}: schema 2 with other keys");
+        }
+        if let Some(status) = ended {
+            assert!(status.success());
+            break;
+        }
+        killed_with[usize::from(schema == json!(2))] += 1;
+        let (e, _) = h.open(boot_a());
+        assert_eq!(e.timeline_head("alice", "t0399").unwrap(), Some(alice));
+        assert_eq!(e.timeline_head("bob", "dev").unwrap(), Some(bob));
+    }
+    assert!(killed_with[0] > 0, "{killed_with:?}");
+    if std::env::var_os("FORKLOOM_TEST_VERBOSE").is_some() {
+        eprintln!("killed with the old and the new schema: {killed_with:?}");
+    }
+}

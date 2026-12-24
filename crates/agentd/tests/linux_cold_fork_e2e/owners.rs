@@ -1,5 +1,4 @@
-//! Every limit of owners reached at once, with `agentd` in a cgroup of the size it is meant to
-//! have for itself (R-036 design §3.6).
+//! Owners with a socket each (R-036 design) and real worlds.
 
 use std::sync::Arc;
 
@@ -210,6 +209,164 @@ fn with_files(h: &E2eHarness, small: &Path, files: usize) -> Vec<u8> {
     fs::read(&tar).unwrap()
 }
 
+/// Start `agentd` for `owners`, and wait for the socket of the last one.
+fn start(h: &mut E2eHarness, agentd: &Path, owners: &[&str]) {
+    let file = h.base_dir.join("owners.json");
+    fs::write(&file, serde_json::json!({ "owners": owners }).to_string()).unwrap();
+    h.start_agentd_with(agentd, &["--owners-file", file.to_str().unwrap()]);
+    let last = socket_of(h, owners.last().unwrap());
+    // A killed agentd leaves its sockets behind.
+    wait_until("the sockets", 10, || {
+        std::os::unix::net::UnixStream::connect(&last).is_ok()
+    });
+}
+
+fn socket_of(h: &E2eHarness, owner: &str) -> PathBuf {
+    let dir = h.sock_path.with_file_name("owners");
+    dir.join(owner).join("agentd.sock")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn live_an_owner_reaches_nothing_of_another() {
+    let Some(mut h) = E2eHarness::new() else {
+        return;
+    };
+    let agentd = PathBuf::from(env!("CARGO_BIN_EXE_agentd"));
+    start(&mut h, &agentd, &["alice", "bob"]);
+    let tar = fs::read(prepare_clean_rootfs_tar(&h.base_dir)).unwrap();
+    let alice = connect(socket_of(&h, "alice")).await;
+    let base = import(&alice, tar.clone()).await;
+    let w = world(&alice, &base).await;
+    // The world does not see the sockets of the host either.
+    let run = h.sock_path.parent().unwrap().display();
+    done(
+        &alice,
+        sh(
+            &w,
+            &format!("echo secret > /s && ! /bin/busybox test -e {run}"),
+        ),
+    )
+    .await;
+    let frame = checkpoint(&alice, &w).await;
+
+    let bob = connect(socket_of(&h, "bob")).await;
+    let own = import(&bob, tar).await;
+    // As themself, and with alice's name in every request that has a place for it.
+    for owner in ["", "alice"] {
+        let owner = || owner.to_owned();
+        let (id, fence) = (w.world_id.clone(), w.fencing_token);
+        let mut worlds = WorldServiceClient::new(bob.clone());
+        let mut frames = FrameServiceClient::new(bob.clone());
+        let refused = [
+            worlds
+                .get_world(GetWorldRequest {
+                    world_id: id.clone(),
+                })
+                .await
+                .err(),
+            worlds
+                .exec(ExecRequest {
+                    owner: owner(),
+                    ..sh(&w, "echo changed > /s")
+                })
+                .await
+                .err(),
+            worlds
+                .checkpoint(CheckpointRequest {
+                    world_id: id.clone(),
+                    owner: owner(),
+                    fencing_token: fence,
+                    perform_syncfs: true,
+                    ..Default::default()
+                })
+                .await
+                .err(),
+            worlds
+                .acquire_fence(AcquireFenceRequest {
+                    world_id: id.clone(),
+                    owner: owner(),
+                    ..Default::default()
+                })
+                .await
+                .err(),
+            worlds
+                .destroy_world(DestroyWorldRequest {
+                    world_id: id.clone(),
+                    owner: owner(),
+                    fencing_token: fence,
+                    ..Default::default()
+                })
+                .await
+                .err(),
+            worlds
+                .create_world(CreateWorldRequest {
+                    base_frame_id: frame.clone(),
+                    owner: owner(),
+                    ..Default::default()
+                })
+                .await
+                .err(),
+            frames
+                .get_frame(GetFrameRequest {
+                    frame_id: frame.clone(),
+                })
+                .await
+                .err(),
+            frames
+                .export_patch(ExportPatchRequest {
+                    base_frame_id: own.clone(),
+                    target_frame_id: frame.clone(),
+                    ..Default::default()
+                })
+                .await
+                .err(),
+            frames
+                .delete_frame(DeleteFrameRequest {
+                    frame_id: frame.clone(),
+                    ..Default::default()
+                })
+                .await
+                .err(),
+        ];
+        for (i, e) in refused.into_iter().enumerate() {
+            let e = e.unwrap_or_else(|| panic!("request {i} as {:?} was served", owner()));
+            assert!(
+                matches!(
+                    e.code(),
+                    tonic::Code::NotFound | tonic::Code::PermissionDenied
+                ),
+                "request {i} as {:?}: {e:?}",
+                owner()
+            );
+        }
+    }
+    let same = "/bin/busybox test \"$(/bin/busybox cat /s)\" = secret";
+    done(&alice, sh(&w, same)).await;
+
+    // The same after agentd was killed: the frame is alice's, whoever asks first.
+    start(&mut h, &agentd, &["alice", "bob"]);
+    let bob = connect(socket_of(&h, "bob")).await;
+    let e = WorldServiceClient::new(bob)
+        .create_world(CreateWorldRequest {
+            base_frame_id: frame.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            e.code(),
+            tonic::Code::NotFound | tonic::Code::PermissionDenied
+        ),
+        "{e:?}"
+    );
+    let alice = connect(socket_of(&h, "alice")).await;
+    let w = world(&alice, &frame).await;
+    done(&alice, sh(&w, same)).await;
+}
+
+/// Every limit reached at once, with `agentd` in a cgroup of the size it is meant to have for
+/// itself (§3.6).
 #[tokio::test(flavor = "multi_thread")]
 async fn live_owners_at_every_limit_fit_into_the_memory_kept_for_agentd() {
     let Some(mut h) = E2eHarness::new() else {
@@ -217,17 +374,8 @@ async fn live_owners_at_every_limit_fit_into_the_memory_kept_for_agentd() {
     };
     let reserve = Reserve::new();
     h.agentd_wrapper = reserve.wrapper();
-    let owners = h.base_dir.join("owners.json");
-    fs::write(&owners, r#"{"owners":["a","b","c","d"]}"#).unwrap();
     let agentd = PathBuf::from(env!("CARGO_BIN_EXE_agentd"));
-    h.start_agentd_with(&agentd, &["--owners-file", owners.to_str().unwrap()]);
-    let socket = |o: &str| {
-        h.sock_path
-            .with_file_name("owners")
-            .join(o)
-            .join("agentd.sock")
-    };
-    wait_until("the sockets", 10, || socket("d").exists());
+    start(&mut h, &agentd, &["a", "b", "c", "d"]);
 
     // The highest use of memory that cannot be given back.
     let stat = reserve.0.join("memory.stat");
@@ -260,7 +408,7 @@ async fn live_owners_at_every_limit_fit_into_the_memory_kept_for_agentd() {
     let conns = {
         let mut m = std::collections::BTreeMap::new();
         for o in ["a", "b", "c", "d"] {
-            m.insert(o, connections(&socket(o)).await);
+            m.insert(o, connections(&socket_of(&h, o)).await);
         }
         m
     };
