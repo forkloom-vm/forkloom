@@ -36,12 +36,15 @@ impl Pod {
         fs::create_dir(&dir).unwrap();
         fs::write(dir.join("memory.max"), memory_max).unwrap();
         fs::write(dir.join("memory.swap.max"), "0").unwrap();
+        // As the kubelet has it. What systemd then does to a container is not to be seen here:
+        // deploy/k8s/50-forkloom.conf.
+        fs::write(dir.join("memory.oom.group"), "1").unwrap();
         Self(dir)
     }
 
     /// Runs the command after it in this cgroup; with `namespace` as in a container.
-    /// (WSL 2 has one more `/proc` that no process sees: there worlds would start without the whole
-    /// one that `--container-cgroup` mounts, too.)
+    /// (In WSL 2 worlds start even if `agentd` does not mount a whole `/proc`. On a node they do
+    /// not.)
     fn wrapper(&self, namespace: bool) -> Vec<String> {
         const SETUP: &str = r#"
             umount /sys/fs/cgroup && mount -t cgroup2 cgroup2 /sys/fs/cgroup &&
