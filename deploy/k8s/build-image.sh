@@ -11,5 +11,7 @@ cargo build --locked --release --target "$target" -p agentd -p aos-cli -p aos-gu
 context=$(mktemp -d)
 trap 'rm -rf "$context"' EXIT
 out=${CARGO_TARGET_DIR:-target}/$target/release
-cp deploy/k8s/Dockerfile "$out"/{agentd,aos,aos-guest,aos-unpack} "$context"
+cp deploy/k8s/Dockerfile "$context"
+# Not only for root, whatever the umask is.
+install -m 755 "$out"/{agentd,aos,aos-guest,aos-unpack} "$context"
 "${DOCKER:-docker}" build -t "$image" "$@" "$context"
