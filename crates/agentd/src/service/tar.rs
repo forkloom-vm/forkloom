@@ -113,7 +113,7 @@ impl AgentdService {
                     "",
                 )
             })?;
-        let input = self.inner.tree.new_tar_input()?;
+        let input = self.inner.tree.new_tar_input(self.bound().is_some())?;
 
         let cancel = Arc::new(AtomicBool::new(false));
         let _cancel_on_drop = CancelOnDrop(cancel.clone());
@@ -207,12 +207,13 @@ impl AgentdService {
         // T1: write Preparing intent BEFORE creating any pool object (Invariant I1).
         let (prepared, target_path, newly_created) = {
             let mut meta = self.inner.meta.lock().unwrap();
-            let before_ids: HashSet<FrameId> = meta
-                .frames()
-                .map_err(map_meta_error)?
-                .into_iter()
-                .map(|f| f.frame_id)
-                .collect();
+            let before_ids = self.frames_before(
+                &meta,
+                &req.owner,
+                req.idem.as_ref(),
+                req.pin.as_ref(),
+                req.timeline.as_ref(),
+            )?;
             let prep = meta
                 .prepare_frame(
                     &PrepareFrameRequest {

@@ -7,6 +7,7 @@ use std::collections::VecDeque;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use super::*;
+use crate::backend::PatchLimits;
 
 /// Requests of one owner in progress, streams included.
 pub const MAX_REQUESTS_PER_OWNER: usize = 64;
@@ -26,6 +27,32 @@ pub const MAX_CACHED_EXECS_PER_OWNER: usize = 8192;
 pub const MAX_CACHED_EXECS: usize = 65536;
 /// Digests of requests with a request id, per owner.
 pub const MAX_DIGESTS_PER_OWNER: usize = 4096;
+
+/// Frames of one owner in any state, checked before a new one is made.
+pub const MAX_FRAMES_PER_OWNER: usize = 4096;
+/// Pins and timelines of one owner. Each is a hold that comes back with its frame.
+pub const MAX_PINS_PER_OWNER: usize = 1024;
+/// See [`MAX_PINS_PER_OWNER`].
+pub const MAX_TIMELINES_PER_OWNER: usize = 1024;
+/// The frames of one `ListFrames` reply.
+pub const MAX_LIST_BYTES: usize = 1024 * 1024;
+/// Contents of the changed files, and the rendered diff, of one `ExportPatch`.
+pub const MAX_PATCH_BYTES: usize = 64 * 1024 * 1024;
+/// Entries of each of the two trees it compares.
+pub const MAX_PATCH_TREE_ENTRIES: u64 = 300_000;
+/// Bytes of their paths, per tree.
+pub const MAX_PATCH_TREE_PATH_BYTES: u64 = 32 * 1024 * 1024;
+
+/// The right to be the one `ExportPatch` of an owner. It goes with the reply, as an extension,
+/// to whoever sends that.
+#[derive(Debug, Clone)]
+pub(crate) struct ExportPermit(#[allow(dead_code)] Arc<OwnedSemaphorePermit>);
+
+impl ExportPermit {
+    pub(crate) fn new(permit: OwnedSemaphorePermit) -> Self {
+        Self(Arc::new(permit))
+    }
+}
 
 /// A request in progress. Whatever goes on for it after its handler is gone holds a clone.
 #[derive(Debug)]
@@ -90,6 +117,123 @@ impl AgentdService {
 
     pub(crate) fn slot(&self) -> Option<Arc<Slot>> {
         self.slot.clone()
+    }
+
+    /// `None` for the admin, who needs no permit.
+    pub(super) fn export_permit(&self) -> Result<Option<ExportPermit>, Status> {
+        if self.bound().is_none() {
+            return Ok(None);
+        }
+        let permit = self.inner.owner_export_permits.clone().try_acquire_owned();
+        let permit = permit.map_err(|_| exhausted("another ExportPatch is in progress"))?;
+        Ok(Some(ExportPermit::new(permit)))
+    }
+
+    pub(super) fn patch_limits(&self) -> PatchLimits {
+        let mut options = self.inner.tree.patch_options();
+        if self.bound().is_none() {
+            return PatchLimits {
+                options,
+                max_diff_bytes: usize::MAX,
+            };
+        }
+        options.max_patch_bytes = options.max_patch_bytes.min(MAX_PATCH_BYTES as u64);
+        options.max_tree_entries = options.max_tree_entries.min(MAX_PATCH_TREE_ENTRIES);
+        options.max_tree_path_bytes = options.max_tree_path_bytes.min(MAX_PATCH_TREE_PATH_BYTES);
+        PatchLimits {
+            options,
+            max_diff_bytes: MAX_PATCH_BYTES,
+        }
+    }
+
+    /// Whether this key was used before, so that the request makes nothing new.
+    pub(super) fn is_replay(
+        &self,
+        meta: &MetaEngine,
+        idem: Option<&MetaIdempotencyKey>,
+    ) -> Result<bool, Status> {
+        idem.map_or(Ok(false), |k| meta.knows_request(k).map_err(map_meta_error))
+    }
+
+    /// The frames there are before T1, by which a new one is told from a replayed one; refused if
+    /// an owner has no room for what the request makes.
+    pub(super) fn frames_before(
+        &self,
+        meta: &MetaEngine,
+        owner: &str,
+        idem: Option<&MetaIdempotencyKey>,
+        pin: Option<&MetaPinSpec>,
+        timeline: Option<&TimelineTarget>,
+    ) -> Result<HashSet<FrameId>, Status> {
+        let mut ids = HashSet::new();
+        let mut own = 0;
+        meta.frames_where(|f| {
+            ids.insert(f.frame_id);
+            own += usize::from(f.state.owner() == Some(owner));
+            false
+        })
+        .map_err(map_meta_error)?;
+        if self.bound().is_some() && !self.is_replay(meta, idem)? {
+            if own >= MAX_FRAMES_PER_OWNER {
+                return Err(exhausted(format!(
+                    "owner {owner:?} has {own} frames; delete some first"
+                )));
+            }
+            if pin.is_some() {
+                self.room_for_new_pin(meta, owner)?;
+            }
+            if let Some(t) = timeline {
+                self.room_for_timeline(meta, owner, &t.timeline)?;
+            }
+        }
+        Ok(ids)
+    }
+
+    fn room_for_new_pin(&self, meta: &MetaEngine, owner: &str) -> Result<(), Status> {
+        let n = meta.pin_count(owner);
+        if self.bound().is_some() && n >= MAX_PINS_PER_OWNER {
+            return Err(exhausted(format!("owner {owner:?} has {n} pins")));
+        }
+        Ok(())
+    }
+
+    /// Room for `pin` on `frame`, unless it is there and only gets a new lease.
+    pub(super) fn room_for_pin(
+        &self,
+        meta: &MetaEngine,
+        frame: FrameId,
+        pin: &MetaPinSpec,
+    ) -> Result<(), Status> {
+        let room = self.room_for_new_pin(meta, &pin.owner);
+        if room.is_ok() {
+            return Ok(());
+        }
+        let is_it = |h: &Hold| matches!(h, Hold::Pin { pin_id, owner, .. } if *pin_id == pin.pin_id && *owner == pin.owner);
+        if meta.holds(frame).map_err(map_meta_error)?.iter().any(is_it) {
+            return Ok(());
+        }
+        room
+    }
+
+    pub(super) fn room_for_timeline(
+        &self,
+        meta: &MetaEngine,
+        owner: &str,
+        name: &str,
+    ) -> Result<(), Status> {
+        if self.bound().is_none()
+            || meta
+                .timeline(owner, name)
+                .map_err(map_meta_error)?
+                .is_some()
+        {
+            return Ok(());
+        }
+        let n = meta.timeline_count(owner).map_err(map_meta_error)?;
+        if n >= MAX_TIMELINES_PER_OWNER {
+            return Err(exhausted(format!("owner {owner:?} has {n} timelines")));
+        }
+        Ok(())
     }
 }
 

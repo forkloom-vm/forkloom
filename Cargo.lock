@@ -33,6 +33,7 @@ dependencies = [
  "clap",
  "flate2",
  "http-body",
+ "http-body-util",
  "hyper-util",
  "libc",
  "nix",

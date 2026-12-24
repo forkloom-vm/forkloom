@@ -408,6 +408,39 @@ async fn import_tar_through_the_worker_writes_the_stream_owned_by_root() {
     conn.close().await;
 }
 
+/// The stream of an owner goes through an unnamed file of the pool instead of a `memfd`.
+#[tokio::test]
+async fn an_owner_imports_through_a_spool_and_exports_within_limits() {
+    let Some(env) = Env::new("bound") else { return };
+    let svc = env.service(worker_bin(), 256 * MIB, Duration::from_secs(120));
+    let mut conn = connect(&svc.bound_to("bob")).await;
+    let admin = connect(&svc).await;
+    let big = vec![0xff; agentd::service::limits::MAX_PATCH_BYTES / 3 + 1];
+    let mut ids = Vec::new();
+    for content in [b"old".as_slice(), b"new", &big] {
+        let mut t = RawTar::default();
+        t.file("f", content);
+        let r = import_tar(&mut conn.client, "bob", &t.finish()).await.unwrap();
+        ids.push(r.frame.unwrap().frame_id);
+    }
+    let export = |target: &str| proto::ExportPatchRequest {
+        base_frame_id: ids[0].clone(),
+        target_frame_id: target.into(),
+        ..Default::default()
+    };
+    let p = conn.client.export_patch(export(&ids[1])).await.unwrap().into_inner();
+    assert_eq!(p.unified_diff, b"--- a/f\n+++ b/f\n+new\n");
+    // Every byte becomes three.
+    let e = conn.client.export_patch(export(&ids[2])).await.unwrap_err();
+    assert_eq!(e.code(), Code::ResourceExhausted, "{e:?}");
+    let mut client = admin.client.clone().max_decoding_message_size(usize::MAX);
+    let p = client.export_patch(export(&ids[2])).await.unwrap().into_inner();
+    assert!(p.unified_diff.len() > 3 * big.len());
+    drop(client);
+    admin.close().await;
+    conn.close().await;
+}
+
 #[tokio::test]
 async fn import_tar_permits_run_out_and_come_back() {
     let Some(env) = Env::new("permits") else { return };

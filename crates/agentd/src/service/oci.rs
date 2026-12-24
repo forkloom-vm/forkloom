@@ -275,12 +275,13 @@ impl AgentdService {
         // same key with another image or platform is a conflict there too.
         let (prepared, target_path, newly_created) = {
             let mut meta = self.inner.meta.lock().unwrap();
-            let before: HashSet<FrameId> = meta
-                .frames()
-                .map_err(map_meta_error)?
-                .into_iter()
-                .map(|f| f.frame_id)
-                .collect();
+            let before = self.frames_before(
+                &meta,
+                &req.owner,
+                req.idem.as_ref(),
+                req.pin.as_ref(),
+                req.timeline.as_ref(),
+            )?;
             let prep = meta
                 .prepare_frame(
                     &PrepareFrameRequest {

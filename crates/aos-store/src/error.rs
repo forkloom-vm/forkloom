@@ -139,6 +139,15 @@ pub enum StoreError {
         reason: String,
     },
 
+    /// A tree or the patch between two trees is larger than `ExportPatchOptions` allows.
+    #[error("patch limit at {path:?}: {reason}")]
+    PatchTooLarge {
+        /// Relative path where the limit was passed.
+        path: String,
+        /// Which limit.
+        reason: String,
+    },
+
     /// An OCI image was malformed, failed digest verification, or exceeded an import limit.
     #[error("invalid OCI image: {reason}")]
     InvalidImage {

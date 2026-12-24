@@ -577,3 +577,67 @@ async fn idempotency_locks_go_when_nobody_needs_them() {
     let svc = d.svc.as_ref().unwrap();
     until("the end of the locks", || svc.idem_lock_count() == 0).await;
 }
+
+#[tokio::test]
+async fn one_patch_at_a_time_until_it_was_read() {
+    let d = Daemon::start(r#"{"owners":["a","b"]}"#, |_| {}).await;
+    until("the sockets", || d.socket("b").exists()).await;
+    let mut exports = Vec::new();
+    for o in ["a", "b"] {
+        let (mut c, req) = world(&d, o).await;
+        let big = argv(&req, &["write-file", "big", &"x".repeat(900_000)]);
+        result(&mut c, big).await.unwrap();
+        let frame = c
+            .checkpoint(CheckpointRequest {
+                world_id: req.world_id,
+                fencing_token: req.fencing_token,
+                perform_syncfs: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .frame
+            .unwrap();
+        exports.push(ExportPatchRequest {
+            target_frame_id: frame.frame_id,
+            ..Default::default()
+        });
+    }
+    // A raw connection, whose client never opens its window.
+    let path = d.socket("a");
+    let c = Endpoint::try_from("http://[::]:1")
+        .unwrap()
+        .initial_stream_window_size(65_535)
+        .initial_connection_window_size(65_535)
+        .connect_with_connector(tower::service_fn(move |_: Uri| {
+            let path = path.clone();
+            async move { UnixStream::connect(path).await.map(TokioIo::new) }
+        }))
+        .await
+        .unwrap();
+    let mut grpc = tonic::client::Grpc::new(c);
+    grpc.ready().await.unwrap();
+    let unread = grpc
+        .server_streaming(
+            tonic::Request::new(exports[0].clone()),
+            "/forkloom.v1.FrameService/ExportPatch".parse().unwrap(),
+            tonic::codec::ProstCodec::<ExportPatchRequest, ExportPatchResponse>::default(),
+        )
+        .await
+        .unwrap();
+
+    let mut b = FrameServiceClient::new(connect(d.socket("b")).await.unwrap());
+    let e = b.export_patch(exports[1].clone()).await.unwrap_err();
+    assert_eq!(code(&e), ErrorCode::ResourceExhausted);
+    let mut admin = FrameServiceClient::new(connect(d.admin()).await.unwrap());
+    admin.export_patch(exports[1].clone()).await.unwrap();
+    drop((unread, grpc));
+    for _ in 0..200 {
+        if b.export_patch(exports[1].clone()).await.is_ok() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the permit did not come back");
+}

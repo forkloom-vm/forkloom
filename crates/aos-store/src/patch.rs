@@ -242,7 +242,7 @@ pub(crate) fn export_patch_cancellable(
     for path in base_map.keys() {
         if !target_map.contains_key(path) {
             if changes.len() >= opts.max_patch_entries {
-                return Err(StoreError::DiffError {
+                return Err(StoreError::PatchTooLarge {
                     path: path.clone(),
                     reason: format!(
                         "patch exceeds max_patch_entries ({})",
@@ -266,7 +266,7 @@ pub(crate) fn export_patch_cancellable(
             continue;
         }
         if changes.len() >= opts.max_patch_entries {
-            return Err(StoreError::DiffError {
+            return Err(StoreError::PatchTooLarge {
                 path: path.clone(),
                 reason: format!(
                     "patch exceeds max_patch_entries ({})",
@@ -280,7 +280,7 @@ pub(crate) fn export_patch_cancellable(
                 size, executable, ..
             } => {
                 if total_bytes.saturating_add(*size) > opts.max_patch_bytes {
-                    return Err(StoreError::DiffError {
+                    return Err(StoreError::PatchTooLarge {
                         path: path.clone(),
                         reason: format!(
                             "patch exceeds max_patch_bytes ({})",
@@ -401,7 +401,7 @@ impl<'a> TreeBudget<'a> {
     fn charge_entry(&mut self, dir: &str, name_len: usize) -> Result<()> {
         self.entries += 1;
         if self.entries > self.opts.max_tree_entries {
-            return Err(StoreError::DiffError {
+            return Err(StoreError::PatchTooLarge {
                 path: dir.to_owned(),
                 reason: format!(
                     "tree exceeds max_tree_entries ({})",
@@ -416,7 +416,7 @@ impl<'a> TreeBudget<'a> {
     fn charge_bytes(&mut self, path: &str, n: usize) -> Result<()> {
         self.path_bytes += n as u64;
         if self.path_bytes > self.opts.max_tree_path_bytes {
-            return Err(StoreError::DiffError {
+            return Err(StoreError::PatchTooLarge {
                 path: path.to_owned(),
                 reason: format!(
                     "tree exceeds max_tree_path_bytes ({})",
@@ -670,7 +670,7 @@ fn read_bounded<R: Read>(
         }
     }
     if out.len() as u64 > limit {
-        return Err(StoreError::DiffError {
+        return Err(StoreError::PatchTooLarge {
             path: path.to_owned(),
             reason: format!("file grew past max_patch_bytes limit ({limit})"),
         });
@@ -720,7 +720,7 @@ mod tests {
         assert_eq!(read_bounded(&data[..], "f", len, &go).unwrap(), data);
         assert!(matches!(
             read_bounded(&data[..], "f", len - 1, &go),
-            Err(StoreError::DiffError { .. })
+            Err(StoreError::PatchTooLarge { .. })
         ));
     }
 

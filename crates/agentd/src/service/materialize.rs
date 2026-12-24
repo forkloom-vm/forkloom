@@ -208,12 +208,13 @@ impl AgentdService {
                 })?;
             let src_path = meta.config().objects_dir().join(src_subvol.name());
 
-            let before: HashSet<FrameId> = meta
-                .frames()
-                .map_err(map_meta_error)?
-                .into_iter()
-                .map(|f| f.frame_id)
-                .collect();
+            let before = self.frames_before(
+                &meta,
+                &req.owner,
+                req.idem.as_ref(),
+                req.pin.as_ref(),
+                req.timeline.as_ref(),
+            )?;
             let prep = meta
                 .prepare_frame(
                     &PrepareFrameRequest {

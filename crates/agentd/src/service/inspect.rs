@@ -12,7 +12,7 @@ use aos_store::{PatchBundle, StoreError};
 use aos_types::FrameId;
 use tonic::{Code, Status};
 
-use super::AgentdService;
+use super::{AgentdService, ExportPermit};
 use super::oci::CancelOnDrop;
 use crate::backend::{ValidatedPatchBundle, map_store_error, render_patch};
 use crate::error::{BackendError, simple_status};
@@ -50,6 +50,7 @@ impl AgentdService {
         &self,
         pair: DiskPair,
         timeout: Duration,
+        reply_permit: Option<&ExportPermit>,
     ) -> Result<ValidatedPatchBundle, Status> {
         let permit = self
             .inner
@@ -68,18 +69,20 @@ impl AgentdService {
         let cancel = Arc::new(AtomicBool::new(false));
         let _cancel_on_drop = CancelOnDrop(cancel.clone());
         let svc = self.clone();
+        let reply_permit = reply_permit.cloned();
         tokio::task::spawn_blocking(move || {
             // Released only once the VM and the copies are gone.
-            let _permit = permit;
+            let _permits = (permit, reply_permit);
             let (base_id, target_id) = (pair.base_id, pair.target_id);
             let r = svc.inspect_pair(pair, deadline, &cancel);
-            inspect_result(
+            let bundle = inspect_result(
                 r,
                 cancel.load(Ordering::SeqCst),
                 Instant::now() >= deadline,
                 base_id,
                 target_id,
-            )
+            )?;
+            Ok(render_patch(bundle, svc.patch_limits().max_diff_bytes)?)
         })
         .await
         .map_err(|e| Status::internal(format!("ExportPatch task failed: {e}")))?
@@ -118,7 +121,7 @@ impl AgentdService {
         let scratch = store
             .create_inspect_scratch(&scratch_id, pair.base, pair.target, &check)
             .map_err(Failure::Scratch)?;
-        let opts = self.inner.tree.patch_options();
+        let opts = self.patch_limits().options;
         let limits = InspectLimits::new(&opts);
         let received = match self.inner.sandbox.inspect(
             &id,
@@ -156,9 +159,9 @@ fn inspect_result(
     past_deadline: bool,
     base_id: FrameId,
     target_id: FrameId,
-) -> Result<ValidatedPatchBundle, Status> {
+) -> Result<PatchBundle, Status> {
     let e = match r {
-        Ok(bundle) => return Ok(render_patch(&bundle)),
+        Ok(bundle) => return Ok(bundle),
         Err(e) => e,
     };
     if cancelled {

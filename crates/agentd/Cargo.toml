@@ -47,6 +47,7 @@ tonic-build = "0.12"
 
 [dev-dependencies]
 flate2.workspace = true
+http-body-util = "0.1"
 hyper-util = { version = "0.1", features = ["tokio"] }
 prost-types = "0.13"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

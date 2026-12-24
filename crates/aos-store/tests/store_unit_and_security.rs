@@ -660,7 +660,7 @@ fn export_patch_blocks_dotgit_windows_reserved_symlink_and_fold_attacks() {
     };
     assert!(matches!(
         store.export_patch(&base, &w_big, &small_patch_opts),
-        Err(StoreError::DiffError { .. })
+        Err(StoreError::PatchTooLarge { .. })
     ));
 
     let _ = Path::new(".");
@@ -792,7 +792,7 @@ fn export_patch_bounds_the_entries_and_path_bytes_of_each_tree() {
         };
         match aos_store::patch::export_patch_between_roots(base, target, &opts) {
             Ok(p) => Ok(p.len()),
-            Err(StoreError::DiffError { reason, .. }) => Err(reason),
+            Err(StoreError::PatchTooLarge { reason, .. }) => Err(reason),
             Err(e) => panic!("{e}"),
         }
     };

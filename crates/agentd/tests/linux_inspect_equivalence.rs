@@ -72,12 +72,12 @@ fn inspector_path(base: &Path, target: &Path) -> Result<ValidatedPatchBundle, In
             .ok_or_else(|| aos_sandbox::SandboxError::Io(std::io::ErrorKind::UnexpectedEof.into()))
     };
     receive_patch(&mut next, SIZES, &limits, &ExportPatchOptions::default())
-        .map(|b| render_patch(&b))
+        .map(|b| render_patch(b, usize::MAX).unwrap())
 }
 
 fn tree_path(base: &Path, target: &Path) -> Result<ValidatedPatchBundle, aos_store::StoreError> {
     export_patch_between_roots(base, target, &ExportPatchOptions::default())
-        .map(|b| render_patch(&b))
+        .map(|b| render_patch(b, usize::MAX).unwrap())
 }
 
 /// A fresh `(base, target)` pair of directories.
@@ -241,7 +241,7 @@ fn over_a_socket_the_fake_guest_renders_identically() {
     .unwrap();
     s.finish().unwrap();
     fake.join().unwrap();
-    assert_eq!(render_patch(&bundle), tree);
+    assert_eq!(render_patch(bundle, usize::MAX).unwrap(), tree);
 }
 
 /// A guest that accepts `Inspect` and never answers.

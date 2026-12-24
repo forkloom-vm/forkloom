@@ -1733,9 +1733,10 @@ impl TreeBackend for HookedExport {
         &self,
         base: &Path,
         to: &Path,
+        limits: &agentd::backend::PatchLimits,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<ValidatedPatchBundle, BackendError> {
-        let bundle = self.inner.export_patch(base, to, cancel);
+        let bundle = self.inner.export_patch(base, to, limits, cancel);
         let during = self.during.lock().unwrap().clone();
         if let Some(f) = during {
             f(cancel);
@@ -2149,9 +2150,10 @@ impl TreeBackend for HookedMaterialize {
         &self,
         base: &Path,
         to: &Path,
+        limits: &agentd::backend::PatchLimits,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<ValidatedPatchBundle, BackendError> {
-        self.inner.export_patch(base, to, cancel)
+        self.inner.export_patch(base, to, limits, cancel)
     }
     fn materialize_precheck(&self) -> Result<(), BackendError> {
         self.inner.materialize_precheck()
@@ -2242,9 +2244,10 @@ impl TreeBackend for FailingMaterialize {
         &self,
         base: &Path,
         to: &Path,
+        limits: &agentd::backend::PatchLimits,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<ValidatedPatchBundle, BackendError> {
-        self.inner.export_patch(base, to, cancel)
+        self.inner.export_patch(base, to, limits, cancel)
     }
     fn materialize_precheck(&self) -> Result<(), BackendError> {
         Ok(())
@@ -2341,7 +2344,7 @@ async fn materialize_block_rejects_a_size_whose_byte_count_overflows() {
 /// `MaterializeBlock` (and covers `ImportOci`, which was added under 1); 4 is `Volatile`
 /// checkpoints of Firecracker worlds (R-016 design §十).
 #[tokio::test]
-async fn negotiate_version_reports_api_1_7() {
+async fn negotiate_version_reports_api_1_8() {
     let env = TestEnv::new("api-minor");
     let svc = env.boot_service();
     let resp = svc
@@ -2349,7 +2352,7 @@ async fn negotiate_version_reports_api_1_7() {
         .await
         .unwrap()
         .into_inner();
-    assert_eq!((resp.api_major, resp.api_minor), (1, 7));
+    assert_eq!((resp.api_major, resp.api_minor), (1, 8));
 }
 
 // ---- Firecracker worlds on the dev backend (R-012 §4.1, §4.5, C9) ----

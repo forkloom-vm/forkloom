@@ -442,6 +442,26 @@ impl MetaEngine {
         })
     }
 
+    /// How many timelines `owner` has.
+    pub fn timeline_count(&self, owner: &str) -> Result<usize> {
+        let prefix = timeline_key(owner, "");
+        self.read_table(TIMELINES, |t| {
+            let mut n = 0;
+            for row in t.range(prefix.as_str()..)? {
+                if !row?.0.value().starts_with(&prefix) {
+                    break;
+                }
+                n += 1;
+            }
+            Ok(n)
+        })
+    }
+
+    /// Whether a request with this key was recorded, whatever it was.
+    pub fn knows_request(&self, key: &IdempotencyKey) -> Result<bool> {
+        self.read_table(IDEMPOTENCY, |t| Ok(tables::load_idem(t, key)?.is_some()))
+    }
+
     /// One world (including tombstones).
     pub fn world(&self, id: WorldId) -> Result<Option<WorldRecord>> {
         self.read_table(WORLDS, |t| tables::load_world(t, &id))

@@ -62,7 +62,7 @@ pub const DEFAULT_MAX_CONCURRENT_INSPECTIONS: usize = 2;
 /// `ExportPatch`es of trees that run at once; more wait their turn.
 const MAX_CONCURRENT_TREE_EXPORTS: usize = 4;
 pub use caller::Caller;
-pub(crate) use limits::Slot;
+pub(crate) use limits::{ExportPermit, Slot};
 use limits::{ExecCache, IdemDigests, Slots};
 pub use oci::{DEFAULT_MAX_OCI_SPOOL_BYTES, LABEL_CONFIG_DIGEST, LABEL_MANIFEST_DIGEST};
 pub use tar::DEFAULT_MAX_CONCURRENT_TAR_IMPORTS;
@@ -136,6 +136,8 @@ struct AgentdInner {
     inspect_permits: Arc<tokio::sync::Semaphore>,
     /// Concurrent `ExportPatch`es of trees.
     export_permits: Arc<tokio::sync::Semaphore>,
+    /// `ExportPatch`es of owners, until their reply was sent.
+    owner_export_permits: Arc<tokio::sync::Semaphore>,
     max_oci_spool_bytes: u64,
     oci_opts: aos_store::OciImportOptions,
     /// Upper bound on `MaterializeBlock.disk_size_mib`.
@@ -231,6 +233,7 @@ impl AgentdService {
                     DEFAULT_MAX_CONCURRENT_INSPECTIONS,
                 )),
                 export_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TREE_EXPORTS)),
+                owner_export_permits: Arc::new(tokio::sync::Semaphore::new(1)),
                 max_oci_spool_bytes: DEFAULT_MAX_OCI_SPOOL_BYTES,
                 oci_opts: aos_store::OciImportOptions::default(),
                 max_disk_size_mib: crate::materialize::DEFAULT_MAX_DISK_SIZE_MIB,
@@ -1152,6 +1155,7 @@ impl AgentdService {
         &self,
         base: PathBuf,
         target: PathBuf,
+        reply_permit: Option<&ExportPermit>,
     ) -> Result<Result<ValidatedPatchBundle, BackendError>, Status> {
         let permit = self
             .inner
@@ -1162,12 +1166,15 @@ impl AgentdService {
             .expect("never closed");
         let cancel = Arc::new(AtomicBool::new(false));
         let _cancel_on_drop = oci::CancelOnDrop(cancel.clone());
+        // A caller that goes away frees its reply permit while the comparison may still run.
+        let reply_permit = reply_permit.cloned();
         let tree = self.inner.tree.clone();
+        let limits = self.patch_limits();
         let slot = self.slot();
         tokio::task::spawn_blocking(move || {
             let _slot = slot;
-            let _permit = permit;
-            tree.export_patch(&base, &target, &cancel)
+            let _permits = (permit, reply_permit);
+            tree.export_patch(&base, &target, &limits, &cancel)
         })
         .await
         .map_err(|e| Status::internal(format!("ExportPatch task failed: {e}")))
@@ -1223,27 +1230,42 @@ impl FrameService for AgentdService {
         self.own(&mut req.owner)?;
         let selector = parse_labels(req.label_selector);
         let meta = self.inner.meta.lock().unwrap();
-        let all = meta.frames().map_err(map_meta_error)?;
-        let mut frames = Vec::new();
-        for rec in &all {
-            if !req.include_non_committed && !matches!(rec.state, FrameState::Committed { .. }) {
-                continue;
-            }
-            if !req.owner.is_empty() && rec.state.owner() != Some(req.owner.as_str()) {
-                continue;
-            }
-            if !selector.is_empty() {
-                let labels = match &rec.state {
-                    FrameState::Committed { labels, .. } | FrameState::Preparing { labels, .. } => {
-                        Some(labels)
-                    }
-                    FrameState::Deleting { .. } => None,
-                };
-                if !labels.is_some_and(|l| selector.iter().all(|(k, v)| l.get(k) == Some(v))) {
-                    continue;
+        // One frame at a time: the table and its labels may be far larger than the reply.
+        let mut ids = Vec::new();
+        meta.frames_where(|rec| {
+            let labels = match &rec.state {
+                FrameState::Committed { labels, .. } | FrameState::Preparing { labels, .. } => {
+                    Some(labels)
                 }
+                FrameState::Deleting { .. } => None,
+            };
+            let wanted = (req.include_non_committed
+                || matches!(rec.state, FrameState::Committed { .. }))
+                && (req.owner.is_empty() || rec.state.owner() == Some(req.owner.as_str()))
+                && (selector.is_empty()
+                    || labels
+                        .is_some_and(|l| selector.iter().all(|(k, v)| l.get(k) == Some(v))));
+            if wanted {
+                ids.push(rec.frame_id);
             }
-            frames.push(self.frame_to_proto(&meta, rec)?);
+            false
+        })
+        .map_err(map_meta_error)?;
+        let mut frames = Vec::new();
+        let mut bytes = 0;
+        for id in ids {
+            let Some(rec) = meta.frame(id).map_err(map_meta_error)? else {
+                continue;
+            };
+            let frame = self.frame_to_proto(&meta, &rec)?;
+            bytes += prost::Message::encoded_len(&frame);
+            if self.bound().is_some() && bytes > limits::MAX_LIST_BYTES {
+                return Err(limits::exhausted(format!(
+                    "the list exceeds {} bytes; narrow it with label_selector",
+                    limits::MAX_LIST_BYTES
+                )));
+            }
+            frames.push(frame);
         }
         Ok(Response::new(ListFramesResponse { frames }))
     }
@@ -1264,6 +1286,7 @@ impl FrameService for AgentdService {
             )
         })?;
         let mut meta = self.inner.meta.lock().unwrap();
+        self.room_for_pin(&meta, fid, &spec)?;
         let hold = meta.pin_frame(fid, &spec).map_err(map_meta_error)?;
         Ok(Response::new(PinFrameResponse {
             hold: Some(hold_to_proto(&hold)),
@@ -1335,6 +1358,9 @@ impl FrameService for AgentdService {
         let new_head = parse_frame_id(&req.new_head_frame_id, "new_head_frame_id")?;
         let idem = parse_idem(req.idempotency_key);
         let mut meta = self.inner.meta.lock().unwrap();
+        if !self.is_replay(&meta, idem.as_ref())? {
+            self.room_for_timeline(&meta, &req.owner, &req.timeline)?;
+        }
         let adv = meta
             .advance_timeline_cas(
                 &req.timeline,
@@ -1379,6 +1405,7 @@ impl FrameService for AgentdService {
         self.own(&mut req.owner)?;
         let target_id = parse_frame_id(&req.target_frame_id, "target_frame_id")?;
         let explicit_base = parse_opt_frame_id(&req.base_frame_id, "base_frame_id")?;
+        let reply_permit = self.export_permit()?;
 
         let (base_id, source) = {
             let meta = self.inner.meta.lock().unwrap();
@@ -1527,7 +1554,9 @@ impl FrameService for AgentdService {
 
         let bundle = match source {
             PatchSource::Trees(base_path, target_path) => {
-                let bundle = self.export_tree_patch(base_path, target_path).await?;
+                let bundle = self
+                    .export_tree_patch(base_path, target_path, reply_permit.as_ref())
+                    .await?;
                 // The trees were read without a hold. Deletion is recorded before it starts, so
                 // if both frames are still committed neither was touched while the diff was
                 // computed.
@@ -1548,7 +1577,10 @@ impl FrameService for AgentdService {
             // The objects were opened under the lock; a later deletion only unlinks them, so
             // the copies are of the committed images (D6).
             #[cfg(target_os = "linux")]
-            PatchSource::Disks(timeout, pair) => self.export_disk_patch(pair, timeout).await?,
+            PatchSource::Disks(timeout, pair) => {
+                self.export_disk_patch(pair, timeout, reply_permit.as_ref())
+                    .await?
+            },
         };
         let entries = bundle
             .entries
@@ -1559,13 +1591,17 @@ impl FrameService for AgentdService {
                 size_bytes: e.size_bytes,
             })
             .collect();
-        Ok(Response::new(ExportPatchResponse {
+        let mut reply = Response::new(ExportPatchResponse {
             base_frame_id: base_id.to_string(),
             target_frame_id: target_id.to_string(),
             unified_diff: bundle.unified_diff,
             entries,
             blake3_hex: bundle.blake3_hex,
-        }))
+        });
+        if let Some(permit) = reply_permit {
+            reply.extensions_mut().insert(permit);
+        }
+        Ok(reply)
     }
 }
 
@@ -2215,12 +2251,13 @@ impl AgentdService {
             if is_vm && durability == MetaDurability::Volatile {
                 self.volatile_precheck(wid, live_vmem, vm_status)?;
             }
-            let before_ids: HashSet<FrameId> = meta
-                .frames()
-                .map_err(map_meta_error)?
-                .into_iter()
-                .map(|f| f.frame_id)
-                .collect();
+            let before_ids = self.frames_before(
+                &meta,
+                &req.owner,
+                idem.as_ref(),
+                pin.as_ref(),
+                timeline.as_ref(),
+            )?;
             let prep = meta
                 .prepare_frame(
                     &PrepareFrameRequest {

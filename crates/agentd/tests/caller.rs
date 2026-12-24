@@ -6,15 +6,17 @@ mod common;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use agentd::backend::build_ustar_archive;
+use agentd::backend::{InMemorySandboxBackend, build_ustar_archive};
 use agentd::proto::frame_service_client::FrameServiceClient;
 use agentd::proto::frame_service_server::{FrameService, FrameServiceServer};
 use agentd::proto::system_service_server::SystemService;
 use agentd::proto::world_service_server::WorldService;
 use agentd::proto::*;
 use agentd::service::AgentdService;
+use agentd::service::limits::*;
+use aos_meta::{FrameDurability as Durability, MetaEngine, ObjectKind, PrepareFrameRequest};
 use aos_types::{FrameId, WorldId};
-use common::{code, key, open};
+use common::{code, key, open, open_seeded};
 use hyper_util::rt::TokioIo;
 use prost::Message as _;
 use tonic::transport::{Channel, Endpoint, Server, Uri};
@@ -489,4 +491,160 @@ async fn an_owner_replays_a_finished_delete() {
         let r = bob.delete_frame(Request::new(req.clone())).await.unwrap();
         assert!(r.into_inner().deleted);
     }
+}
+
+/// `n` frames of `owner` that stay in preparation, with `labels` bytes of labels each.
+fn prepare(meta: &mut MetaEngine, owner: &str, n: usize, labels: usize) {
+    for i in 0..n {
+        let mut l = aos_meta::Labels::new();
+        for (k, chunk) in vec!["x".repeat(512); labels / 512].into_iter().enumerate() {
+            l.insert(format!("k{k}"), chunk);
+        }
+        l.insert("n".into(), i.to_string());
+        let req = PrepareFrameRequest {
+            owner: owner.into(),
+            durability: Durability::Durable,
+            parent: None,
+            object_kinds: vec![ObjectKind::TreeSubvol],
+            labels: l,
+            source_world: None,
+        };
+        meta.prepare_frame(&req, None).unwrap();
+    }
+}
+
+fn seeded(root: &std::path::Path, seed: impl FnOnce(&mut MetaEngine)) -> AgentdService {
+    open_seeded(
+        root,
+        std::sync::Arc::new(InMemorySandboxBackend::new()),
+        seed,
+    )
+}
+
+#[tokio::test]
+async fn frames_of_an_owner_are_bounded() {
+    let root = tempfile::tempdir().unwrap();
+    let svc = seeded(root.path(), |m| {
+        prepare(m, "alice", MAX_FRAMES_PER_OWNER - 1, 0)
+    });
+    let alice = svc.bound_to("alice");
+    let header = |id: &str| ImportTarHeader {
+        idempotency_key: key("alice", id),
+        owner: "alice".into(),
+        ..Default::default()
+    };
+    let last = import(&alice, header("last")).await.unwrap().frame.unwrap();
+    let e = import(&alice, header("more")).await.unwrap_err();
+    assert_eq!(code(&e), ErrorCode::ResourceExhausted);
+    // The answer to an earlier request is no new frame.
+    let again = import(&alice, header("last")).await.unwrap().frame.unwrap();
+    assert_eq!(again.frame_id, last.frame_id);
+    import(&svc.bound_to("bob"), ImportTarHeader::default())
+        .await
+        .unwrap();
+    import(&svc, header("admin")).await.unwrap();
+
+    // As many as an owner can have fit into one reply, unless their labels are long.
+    let all = ListFramesRequest {
+        include_non_committed: true,
+        ..Default::default()
+    };
+    let frames = alice.list_frames(Request::new(all)).await.unwrap();
+    assert_eq!(frames.into_inner().frames.len(), MAX_FRAMES_PER_OWNER + 1);
+}
+
+#[tokio::test]
+async fn a_list_that_is_too_long_has_to_be_narrowed() {
+    let root = tempfile::tempdir().unwrap();
+    let svc = seeded(root.path(), |m| prepare(m, "alice", 100, 15 * 1024));
+    let alice = svc.bound_to("alice");
+    let mut req = ListFramesRequest {
+        owner: "alice".into(),
+        include_non_committed: true,
+        ..Default::default()
+    };
+    let e = alice
+        .list_frames(Request::new(req.clone()))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&e), ErrorCode::ResourceExhausted);
+    let all = svc.list_frames(Request::new(req.clone())).await.unwrap();
+    assert_eq!(all.into_inner().frames.len(), 100);
+    req.label_selector.insert("n".into(), "7".into());
+    let one = alice.list_frames(Request::new(req)).await.unwrap();
+    assert_eq!(one.into_inner().frames.len(), 1);
+}
+
+#[tokio::test]
+async fn pins_and_timelines_of_an_owner_are_bounded() {
+    let env = Env::new();
+    let alice = env.svc.bound_to("alice");
+    let f = import(&alice, ImportTarHeader::default()).await.unwrap();
+    let frame = f.frame.unwrap().frame_id;
+    let pin_as = |id: usize| {
+        let mut p = pin("alice").unwrap();
+        p.pin_id = format!("{id}");
+        PinFrameRequest {
+            frame_id: frame.clone(),
+            pin: Some(p),
+        }
+    };
+    let advance = |name: usize, old: &str| AdvanceTimelineRequest {
+        timeline: format!("{name}"),
+        owner: "alice".into(),
+        new_head_frame_id: frame.clone(),
+        expected_old_frame_id: old.into(),
+        idempotency_key: key("alice", &format!("{name}{old}")),
+    };
+    for i in 0..MAX_PINS_PER_OWNER {
+        alice.pin_frame(Request::new(pin_as(i))).await.unwrap();
+    }
+    for i in 0..MAX_TIMELINES_PER_OWNER {
+        alice
+            .advance_timeline(Request::new(advance(i, "")))
+            .await
+            .unwrap();
+    }
+    let over = MAX_PINS_PER_OWNER;
+    let e = alice
+        .pin_frame(Request::new(pin_as(over)))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&e), ErrorCode::ResourceExhausted);
+    let e = alice
+        .advance_timeline(Request::new(advance(over, "")))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&e), ErrorCode::ResourceExhausted);
+    for h in [
+        ImportTarHeader {
+            pin: pin(""),
+            ..Default::default()
+        },
+        ImportTarHeader {
+            timeline_name: "new".into(),
+            ..Default::default()
+        },
+    ] {
+        let e = import(&alice, h).await.unwrap_err();
+        assert_eq!(code(&e), ErrorCode::ResourceExhausted);
+    }
+    // What is there can still be renewed, moved and asked for again.
+    alice.pin_frame(Request::new(pin_as(3))).await.unwrap();
+    alice
+        .advance_timeline(Request::new(advance(3, &frame)))
+        .await
+        .unwrap();
+    alice
+        .advance_timeline(Request::new(advance(4, "")))
+        .await
+        .unwrap();
+    // The others have their own.
+    env.svc.pin_frame(Request::new(pin_as(over))).await.unwrap();
+    let bob = ImportTarHeader {
+        timeline_name: "new".into(),
+        pin: pin(""),
+        ..Default::default()
+    };
+    import(&env.svc.bound_to("bob"), bob).await.unwrap();
 }

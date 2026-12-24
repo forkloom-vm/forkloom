@@ -60,6 +60,15 @@ pub struct ValidatedPatchBundle {
     pub blake3_hex: String,
 }
 
+/// How large one [`TreeBackend::export_patch`] may get.
+#[derive(Debug, Clone)]
+pub struct PatchLimits {
+    /// Path policy, and limits of the trees and of the changed contents.
+    pub options: ExportPatchOptions,
+    /// Bytes of the rendered diff.
+    pub max_diff_bytes: usize,
+}
+
 /// An `ImportTar` stream as received: in memory (dev backend), or in a sealed `memfd` the
 /// unpack worker reads (production backend).
 #[derive(Debug)]
@@ -73,6 +82,13 @@ pub enum ImportInput {
         /// Bytes written so far.
         len: u64,
     },
+    /// Bytes written to an unnamed file of the pool, which unlike a `memfd` can leave memory.
+    Spool {
+        /// The `O_TMPFILE` file.
+        file: fs::File,
+        /// Bytes written so far.
+        len: u64,
+    },
 }
 
 impl ImportInput {
@@ -81,7 +97,7 @@ impl ImportInput {
     pub fn len(&self) -> u64 {
         match self {
             Self::Memory(v) => v.len() as u64,
-            Self::File { len, .. } => *len,
+            Self::File { len, .. } | Self::Spool { len, .. } => *len,
         }
     }
 
@@ -95,7 +111,7 @@ impl ImportInput {
     pub fn append(&mut self, data: &[u8]) -> io::Result<()> {
         match self {
             Self::Memory(v) => v.extend_from_slice(data),
-            Self::File { file, len } => {
+            Self::File { file, len } | Self::Spool { file, len } => {
                 io::Write::write_all(file, data)?;
                 *len += data.len() as u64;
             }
@@ -106,7 +122,7 @@ impl ImportInput {
     /// The stream ended: make a `memfd` immutable from here on.
     pub fn seal(&self) -> io::Result<()> {
         match self {
-            Self::Memory(_) => Ok(()),
+            Self::Memory(_) | Self::Spool { .. } => Ok(()),
             #[cfg(target_os = "linux")]
             Self::File { file, .. } => aos_sandbox::linux_sys::seal_memfd(file),
             #[cfg(not(target_os = "linux"))]
@@ -132,8 +148,9 @@ pub trait TreeBackend: Send + Sync {
         None
     }
 
-    /// Where to collect an `ImportTar` stream.
-    fn new_tar_input(&self) -> Result<ImportInput, BackendError> {
+    /// Where to collect an `ImportTar` stream; `on_disk` if it must not take up memory.
+    fn new_tar_input(&self, on_disk: bool) -> Result<ImportInput, BackendError> {
+        let _ = on_disk;
         Ok(ImportInput::Memory(Vec::new()))
     }
 
@@ -176,11 +193,12 @@ pub trait TreeBackend: Send + Sync {
         &self,
         base_path: &Path,
         target_path: &Path,
+        limits: &PatchLimits,
         cancel: &AtomicBool,
     ) -> Result<ValidatedPatchBundle, BackendError>;
 
-    /// The path policy and patch limits of [`Self::export_patch`], which the Inspector path
-    /// applies too (R-020 design D9).
+    /// The path policy and patch limits for [`Self::export_patch`], which the Inspector path
+    /// applies too (R-020 design D9). The caller may lower the limits.
     fn patch_options(&self) -> ExportPatchOptions {
         ExportPatchOptions::default()
     }
@@ -813,6 +831,7 @@ impl TreeBackend for LocalDevTreeBackend {
         &self,
         base_path: &Path,
         target_path: &Path,
+        _limits: &PatchLimits,
         _cancel: &AtomicBool,
     ) -> Result<ValidatedPatchBundle, BackendError> {
         let mut base_files = BTreeMap::new();
@@ -1149,7 +1168,7 @@ pub fn map_store_error(err: StoreError) -> BackendError {
         StoreError::UnsafeTarEntry { .. }
         | StoreError::PatchValidation(_)
         | StoreError::OutsidePool { .. } => BackendError::UnsafePatch(err.to_string()),
-        StoreError::NoSpace { .. } => BackendError::ResourceExhausted(err.to_string()),
+        StoreError::NoSpace { .. } | StoreError::PatchTooLarge { .. } => BackendError::ResourceExhausted(err.to_string()),
         StoreError::InvalidName { .. }
         | StoreError::NotReadOnly { .. }
         | StoreError::InvalidImage { .. } => BackendError::InvalidArgument(err.to_string()),
@@ -1269,7 +1288,11 @@ impl TreeBackend for TreeStoreBackend {
         Some(aos_store::BlockStore::new(self.store.clone()))
     }
 
-    fn new_tar_input(&self) -> Result<ImportInput, BackendError> {
+    fn new_tar_input(&self, on_disk: bool) -> Result<ImportInput, BackendError> {
+        if on_disk {
+            let file = self.create_oci_spool()?;
+            return Ok(ImportInput::Spool { file, len: 0 });
+        }
         #[cfg(target_os = "linux")]
         {
             let file = aos_sandbox::linux_sys::create_sealable_memfd(c"forkloom-import-tar")
@@ -1297,7 +1320,7 @@ impl TreeBackend for TreeStoreBackend {
         let target_name = target_name(target_path)?;
         #[cfg(target_os = "linux")]
         {
-            let ImportInput::File { file, .. } = input else {
+            let (ImportInput::File { file, .. } | ImportInput::Spool { file, .. }) = input else {
                 return Err(BackendError::Internal(
                     "the production backend takes its tar input from new_tar_input".into(),
                 ));
@@ -1463,6 +1486,7 @@ impl TreeBackend for TreeStoreBackend {
         &self,
         base_path: &Path,
         target_path: &Path,
+        limits: &PatchLimits,
         cancel: &AtomicBool,
     ) -> Result<ValidatedPatchBundle, BackendError> {
         let base = self.store.open_subvolume(base_path).map_err(map_store_error)?;
@@ -1472,9 +1496,9 @@ impl TreeBackend for TreeStoreBackend {
             .map_err(map_store_error)?;
         let bundle = self
             .store
-            .export_patch_cancellable(&base, &target, &self.patch_opts, cancel)
+            .export_patch_cancellable(&base, &target, &limits.options, cancel)
             .map_err(map_store_error)?;
-        Ok(render_patch(&bundle))
+        render_patch(bundle, limits.max_diff_bytes)
     }
 
     fn patch_options(&self) -> ExportPatchOptions {
@@ -1483,70 +1507,107 @@ impl TreeBackend for TreeStoreBackend {
 }
 
 /// The `ExportPatch` reply of a validated bundle: one entry per change, the unified diff and
-/// its BLAKE3. Shared by the tree path and the Inspector path (R-020 design D9).
-#[must_use]
-pub fn render_patch(bundle: &aos_store::PatchBundle) -> ValidatedPatchBundle {
+/// its BLAKE3. Shared by the tree path and the Inspector path (R-020 design D9). Contents are
+/// freed as they are rendered; a diff of more than `max_diff_bytes` is refused.
+pub fn render_patch(
+    bundle: aos_store::PatchBundle,
+    max_diff_bytes: usize,
+) -> Result<ValidatedPatchBundle, BackendError> {
     let mut entries = Vec::with_capacity(bundle.len());
-    let mut diff = String::new();
-    for change in bundle.changes() {
-        match change {
+    let mut diff = BoundedDiff {
+        out: Vec::new(),
+        max: max_diff_bytes,
+    };
+    for change in bundle.into_changes() {
+        let (path, kind, size_bytes) = match change {
             PatchFileChange::PutFile {
                 path,
                 contents,
                 modified,
                 ..
             } => {
-                let kind = if *modified { "modify" } else { "add" };
-                entries.push(ValidatedPatchEntry {
-                    path: path.clone(),
-                    kind,
-                    size_bytes: contents.len() as u64,
-                });
-                if *modified {
-                    diff.push_str(&format!("--- a/{path}\n+++ b/{path}\n"));
-                } else {
-                    diff.push_str(&format!("--- /dev/null\n+++ b/{path}\n"));
+                diff.put_header(&path, modified)?;
+                for line in contents.split_inclusive(|&b| b == b'\n') {
+                    // As `str::lines`: a `\r` only goes together with its `\n`.
+                    let line = match line.strip_suffix(b"\n") {
+                        Some(l) => l.strip_suffix(b"\r").unwrap_or(l),
+                        None => line,
+                    };
+                    diff.push(b"+")?;
+                    diff.push_lossy(line)?;
+                    diff.push(b"\n")?;
                 }
-                for line in String::from_utf8_lossy(contents).lines() {
-                    diff.push('+');
-                    diff.push_str(line);
-                    diff.push('\n');
-                }
+                (path, put_kind(modified), contents.len() as u64)
             }
             PatchFileChange::PutSymlink {
                 path,
                 target,
                 modified,
             } => {
-                let kind = if *modified { "modify" } else { "add" };
-                entries.push(ValidatedPatchEntry {
-                    path: path.clone(),
-                    kind,
-                    size_bytes: target.len() as u64,
-                });
-                if *modified {
-                    diff.push_str(&format!("--- a/{path}\n+++ b/{path}\n+{target}\n"));
-                } else {
-                    diff.push_str(&format!("--- /dev/null\n+++ b/{path}\n+{target}\n"));
-                }
+                diff.put_header(&path, modified)?;
+                diff.push(format!("+{target}\n").as_bytes())?;
+                (path, put_kind(modified), target.len() as u64)
             }
             PatchFileChange::Remove { path } => {
-                entries.push(ValidatedPatchEntry {
-                    path: path.clone(),
-                    kind: "delete",
-                    size_bytes: 0,
-                });
-                diff.push_str(&format!("--- a/{path}\n+++ /dev/null\n"));
+                diff.push(format!("--- a/{path}\n+++ /dev/null\n").as_bytes())?;
+                (path, "delete", 0)
             }
-        }
+        };
+        entries.push(ValidatedPatchEntry {
+            path,
+            kind,
+            size_bytes,
+        });
     }
 
-    let unified_diff = diff.into_bytes();
+    let unified_diff = diff.out;
     let blake3_hex = blake3::hash(&unified_diff).to_hex().to_string();
-    ValidatedPatchBundle {
+    Ok(ValidatedPatchBundle {
         unified_diff,
         entries,
         blake3_hex,
+    })
+}
+
+fn put_kind(modified: bool) -> &'static str {
+    if modified { "modify" } else { "add" }
+}
+
+struct BoundedDiff {
+    out: Vec<u8>,
+    max: usize,
+}
+
+impl BoundedDiff {
+    fn push(&mut self, bytes: &[u8]) -> Result<(), BackendError> {
+        if bytes.len() > self.max - self.out.len() {
+            return Err(BackendError::ResourceExhausted(format!(
+                "the rendered patch exceeds {} bytes",
+                self.max
+            )));
+        }
+        self.out.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    /// `String::from_utf8_lossy` without the copy, which can be three times as large.
+    fn push_lossy(&mut self, bytes: &[u8]) -> Result<(), BackendError> {
+        for chunk in bytes.utf8_chunks() {
+            self.push(chunk.valid().as_bytes())?;
+            if !chunk.invalid().is_empty() {
+                self.push("\u{fffd}".as_bytes())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn put_header(&mut self, path: &str, modified: bool) -> Result<(), BackendError> {
+        let header = if modified {
+            format!("--- a/{path}\n+++ b/{path}\n")
+        } else {
+            format!("--- /dev/null\n+++ b/{path}\n")
+        };
+        self.push(header.as_bytes())
     }
 }
 
@@ -2106,5 +2167,56 @@ impl SandboxBackend for NamespaceSandboxBackend {
             handle.destroy().map_err(|e| map_sandbox_error(world_id, e))?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod render_tests {
+    use aos_store::{PatchBundleValidator, RawPatchBundle};
+
+    use super::*;
+
+    fn bundle(files: &[&[u8]]) -> aos_store::PatchBundle {
+        let changes = files
+            .iter()
+            .enumerate()
+            .map(|(i, c)| PatchFileChange::PutFile {
+                path: format!("f{i}"),
+                contents: c.to_vec(),
+                executable: false,
+                modified: false,
+            })
+            .collect();
+        Untrusted::new(RawPatchBundle { changes })
+            .validate(&PatchBundleValidator::new(PatchPathValidator::default()))
+            .unwrap()
+    }
+
+    /// The lines are those of `String::from_utf8_lossy(..).lines()`.
+    #[test]
+    fn a_diff_has_the_lines_of_the_lossy_text() {
+        let files: &[&[u8]] = &[
+            b"",
+            b"\n",
+            b"a",
+            b"a\n",
+            b"a\r\nb\r",
+            b"\r\n\n\r",
+            b"\xff\n\xe4\xb8\n\xad\xe4\xb8\xad",
+            b"\xf0\x9f\x98",
+            b"x\r\r\ny",
+        ];
+        for f in files {
+            let mut want = String::from("--- /dev/null\n+++ b/f0\n");
+            for line in String::from_utf8_lossy(f).lines() {
+                want += &format!("+{line}\n");
+            }
+            let got = render_patch(bundle(&[f]), usize::MAX).unwrap();
+            assert_eq!(String::from_utf8(got.unified_diff.clone()).unwrap(), want, "{f:?}");
+            assert_eq!(got.entries[0].size_bytes, f.len() as u64);
+            render_patch(bundle(&[f]), got.unified_diff.len()).unwrap();
+            let e = render_patch(bundle(&[f]), got.unified_diff.len() - 1).unwrap_err();
+            assert!(matches!(e, BackendError::ResourceExhausted(_)), "{e:?}");
+        }
     }
 }

@@ -23,17 +23,27 @@ pub fn open(root: &Path) -> AgentdService {
 }
 
 pub fn open_with(root: &Path, sandbox: Arc<dyn SandboxBackend>) -> AgentdService {
+    open_seeded(root, sandbox, |_| {})
+}
+
+/// `seed` puts records in before the service starts.
+pub fn open_seeded(
+    root: &Path,
+    sandbox: Arc<dyn SandboxBackend>,
+    seed: impl FnOnce(&mut MetaEngine),
+) -> AgentdService {
     let tmpfs = root.join("tmpfs");
     std::fs::create_dir_all(&tmpfs).unwrap();
     let mut cfg = MetaConfig::new(root.join("meta"), root.join("pool"));
     cfg.allow_same_fs_for_testing = true;
-    let (engine, _) = MetaEngine::open_and_recover(
+    let (mut engine, _) = MetaEngine::open_and_recover(
         cfg,
         BootId::parse("33333333-3333-4333-8333-333333333333").unwrap(),
         Box::new(FsArtifactBackend::new(&tmpfs)),
         Arc::new(ManualClock::new(1_760_000_000_000)),
     )
     .unwrap();
+    seed(&mut engine);
     AgentdService::new(
         engine,
         Arc::new(LocalDevTreeBackend::new(root.join("worlds"))),
