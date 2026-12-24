@@ -23,7 +23,7 @@ use crate::model::{
 use crate::pool::PoolLock;
 use crate::tables::{
     self, FRAMES, HOLDS, IDEMPOTENCY, PENDING_RECLAIM, QUARANTINE, RawTable, ReclaimMark,
-    TIMELINES, WORLDS, begin_write, frame_key, hold_key, idem_key,
+    TIMELINES, WORLDS, begin_write, frame_key, hold_key, idem_key, timeline_key,
 };
 
 /// The single-writer metadata engine. Obtain one through [`MetaEngine::open_and_recover`].
@@ -325,10 +325,8 @@ fn timeline_cas(
     expected: Option<FrameId>,
     new_head: FrameId,
 ) -> Result<TimelineAdvance> {
-    let existing: Option<TimelineRecord> = tables::get_json(timelines, name)?;
-    if let Some(rec) = &existing {
-        check_owner(|| format!("timeline {name:?}"), &rec.owner, owner)?;
-    }
+    let key = timeline_key(owner, name);
+    let existing: Option<TimelineRecord> = tables::get_json(timelines, &key)?;
     let current = existing.map(|r| r.head);
     if current != expected {
         return Err(MetaError::TimelineCasMismatch {
@@ -348,7 +346,7 @@ fn timeline_cas(
         head: new_head,
         owner: owner.to_owned(),
     };
-    tables::put_json(timelines, name, &next)?;
+    tables::put_json(timelines, &key, &next)?;
     Ok(TimelineAdvance {
         timeline: name.to_owned(),
         previous: current,
@@ -409,6 +407,17 @@ impl MetaEngine {
         })
     }
 
+    /// The frames `keep` picks, in any state; the others are not kept in memory.
+    pub fn frames_where(
+        &self,
+        mut keep: impl FnMut(&FrameRecord) -> bool,
+    ) -> Result<Vec<FrameRecord>> {
+        self.read_table(FRAMES, |t| {
+            let picked = tables::scan_json_where(t, |_, r| keep(r))?;
+            Ok(picked.into_iter().map(|(_, r)| r).collect())
+        })
+    }
+
     /// Holds attached to a frame (pins show their persisted expiry).
     pub fn holds(&self, id: FrameId) -> Result<Vec<Hold>> {
         self.read_table(HOLDS, |t| {
@@ -421,16 +430,16 @@ impl MetaEngine {
         self.read_table(PENDING_RECLAIM, |t| Ok(t.get(frame_key(&id).as_str())?.is_some()))
     }
 
-    /// Current head of a timeline.
-    pub fn timeline_head(&self, name: &str) -> Result<Option<FrameId>> {
-        self.read_table(TIMELINES, |t| {
-            Ok(tables::get_json::<TimelineRecord, _>(t, name)?.map(|r| r.head))
-        })
+    /// Current head of `owner`'s timeline `name`.
+    pub fn timeline_head(&self, owner: &str, name: &str) -> Result<Option<FrameId>> {
+        Ok(self.timeline(owner, name)?.map(|r| r.head))
     }
 
-    /// Full record of a timeline (`head` and `owner`).
-    pub fn timeline(&self, name: &str) -> Result<Option<TimelineRecord>> {
-        self.read_table(TIMELINES, |t| tables::get_json(t, name))
+    /// Full record of `owner`'s timeline `name` (`head` and `owner`).
+    pub fn timeline(&self, owner: &str, name: &str) -> Result<Option<TimelineRecord>> {
+        self.read_table(TIMELINES, |t| {
+            tables::get_json(t, &timeline_key(owner, name))
+        })
     }
 
     /// One world (including tombstones).
@@ -487,10 +496,11 @@ impl MetaEngine {
             frames.remove(key.as_str())?;
             pending.remove(key.as_str())?;
             tables::clear_holds(&mut holds, &rec.frame_id)?;
-            for (ik, r) in tables::scan_json::<IdempotencyRecord, _>(&idem)? {
-                if r.prepared_frame == Some(rec.frame_id) {
-                    idem.remove(ik.as_str())?;
-                }
+            let of_frame = tables::scan_json_where(&idem, |_, r: &IdempotencyRecord| {
+                r.prepared_frame == Some(rec.frame_id)
+            })?;
+            for (ik, _) in of_frame {
+                idem.remove(ik.as_str())?;
             }
         }
         tx.commit()?;
@@ -899,8 +909,7 @@ impl MetaEngine {
     // ======================================================================== timelines
 
     /// Atomically move a timeline head (durable committed frames only), transferring the
-    /// `TimelineHead` hold. The first writer becomes the timeline owner; only the owner may
-    /// advance it, and only onto frames owned by the caller.
+    /// `TimelineHead` hold. Every owner has timelines of its own, which only point to its frames.
     pub fn advance_timeline_cas(
         &mut self,
         timeline: &str,
@@ -965,7 +974,7 @@ impl MetaEngine {
         Ok(out)
     }
 
-    /// Delete a timeline (owner-checked), releasing its `TimelineHead` hold on the former head.
+    /// Delete a timeline of `owner`, releasing its `TimelineHead` hold on the former head.
     pub fn delete_timeline(
         &mut self,
         timeline: &str,
@@ -988,14 +997,14 @@ impl MetaEngine {
             }
             let mut timelines = tx.open_table(TIMELINES)?;
             let mut holds = tx.open_table(HOLDS)?;
-            let rec: TimelineRecord = tables::get_json(&timelines, timeline)?
+            let key = timeline_key(owner, timeline);
+            let rec: TimelineRecord = tables::get_json(&timelines, &key)?
                 .ok_or_else(|| MetaError::TimelineNotFound(timeline.to_owned()))?;
-            check_owner(|| format!("timeline {timeline:?}"), &rec.owner, owner)?;
             let hold = Hold::TimelineHead {
                 timeline_name: timeline.to_owned(),
             };
             holds.remove(hold_key(&rec.head, &hold).as_str())?;
-            timelines.remove(timeline)?;
+            timelines.remove(key.as_str())?;
             idem_store(
                 &mut idem_t,
                 idem,
@@ -1148,12 +1157,10 @@ impl MetaEngine {
         }
 
         // Finish pending physical deletions.
-        let deleting: Vec<FrameRecord> = self
-            .frames()?
-            .into_iter()
-            .filter(|r| matches!(r.state, FrameState::Deleting { .. }))
-            .filter(|r| !pass.failed_frames.contains(&r.frame_id))
-            .collect();
+        let deleting = self.frames_where(|r| {
+            matches!(r.state, FrameState::Deleting { .. })
+                && !pass.failed_frames.contains(&r.frame_id)
+        })?;
         let mut budget = max_attempts.max(1);
         for rec in &deleting {
             if budget == 0 {
@@ -1318,7 +1325,11 @@ impl MetaEngine {
             let mut idem_t = tx.open_table(IDEMPOTENCY)?;
             let ttl = self.cfg.idempotency_ttl_ms;
             let mut replayed_worlds = HashSet::new();
-            for (key, r) in tables::scan_json::<IdempotencyRecord, _>(&idem_t)? {
+            // Decoded one at a time: a day of requests is not held in memory.
+            let mut stale = Vec::new();
+            for item in idem_t.iter()? {
+                let (key, v) = item?;
+                let r: IdempotencyRecord = serde_json::from_slice(v.value())?;
                 let mut expires_at = r.recorded_at_ms.saturating_add(ttl);
                 if let IdemResponse::World(id) = &r.response {
                     // Forgetting the key of a running world would let a retry create a second
@@ -1333,20 +1344,23 @@ impl MetaEngine {
                     }
                 }
                 if expires_at <= now_ms {
-                    idem_t.remove(key.as_str())?;
-                    report.idempotency_purged += 1;
+                    stale.push(key.value().to_owned());
                 }
             }
-            for (key, w) in tables::scan_json::<WorldRecord, _>(&worlds)? {
-                if !replayed_worlds.contains(&w.world_id)
+            for key in &stale {
+                idem_t.remove(key.as_str())?;
+            }
+            report.idempotency_purged += stale.len();
+            let tombstones = tables::scan_json_where(&worlds, |_, w: &WorldRecord| {
+                !replayed_worlds.contains(&w.world_id)
                     && w.state.ended_at_ms().is_some_and(|t| {
                         t.saturating_add(self.cfg.world_tombstone_ttl_ms) <= now_ms
                     })
-                {
-                    worlds.remove(key.as_str())?;
-                    report.tombstones_purged += 1;
-                }
+            })?;
+            for (key, _) in &tombstones {
+                worlds.remove(key.as_str())?;
             }
+            report.tombstones_purged += tombstones.len();
         }
         if report.idempotency_purged == 0 && report.tombstones_purged == 0 {
             tx.abort()?;

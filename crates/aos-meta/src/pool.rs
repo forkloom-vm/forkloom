@@ -196,7 +196,8 @@ pub(crate) fn open_or_init_db(cfg: &MetaConfig) -> Result<(Database, PoolId)> {
                 let schema: Option<u32> = tables::get_json(&sys, SYS_SCHEMA)?;
                 match (pool_uuid, meta_uuid) {
                     (Some(p), Some(m)) if p == m => {
-                        if schema != Some(SCHEMA_VERSION) {
+                        // An older one is migrated by R1, after every read-only check passed.
+                        if !tables::schema_supported(schema) {
                             return Err(MetaError::UnsupportedSchema {
                                 found: schema,
                                 supported: SCHEMA_VERSION,
@@ -226,7 +227,7 @@ pub(crate) fn open_or_init_db(cfg: &MetaConfig) -> Result<(Database, PoolId)> {
         let schema: Option<u32> = tables::get_json(&sys, SYS_SCHEMA)?;
         match (pool_uuid, meta_uuid) {
             (Some(p), Some(m)) if p == m => {
-                if schema != Some(SCHEMA_VERSION) {
+                if !tables::schema_supported(schema) {
                     return Err(MetaError::UnsupportedSchema {
                         found: schema,
                         supported: SCHEMA_VERSION,

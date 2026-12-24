@@ -237,7 +237,7 @@ impl AgentdService {
                 if matches!(rec.state, FrameState::Committed { .. }) {
                     let frame = self.frame_to_proto(&meta, &rec)?;
                     let tl = if let Some(t) = &req.timeline {
-                        meta.timeline(&t.timeline)
+                        meta.timeline(&req.owner, &t.timeline)
                             .map_err(map_meta_error)?
                             .map(|r| TimelineInfo {
                                 name: t.timeline.clone(),

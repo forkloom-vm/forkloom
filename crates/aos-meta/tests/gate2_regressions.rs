@@ -336,7 +336,7 @@ fn p0_5_preflight_check_guarantees_zero_mutation_before_r1_r2_r3_r5() {
         h.try_open(boot_b()),
         Err(MetaError::UnsupportedSchema {
             found: Some(99),
-            supported: 1
+            supported: 2
         })
     ));
     assert_eq!(std::fs::read(h.cfg.db_path()).unwrap(), tampered_bytes);
@@ -370,17 +370,18 @@ fn p1_1_timeline_ownership_and_delete_timeline() {
     e.advance_timeline_cas("main", "alice", None, f_alice, None)
         .unwrap();
     assert_eq!(
-        e.timeline("main").unwrap(),
+        e.timeline("alice", "main").unwrap(),
         Some(TimelineRecord {
             head: f_alice,
             owner: "alice".into(),
         })
     );
 
-    // Bob cannot hijack Alice's timeline onto Bob's frame (either via advance_timeline_cas or commit_frame).
+    // Bob's "main" is another timeline, which does not exist: he cannot move Alice's onto his
+    // frame (either via advance_timeline_cas or commit_frame).
     assert!(matches!(
         e.advance_timeline_cas("main", "bob", Some(f_alice), f_bob, None),
-        Err(MetaError::OwnerMismatch { .. })
+        Err(MetaError::TimelineCasMismatch { actual: None, .. })
     ));
     let p_bob2 = e
         .prepare_frame(
@@ -396,14 +397,14 @@ fn p1_1_timeline_ownership_and_delete_timeline() {
     });
     assert!(matches!(
         e.commit_frame(&c_bob2, b_bob2, None),
-        Err(MetaError::OwnerMismatch { .. })
+        Err(MetaError::TimelineCasMismatch { actual: None, .. })
     ));
-    assert_eq!(e.timeline_head("main").unwrap(), Some(f_alice));
+    assert_eq!(e.timeline_head("alice", "main").unwrap(), Some(f_alice));
 
     // Bob cannot delete Alice's timeline; deleting an unknown timeline returns TimelineNotFound.
     assert!(matches!(
         e.delete_timeline("main", "bob", None),
-        Err(MetaError::OwnerMismatch { .. })
+        Err(MetaError::TimelineNotFound(name)) if name == "main"
     ));
     assert!(matches!(
         e.delete_timeline("unknown", "alice", None),
@@ -421,7 +422,7 @@ fn p1_1_timeline_ownership_and_delete_timeline() {
         f_alice,
         "idempotent replay of delete_timeline"
     );
-    assert!(e.timeline("main").unwrap().is_none());
+    assert!(e.timeline("alice", "main").unwrap().is_none());
     assert!(e.holds(f_alice).unwrap().is_empty());
 }
 

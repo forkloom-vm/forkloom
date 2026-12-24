@@ -1,0 +1,105 @@
+{
+  "frames": {
+    "1axer4hnyqe5f5wv1w4jz0vq2r": {
+      "frame_id": "1axer4hnyqe5f5wv1w4jz0vq2r",
+      "state": {
+        "Committed": {
+          "boot_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+          "committed_at_ms": 1700000000000,
+          "created_epoch": 1,
+          "disk_clean": true,
+          "durability": "Durable",
+          "labels": {},
+          "objects": [
+            {
+              "frame": "1axer4hnyqe5f5wv1w4jz0vq2r",
+              "kind": "TreeSubvol"
+            }
+          ],
+          "owner": "alice",
+          "parent": null
+        }
+      }
+    },
+    "1d04cmbec9s59mcmemajd3hwr3": {
+      "frame_id": "1d04cmbec9s59mcmemajd3hwr3",
+      "state": {
+        "Committed": {
+          "boot_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+          "committed_at_ms": 1700000000000,
+          "created_epoch": 1,
+          "disk_clean": true,
+          "durability": "Durable",
+          "labels": {},
+          "objects": [
+            {
+              "frame": "1d04cmbec9s59mcmemajd3hwr3",
+              "kind": "TreeSubvol"
+            }
+          ],
+          "owner": "bob",
+          "parent": null
+        }
+      }
+    }
+  },
+  "holds": {
+    "1axer4hnyqe5f5wv1w4jz0vq2r/timeline:main": {
+      "TimelineHead": {
+        "timeline_name": "main"
+      }
+    },
+    "1d04cmbec9s59mcmemajd3hwr3/timeline:dev": {
+      "TimelineHead": {
+        "timeline_name": "dev"
+      }
+    }
+  },
+  "idempotency": {
+    "alice\u0000adv-1": {
+      "digest_hex": "868a0573f07e154497c65a1d89a4ae6292696b1db984bfe411ba6fa474847545",
+      "op": "advance_timeline",
+      "prepared_frame": null,
+      "recorded_at_ms": 1700000000000,
+      "response": {
+        "TimelineAdvanced": {
+          "head": "1axer4hnyqe5f5wv1w4jz0vq2r",
+          "previous": null,
+          "timeline": "main"
+        }
+      }
+    },
+    "bob\u0000adv-1": {
+      "digest_hex": "c9882e5facebc177d6c9f5b0b45abe5e9e0ff953b03f0619e91cc8b563903f49",
+      "op": "advance_timeline",
+      "prepared_frame": null,
+      "recorded_at_ms": 1700000000000,
+      "response": {
+        "TimelineAdvanced": {
+          "head": "1d04cmbec9s59mcmemajd3hwr3",
+          "previous": null,
+          "timeline": "dev"
+        }
+      }
+    }
+  },
+  "pending_reclaim": {},
+  "quarantine": {},
+  "system": {
+    "daemon_epoch": 1,
+    "last_boot": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    "pool_uuid": "9071d044-887e-835f-228d-bb7fcd1629da",
+    "schema": 1
+  },
+  "timelines": {
+    "dev": {
+      "head": "1d04cmbec9s59mcmemajd3hwr3",
+      "owner": "bob"
+    },
+    "main": {
+      "head": "1axer4hnyqe5f5wv1w4jz0vq2r",
+      "owner": "alice"
+    }
+  },
+  "worlds": {}
+}

@@ -479,20 +479,21 @@ impl MetaEngine {
         {
             let mut worlds = tx.open_table(WORLDS)?;
             let mut holds = tx.open_table(HOLDS)?;
-            for (_, w) in tables::scan_json::<WorldRecord, _>(&worlds)? {
-                if w.owner == owner && w.state.is_running() && labels_match(&w.labels, selector) {
-                    ids.push(w.world_id);
-                    end_world(
-                        &mut worlds,
-                        &mut holds,
-                        w,
-                        now,
-                        WorldEndReason::BatchSelector {
-                            by: owner.into(),
-                            selector: selector.clone(),
-                        },
-                    )?;
-                }
+            let picked = tables::scan_json_where(&worlds, |_, w: &WorldRecord| {
+                w.owner == owner && w.state.is_running() && labels_match(&w.labels, selector)
+            })?;
+            for (_, w) in picked {
+                ids.push(w.world_id);
+                end_world(
+                    &mut worlds,
+                    &mut holds,
+                    w,
+                    now,
+                    WorldEndReason::BatchSelector {
+                        by: owner.into(),
+                        selector: selector.clone(),
+                    },
+                )?;
             }
         }
         tx.commit()?;
@@ -503,6 +504,16 @@ impl MetaEngine {
     }
 
     // ======================================================================== pins
+
+    /// How many pins `owner` holds, whether or not their lease ran out since the last garbage
+    /// collection.
+    #[must_use]
+    pub fn pin_count(&self, owner: &str) -> usize {
+        self.pin_leases
+            .values()
+            .filter(|l| l.owner == owner)
+            .count()
+    }
 
     /// Attach (or refresh) a pin on a committed frame.
     pub fn pin_frame(&mut self, frame: FrameId, spec: &PinSpec) -> Result<Hold> {

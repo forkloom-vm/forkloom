@@ -194,6 +194,7 @@ fn r1_epoch_boot_pins(
     ensure_tables(&tx)?;
     let out = {
         let mut sys = tx.open_table(SYSTEM)?;
+        tables::migrate_schema(&tx, &mut sys)?;
         let mut frames = tx.open_table(FRAMES)?;
         let mut holds = tx.open_table(HOLDS)?;
         let mut pending = tx.open_table(PENDING_RECLAIM)?;
@@ -433,7 +434,9 @@ impl MetaEngine {
         {
             let mut worlds = tx.open_table(WORLDS)?;
             let mut holds = tx.open_table(HOLDS)?;
-            for (key, mut w) in tables::scan_json::<WorldRecord, _>(&worlds)? {
+            let running =
+                tables::scan_json_where(&worlds, |_, w: &WorldRecord| w.state.is_running())?;
+            for (key, mut w) in running {
                 let WorldState::Running { epoch } = w.state else {
                     continue;
                 };
@@ -457,11 +460,7 @@ impl MetaEngine {
 
     /// R3: I4 — every `Preparing` frame is destroyed, never completed.
     fn r3_rollback_preparing(&mut self, s: &mut RecoverySummary) -> Result<()> {
-        let preparing: Vec<FrameRecord> = self
-            .frames()?
-            .into_iter()
-            .filter(|r| matches!(r.state, FrameState::Preparing { .. }))
-            .collect();
+        let preparing = self.frames_where(|r| matches!(r.state, FrameState::Preparing { .. }))?;
         if preparing.is_empty() {
             return Ok(());
         }
@@ -487,10 +486,11 @@ impl MetaEngine {
                     holds.remove(hold_key(&p, &hold).as_str())?;
                 }
             }
-            for (key, r) in tables::scan_json::<IdempotencyRecord, _>(&idem)? {
-                if r.prepared_frame.is_some_and(|f| ids.contains(&f)) {
-                    idem.remove(key.as_str())?;
-                }
+            let rolled_back = tables::scan_json_where(&idem, |_, r: &IdempotencyRecord| {
+                r.prepared_frame.is_some_and(|f| ids.contains(&f))
+            })?;
+            for (key, _) in rolled_back {
+                idem.remove(key.as_str())?;
             }
         }
         tx.commit()?;
@@ -535,11 +535,7 @@ impl MetaEngine {
         }
         tx.commit()?;
 
-        let deleting: Vec<FrameRecord> = self
-            .frames()?
-            .into_iter()
-            .filter(|r| matches!(r.state, FrameState::Deleting { .. }))
-            .collect();
+        let deleting = self.frames_where(|r| matches!(r.state, FrameState::Deleting { .. }))?;
         for rec in &deleting {
             self.complete_deletion(rec)?;
             s.deleting_completed += 1;

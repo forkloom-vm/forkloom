@@ -6,7 +6,7 @@
 //! | `frames` | frame base32 | [`FrameRecord`] |
 //! | `holds` | `<frame base32>/<hold key>` | [`Hold`] |
 //! | `pending_reclaim` | frame base32 | [`ReclaimMark`] |
-//! | `timelines` | timeline name | [`TimelineRecord`](crate::model::TimelineRecord) |
+//! | `timelines` | `<owner>\u{1f}<timeline name>` | [`TimelineRecord`](crate::model::TimelineRecord) |
 //! | `worlds` | world base32 | [`WorldRecord`] |
 //! | `idempotency` | `<owner>\0<request id>` | [`IdempotencyRecord`] |
 //! | `quarantine` | `epoch-<n>/<name>` | [`QuarantineRecord`] |
@@ -17,9 +17,11 @@ use redb::{
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::error::Result;
+use crate::error::{MetaError, Result};
 use crate::idempotency::IdempotencyRecord;
-use crate::model::{FrameRecord, Hold, IdempotencyKey, QuarantineRecord, WorldRecord};
+use crate::model::{
+    FrameRecord, Hold, IdempotencyKey, QuarantineRecord, TimelineRecord, WorldRecord,
+};
 
 /// Raw table type used everywhere: string keys, JSON values.
 pub(crate) type Def = TableDefinition<'static, &'static str, &'static [u8]>;
@@ -50,7 +52,9 @@ pub(crate) const SYS_POOL_UUID: &str = "pool_uuid";
 pub(crate) const SYS_DAEMON_EPOCH: &str = "daemon_epoch";
 pub(crate) const SYS_LAST_BOOT: &str = "last_boot";
 pub(crate) const SYS_SCHEMA: &str = "schema";
-pub(crate) const SCHEMA_VERSION: u32 = 1;
+/// Timelines were keyed by their name alone; [`migrate_schema`] rewrites them.
+const SCHEMA_V1: u32 = 1;
+pub(crate) const SCHEMA_VERSION: u32 = 2;
 
 /// A deferred delete request on a held frame.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,6 +80,38 @@ pub(crate) fn ensure_tables(tx: &WriteTransaction) -> Result<()> {
         tx.open_table(def)?;
     }
     Ok(())
+}
+
+/// Whether this version opens a database of `schema`, after [`migrate_schema`] if it is older.
+pub(crate) fn schema_supported(schema: Option<u32>) -> bool {
+    matches!(schema, Some(SCHEMA_V1 | SCHEMA_VERSION))
+}
+
+/// Bring a [`schema_supported`] database to [`SCHEMA_VERSION`] within `tx`.
+pub(crate) fn migrate_schema(tx: &WriteTransaction, sys: &mut RawTable<'_>) -> Result<()> {
+    if get_json::<u32, _>(sys, SYS_SCHEMA)? != Some(SCHEMA_V1) {
+        return Ok(());
+    }
+    let mut timelines = tx.open_table(TIMELINES)?;
+    for (name, rec) in scan_json::<TimelineRecord, _>(&timelines)? {
+        // `validate_name` never let one in; a composite key would be ambiguous with it.
+        if name.contains(TIMELINE_KEY_SEP) || rec.owner.contains(TIMELINE_KEY_SEP) {
+            return Err(MetaError::Codec(format!(
+                "timeline {name:?} of owner {:?} has a control character",
+                rec.owner
+            )));
+        }
+        timelines.remove(name.as_str())?;
+        put_json(&mut timelines, &timeline_key(&rec.owner, &name), &rec)?;
+    }
+    put_json(sys, SYS_SCHEMA, &SCHEMA_VERSION)
+}
+
+const TIMELINE_KEY_SEP: char = '\u{1f}';
+
+/// Owners and names hold no control characters (`validate_name`), so keys are unambiguous.
+pub(crate) fn timeline_key(owner: &str, name: &str) -> String {
+    format!("{owner}{TIMELINE_KEY_SEP}{name}")
 }
 
 pub(crate) fn frame_key(f: &FrameId) -> String {
@@ -110,9 +146,8 @@ pub(crate) fn parse_hold_key_frame(key: &str) -> Result<FrameId> {
     let prefix = key
         .get(..aos_types::id::BASE32_LEN)
         .filter(|_| key.as_bytes().get(aos_types::id::BASE32_LEN) == Some(&b'/'))
-        .ok_or_else(|| crate::error::MetaError::Codec(format!("malformed hold key {key:?}")))?;
-    FrameId::from_base32(prefix)
-        .map_err(|e| crate::error::MetaError::Codec(format!("hold key {key:?}: {e}")))
+        .ok_or_else(|| MetaError::Codec(format!("malformed hold key {key:?}")))?;
+    FrameId::from_base32(prefix).map_err(|e| MetaError::Codec(format!("hold key {key:?}: {e}")))
 }
 
 pub(crate) fn get_json<T, Tbl>(t: &Tbl, key: &str) -> Result<Option<T>>
@@ -142,10 +177,26 @@ where
     T: DeserializeOwned,
     Tbl: ReadableTable<&'static str, &'static [u8]>,
 {
+    scan_json_where(t, |_, _| true)
+}
+
+/// The rows `keep` picks. Every other row is dropped before the next one is decoded, so the
+/// size of a table does not become memory.
+pub(crate) fn scan_json_where<T, Tbl>(
+    t: &Tbl,
+    mut keep: impl FnMut(&str, &T) -> bool,
+) -> Result<Vec<(String, T)>>
+where
+    T: DeserializeOwned,
+    Tbl: ReadableTable<&'static str, &'static [u8]>,
+{
     let mut out = Vec::new();
     for item in t.iter()? {
         let (k, v) = item?;
-        out.push((k.value().to_owned(), serde_json::from_slice(v.value())?));
+        let rec = serde_json::from_slice(v.value())?;
+        if keep(k.value(), &rec) {
+            out.push((k.value().to_owned(), rec));
+        }
     }
     Ok(out)
 }

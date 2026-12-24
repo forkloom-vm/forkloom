@@ -197,7 +197,7 @@ fn volatile_frames_can_never_become_timeline_heads() {
         e.advance_timeline_cas("main", "alice", None, v, None),
         Err(MetaError::VolatileInTimelineForbidden(f)) if f == v
     ));
-    assert_eq!(e.timeline_head("main").unwrap(), None);
+    assert_eq!(e.timeline_head("alice", "main").unwrap(), None);
 
     // Same rule inside the atomic commit path.
     let p = e
@@ -221,7 +221,7 @@ fn volatile_frames_can_never_become_timeline_heads() {
         e.commit_frame(&req, bundle, None),
         Err(MetaError::VolatileInTimelineForbidden(_))
     ));
-    assert_eq!(e.timeline_head("main").unwrap(), None);
+    assert_eq!(e.timeline_head("alice", "main").unwrap(), None);
 }
 
 #[test]
@@ -337,7 +337,7 @@ fn timeline_cas_moves_the_head_hold_atomically() {
     assert_eq!(adv.previous, Some(a));
     assert!(e.holds(a).unwrap().is_empty());
     assert_eq!(e.holds(b).unwrap(), vec![head("main")]);
-    assert_eq!(e.timeline_head("main").unwrap(), Some(b));
+    assert_eq!(e.timeline_head("alice", "main").unwrap(), Some(b));
 
     // Atomic commit + CAS.
     let p = e
@@ -357,7 +357,7 @@ fn timeline_cas_moves_the_head_hold_atomically() {
     assert!(e.holds(b).unwrap().is_empty());
     drop(e);
     let (e, _) = h.open(boot_a());
-    assert_eq!(e.timeline_head("main").unwrap(), Some(p.frame_id));
+    assert_eq!(e.timeline_head("alice", "main").unwrap(), Some(p.frame_id));
 }
 
 #[test]
@@ -386,7 +386,7 @@ fn failed_cas_inside_commit_leaves_the_frame_preparing() {
         e.frame(p.frame_id).unwrap().unwrap().state,
         FrameState::Preparing { .. }
     ));
-    assert_eq!(e.timeline_head("main").unwrap(), Some(a));
+    assert_eq!(e.timeline_head("alice", "main").unwrap(), Some(a));
 }
 
 #[test]

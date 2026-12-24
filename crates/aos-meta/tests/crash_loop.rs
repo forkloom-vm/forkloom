@@ -291,7 +291,7 @@ fn fifty_rounds_of_random_crashes_keep_metadata_and_pool_in_lockstep() {
         );
         assert_eq!(h.quarantine_entries().len(), quarantined_live, "round {round}: quarantine");
         assert_eq!(e.quarantine_records().unwrap().len(), quarantined_live);
-        assert_eq!(e.timeline_head("main").unwrap(), m.head);
+        assert_eq!(e.timeline_head("alice", "main").unwrap(), m.head);
         for f in m.frames.keys() {
             assert_eq!(e.is_marked_for_reclaim(*f).unwrap(), m.marked.contains(f));
             assert_eq!(e.holds(*f).unwrap().len(), usize::from(m.pinned.contains(f)) + usize::from(m.head == Some(*f)));

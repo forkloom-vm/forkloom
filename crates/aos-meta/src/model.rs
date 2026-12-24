@@ -540,7 +540,7 @@ pub struct PinSpec {
     pub lease_ttl_ms: u64,
 }
 
-/// A row of the `TIMELINES` table. The first writer of a timeline becomes its owner; only the
+/// A row of the `TIMELINES` table, keyed by owner and name; only the
 /// owner may move or delete it, and only onto frames it owns.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimelineRecord {

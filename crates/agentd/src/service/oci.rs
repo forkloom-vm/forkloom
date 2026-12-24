@@ -304,7 +304,7 @@ impl AgentdService {
             {
                 let frame = self.frame_to_proto(&meta, &rec)?;
                 let timeline = match &req.timeline {
-                    Some(t) => meta.timeline(&t.timeline).map_err(map_meta_error)?.map(|r| {
+                    Some(t) => meta.timeline(&req.owner, &t.timeline).map_err(map_meta_error)?.map(|r| {
                         TimelineInfo {
                             name: t.timeline.clone(),
                             owner: r.owner,
