@@ -25,6 +25,7 @@ forkloom/
 │   ├── aos-unpack/            # Static musl worker that unpacks ImportTar / ImportOci input in isolation
 │   ├── agentd/                # Host control daemon (gRPC over Unix Domain Socket)
 │   └── aos-cli/               # Command-line interface (`aos`)
+├── deploy/k8s/                # agentd on Kubernetes: DaemonSet, admission policy and their README
 ├── guest-image/               # Guest Linux kernel (.config >= 5.18), Inspector initramfs & GPLv2 compliance scripts
 ├── sdk/
 │   ├── python/                # Thin Python gRPC client (RL / SWE-bench primary SDK)

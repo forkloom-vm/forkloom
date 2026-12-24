@@ -1,0 +1,8 @@
+# agentd needs CAP_SYS_ADMIN and hostPath volumes. Nobody but cluster administrators may create
+# Pods, or exec into them, in this namespace.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: forkloom-system
+  labels:
+    pod-security.kubernetes.io/enforce: privileged

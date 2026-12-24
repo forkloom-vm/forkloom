@@ -1,0 +1,11 @@
+# The owners: each name is the name of the namespace whose Pods may use the owner's socket.
+# agentd reads a change within about a minute and a half, without a restart. Closing an owner's
+# socket this way keeps its frames; put the name back to get at them again.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: forkloom-owners
+  namespace: forkloom-system
+data:
+  owners.json: |
+    {"owners": ["team-a"]}

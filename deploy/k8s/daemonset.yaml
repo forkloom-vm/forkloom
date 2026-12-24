@@ -1,0 +1,93 @@
+# agentd, on every node with the label forkloom.dev/node=true. README.md says how to prepare one.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: agentd
+  namespace: forkloom-system
+spec:
+  selector:
+    matchLabels: {app.kubernetes.io/name: forkloom-agentd}
+  # A new agentd ends every sandbox of its node, so an administrator updates one node at a time,
+  # by deleting its Pod.
+  updateStrategy: {type: OnDelete}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: forkloom-agentd}
+    spec:
+      nodeSelector: {forkloom.dev/node: "true"}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      # agentd needs up to 15 seconds.
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        seccompProfile: {type: Unconfined}
+        appArmorProfile: {type: Unconfined}
+      initContainers:
+        # Worlds get this file as a bind mount, which an image layer (overlayfs) does not allow.
+        # Those that still run keep the old one.
+        - name: guest-agent
+          image: registry.example.com/forkloom-agentd:TAG # made with build-image.sh
+          command: [/bin/sh, -c, "cp /usr/local/bin/aos-guest /node-bin/.aos-guest.new && mv -f /node-bin/.aos-guest.new /node-bin/aos-guest"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: bin, mountPath: /node-bin}
+            # Not read: without this file on the node the Pod must not start.
+            - {name: oom-policy, mountPath: /oom-policy.conf, readOnly: true}
+      containers:
+        - name: agentd
+          image: registry.example.com/forkloom-agentd:TAG
+          args:
+            - --backend=production
+            - --container-cgroup
+            - --guest-agent-host-bin=/var/lib/forkloom/bin/aos-guest
+            - --owners-file=/etc/forkloom/owners.json
+            # Memory: agentd keeps the reserve; the rest of the container's limit is given out in
+            # whole places, one for each running world, import or materialization:
+            #   (8 GiB - 1 GiB) / 1 GiB = 7 places.
+            # Leave places for imports, and let no owner have all of the others:
+            #   two owners with 3 worlds each, and one import.
+            - --agentd-memory-reserve-mib=1024
+            - --world-memory-max-mib=1024
+            - --unpack-memory-max-mib=1024
+            - --materialize-memory-max-mib=1024
+            - --max-worlds-per-owner=3
+          resources:
+            requests: {cpu: "1", memory: 8Gi}
+            limits: {memory: 8Gi}
+          securityContext:
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+              add: [SYS_ADMIN, SETUID, SETGID]
+          readinessProbe:
+            exec: {command: [aos, version]}
+            periodSeconds: 5
+            timeoutSeconds: 5
+          volumeMounts:
+            - {name: run, mountPath: /run}
+            - {name: sockets, mountPath: /run/forkloom}
+            - {name: pool, mountPath: /var/lib/forkloom/pool}
+            - {name: meta, mountPath: /var/lib/forkloom/meta}
+            - {name: bin, mountPath: /var/lib/forkloom/bin, readOnly: true}
+            # A directory, not a subPath: that would never change.
+            - {name: owners, mountPath: /etc/forkloom, readOnly: true}
+      volumes:
+        - name: run
+          emptyDir: {}
+        - name: sockets
+          hostPath: {path: /run/forkloom, type: DirectoryOrCreate}
+        # The administrator makes and mounts it; agentd refuses anything but Btrfs.
+        - name: pool
+          hostPath: {path: /var/lib/forkloom/pool, type: Directory}
+        - name: meta
+          hostPath: {path: /var/lib/forkloom/meta, type: DirectoryOrCreate}
+        - name: bin
+          hostPath: {path: /var/lib/forkloom/bin, type: DirectoryOrCreate}
+        # 50-forkloom.conf says why.
+        - name: oom-policy
+          hostPath: {path: /etc/systemd/system/cri-containerd-.scope.d/50-forkloom.conf, type: File}
+        - name: owners
+          configMap: {name: forkloom-owners}

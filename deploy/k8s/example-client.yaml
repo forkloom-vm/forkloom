@@ -1,0 +1,34 @@
+# An owner's namespace and a Pod in it that may use agentd:
+#   kubectl -n team-a exec forkloom-client -- aos version
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: team-a # in the list of owners.yaml
+  labels:
+    forkloom.dev/owner: "true" # puts policy.yaml in force
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: forkloom-client
+  namespace: team-a
+spec:
+  # Frames and worlds exist on one node only. With more than one, keep the Pod on the node that has
+  # them, for instance with kubernetes.io/hostname.
+  nodeSelector: {forkloom.dev/node: "true"}
+  automountServiceAccountToken: false
+  securityContext: {runAsNonRoot: true, runAsUser: 1000}
+  containers:
+    - name: client
+      image: registry.example.com/forkloom-agentd:TAG # any image with `aos` or an SDK in it
+      command: [sleep, infinity]
+      env:
+        # Without it `aos` calls itself "default", and is refused.
+        - {name: FORKLOOM_OWNER, value: team-a}
+      volumeMounts:
+        - {name: forkloom, mountPath: /run/forkloom, readOnly: true}
+  volumes:
+    # The directory, not the socket in it: agentd makes a new socket when it starts. Until agentd has
+    # made the directory, the Pod waits.
+    - name: forkloom
+      hostPath: {path: /run/forkloom/owners/team-a, type: Directory}
