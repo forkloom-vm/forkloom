@@ -156,6 +156,7 @@ mod linux {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Instant;
 
+    use aos_sandbox::SandboxError;
     use aos_sandbox::materialize_worker::{
         MKE2FS_NO_MTAB_WARNING, MaterializeJob, run_materialize,
     };
@@ -205,7 +206,12 @@ mod linux {
             };
             let outcome =
                 run_materialize(&settings.worker, &job, &|| cancel.load(Ordering::Relaxed))
-                    .map_err(|e| BackendError::Internal(format!("materialize worker: {e}")))?;
+                    .map_err(|e| match e {
+                        SandboxError::ResourceExhausted(why) => {
+                            BackendError::ResourceExhausted(why)
+                        }
+                        e => BackendError::Internal(format!("materialize worker: {e}")),
+                    })?;
             if outcome.succeeded() {
                 return Ok(());
             }

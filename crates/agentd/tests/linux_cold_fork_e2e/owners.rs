@@ -64,7 +64,7 @@ impl Drop for Reserve {
 }
 
 /// A connection whose client takes in next to nothing it does not ask for.
-async fn connect(socket: PathBuf) -> Channel {
+pub(super) async fn connect(socket: PathBuf) -> Channel {
     Endpoint::try_from("http://[::]:1")
         .unwrap()
         .initial_stream_window_size(65_535)
@@ -86,15 +86,19 @@ async fn connections(socket: &Path) -> Vec<Channel> {
     all
 }
 
-async fn import(c: &Channel, tar: Vec<u8>) -> String {
+pub(super) fn tar_msgs(tar: &[u8]) -> Vec<ImportTarRequest> {
     let mut msgs = vec![ImportTarRequest {
         chunk: Some(import_tar_request::Chunk::Header(ImportTarHeader::default())),
     }];
     msgs.extend(tar.chunks(64 * 1024).map(|c| ImportTarRequest {
         chunk: Some(import_tar_request::Chunk::Data(c.to_vec())),
     }));
+    msgs
+}
+
+pub(super) async fn import(c: &Channel, tar: Vec<u8>) -> String {
     FrameServiceClient::new(c.clone())
-        .import_tar(tokio_stream::iter(msgs))
+        .import_tar(tokio_stream::iter(tar_msgs(&tar)))
         .await
         .unwrap()
         .into_inner()
@@ -103,7 +107,7 @@ async fn import(c: &Channel, tar: Vec<u8>) -> String {
         .frame_id
 }
 
-async fn world(c: &Channel, base: &str) -> ExecRequest {
+pub(super) async fn world(c: &Channel, base: &str) -> ExecRequest {
     let w = WorldServiceClient::new(c.clone())
         .create_world(CreateWorldRequest {
             base_frame_id: base.into(),
@@ -138,7 +142,7 @@ async fn checkpoint(c: &Channel, w: &ExecRequest) -> String {
         .frame_id
 }
 
-fn sh(req: &ExecRequest, script: &str) -> ExecRequest {
+pub(super) fn sh(req: &ExecRequest, script: &str) -> ExecRequest {
     ExecRequest {
         argv: ["/bin/busybox", "sh", "-c", script]
             .map(str::to_owned)
@@ -147,7 +151,7 @@ fn sh(req: &ExecRequest, script: &str) -> ExecRequest {
     }
 }
 
-async fn done(c: &Channel, req: ExecRequest) {
+pub(super) async fn done(c: &Channel, req: ExecRequest) {
     let mut events = WorldServiceClient::new(c.clone())
         .exec(req)
         .await
@@ -158,7 +162,9 @@ async fn done(c: &Channel, req: ExecRequest) {
         last = e.event;
     }
     match last {
-        Some(exec_event::Event::Result(r)) => assert_eq!(r.exit_code, 0, "{r:?}"),
+        Some(exec_event::Event::Result(r)) => {
+            assert!(r.has_exit_code && r.exit_code == 0, "{r:?}");
+        }
         other => panic!("{other:?}"),
     }
 }
@@ -221,7 +227,7 @@ fn start(h: &mut E2eHarness, agentd: &Path, owners: &[&str]) {
     });
 }
 
-fn socket_of(h: &E2eHarness, owner: &str) -> PathBuf {
+pub(super) fn socket_of(h: &E2eHarness, owner: &str) -> PathBuf {
     let dir = h.sock_path.with_file_name("owners");
     dir.join(owner).join("agentd.sock")
 }

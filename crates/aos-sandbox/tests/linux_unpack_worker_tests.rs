@@ -45,6 +45,7 @@ impl Scratch {
             cgroup_root,
             epoch: 7,
             memory_max: 256 * 1024 * 1024,
+            memory_total: None,
             spawn_timeout: Duration::from_secs(5),
         };
         assert_eq!(unpack_worker_unavailable(&cfg), None);

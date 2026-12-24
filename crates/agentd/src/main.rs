@@ -24,6 +24,8 @@ use agentd::backend::{
     DEFAULT_STALE_KILL_TIMEOUT,
 };
 #[cfg(target_os = "linux")]
+use agentd::container::Container;
+#[cfg(target_os = "linux")]
 use agentd::egress::{Egress, EgressSettings};
 use agentd::host_lock::{acquire_host_lock, DEFAULT_HOST_LOCK_PATH};
 #[cfg(target_os = "linux")]
@@ -43,7 +45,7 @@ use agentd::service::{
     AgentdService, DEFAULT_MAX_CONCURRENT_INSPECTIONS, DEFAULT_MAX_CONCURRENT_TAR_IMPORTS,
 };
 use agentd::unpack::UnpackSettings;
-use aos_sandbox::unpack_worker::UnpackWorkerConfig;
+use aos_sandbox::unpack_worker::{on_cgroup2, UnpackWorkerConfig};
 use agentd::transport::{serve_uds, DEFAULT_SOCKET_PATH};
 
 /// How often expired world leases are looked for (pure memory unless one is due).
@@ -121,6 +123,22 @@ struct Cli {
     /// Host cgroup v2 slice root for `NamespaceDriver` and R2 stale-epoch cleanup.
     #[arg(long, default_value = DEFAULT_CGROUP_SLICE_ROOT)]
     cgroup_root: PathBuf,
+    /// `agentd` is the first process of a container that has a cgroup v2 namespace and a memory
+    /// limit: use the container's own cgroup, and share its memory out so that every world and
+    /// worker can have its `memory.max`; more are refused. Needs CAP_SYS_ADMIN. FIRECRACKER worlds
+    /// are not available.
+    #[cfg(target_os = "linux")]
+    #[arg(long, conflicts_with_all = ["cgroup_root", "no_cgroup", "guest_kernel", "fc_inspector_initrd"])]
+    container_cgroup: bool,
+    /// What `agentd` keeps for itself of the container's memory, in MiB.
+    #[cfg(target_os = "linux")]
+    #[arg(long, default_value_t = 1024, requires = "container_cgroup")]
+    agentd_memory_reserve_mib: u64,
+    /// Start worlds and workers even if all of them together may use more memory than the container
+    /// has. Then one owner's worlds can get another's processes killed.
+    #[cfg(target_os = "linux")]
+    #[arg(long, requires = "container_cgroup")]
+    allow_memory_overcommit: bool,
     /// Disable cgroup v2 `CLONE_INTO_CGROUP` in `production` mode (testing ONLY).
     #[arg(long, default_value_t = false)]
     no_cgroup: bool,
@@ -297,12 +315,33 @@ async fn stop_signal() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-async fn run(cli: Cli) -> Result<()> {
+#[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+async fn run(mut cli: Cli) -> Result<()> {
     if cli.max_concurrent_inspections == 0 {
         return Err(anyhow!("--max-concurrent-inspections must be at least 1"));
     }
     #[cfg(target_os = "linux")]
     let owners = cli.owners_file.as_deref().map(OwnersFile::load).transpose()?;
+    #[cfg(target_os = "linux")]
+    let in_container = cli.container_cgroup;
+    #[cfg(not(target_os = "linux"))]
+    let in_container = false;
+    // Most that all worlds and workers may be promised.
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut memory_total = None;
+    #[cfg(target_os = "linux")]
+    if in_container {
+        let container = enter_container(&mut cli).map_err(|e| anyhow!("--container-cgroup: {e:#}"))?;
+        if !cli.allow_memory_overcommit {
+            memory_total = Some(container.worlds_memory());
+        }
+    }
+    if cli.backend == BackendMode::Production && !cli.no_cgroup && !on_cgroup2(&cli.cgroup_root) {
+        return Err(anyhow!(
+            "{} is not on cgroup v2, which the production backend needs",
+            cli.cgroup_root.display()
+        ));
+    }
     // Production mode: the host lock comes before anything touches the pool or the metadata
     // (lock order host, then pool; R0 and R2 run inside `open_and_recover`). Held (open) for
     // the life of the process.
@@ -373,7 +412,11 @@ async fn run(cli: Cli) -> Result<()> {
                 .with_fc_jail_root(&cli.fc_jail_root);
             #[cfg(target_os = "linux")]
             let hooks = {
-                volatile = open_volatile(&cli.tmpfs_dir, &cli.cgroup_root, cli.no_cgroup);
+                volatile = if in_container {
+                    Err("--container-cgroup is set".into())
+                } else {
+                    open_volatile(&cli.tmpfs_dir, &cli.cgroup_root, cli.no_cgroup)
+                };
                 match &volatile {
                     Ok(v) => hooks.with_volatile(v.store.clone()),
                     Err(why) => {
@@ -411,6 +454,7 @@ async fn run(cli: Cli) -> Result<()> {
                     cgroup_root: cli.cgroup_root.clone(),
                     epoch: meta.daemon_epoch().get(),
                     memory_max: cli.unpack_memory_max_mib.saturating_mul(1024 * 1024),
+                    memory_total,
                     spawn_timeout: UNPACK_SPAWN_TIMEOUT,
                 },
                 timeout: Duration::from_secs(cli.unpack_timeout_secs),
@@ -429,6 +473,7 @@ async fn run(cli: Cli) -> Result<()> {
                     cgroup_root: cli.cgroup_root.clone(),
                     epoch: meta.daemon_epoch().get(),
                     memory_max: cli.materialize_memory_max_mib.saturating_mul(1024 * 1024),
+                    memory_total,
                     spawn_timeout: MATERIALIZE_SPAWN_TIMEOUT,
                     reap_timeout: MATERIALIZE_REAP_TIMEOUT,
                     kill_on_unlisted_syscall: false,
@@ -510,13 +555,15 @@ async fn run(cli: Cli) -> Result<()> {
                 cpu_max_percent: (cli.world_cpu_max_percent > 0)
                     .then_some(cli.world_cpu_max_percent),
             };
+            sbx_cfg.memory_total = memory_total;
 
-            let tree: Arc<dyn TreeBackend> =
-                Arc::new(
-                    TreeStoreBackend::new(store)
-                        .with_unpack_worker(unpack)
-                        .with_materialize_worker(materialize),
-                );
+            let mut tree = TreeStoreBackend::new(store)
+                .with_unpack_worker(unpack)
+                .with_materialize_worker(materialize);
+            if in_container {
+                tree = tree.with_imports_on_disk();
+            }
+            let tree: Arc<dyn TreeBackend> = Arc::new(tree);
             let sandbox = NamespaceSandboxBackend::new(sbx_cfg);
             // After recovery: R2 has removed any jail root an earlier run left mounted.
             let sandbox = with_firecracker(sandbox, fc_cfg);
@@ -654,6 +701,25 @@ async fn run(cli: Cli) -> Result<()> {
     }
     drop(host_lock);
     served
+}
+
+/// What `--container-cgroup` asks for. Nothing is changed if it returns an error of its checks.
+#[cfg(target_os = "linux")]
+fn enter_container(cli: &mut Cli) -> Result<Container> {
+    if cli.backend != BackendMode::Production {
+        return Err(anyhow!("needs --backend production"));
+    }
+    if cli.world_memory_max_mib == 0 {
+        return Err(anyhow!("needs a memory limit for worlds (--world-memory-max-mib)"));
+    }
+    let mib = |n: u64| n.saturating_mul(1024 * 1024);
+    let largest = cli
+        .world_memory_max_mib
+        .max(cli.unpack_memory_max_mib)
+        .max(cli.materialize_memory_max_mib);
+    let container = Container::check(mib(cli.agentd_memory_reserve_mib), mib(largest))?;
+    cli.cgroup_root = container.enter()?;
+    Ok(container)
 }
 
 /// The `Volatile` checks of R-016 design §六: `--tmpfs-dir` (checks 1–8, `VolatileStore::open`),

@@ -30,6 +30,8 @@ pub struct UnpackWorkerConfig {
     pub epoch: u64,
     /// `memory.max` for each worker.
     pub memory_max: u64,
+    /// See [`crate::config::SpawnWorldSpec::memory_total`].
+    pub memory_total: Option<u64>,
     /// How long the child may take to reach `execve`.
     pub spawn_timeout: Duration,
 }
@@ -38,6 +40,15 @@ pub struct UnpackWorkerConfig {
 #[must_use]
 pub fn unpack_worker_unavailable(cfg: &UnpackWorkerConfig) -> Option<String> {
     worker_unavailable("unpack worker", &cfg.worker_bin, &cfg.cgroup_root)
+}
+
+/// Whether `cgroup_root` is on cgroup v2, or would be once it is created.
+#[must_use]
+pub fn on_cgroup2(cgroup_root: &Path) -> bool {
+    cgroup_root
+        .ancestors()
+        .find(|p| p.exists())
+        .is_some_and(|p| p.join("cgroup.controllers").is_file())
 }
 
 pub(crate) fn worker_unavailable(what: &str, bin: &Path, cgroup_root: &Path) -> Option<String> {
@@ -51,11 +62,7 @@ pub(crate) fn worker_unavailable(what: &str, bin: &Path, cgroup_root: &Path) -> 
     if !bin.is_file() {
         return Some(format!("{what} binary {} not found", bin.display()));
     }
-    let on_cgroup2 = cgroup_root
-        .ancestors()
-        .find(|p| p.exists())
-        .is_some_and(|p| p.join("cgroup.controllers").is_file());
-    if !on_cgroup2 {
+    if !on_cgroup2(cgroup_root) {
         return Some(format!(
             "cgroup root {} is not on cgroup v2",
             cgroup_root.display()
@@ -83,7 +90,7 @@ pub(crate) mod linux {
     use crate::error::SandboxError;
     use crate::linux_sys::{self, ChildExit, ChildStage, WorkerLaunchPlan};
     use crate::namespace::linux_impl::{
-        HostIdRange, configure_userns_maps, enable_cgroup_controllers, write_cgroup_limits,
+        HostIdRange, configure_userns_maps, create_cgroup, enable_cgroup_controllers, leave_behind,
     };
     use crate::seccomp::build_x86_64_baseline_filter;
 
@@ -112,10 +119,8 @@ pub(crate) mod linux {
             args: &[&str],
             cgroup: &Path,
             host_ids: &HostIdRange,
-            limits: &ResourceLimits,
         ) -> Result<(i32, OwnedFd, File), (SandboxError, Option<i32>)> {
             let early = |e: SandboxError| (e, None);
-            write_cgroup_limits(cgroup, limits).map_err(early)?;
             let cg_fd = linux_sys::open_dir_nofollow_cloexec(cgroup)
                 .map_err(|e| early(SandboxError::cgroup(cgroup, e)))?;
             let bin = fs::canonicalize(self.worker_bin).map_err(|e| {
@@ -207,7 +212,7 @@ pub(crate) mod linux {
             };
             fs::create_dir_all(&epoch_dir).map_err(|e| SandboxError::cgroup(&epoch_dir, e))?;
             enable_cgroup_controllers(&epoch_dir, &limits)?;
-            fs::create_dir(&cgroup).map_err(|e| SandboxError::cgroup(&cgroup, e))?;
+            create_cgroup(&cgroup, &limits, cfg.memory_total)?;
             let launch = WorkerLaunch {
                 program: "aos-unpack",
                 worker_bin: &cfg.worker_bin,
@@ -215,7 +220,7 @@ pub(crate) mod linux {
                 die_with_parent_thread: true,
                 spawn_timeout: cfg.spawn_timeout,
             };
-            let res = launch.spawn_into(input, args, &cgroup, &host_ids, &limits);
+            let res = launch.spawn_into(input, args, &cgroup, &host_ids);
             match res {
                 Ok((pid, ipc, userns)) => Ok(Self {
                     pid,
@@ -348,5 +353,6 @@ pub(crate) mod linux {
             }
             std::thread::sleep(Duration::from_millis(5));
         }
+        leave_behind(cg);
     }
 }

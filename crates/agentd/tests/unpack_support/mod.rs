@@ -85,6 +85,7 @@ impl TestCgroup {
                 cgroup_root: self.root.clone(),
                 epoch,
                 memory_max: 256 * 1024 * 1024,
+                memory_total: None,
                 spawn_timeout: Duration::from_secs(10),
             },
             timeout: Duration::from_secs(120),

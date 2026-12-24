@@ -60,7 +60,7 @@ mod linux {
     use crate::config::ResourceLimits;
     use crate::error::SandboxError;
     use crate::linux_sys::{self, ChildExit};
-    use crate::namespace::linux_impl::{HostIdRange, enable_cgroup_controllers};
+    use crate::namespace::linux_impl::{HostIdRange, create_cgroup, enable_cgroup_controllers};
     use crate::unpack_worker::linux::{WorkerLaunch, remove_cgroup};
 
     /// A gateway process and everything claimed for it.
@@ -97,7 +97,7 @@ mod linux {
             };
             fs::create_dir_all(&epoch_dir).map_err(|e| SandboxError::cgroup(&epoch_dir, e))?;
             enable_cgroup_controllers(&epoch_dir, &limits)?;
-            fs::create_dir(&cgroup).map_err(|e| SandboxError::cgroup(&cgroup, e))?;
+            create_cgroup(&cgroup, &limits, None)?;
             let launch = WorkerLaunch {
                 program: "aos-gw-worker",
                 worker_bin: &cfg.worker_bin,
@@ -105,9 +105,8 @@ mod linux {
                 die_with_parent_thread: false,
                 spawn_timeout: cfg.spawn_timeout,
             };
-            let res = launch
-                .spawn_into(None, args, &cgroup, &host_ids, &limits)
-                .and_then(|(pid, control, _userns)| match linux_sys::pidfd_open(pid) {
+            let res = launch.spawn_into(None, args, &cgroup, &host_ids).and_then(
+                |(pid, control, _userns)| match linux_sys::pidfd_open(pid) {
                     Ok(pidfd) => Ok((pid, pidfd, control)),
                     Err(e) => Err((SandboxError::spawn("pidfd_open", e), Some(pid))),
                 });

@@ -9,6 +9,8 @@
 
 pub mod backend;
 #[cfg(target_os = "linux")]
+pub mod container;
+#[cfg(target_os = "linux")]
 pub mod egress;
 pub mod error;
 pub mod host_lock;

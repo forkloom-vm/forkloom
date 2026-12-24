@@ -29,6 +29,8 @@
 #![cfg(target_os = "linux")]
 #![forbid(unsafe_code)]
 
+#[path = "linux_cold_fork_e2e/container.rs"]
+mod container;
 #[path = "linux_cold_fork_e2e/egress.rs"]
 mod egress;
 #[path = "linux_cold_fork_e2e/net.rs"]
@@ -61,6 +63,8 @@ struct E2eHarness {
     world_memory_max_mib: &'static str,
     /// Command and arguments that run `agentd` (appended after them); empty: run it directly.
     agentd_wrapper: Vec<String>,
+    /// `agentd` finds its own cgroup root (`--container-cgroup`).
+    in_container: bool,
 }
 
 impl E2eHarness {
@@ -128,6 +132,7 @@ impl E2eHarness {
             volatile_mounted: false,
             world_memory_max_mib: "512",
             agentd_wrapper: Vec::new(),
+            in_container: false,
         })
     }
 
@@ -193,8 +198,8 @@ impl E2eHarness {
             .arg(&self.pool_dir)
             .arg("--tmpfs-dir")
             .arg(&self.tmpfs_dir)
-            .arg("--cgroup-root")
-            .arg(&self.cgroup_root)
+            .args((!self.in_container).then_some("--cgroup-root"))
+            .args((!self.in_container).then_some(&self.cgroup_root))
             .arg("--host-lock")
             .arg(self.host_lock())
             .arg("--fc-jail-root")

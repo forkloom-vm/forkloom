@@ -52,6 +52,7 @@ impl Scratch {
             cgroup_root: Path::new(DEFAULT_CGROUP_SLICE_ROOT).join(format!("test-unpack-job-{tag}-{pid}")),
             epoch: 3,
             memory_max: 256 * 1024 * 1024,
+            memory_total: None,
             spawn_timeout: Duration::from_secs(5),
         };
         assert_eq!(unpack_worker_unavailable(&cfg), None);

@@ -60,6 +60,7 @@ pub(crate) mod linux_impl {
 
     use aos_guest::{AgentState, CgroupV2Controller, ErrorCode};
 
+    use crate::cgroup_wait::remove_cgroup_tree;
     use crate::client::GuestRpcClient;
     use crate::config::{
         DEFAULT_USERNS_HOST_BASE, DEFAULT_USERNS_ID_COUNT, DEV_NODES, dev_tmpfs_agent_name, ExecOutputChunk, ExecReply, ExecRequest, FreezeOptions, FreezeReply, GuestAgentSource,
@@ -400,17 +401,13 @@ pub(crate) mod linux_impl {
             })?;
             fs::create_dir_all(epoch_dir).map_err(|e| SandboxError::cgroup(epoch_dir, e))?;
             enable_cgroup_controllers(epoch_dir, &spec.limits)?;
-            // Leaf world cgroup MUST use `create_dir` (never silently reuse a colliding world).
-            fs::create_dir(&path).map_err(|e| SandboxError::cgroup(&path, e))?;
             // Limits are in place before `clone3` puts the first task into the world.
+            create_cgroup(&path, &spec.limits, spec.memory_total)?;
             let create = |name: &str| {
                 let dir = path.join(name);
                 fs::create_dir(&dir).map_err(|e| SandboxError::cgroup(&dir, e))
             };
-            if let Err(e) = write_cgroup_limits(&path, &spec.limits)
-                .and_then(|()| create(EXEC_CGROUP))
-                .and_then(|()| create(DETACHED_CGROUP))
-            {
+            if let Err(e) = create(EXEC_CGROUP).and_then(|()| create(DETACHED_CGROUP)) {
                 remove_world_cgroup(&path);
                 return Err(e);
             }
@@ -622,6 +619,62 @@ pub(crate) mod linux_impl {
             }
         }
         Ok(())
+    }
+
+    /// Held while a cgroup is created; the cgroups that could not be removed.
+    static CREATING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    /// Create `cgroup`, which must not exist, with `limits`. With a `memory_total` its `memory.max`
+    /// and those of the cgroups next to it may not add up to more. A cgroup counts for as long as
+    /// it exists: what a killed process has not given back yet is not promised to another.
+    pub(crate) fn create_cgroup(
+        cgroup: &Path,
+        limits: &ResourceLimits,
+        memory_total: Option<u64>,
+    ) -> Result<(), SandboxError> {
+        let mut left_behind = CREATING.lock().unwrap_or_else(PoisonError::into_inner);
+        left_behind.retain(|cg| remove_cgroup_tree(cg).is_err());
+        if let (Some(total), Some(dir)) = (memory_total, cgroup.parent()) {
+            let own = limits.memory_max_bytes.unwrap_or(u64::MAX);
+            let promised = promised_memory(dir).map_err(|e| SandboxError::cgroup(dir, e))?;
+            if promised.saturating_add(own) > total {
+                return Err(SandboxError::ResourceExhausted(format!(
+                    "no memory for another world or import: {} of {} MiB are in use, this one needs {}",
+                    promised >> 20,
+                    total >> 20,
+                    own >> 20
+                )));
+            }
+        }
+        fs::create_dir(cgroup).map_err(|e| SandboxError::cgroup(cgroup, e))?;
+        write_cgroup_limits(cgroup, limits).inspect_err(|_| {
+            let _ = fs::remove_dir(cgroup);
+        })
+    }
+
+    /// `cgroup` could not be removed; the next [`create_cgroup`] tries again.
+    pub(crate) fn leave_behind(cgroup: &Path) {
+        let mut left_behind = CREATING.lock().unwrap_or_else(PoisonError::into_inner);
+        left_behind.push(cgroup.to_owned());
+    }
+
+    /// The `memory.max` of all cgroups in `dir` together.
+    fn promised_memory(dir: &Path) -> io::Result<u64> {
+        let mut sum = 0u64;
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            match fs::read_to_string(entry.path().join("memory.max")) {
+                // `max` is no number.
+                Ok(s) => sum = sum.saturating_add(s.trim().parse().unwrap_or(u64::MAX)),
+                // Removed a moment ago.
+                Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENODEV)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(sum)
     }
 
     pub(crate) fn write_cgroup_limits(world_cg: &Path, limits: &ResourceLimits) -> Result<(), SandboxError> {
@@ -1026,7 +1079,10 @@ pub(crate) mod linux_impl {
                     Err(_) if Instant::now() < deadline => {
                         thread::sleep(Duration::from_millis(10));
                     }
-                    Err(e) => return Err(SandboxError::cgroup(cg, e)),
+                    Err(e) => {
+                        leave_behind(cg);
+                        return Err(SandboxError::cgroup(cg, e));
+                    }
                 }
             }
         }

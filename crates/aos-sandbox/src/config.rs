@@ -136,6 +136,9 @@ pub struct SpawnWorldSpec {
     pub enable_cgroup: bool,
     /// Resource limits written to the world cgroup (requires `enable_cgroup`).
     pub limits: ResourceLimits,
+    /// Most that the `memory.max` of all worlds and workers may add up to. Without it they may be
+    /// promised more memory than there is.
+    pub memory_total: Option<u64>,
     /// Enable `CLONE_NEWUSER` user namespace isolation.
     pub enable_userns: bool,
     /// Explicit UID mappings when `enable_userns == true`. Empty defaults to
@@ -173,6 +176,7 @@ impl SpawnWorldSpec {
             cgroup_root: PathBuf::from(DEFAULT_CGROUP_SLICE_ROOT),
             enable_cgroup: true,
             limits: ResourceLimits::default(),
+            memory_total: None,
             enable_userns: true,
             uid_map: Vec::new(),
             gid_map: Vec::new(),

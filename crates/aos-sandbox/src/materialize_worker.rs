@@ -52,6 +52,8 @@ pub struct MaterializeConfig {
     pub epoch: u64,
     /// `memory.max` of the worker's cgroup (`memory.swap.max` is 0).
     pub memory_max: u64,
+    /// See [`crate::config::SpawnWorldSpec::memory_total`].
+    pub memory_total: Option<u64>,
     /// How long the child may take to reach `execve`.
     pub spawn_timeout: Duration,
     /// How long to wait for the cgroup to empty after the worker is reaped, before and again
@@ -208,7 +210,7 @@ mod linux {
     use crate::error::SandboxError;
     use crate::linux_sys::{self, ChildExit, ChildStage, WorkerLaunchPlan, WorkerMountPoint};
     use crate::namespace::linux_impl::{
-        HostIdRange, configure_userns_maps, enable_cgroup_controllers, write_cgroup_limits,
+        HostIdRange, configure_userns_maps, create_cgroup, enable_cgroup_controllers,
     };
 
     const CAP_DAC_READ_SEARCH: u32 = 2;
@@ -258,9 +260,9 @@ mod linux {
         };
         fs::create_dir_all(&epoch_dir).map_err(|e| SandboxError::cgroup(&epoch_dir, e))?;
         enable_cgroup_controllers(&epoch_dir, &limits)?;
-        fs::create_dir(&cgroup).map_err(|e| SandboxError::cgroup(&cgroup, e))?;
+        create_cgroup(&cgroup, &limits, cfg.memory_total)?;
 
-        let res = run_in(cfg, job, &cgroup, &host_ids, &limits, cancelled);
+        let res = run_in(cfg, job, &cgroup, &host_ids, cancelled);
         let reaped = match &res {
             Ok(_) => true,
             Err((_, reaped)) => *reaped,
@@ -295,11 +297,9 @@ mod linux {
         job: &MaterializeJob<'_>,
         cgroup: &Path,
         host_ids: &HostIdRange,
-        limits: &ResourceLimits,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<MaterializeOutcome, (SandboxError, bool)> {
         let early = |e: SandboxError| (e, true);
-        write_cgroup_limits(cgroup, limits).map_err(early)?;
         let cg_fd = linux_sys::open_dir_nofollow_cloexec(cgroup)
             .map_err(|e| early(SandboxError::cgroup(cgroup, e)))?;
 

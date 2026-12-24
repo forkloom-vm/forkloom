@@ -64,6 +64,7 @@ impl Scratch {
             cgroup_root,
             epoch: 7,
             memory_max: 256 * MIB,
+            memory_total: None,
             spawn_timeout: Duration::from_secs(5),
             reap_timeout: Duration::from_secs(5),
             kill_on_unlisted_syscall: true,

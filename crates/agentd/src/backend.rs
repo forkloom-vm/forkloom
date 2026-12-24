@@ -1222,6 +1222,7 @@ pub struct TreeStoreBackend {
     patch_opts: ExportPatchOptions,
     unpack: Option<UnpackSettings>,
     materialize: Option<MaterializeSettings>,
+    imports_on_disk: bool,
 }
 
 impl TreeStoreBackend {
@@ -1233,6 +1234,7 @@ impl TreeStoreBackend {
             patch_opts: ExportPatchOptions::default(),
             unpack: None,
             materialize: None,
+            imports_on_disk: false,
         }
     }
 
@@ -1248,6 +1250,7 @@ impl TreeStoreBackend {
             patch_opts,
             unpack: None,
             materialize: None,
+            imports_on_disk: false,
         }
     }
 
@@ -1255,6 +1258,14 @@ impl TreeStoreBackend {
     #[must_use]
     pub fn with_unpack_worker(mut self, settings: UnpackSettings) -> Self {
         self.unpack = Some(settings);
+        self
+    }
+
+    /// Keep the stream of every `ImportTar` in the pool, not only an owner's: `agentd` has a memory
+    /// limit of its own.
+    #[must_use]
+    pub fn with_imports_on_disk(mut self) -> Self {
+        self.imports_on_disk = true;
         self
     }
 
@@ -1289,7 +1300,7 @@ impl TreeBackend for TreeStoreBackend {
     }
 
     fn new_tar_input(&self, on_disk: bool) -> Result<ImportInput, BackendError> {
-        if on_disk {
+        if on_disk || self.imports_on_disk {
             let file = self.create_oci_spool()?;
             return Ok(ImportInput::Spool { file, len: 0 });
         }
@@ -1821,6 +1832,8 @@ pub struct NamespaceSandboxConfig {
     pub enable_cgroup: bool,
     /// Per-world cgroup resource limits.
     pub limits: ResourceLimits,
+    /// See [`aos_sandbox::SpawnWorldSpec::memory_total`].
+    pub memory_total: Option<u64>,
     /// Enable `CLONE_NEWUSER`.
     pub enable_userns: bool,
     /// Network namespace mode.
@@ -1840,6 +1853,7 @@ impl NamespaceSandboxConfig {
             cgroup_root: PathBuf::from(DEFAULT_CGROUP_SLICE_ROOT),
             enable_cgroup: true,
             limits: ResourceLimits::default(),
+            memory_total: None,
             enable_userns: true,
             netns_mode: NetnsMode::IsolatedLoopback,
             seccomp_policy: SeccompPolicy::StrictBaseline,
@@ -1960,6 +1974,7 @@ impl SandboxBackend for NamespaceSandboxBackend {
         drv_spec.cgroup_root = self.cfg.cgroup_root.clone();
         drv_spec.enable_cgroup = self.cfg.enable_cgroup;
         drv_spec.limits = self.cfg.limits;
+        drv_spec.memory_total = self.cfg.memory_total;
         drv_spec.enable_userns = self.cfg.enable_userns;
         drv_spec.netns_mode = self.cfg.netns_mode;
         drv_spec.seccomp_policy = self.cfg.seccomp_policy;
