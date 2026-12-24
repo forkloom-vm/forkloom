@@ -104,13 +104,12 @@ fn worlds_memory(max: &str, reserve: u64, largest: u64) -> Result<u64> {
 /// Only this mount: the file system belongs to the whole node.
 fn make_writable(path: &str) -> Result<()> {
     let old = statvfs(path)?.flags();
+    // The kernel keeps the atime option if none is given.
     let mut flags = MsFlags::MS_REMOUNT | MsFlags::MS_BIND;
     for (is, keep) in [
         (FsFlags::ST_NOSUID, MsFlags::MS_NOSUID),
         (FsFlags::ST_NODEV, MsFlags::MS_NODEV),
         (FsFlags::ST_NOEXEC, MsFlags::MS_NOEXEC),
-        (FsFlags::ST_NOATIME, MsFlags::MS_NOATIME),
-        (FsFlags::ST_RELATIME, MsFlags::MS_RELATIME),
     ] {
         if old.contains(is) {
             flags |= keep;
