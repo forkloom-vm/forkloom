@@ -404,14 +404,14 @@ python3 -m venv ~/work/forkloom-vm/venv
    - **验证**：`linux_cold_fork_e2e` 的 `live_tls_*` 与 `live_fc_net_*`，`aos-sandbox` 的 `linux_firecracker_tests/net.rs`，`aos-gw-worker` 的 `live.rs`，`aos-gw` 的 `tunnel.rs`。另在真实沙箱里手工试过公网（2026-12-23，不在自动测试里；开发机的 DNS 是 fake-IP，所以上游地址取自公共 DNS，写进测试用 `agentd` 的 hosts 文件）：`pip install dulwich`，用 `dulwich` 经 HTTPS 克隆 GitHub 的公开仓库，用 Python 从 npm registry 下载一个包并核对摘要；没有放行的域名与明文 HTTP 被拒绝。`npm` 与 `git` 程序本身没有试过；低于约 6.12 的宿主内核没有测试过。
 
 15. **每个属主一个套接字（R-036 设计，R-037 实现）**：
-   - **用法**：`agentd --owners-file owners.json`，内容为 `{"owners": ["team-a", "team-b"]}`，每 5 秒重读一次；格式错误时保留原名单并记日志。每个属主得到 `<运行目录>/owners/<属主>/agentd.sock`。把**这个目录**（不是套接字文件）只读挂载进该属主的容器，客户端设 `FORKLOOM_SOCKET` 即可，`owner` 字段可以全部留空。从名单里删除属主会断开它的连接、删除套接字，但不删除它的帧与 World。
+   - **用法**：`agentd --owners-file owners.json`，内容为 `{"owners": ["team-a", "team-b"]}`，每 5 秒重读一次；格式错误时保留原名单并记日志。每个属主得到 `<运行目录>/owners/<属主>/agentd.sock`。把**这个目录**（不是套接字文件）只读挂载进该属主的容器，客户端设 `FORKLOOM_SOCKET` 即可。`owner` 写自己的名字；协议也接受留空，但两个 SDK 的幂等键辅助函数要求非空。从名单里删除属主会断开它的连接、删除套接字，但不删除它的帧与 World。
    - **属主能做什么**：只能看到和操作自己的帧、World、`Pin` 与时间线；两个属主可以各有一条同名时间线。管理套接字（`0600`）的行为不变。
    - **升级**：首次启动把元数据升到版本 2，**不能降级**：`v0.2.0` 会拒绝打开并原样保留。升级前请备份 `--meta-dir`。
-   - **每个属主的上限**（超过返回 `RESOURCE_EXHAUSTED`，请求消息过大除外）：
-     - 16 个连接、64 个进行中的请求；全部属主合计 256 个连接、192 个请求；一条请求消息 1 MiB；
-     - `Exec` 的 stdout、stderr 各保留 256 KiB；可重放的输出 16 MiB（合计 64 MiB），超出后较早的结果被丢弃，重试得到 `OUTCOME_UNKNOWN`，不会再执行一次；
+   - **每个属主的上限**（除另行注明外，超过返回 `RESOURCE_EXHAUSTED`）：
+     - 16 个连接、64 个进行中的请求；全部属主合计 256 个连接、192 个请求；一条请求消息 1 MiB（超过由 gRPC 层拒绝）；多出的连接直接被关闭；
+     - `Exec` 的 stdout、stderr 各至多保留 256 KiB，要求更多返回 `INVALID_ARGUMENT`；可重放的输出 16 MiB（合计 64 MiB），超出后较早的结果被丢弃，重试得到 `OUTCOME_UNKNOWN`，不会再执行一次；
      - 4096 个帧、1024 个 `Pin`、1024 条时间线；一次 `ListFrames` 的答复 1 MiB；
-     - 同时一个 `ExportPatch`：变更文件内容与 diff 各 64 MiB，两棵树各 30 万个条目，答复须在 60 秒内读完。
+     - 全部属主合计同时一个 `ExportPatch`：变更文件内容与 diff 各 64 MiB，两棵树各 30 万个条目，答复须在 60 秒内读完。
    - **其他变化**：补丁超过大小限制，对所有调用者都返回 `RESOURCE_EXHAUSTED`（以前是 `INTERNAL`）；`api_minor` 为 8。
    - **内存**：所有上限同时打满时，`agentd` 自身的内存低于为它保留的 1024 MiB（`live_owners_at_every_limit_fit_into_the_memory_kept_for_agentd`）。
    - **尚未做**：每个属主的 World 数量没有上限，K8s 部署清单与准入策略在 R-038。

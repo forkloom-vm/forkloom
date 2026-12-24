@@ -285,7 +285,6 @@ async fn live_an_owner_reaches_nothing_of_another() {
                 .acquire_fence(AcquireFenceRequest {
                     world_id: id.clone(),
                     owner: owner(),
-                    ..Default::default()
                 })
                 .await
                 .err(),
