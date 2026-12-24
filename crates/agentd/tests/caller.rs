@@ -82,6 +82,12 @@ fn code(e: &Status) -> ErrorCode {
         .code()
 }
 
+/// Refused by the socket itself, before the request took any lock or looked anything up.
+fn assert_refused_at_the_door(e: &Status, what: &str) {
+    assert_eq!(code(e), MISMATCH, "{what}: {e:?}");
+    assert!(e.message().contains("this socket"), "{what}: {e:?}");
+}
+
 fn key(owner: &str, id: &str) -> Option<IdempotencyKey> {
     Some(IdempotencyKey {
         owner: owner.into(),
@@ -179,7 +185,7 @@ async fn as_bob(rpc: &str, bob: &AgentdService, a: &Alice, named: &str) -> Vec<S
                 r.owner = String::new();
                 r.$field = $other;
                 let e = bob.$method(Request::new(r)).await.map(|_| ()).expect_err(rpc);
-                assert_eq!(code(&e), MISMATCH, "{rpc} with alice's {}", stringify!($field));
+                assert_refused_at_the_door(&e, stringify!($method $field));
             })*
             out.push(bob.$method(Request::new(req)).await.map(|_| ()).expect_err(rpc));
         }};
@@ -200,7 +206,7 @@ async fn as_bob(rpc: &str, bob: &AgentdService, a: &Alice, named: &str) -> Vec<S
                 ImportTarHeader { pin: pin("alice"), ..Default::default() },
                 ImportTarHeader { idempotency_key: key("alice", "k"), ..Default::default() },
             ] {
-                assert_eq!(code(&import(bob, h).await.unwrap_err()), MISMATCH);
+                assert_refused_at_the_door(&import(bob, h).await.unwrap_err(), rpc);
             }
             out.push(import(bob, h).await.unwrap_err());
         }
@@ -211,7 +217,7 @@ async fn as_bob(rpc: &str, bob: &AgentdService, a: &Alice, named: &str) -> Vec<S
                 ImportOciHeader { pin: pin("alice"), ..Default::default() },
                 ImportOciHeader { idempotency_key: key("alice", "k"), ..Default::default() },
             ] {
-                assert_eq!(code(&import_oci(bob, h).await.unwrap_err()), MISMATCH);
+                assert_refused_at_the_door(&import_oci(bob, h).await.unwrap_err(), rpc);
             }
         }
         "FrameService/MaterializeBlock" => {
@@ -221,7 +227,7 @@ async fn as_bob(rpc: &str, bob: &AgentdService, a: &Alice, named: &str) -> Vec<S
                 MaterializeBlockRequest { idempotency_key: key("alice", "k"), ..Default::default() },
             ] {
                 let e = bob.materialize_block(Request::new(r)).await.unwrap_err();
-                assert_eq!(code(&e), MISMATCH);
+                assert_refused_at_the_door(&e, rpc);
             }
         }
         "FrameService/GetFrame" => {
@@ -250,7 +256,7 @@ async fn as_bob(rpc: &str, bob: &AgentdService, a: &Alice, named: &str) -> Vec<S
                 owner: "alice".into(),
                 ..Default::default()
             }));
-            assert_eq!(code(&e.await.unwrap_err()), MISMATCH);
+            assert_refused_at_the_door(&e.await.unwrap_err(), rpc);
         }
         "FrameService/PinFrame" => {
             let r = PinFrameRequest { frame_id: a.frame.clone(), pin: pin(named) };
@@ -394,9 +400,8 @@ async fn no_rpc_crosses_from_one_owner_to_another() {
             }
         }
         for e in as_bob(rpc, &bob, &a, "alice").await {
-            assert_eq!(code(&e), MISMATCH, "{rpc}");
+            assert_refused_at_the_door(&e, rpc);
             assert_eq!(e.code(), tonic::Code::PermissionDenied, "{rpc}");
-            assert!(e.message().contains("this socket"), "{rpc}: {e:?}");
         }
     }
     assert_eq!(state(&env.svc, &a).await, before, "bob changed something");

@@ -22,6 +22,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     tonic_build::configure()
         .build_server(true)
         .build_client(true)
+        // The tests list every RPC from it.
+        .file_descriptor_set_path(
+            PathBuf::from(std::env::var("OUT_DIR")?).join("forkloom-descriptor.bin"),
+        )
         .compile_protos(&[proto_file], &[proto_root])?;
     Ok(())
 }

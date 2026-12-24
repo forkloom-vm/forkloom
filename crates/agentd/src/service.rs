@@ -49,6 +49,7 @@ use crate::proto::{
 };
 use crate::{API_MAJOR, API_MINOR};
 
+mod caller;
 #[cfg(target_os = "linux")]
 mod inspect;
 mod materialize;
@@ -59,6 +60,7 @@ mod tar;
 pub const DEFAULT_MAX_CONCURRENT_INSPECTIONS: usize = 2;
 /// `ExportPatch`es of trees that run at once; more wait their turn.
 const MAX_CONCURRENT_TREE_EXPORTS: usize = 4;
+pub use caller::Caller;
 pub use oci::{DEFAULT_MAX_OCI_SPOOL_BYTES, LABEL_CONFIG_DIGEST, LABEL_MANIFEST_DIGEST};
 pub use tar::DEFAULT_MAX_CONCURRENT_TAR_IMPORTS;
 
@@ -196,6 +198,7 @@ impl Drop for WorldOp {
 #[derive(Clone)]
 pub struct AgentdService {
     inner: Arc<AgentdInner>,
+    caller: Caller,
 }
 
 impl AgentdService {
@@ -242,6 +245,7 @@ impl AgentdService {
                 #[cfg(target_os = "linux")]
                 volatile: Err("Volatile checkpoints of Firecracker worlds are not set up".into()),
             }),
+            caller: Caller::Admin,
         }
     }
 
@@ -1206,6 +1210,7 @@ impl FrameService for AgentdService {
         let rec = meta
             .frame(fid)
             .map_err(map_meta_error)?
+            .filter(|r| self.sees(r.state.owner()))
             .ok_or_else(|| map_meta_error(aos_meta::MetaError::FrameNotFound(fid)))?;
         let frame = self.frame_to_proto(&meta, &rec)?;
         Ok(Response::new(GetFrameResponse { frame: Some(frame) }))
@@ -1215,7 +1220,8 @@ impl FrameService for AgentdService {
         &self,
         request: Request<ListFramesRequest>,
     ) -> Result<Response<ListFramesResponse>, Status> {
-        let req = request.into_inner();
+        let mut req = request.into_inner();
+        self.own(&mut req.owner)?;
         let selector = parse_labels(req.label_selector);
         let meta = self.inner.meta.lock().unwrap();
         let all = meta.frames().map_err(map_meta_error)?;
@@ -1247,7 +1253,8 @@ impl FrameService for AgentdService {
         &self,
         request: Request<PinFrameRequest>,
     ) -> Result<Response<PinFrameResponse>, Status> {
-        let req = request.into_inner();
+        let mut req = request.into_inner();
+        self.own_pin(&mut req.pin)?;
         let fid = parse_frame_id(&req.frame_id, "frame_id")?;
         let spec = parse_pin(req.pin).ok_or_else(|| {
             simple_status(
@@ -1268,7 +1275,8 @@ impl FrameService for AgentdService {
         &self,
         request: Request<RenewPinRequest>,
     ) -> Result<Response<RenewPinResponse>, Status> {
-        let req = request.into_inner();
+        let mut req = request.into_inner();
+        self.own(&mut req.owner)?;
         let fid = parse_frame_id(&req.frame_id, "frame_id")?;
         let mut meta = self.inner.meta.lock().unwrap();
         let r = meta
@@ -1284,10 +1292,20 @@ impl FrameService for AgentdService {
         &self,
         request: Request<DeleteFrameRequest>,
     ) -> Result<Response<DeleteFrameResponse>, Status> {
-        let req = request.into_inner();
+        let mut req = request.into_inner();
+        self.own(&mut req.owner)?;
+        self.own_key(&mut req.idempotency_key)?;
         let fid = parse_frame_id(&req.frame_id, "frame_id")?;
         let idem = parse_idem(req.idempotency_key);
         let mut meta = self.inner.meta.lock().unwrap();
+        // `delete_frame` takes the word of the caller for a frame whose owner is not known. A
+        // frame that is gone goes on to it: the key may have deleted it.
+        if self.bound().is_some()
+            && let Some(rec) = meta.frame(fid).map_err(map_meta_error)?
+            && rec.state.owner().is_none()
+        {
+            return Err(map_meta_error(aos_meta::MetaError::FrameNotFound(fid)));
+        }
         let outcome = meta
             .delete_frame(fid, &req.owner, idem.as_ref())
             .map_err(map_meta_error)?;
@@ -1310,7 +1328,9 @@ impl FrameService for AgentdService {
         &self,
         request: Request<AdvanceTimelineRequest>,
     ) -> Result<Response<AdvanceTimelineResponse>, Status> {
-        let req = request.into_inner();
+        let mut req = request.into_inner();
+        self.own(&mut req.owner)?;
+        self.own_key(&mut req.idempotency_key)?;
         let expected_old =
             parse_opt_frame_id(&req.expected_old_frame_id, "expected_old_frame_id")?;
         let new_head = parse_frame_id(&req.new_head_frame_id, "new_head_frame_id")?;
@@ -1339,7 +1359,9 @@ impl FrameService for AgentdService {
         &self,
         request: Request<DeleteTimelineRequest>,
     ) -> Result<Response<DeleteTimelineResponse>, Status> {
-        let req = request.into_inner();
+        let mut req = request.into_inner();
+        self.own(&mut req.owner)?;
+        self.own_key(&mut req.idempotency_key)?;
         let idem = parse_idem(req.idempotency_key);
         let mut meta = self.inner.meta.lock().unwrap();
         let released = meta
@@ -1354,7 +1376,8 @@ impl FrameService for AgentdService {
         &self,
         request: Request<ExportPatchRequest>,
     ) -> Result<Response<ExportPatchResponse>, Status> {
-        let req = request.into_inner();
+        let mut req = request.into_inner();
+        self.own(&mut req.owner)?;
         let target_id = parse_frame_id(&req.target_frame_id, "target_frame_id")?;
         let explicit_base = parse_opt_frame_id(&req.base_frame_id, "base_frame_id")?;
 
@@ -1557,7 +1580,9 @@ impl WorldService for AgentdService {
         &self,
         request: Request<CreateWorldRequest>,
     ) -> Result<Response<CreateWorldResponse>, Status> {
-        let req = request.into_inner();
+        let mut req = request.into_inner();
+        self.own(&mut req.owner)?;
+        self.own_key(&mut req.idempotency_key)?;
         let base_frame = parse_frame_id(&req.base_frame_id, "base_frame_id")?;
         let driver = match DriverKind::try_from(req.driver).unwrap_or(DriverKind::Unspecified) {
             DriverKind::Unspecified | DriverKind::Namespace => DriverKind::Namespace,
@@ -1792,6 +1817,7 @@ impl WorldService for AgentdService {
         let rec = meta
             .world(wid)
             .map_err(map_meta_error)?
+            .filter(|w| self.sees(Some(&w.owner)))
             .ok_or_else(|| map_meta_error(aos_meta::MetaError::WorldNotFound(wid)))?;
         let info = self.world_to_proto(&rec);
         Ok(Response::new(GetWorldResponse { world: Some(info) }))
@@ -1801,7 +1827,9 @@ impl WorldService for AgentdService {
         &self,
         request: Request<DestroyWorldRequest>,
     ) -> Result<Response<DestroyWorldResponse>, Status> {
-        let req = request.into_inner();
+        let mut req = request.into_inner();
+        self.own(&mut req.owner)?;
+        self.own_key(&mut req.idempotency_key)?;
         let wid = parse_world_id(&req.world_id)?;
         let token = parse_fence(req.fencing_token)?;
         let idem = parse_idem(req.idempotency_key);
@@ -1829,7 +1857,8 @@ impl WorldService for AgentdService {
         &self,
         request: Request<AcquireFenceRequest>,
     ) -> Result<Response<AcquireFenceResponse>, Status> {
-        let req = request.into_inner();
+        let mut req = request.into_inner();
+        self.own(&mut req.owner)?;
         let wid = parse_world_id(&req.world_id)?;
         let mut meta = self.inner.meta.lock().unwrap();
         Self::check_not_lost(&meta, wid, false)?;
@@ -1845,7 +1874,8 @@ impl WorldService for AgentdService {
         &self,
         request: Request<RenewWorldLeaseRequest>,
     ) -> Result<Response<RenewWorldLeaseResponse>, Status> {
-        let req = request.into_inner();
+        let mut req = request.into_inner();
+        self.own(&mut req.owner)?;
         let wid = parse_world_id(&req.world_id)?;
         let token = parse_fence(req.fencing_token)?;
         let mut meta = self.inner.meta.lock().unwrap();
@@ -1868,7 +1898,9 @@ impl WorldService for AgentdService {
         &self,
         request: Request<ExecRequest>,
     ) -> Result<Response<Self::ExecStream>, Status> {
-        let req = request.into_inner();
+        let mut req = request.into_inner();
+        self.own(&mut req.owner)?;
+        self.own_key(&mut req.idempotency_key)?;
         let wid = parse_world_id(&req.world_id)?;
         let token = parse_fence(req.fencing_token)?;
         if req.argv.is_empty() {
@@ -2041,7 +2073,10 @@ impl WorldService for AgentdService {
         &self,
         request: Request<CheckpointRequest>,
     ) -> Result<Response<CheckpointResponse>, Status> {
-        let req = request.into_inner();
+        let mut req = request.into_inner();
+        self.own(&mut req.owner)?;
+        self.own_key(&mut req.idempotency_key)?;
+        self.own_pin(&mut req.pin)?;
         let idem = parse_idem(req.idempotency_key.clone());
         let idem_guard = self.lock_idem(idem.as_ref()).await;
         // R-016 design §四 (C1/N1, D14): one Checkpoint of a world at a time, for every

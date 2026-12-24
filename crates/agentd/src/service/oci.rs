@@ -134,13 +134,16 @@ impl AgentdService {
         use crate::proto::import_oci_request::Chunk;
 
         let mut stream = request.into_inner();
-        let header = match stream.next().await.transpose()? {
+        let mut header = match stream.next().await.transpose()? {
             Some(ImportOciRequest {
                 chunk: Some(Chunk::Header(h)),
             }) => h,
             None => return Err(invalid("ImportOci stream ended without header")),
             Some(_) => return Err(invalid("first ImportOci message must contain header")),
         };
+        self.own(&mut header.owner)?;
+        self.own_key(&mut header.idempotency_key)?;
+        self.own_pin(&mut header.pin)?;
         if !self.inner.tree.supports_oci() {
             return Err(BackendError::DriverUnavailable(
                 "ImportOci needs the production tree backend".into(),
@@ -304,13 +307,14 @@ impl AgentdService {
             {
                 let frame = self.frame_to_proto(&meta, &rec)?;
                 let timeline = match &req.timeline {
-                    Some(t) => meta.timeline(&req.owner, &t.timeline).map_err(map_meta_error)?.map(|r| {
-                        TimelineInfo {
+                    Some(t) => meta
+                        .timeline(&req.owner, &t.timeline)
+                        .map_err(map_meta_error)?
+                        .map(|r| TimelineInfo {
                             name: t.timeline.clone(),
                             owner: r.owner,
                             head_frame_id: r.head.to_string(),
-                        }
-                    }),
+                        }),
                     None => None,
                 };
                 return Ok(Response::new(oci_response(frame, timeline, received, &plan)));

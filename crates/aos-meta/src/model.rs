@@ -297,7 +297,7 @@ pub fn validate_labels(labels: &Labels) -> Result<()> {
 }
 
 /// Validate a short identifier-like string (owner, timeline, pin id, request id).
-pub(crate) fn validate_name(what: &str, s: &str) -> Result<()> {
+pub fn validate_name(what: &str, s: &str) -> Result<()> {
     if s.is_empty() || s.len() > MAX_NAME_LEN || s.chars().any(char::is_control) {
         return Err(MetaError::InvalidArgument(format!(
             "{what} must be 1..={MAX_NAME_LEN} bytes without control characters"

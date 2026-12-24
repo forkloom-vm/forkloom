@@ -94,7 +94,11 @@ impl AgentdService {
         &self,
         request: Request<MaterializeBlockRequest>,
     ) -> Result<Response<MaterializeBlockResponse>, Status> {
-        let req = BlockRequest::parse(request.into_inner(), self.inner.max_disk_size_mib)?;
+        let mut req = request.into_inner();
+        self.own(&mut req.owner)?;
+        self.own_key(&mut req.idempotency_key)?;
+        self.own_pin(&mut req.pin)?;
+        let req = BlockRequest::parse(req, self.inner.max_disk_size_mib)?;
         self.inner
             .meta
             .lock()

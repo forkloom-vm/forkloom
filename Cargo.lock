@@ -35,6 +35,7 @@ dependencies = [
  "hyper-util",
  "libc",
  "prost",
+ "prost-types",
  "protoc-bin-vendored",
  "rustls",
  "rustls-pki-types",

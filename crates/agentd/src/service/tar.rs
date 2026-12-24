@@ -72,13 +72,16 @@ impl AgentdService {
         use crate::proto::import_tar_request::Chunk;
 
         let mut stream = request.into_inner();
-        let header = match stream.next().await.transpose()? {
+        let mut header = match stream.next().await.transpose()? {
             Some(ImportTarRequest {
                 chunk: Some(Chunk::Header(h)),
             }) => h,
             None => return Err(invalid("ImportTar stream ended without header")),
             Some(_) => return Err(invalid("first ImportTar message must contain header")),
         };
+        self.own(&mut header.owner)?;
+        self.own_key(&mut header.idempotency_key)?;
+        self.own_pin(&mut header.pin)?;
         let req = TarRequest::parse(header)?;
         // Everything T1 and T2 would reject is rejected here, before any data is read.
         self.inner
