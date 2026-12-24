@@ -12,8 +12,9 @@ use aos_store::{PatchBundle, StoreError};
 use aos_types::FrameId;
 use tonic::{Code, Status};
 
-use super::{AgentdService, ExportPermit};
+use super::limits::exhausted;
 use super::oci::CancelOnDrop;
+use super::{AgentdService, ExportPermit};
 use crate::backend::{ValidatedPatchBundle, map_store_error, render_patch};
 use crate::error::{BackendError, simple_status};
 use crate::inspect::{InspectFailure, InspectLimits, receive_changes, sanitize_guest_message};
@@ -194,6 +195,17 @@ fn inspect_result(
             )))
         }
         Failure::Boot(e) => Err(internal(format!("starting the Inspector failed: {e}"))),
+        Failure::Stream(InspectFailure::Limit(m)) => Err(exhausted(m)),
+        Failure::Stream(InspectFailure::Guest {
+            stage: InspectStage::Limit,
+            message,
+            ..
+        }) => {
+            eprintln!("agentd: Inspector of {base_id} -> {target_id}: over a limit: {message}");
+            Err(exhausted(
+                "the disk images hold or change more than ExportPatch takes",
+            ))
+        }
         Failure::Stream(InspectFailure::Guest {
             stage,
             errno,
@@ -336,11 +348,15 @@ mod tests {
                 Code::Internal
             );
         }
-        // Limits, specials and read errors are INTERNAL, as on the tree path (D10); the guest
-        // message never reaches the status.
-        for stage in [InspectStage::Walk, InspectStage::Limit, InspectStage::Read] {
+        // Specials and read errors are INTERNAL, limits RESOURCE_EXHAUSTED, as on the tree path
+        // (D10); the guest message never reaches the status.
+        for (stage, code) in [
+            (InspectStage::Walk, Code::Internal),
+            (InspectStage::Limit, Code::ResourceExhausted),
+            (InspectStage::Read, Code::Internal),
+        ] {
             let s = status(guest(stage, None), false, false);
-            assert_eq!(s.code(), Code::Internal);
+            assert_eq!(s.code(), code);
             assert!(!s.message().contains("GUEST-WORDS"), "{}", s.message());
         }
         let s = status(guest(InspectStage::MountBase, Some(5)), false, false);
@@ -385,6 +401,8 @@ mod tests {
         );
         let proto = Err(Failure::Stream(InspectFailure::Protocol("x".into())));
         assert_eq!(status(proto, false, false).code(), Code::Internal);
+        let over = Err(Failure::Stream(InspectFailure::Limit("x".into())));
+        assert_eq!(status(over, false, false).code(), Code::ResourceExhausted);
         let busy = Err(Failure::Boot(SandboxError::ResourceExhausted("ids".into())));
         assert_eq!(status(busy, false, false).code(), Code::ResourceExhausted);
     }

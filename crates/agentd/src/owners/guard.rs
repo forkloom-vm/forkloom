@@ -121,11 +121,14 @@ impl AsRef<[u8]> for Carrier {
 
 /// `body` with `permit`, both given up after `timeout` even if nobody reads it.
 async fn lend(mut body: BoxBody, permit: ExportPermit, timeout: Duration) -> BoxBody {
-    // Encoded here, so that the message it is made from is freed. tonic puts errors into the
-    // trailers; a body that ended without them is an error to every client.
+    // Encoded here, so that the message it is made from is freed. An error is the last frame.
     let mut frames = VecDeque::new();
-    while let Some(Ok(f)) = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await {
+    while let Some(f) = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await {
+        let last = f.is_err();
         frames.push_back(f);
+        if last {
+            break;
+        }
     }
     let loan = Arc::new(Mutex::new(Some(Loan {
         frames,
@@ -142,7 +145,7 @@ async fn lend(mut body: BoxBody, permit: ExportPermit, timeout: Duration) -> Box
 }
 
 struct Loan {
-    frames: VecDeque<Frame<Bytes>>,
+    frames: VecDeque<Result<Frame<Bytes>, tonic::Status>>,
     _permit: ExportPermit,
 }
 
@@ -162,7 +165,8 @@ impl Body for Lent {
                 "the patch was not read in time",
             ))));
         };
-        if let Some(data) = frames.front_mut().and_then(Frame::data_mut)
+        if let Some(Ok(f)) = frames.front_mut()
+            && let Some(data) = f.data_mut()
             && data.len() > EXPORT_PIECE
         {
             // Copied: a slice would keep all of it in memory for as long as it is queued.
@@ -172,7 +176,7 @@ impl Body for Lent {
         Poll::Ready(
             frames
                 .pop_front()
-                .map(|f| Ok(f.map_data(|d| Bytes::copy_from_slice(&d)))),
+                .map(|f| f.map(|f| f.map_data(|d| Bytes::copy_from_slice(&d)))),
         )
     }
 }
@@ -208,6 +212,21 @@ mod tests {
         assert_eq!(got, data);
         drop(body);
         assert_eq!(permits.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_error_in_a_lent_reply_is_passed_on() {
+        let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+        let frames = [
+            Ok(Frame::data(Bytes::from_static(b"x"))),
+            Err(tonic::Status::data_loss("why")),
+        ];
+        let body = boxed(http_body_util::StreamBody::new(tokio_stream::iter(frames)));
+        let mut body = lend(body, ExportPermit::new(permit), Duration::from_secs(60)).await;
+        next(&mut body).await.unwrap().unwrap();
+        let e = next(&mut body).await.unwrap().unwrap_err();
+        assert_eq!((e.code(), e.message()), (tonic::Code::DataLoss, "why"));
+        assert!(next(&mut body).await.is_none());
     }
 
     #[tokio::test]

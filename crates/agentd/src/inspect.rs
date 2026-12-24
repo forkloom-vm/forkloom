@@ -12,7 +12,9 @@ use aos_guest::{GuestResponse, InspectChangeKind, InspectStage};
 use aos_sandbox::{InspectRequest, SandboxError};
 use aos_store::patch::{patch_path_validator, validate_raw_bundle};
 use aos_store::{ExportPatchOptions, PatchBundle, PatchFileChange, StoreError};
-use aos_types::patch_path::{BaseBudget, BaseKind, BaseTree, MAX_PATH_BYTES, PatchPathValidator};
+use aos_types::patch_path::{
+    BaseBudget, BaseKind, BaseTree, BaseTreeError, MAX_PATH_BYTES, PatchPathValidator,
+};
 
 /// Default most base leaves plus the directories they add (R-020 design §六 2).
 pub const DEFAULT_MAX_BASE_ENTRIES: u64 = 1_000_000;
@@ -83,9 +85,12 @@ impl InspectLimits {
 /// Why an Inspector stream produced no patch.
 #[derive(Debug, thiserror::Error)]
 pub enum InspectFailure {
-    /// The guest broke the protocol or a host limit.
+    /// The guest broke the protocol.
     #[error("Inspector protocol violation: {0}")]
     Protocol(String),
+    /// The changes are more than the host takes.
+    #[error("{0}")]
+    Limit(String),
     /// The guest reported a failure (`message` is already sanitized).
     #[error("Inspector failed at {stage:?} (errno {errno:?}): {message}")]
     Guest {
@@ -111,6 +116,10 @@ pub enum InspectFailure {
 
 fn violation(msg: impl Into<String>) -> InspectFailure {
     InspectFailure::Protocol(msg.into())
+}
+
+fn over(msg: String) -> InspectFailure {
+    InspectFailure::Limit(msg)
 }
 
 /// `message` cut to [`MAX_GUEST_MESSAGE_BYTES`] (on a character boundary) with control
@@ -219,8 +228,13 @@ pub fn receive_changes(
                     } else {
                         BaseKind::File
                     };
-                    tree.try_insert(e.path, kind, &mut budget)
-                        .map_err(|err| violation(format!("base leaf: {err}")))?;
+                    tree.try_insert(e.path, kind, &mut budget).map_err(|err| {
+                        let msg = format!("base leaf: {err}");
+                        match err {
+                            BaseTreeError::BudgetExceeded => over(msg),
+                            _ => violation(msg),
+                        }
+                    })?;
                 }
             }
             GuestResponse::InspectChange { path, change } => {
@@ -230,7 +244,7 @@ pub fn receive_changes(
                 }
                 totals.changes += 1;
                 if totals.changes > limits.max_patch_entries {
-                    return Err(violation(format!(
+                    return Err(over(format!(
                         "more than {} changes",
                         limits.max_patch_entries
                     )));
@@ -411,7 +425,7 @@ fn charge_path(
     }
     totals.path_bytes += len;
     if totals.path_bytes > limits.max_change_path_bytes {
-        return Err(violation(format!(
+        return Err(over(format!(
             "change paths exceed {} bytes",
             limits.max_change_path_bytes
         )));
@@ -420,14 +434,14 @@ fn charge_path(
     charge_components(totals, limits, n)?;
     totals.prefix_work += n * len;
     if totals.prefix_work > limits.max_change_prefix_work {
-        return Err(violation(format!(
+        return Err(over(format!(
             "change path prefix work exceeds {}",
             limits.max_change_prefix_work
         )));
     }
     totals.fold_bytes += fold.fold_len(path) as u64;
     if totals.fold_bytes > limits.max_change_fold_bytes {
-        return Err(violation(format!(
+        return Err(over(format!(
             "folded change paths exceed {} bytes",
             limits.max_change_fold_bytes
         )));
@@ -442,7 +456,7 @@ fn charge_components(
 ) -> Result<(), InspectFailure> {
     totals.components += n;
     if totals.components > limits.max_change_components {
-        return Err(violation(format!(
+        return Err(over(format!(
             "change paths and symlink targets exceed {} components",
             limits.max_change_components
         )));
@@ -462,7 +476,7 @@ fn charge_bytes(
         .saturating_add(path_len)
         .saturating_add(body);
     if totals.patch_bytes > limits.max_patch_bytes {
-        return Err(violation(format!(
+        return Err(over(format!(
             "the patch exceeds {} bytes",
             limits.max_patch_bytes
         )));
@@ -592,6 +606,13 @@ mod tests {
         }
     }
 
+    fn over_with(r: Result<PatchBundle, InspectFailure>, needle: &str) {
+        match r {
+            Err(InspectFailure::Limit(m)) => assert!(m.contains(needle), "{m}"),
+            other => panic!("expected a limit with {needle:?}, got {other:?}"),
+        }
+    }
+
     #[test]
     fn a_well_formed_stream_yields_the_sorted_validated_changes() {
         let bundle = run(vec![
@@ -705,7 +726,7 @@ mod tests {
         let frames =
             std::iter::once(devices()).chain((0..16_384).map(|i| base(&[(&path(i), false)])));
         let (r, read) = run_with(frames, &limits());
-        violation_with(r, "base leaf");
+        over_with(r, "base leaf");
         assert!(read < 40, "refused after {read} frames");
     }
 
@@ -771,7 +792,7 @@ mod tests {
             vec![devices(), change("f", file(u64::MAX, false)), data(b"x")],
             &limits(),
         );
-        violation_with(r, "the patch exceeds");
+        over_with(r, "the patch exceeds");
         assert_eq!(read, 2, "no data frame was read");
     }
 
@@ -815,7 +836,7 @@ mod tests {
 
         let mut l = limits();
         l.max_patch_entries = 1;
-        violation_with(
+        over_with(
             run_with(
                 vec![
                     devices(),
@@ -829,38 +850,38 @@ mod tests {
         );
         let mut l = limits();
         l.max_change_path_bytes = 5;
-        violation_with(
+        over_with(
             run_with(vec![devices(), change("abcdef", file(0, false))], &l).0,
             "change paths exceed",
         );
         let mut l = limits();
         l.max_change_components = 3;
-        violation_with(
+        over_with(
             run_with(vec![devices(), change("a/b/c/d", file(0, false))], &l).0,
             "components",
         );
         // Symlink target components count too.
-        violation_with(
+        over_with(
             run_with(vec![devices(), change("a", link("b/c/d", false))], &l).0,
             "components",
         );
         let mut l = limits();
         l.max_change_prefix_work = 10;
         // 2 components × 6 bytes.
-        violation_with(
+        over_with(
             run_with(vec![devices(), change("ab/cde", file(0, false))], &l).0,
             "prefix work",
         );
         let mut l = limits();
         l.max_change_fold_bytes = 3;
-        violation_with(
+        over_with(
             run_with(vec![devices(), change("abcd", file(0, false))], &l).0,
             "folded change paths",
         );
         // Paths and symlink targets count against the patch bytes.
         let mut l = limits();
         l.max_patch_bytes = 5;
-        violation_with(
+        over_with(
             run_with(vec![devices(), change("ab", link("cdef", false))], &l).0,
             "the patch exceeds",
         );
@@ -940,7 +961,7 @@ mod tests {
             ]
         };
         assert!(run_with(frames(2), &l).0.is_ok());
-        violation_with(run_with(frames(3), &l).0, "the patch exceeds 6 bytes");
+        over_with(run_with(frames(3), &l).0, "the patch exceeds 6 bytes");
     }
 
     #[test]
@@ -1011,7 +1032,7 @@ mod tests {
             other => panic!("{other:?}"),
         }
         let (r, read) = run_with(frames(60_000), &limits());
-        violation_with(r, "components");
+        over_with(r, "components");
         assert!(read < 2_100, "refused after {read} frames");
     }
 }
