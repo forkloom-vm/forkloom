@@ -1,20 +1,20 @@
 //! Owners against each other (R-036 design §3.4): what a request through one owner's socket gets
 //! when it names another owner, or something that belongs to one.
 
+mod common;
+
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::sync::Arc;
 
-use agentd::backend::{InMemorySandboxBackend, LocalDevTreeBackend, build_ustar_archive};
-use agentd::error::decode_error_detail;
+use agentd::backend::build_ustar_archive;
 use agentd::proto::frame_service_client::FrameServiceClient;
 use agentd::proto::frame_service_server::{FrameService, FrameServiceServer};
 use agentd::proto::system_service_server::SystemService;
 use agentd::proto::world_service_server::WorldService;
 use agentd::proto::*;
 use agentd::service::AgentdService;
-use aos_meta::{FsArtifactBackend, ManualClock, MetaConfig, MetaEngine};
-use aos_types::{BootId, FrameId, WorldId};
+use aos_types::{FrameId, WorldId};
+use common::{code, key, open};
 use hyper_util::rt::TokioIo;
 use prost::Message as _;
 use tonic::transport::{Channel, Endpoint, Server, Uri};
@@ -25,25 +25,6 @@ const MISMATCH: ErrorCode = ErrorCode::OwnerMismatch;
 struct Env {
     root: tempfile::TempDir,
     svc: AgentdService,
-}
-
-fn open(root: &std::path::Path) -> AgentdService {
-    let tmpfs = root.join("tmpfs");
-    std::fs::create_dir_all(&tmpfs).unwrap();
-    let mut cfg = MetaConfig::new(root.join("meta"), root.join("pool"));
-    cfg.allow_same_fs_for_testing = true;
-    let (engine, _) = MetaEngine::open_and_recover(
-        cfg,
-        BootId::parse("33333333-3333-4333-8333-333333333333").unwrap(),
-        Box::new(FsArtifactBackend::new(&tmpfs)),
-        Arc::new(ManualClock::new(1_760_000_000_000)),
-    )
-    .unwrap();
-    AgentdService::new(
-        engine,
-        Arc::new(LocalDevTreeBackend::new(root.join("worlds"))),
-        Arc::new(InMemorySandboxBackend::new()),
-    )
 }
 
 impl Env {
@@ -76,23 +57,10 @@ async fn frames(svc: &AgentdService) -> FrameServiceClient<Channel> {
     FrameServiceClient::new(channel)
 }
 
-fn code(e: &Status) -> ErrorCode {
-    decode_error_detail(e)
-        .unwrap_or_else(|| panic!("no detail in {e:?}"))
-        .code()
-}
-
 /// Refused by the socket itself, before the request took any lock or looked anything up.
 fn assert_refused_at_the_door(e: &Status, what: &str) {
     assert_eq!(code(e), MISMATCH, "{what}: {e:?}");
     assert!(e.message().contains("this socket"), "{what}: {e:?}");
-}
-
-fn key(owner: &str, id: &str) -> Option<IdempotencyKey> {
-    Some(IdempotencyKey {
-        owner: owner.into(),
-        request_id: id.into(),
-    })
 }
 
 fn pin(owner: &str) -> Option<PinSpec> {
@@ -106,7 +74,8 @@ fn pin(owner: &str) -> Option<PinSpec> {
 async fn import(svc: &AgentdService, header: ImportTarHeader) -> Result<ImportTarResponse, Status> {
     use import_tar_request::Chunk;
     let tar = build_ustar_archive(&[("etc/hostname", b"x\n".as_slice())]);
-    let msgs = [Chunk::Header(header), Chunk::Data(tar)].map(|c| ImportTarRequest { chunk: Some(c) });
+    let msgs =
+        [Chunk::Header(header), Chunk::Data(tar)].map(|c| ImportTarRequest { chunk: Some(c) });
     frames(svc)
         .await
         .import_tar(tokio_stream::iter(msgs))
@@ -203,8 +172,14 @@ async fn as_bob(rpc: &str, bob: &AgentdService, a: &Alice, named: &str) -> Vec<S
                 ..Default::default()
             };
             for h in [
-                ImportTarHeader { pin: pin("alice"), ..Default::default() },
-                ImportTarHeader { idempotency_key: key("alice", "k"), ..Default::default() },
+                ImportTarHeader {
+                    pin: pin("alice"),
+                    ..Default::default()
+                },
+                ImportTarHeader {
+                    idempotency_key: key("alice", "k"),
+                    ..Default::default()
+                },
             ] {
                 assert_refused_at_the_door(&import(bob, h).await.unwrap_err(), rpc);
             }
@@ -213,18 +188,36 @@ async fn as_bob(rpc: &str, bob: &AgentdService, a: &Alice, named: &str) -> Vec<S
         "FrameService/ImportOci" => {
             // It has nothing to name but the owner; the dev backend refuses the rest later.
             for h in [
-                ImportOciHeader { owner: "alice".into(), ..Default::default() },
-                ImportOciHeader { pin: pin("alice"), ..Default::default() },
-                ImportOciHeader { idempotency_key: key("alice", "k"), ..Default::default() },
+                ImportOciHeader {
+                    owner: "alice".into(),
+                    ..Default::default()
+                },
+                ImportOciHeader {
+                    pin: pin("alice"),
+                    ..Default::default()
+                },
+                ImportOciHeader {
+                    idempotency_key: key("alice", "k"),
+                    ..Default::default()
+                },
             ] {
                 assert_refused_at_the_door(&import_oci(bob, h).await.unwrap_err(), rpc);
             }
         }
         "FrameService/MaterializeBlock" => {
             for r in [
-                MaterializeBlockRequest { owner: "alice".into(), ..Default::default() },
-                MaterializeBlockRequest { pin: pin("alice"), ..Default::default() },
-                MaterializeBlockRequest { idempotency_key: key("alice", "k"), ..Default::default() },
+                MaterializeBlockRequest {
+                    owner: "alice".into(),
+                    ..Default::default()
+                },
+                MaterializeBlockRequest {
+                    pin: pin("alice"),
+                    ..Default::default()
+                },
+                MaterializeBlockRequest {
+                    idempotency_key: key("alice", "k"),
+                    ..Default::default()
+                },
             ] {
                 let e = bob.materialize_block(Request::new(r)).await.unwrap_err();
                 assert_refused_at_the_door(&e, rpc);
@@ -233,12 +226,16 @@ async fn as_bob(rpc: &str, bob: &AgentdService, a: &Alice, named: &str) -> Vec<S
         "FrameService/GetFrame" => {
             for id in [&a.base, &a.frame] {
                 let e = bob
-                    .get_frame(Request::new(GetFrameRequest { frame_id: id.clone() }))
+                    .get_frame(Request::new(GetFrameRequest {
+                        frame_id: id.clone(),
+                    }))
                     .await
                     .unwrap_err();
                 let unknown = FrameId::random().to_string();
                 let none = bob
-                    .get_frame(Request::new(GetFrameRequest { frame_id: unknown.clone() }))
+                    .get_frame(Request::new(GetFrameRequest {
+                        frame_id: unknown.clone(),
+                    }))
                     .await
                     .unwrap_err();
                 assert_eq!(code(&e), ErrorCode::FrameNotFound);
@@ -259,16 +256,27 @@ async fn as_bob(rpc: &str, bob: &AgentdService, a: &Alice, named: &str) -> Vec<S
             assert_refused_at_the_door(&e.await.unwrap_err(), rpc);
         }
         "FrameService/PinFrame" => {
-            let r = PinFrameRequest { frame_id: a.frame.clone(), pin: pin(named) };
+            let r = PinFrameRequest {
+                frame_id: a.frame.clone(),
+                pin: pin(named),
+            };
             out.push(bob.pin_frame(Request::new(r)).await.unwrap_err());
         }
         "FrameService/RenewPin" => call!(
             renew_pin,
-            RenewPinRequest { frame_id: a.frame.clone(), pin_id: "p".into(), owner }
+            RenewPinRequest {
+                frame_id: a.frame.clone(),
+                pin_id: "p".into(),
+                owner
+            }
         ),
         "FrameService/DeleteFrame" => call!(
             delete_frame,
-            DeleteFrameRequest { frame_id: a.frame.clone(), owner, ..Default::default() },
+            DeleteFrameRequest {
+                frame_id: a.frame.clone(),
+                owner,
+                ..Default::default()
+            },
             idempotency_key = key("alice", "k")
         ),
         "FrameService/AdvanceTimeline" => call!(
@@ -284,7 +292,11 @@ async fn as_bob(rpc: &str, bob: &AgentdService, a: &Alice, named: &str) -> Vec<S
         ),
         "FrameService/DeleteTimeline" => call!(
             delete_timeline,
-            DeleteTimelineRequest { timeline: "main".into(), owner, ..Default::default() },
+            DeleteTimelineRequest {
+                timeline: "main".into(),
+                owner,
+                ..Default::default()
+            },
             idempotency_key = key("alice", "k")
         ),
         "FrameService/ExportPatch" => call!(
@@ -297,13 +309,24 @@ async fn as_bob(rpc: &str, bob: &AgentdService, a: &Alice, named: &str) -> Vec<S
         ),
         "WorldService/CreateWorld" => call!(
             create_world,
-            CreateWorldRequest { owner, base_frame_id: a.base.clone(), ..Default::default() },
+            CreateWorldRequest {
+                owner,
+                base_frame_id: a.base.clone(),
+                ..Default::default()
+            },
             idempotency_key = key("alice", "k")
         ),
         "WorldService/GetWorld" => {
             let unknown = WorldId::random().to_string();
-            let get = |id: &str| bob.get_world(Request::new(GetWorldRequest { world_id: id.into() }));
-            let (e, none) = (get(&a.world).await.unwrap_err(), get(&unknown).await.unwrap_err());
+            let get = |id: &str| {
+                bob.get_world(Request::new(GetWorldRequest {
+                    world_id: id.into(),
+                }))
+            };
+            let (e, none) = (
+                get(&a.world).await.unwrap_err(),
+                get(&unknown).await.unwrap_err(),
+            );
             assert_eq!(code(&e), ErrorCode::WorldNotFound);
             assert_eq!(e.code(), none.code());
             assert_eq!(e.message().replace(&a.world, &unknown), none.message());
@@ -320,11 +343,18 @@ async fn as_bob(rpc: &str, bob: &AgentdService, a: &Alice, named: &str) -> Vec<S
         ),
         "WorldService/AcquireFence" => call!(
             acquire_fence,
-            AcquireFenceRequest { world_id: a.world.clone(), owner }
+            AcquireFenceRequest {
+                world_id: a.world.clone(),
+                owner
+            }
         ),
         "WorldService/RenewWorldLease" => call!(
             renew_world_lease,
-            RenewWorldLeaseRequest { world_id: a.world.clone(), owner, fencing_token: a.fence }
+            RenewWorldLeaseRequest {
+                world_id: a.world.clone(),
+                owner,
+                fencing_token: a.fence
+            }
         ),
         "WorldService/Exec" => call!(
             exec,

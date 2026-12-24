@@ -26,6 +26,8 @@ use agentd::backend::{
 #[cfg(target_os = "linux")]
 use agentd::egress::{Egress, EgressSettings};
 use agentd::host_lock::{acquire_host_lock, DEFAULT_HOST_LOCK_PATH};
+#[cfg(target_os = "linux")]
+use agentd::owners::{self, OwnersFile, RELOAD_INTERVAL};
 use agentd::materialize::{
     default_mkfs_bin, MaterializeSettings, DEFAULT_MATERIALIZE_TIMEOUT, DEFAULT_MAX_DISK_SIZE_MIB,
 };
@@ -71,6 +73,13 @@ struct Cli {
     /// Unix Domain Socket path (created with 0600 permissions inside a 0700 directory).
     #[arg(long, env = "FORKLOOM_SOCKET", default_value = DEFAULT_SOCKET_PATH)]
     socket: PathBuf,
+    /// JSON file `{"owners": ["team-a"]}`, read again every 5 seconds. Each owner gets a socket of
+    /// its own, `owners/<owner>/agentd.sock` next to `--socket`, through which requests act for
+    /// that owner only. Reaching the socket takes access to its directory: mount it, read-only,
+    /// into that owner's containers and nobody else's.
+    #[cfg(target_os = "linux")]
+    #[arg(long)]
+    owners_file: Option<PathBuf>,
     /// Execution & storage backend mode (`dev` or `production`).
     #[arg(long, value_enum, env = "FORKLOOM_BACKEND", default_value_t = BackendMode::Dev)]
     backend: BackendMode,
@@ -254,6 +263,8 @@ async fn main() -> Result<()> {
     if cli.max_concurrent_inspections == 0 {
         return Err(anyhow!("--max-concurrent-inspections must be at least 1"));
     }
+    #[cfg(target_os = "linux")]
+    let owners = cli.owners_file.as_deref().map(OwnersFile::load).transpose()?;
     // Production mode: the host lock comes before anything touches the pool or the metadata
     // (lock order host, then pool; R0 and R2 run inside `open_and_recover`). Held (open) for
     // the life of the process.
@@ -577,10 +588,16 @@ async fn main() -> Result<()> {
         cli.socket.display(),
         service.daemon_epoch()
     );
-    let served = serve_uds(&cli.socket, service, async {
+    let shutdown = async {
         let _ = tokio::signal::ctrl_c().await;
-    })
-    .await;
+    };
+    #[cfg(target_os = "linux")]
+    let served = match owners {
+        Some(file) => owners::serve(&cli.socket, file, RELOAD_INTERVAL, service, shutdown).await,
+        None => serve_uds(&cli.socket, service, shutdown).await,
+    };
+    #[cfg(not(target_os = "linux"))]
+    let served = serve_uds(&cli.socket, service, shutdown).await;
     #[cfg(target_os = "linux")]
     if let Ok(egress) = &egress {
         egress.close();

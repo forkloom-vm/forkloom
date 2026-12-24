@@ -14,6 +14,8 @@ pub mod error;
 pub mod host_lock;
 pub mod inspect;
 pub mod materialize;
+#[cfg(target_os = "linux")]
+pub mod owners;
 pub mod service;
 pub mod snapshot;
 pub mod transport;

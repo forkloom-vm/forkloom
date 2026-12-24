@@ -37,6 +37,7 @@ tonic.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
+nix.workspace = true
 zeroize = "1"
 
 [build-dependencies]

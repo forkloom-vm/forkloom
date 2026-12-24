@@ -1,8 +1,9 @@
 //! Permission-hardened Unix Domain Socket (`0600`) gRPC transport for `agentd`.
 //!
 //! Security redline (`AGENTS.md` §5, `ARCHITECTURE_V2.md` §7.5):
-//! `agentd` listens **exclusively** on a local Unix Domain Socket with `0600` permissions inside
-//! a `0700` parent directory. TCP listening is intentionally omitted from `agentd`.
+//! `agentd` listens **exclusively** on local Unix Domain Sockets: this one, with `0600`
+//! permissions inside a `0700` parent directory, and with `--owners-file` those of `owners`.
+//! TCP listening is intentionally omitted from `agentd`.
 
 #![forbid(unsafe_code)]
 
@@ -26,17 +27,18 @@ pub async fn serve_uds<F>(
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
+    let listener = bind_admin(socket_path)?;
+    serve_admin(listener, socket_path, service, shutdown).await
+}
+
+/// Bind the admin socket at `socket_path`, which no other `agentd` may be serving.
+#[cfg(unix)]
+pub(crate) fn bind_admin(socket_path: &Path) -> Result<tokio::net::UnixListener> {
     use std::fs;
     use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 
     use anyhow::{bail, ensure, Context};
     use tokio::net::UnixListener;
-    use tokio_stream::wrappers::UnixListenerStream;
-    use tonic::transport::Server;
-
-    use crate::proto::frame_service_server::FrameServiceServer;
-    use crate::proto::system_service_server::SystemServiceServer;
-    use crate::proto::world_service_server::WorldServiceServer;
 
     let parent = socket_path
         .parent()
@@ -101,6 +103,27 @@ where
         socket_path.display(),
         mode
     );
+    Ok(listener)
+}
+
+/// Serve what [`bind_admin`] bound, then delete the socket.
+#[cfg(unix)]
+pub(crate) async fn serve_admin<F>(
+    listener: tokio::net::UnixListener,
+    socket_path: &Path,
+    service: AgentdService,
+    shutdown: F,
+) -> Result<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    use anyhow::Context;
+    use tokio_stream::wrappers::UnixListenerStream;
+    use tonic::transport::Server;
+
+    use crate::proto::frame_service_server::FrameServiceServer;
+    use crate::proto::system_service_server::SystemServiceServer;
+    use crate::proto::world_service_server::WorldServiceServer;
 
     let incoming = UnixListenerStream::new(listener);
     let serve_res = Server::builder()
@@ -110,7 +133,7 @@ where
         .serve_with_incoming_shutdown(incoming, shutdown)
         .await;
 
-    let _ = fs::remove_file(socket_path);
+    let _ = std::fs::remove_file(socket_path);
     serve_res.context("tonic UDS server failed")
 }
 

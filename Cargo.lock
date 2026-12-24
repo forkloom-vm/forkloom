@@ -34,6 +34,7 @@ dependencies = [
  "flate2",
  "hyper-util",
  "libc",
+ "nix",
  "prost",
  "prost-types",
  "protoc-bin-vendored",
