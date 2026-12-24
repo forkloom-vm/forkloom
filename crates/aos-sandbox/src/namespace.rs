@@ -393,7 +393,12 @@ pub(crate) mod linux_impl {
             require_root_only_ancestor(&spec.rootfs_dir)?;
         }
 
-        // 1. Prepare per-epoch / per-world cgroup v2 directory.
+        // 1. Create CLOEXEC control socketpair + parent->child sync pipe + child->parent error pipe.
+        let (host_sock, guest_sock) = linux_sys::create_cloexec_socketpair()?;
+        let (sync_rd, sync_wr) = linux_sys::create_cloexec_pipe()?;
+        let (err_rd, err_wr) = linux_sys::create_cloexec_pipe()?;
+
+        // 2. Prepare per-epoch / per-world cgroup v2 directory.
         let world_cgroup = if spec.enable_cgroup {
             let path = spec.world_cgroup_path();
             let epoch_dir = path.parent().ok_or_else(|| {
@@ -427,7 +432,7 @@ pub(crate) mod linux_impl {
             None => None,
         };
 
-        // 2. Build async-signal-safe ChildLaunchPlan in parent BEFORE `clone3`.
+        // 3. Build async-signal-safe ChildLaunchPlan in parent BEFORE `clone3`.
         let (plan, idmapped_mounts, exec_cgroup_fds) =
             match build_launch_plan(&spec, world_cgroup.as_deref()) {
                 Ok(p) => p,
@@ -439,11 +444,6 @@ pub(crate) mod linux_impl {
                     return Err(e);
                 }
             };
-
-        // 3. Create CLOEXEC control socketpair + parent->child sync pipe + child->parent error pipe.
-        let (host_sock, guest_sock) = linux_sys::create_cloexec_socketpair()?;
-        let (sync_rd, sync_wr) = linux_sys::create_cloexec_pipe()?;
-        let (err_rd, err_wr) = linux_sys::create_cloexec_pipe()?;
 
         // 4. Spawn isolated child via `clone3(CLONE_INTO_CGROUP | CLONE_NEW*)`.
         let child_pid = match linux_sys::spawn_isolated_child(
@@ -1020,10 +1020,11 @@ pub(crate) mod linux_impl {
         Ok(pids)
     }
 
-    /// Best-effort removal of a world cgroup that never received a task.
+    /// Remove the cgroup of a world that did not start.
     fn remove_world_cgroup(world_cg: &Path) {
-        remove_exec_cgroups(world_cg);
-        let _ = fs::remove_dir(world_cg);
+        if remove_cgroup_tree(world_cg).is_err() {
+            leave_behind(world_cg);
+        }
     }
 
     fn remove_exec_cgroups(world_cg: &Path) {
@@ -1067,7 +1068,12 @@ pub(crate) mod linux_impl {
         }
 
         let _ = linux_sys::kill_pid_sigkill(child_pid);
-        linux_sys::reap_child_blocking(child_pid)?;
+        if let Err(e) = linux_sys::reap_child_blocking(child_pid) {
+            if let Some(cg) = world_cgroup {
+                leave_behind(cg);
+            }
+            return Err(e.into());
+        }
 
         if let Some(cg) = world_cgroup {
             let deadline = Instant::now() + Duration::from_millis(500);
@@ -1088,5 +1094,60 @@ pub(crate) mod linux_impl {
         }
 
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// Leaves no cgroup behind, whatever happens.
+        struct Slice(PathBuf);
+
+        impl Drop for Slice {
+            fn drop(&mut self) {
+                let _ = crate::cgroup_wait::kill_cgroup_and_wait(&self.0, Duration::from_secs(5));
+                let _ = remove_cgroup_tree(&self.0);
+            }
+        }
+
+        #[test]
+        fn memory_is_promised_for_as_long_as_the_cgroup_exists() {
+            let root = Path::new(crate::config::DEFAULT_CGROUP_SLICE_ROOT);
+            if linux_sys::current_euid_egid().0 != 0 || !crate::unpack_worker::on_cgroup2(root) {
+                eprintln!("skipped: needs root and cgroup v2");
+                return;
+            }
+            let slice = Slice(root.join(format!("test-promised-{}", std::process::id())));
+            let limits = ResourceLimits {
+                memory_max_bytes: Some(64 << 20),
+                ..ResourceLimits::default()
+            };
+            fs::create_dir_all(&slice.0).unwrap();
+            enable_cgroup_controllers(&slice.0, &limits).unwrap();
+            let create = |name: &str| create_cgroup(&slice.0.join(name), &limits, Some(130 << 20));
+            let refused = |name: &str| {
+                let e = create(name).unwrap_err();
+                assert!(matches!(e, SandboxError::ResourceExhausted(_)), "{e}");
+                assert!(!slice.0.join(name).exists());
+            };
+            create("a").unwrap();
+            create("b").unwrap();
+            refused("c");
+
+            // Something in it still runs: it is not removed, and its memory is not free.
+            let a = slice.0.join("a");
+            let mut sleep = std::process::Command::new("sleep")
+                .arg("60")
+                .spawn()
+                .unwrap();
+            fs::write(a.join("cgroup.procs"), sleep.id().to_string()).unwrap();
+            leave_behind(&a);
+            refused("c");
+            sleep.kill().unwrap();
+            sleep.wait().unwrap();
+            create("c").unwrap();
+            assert!(!a.exists());
+            refused("a");
+        }
     }
 }

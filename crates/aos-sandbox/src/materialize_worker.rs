@@ -210,8 +210,9 @@ mod linux {
     use crate::error::SandboxError;
     use crate::linux_sys::{self, ChildExit, ChildStage, WorkerLaunchPlan, WorkerMountPoint};
     use crate::namespace::linux_impl::{
-        HostIdRange, configure_userns_maps, create_cgroup, enable_cgroup_controllers,
+        HostIdRange, configure_userns_maps, create_cgroup, enable_cgroup_controllers, leave_behind,
     };
+    use crate::unpack_worker::linux::remove_cgroup;
 
     const CAP_DAC_READ_SEARCH: u32 = 2;
 
@@ -272,6 +273,7 @@ mod linux {
             || kill_cgroup_and_wait(&cgroup, cfg.reap_timeout).is_ok();
         if !(reaped && emptied) {
             host_ids.keep_reserved();
+            leave_behind(&cgroup);
             let cause = match res {
                 Err((e, _)) => format!("; run failed first: {e}"),
                 Ok(_) => String::new(),
@@ -285,6 +287,7 @@ mod linux {
         // delete the image, no file is left owned by an id that gets reused (R-013-C7/N4).
         if let Err(e) = fchown(job.out, Some(0), Some(0)) {
             host_ids.keep_reserved();
+            remove_cgroup(&cgroup);
             return Err(SandboxError::spawn("chown_materialize_target_back", e));
         }
         remove_cgroup(&cgroup);
@@ -503,15 +506,5 @@ mod linux {
                 .filter_map(|l| l.strip_prefix("oom_kill "))
                 .any(|n| n.trim().parse::<u64>().is_ok_and(|n| n > 0))
         })
-    }
-
-    fn remove_cgroup(cg: &Path) {
-        // A reaped task can linger in `cgroup.procs` for a moment.
-        for _ in 0..100 {
-            if fs::remove_dir(cg).is_ok() || !cg.exists() {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
     }
 }
