@@ -471,7 +471,7 @@ python3 -m venv ~/work/forkloom-vm/venv
    - **内存**：有 HTTP 路由的 World 另计 384 MiB：网关进程至多 256 MiB，上游套接字 128 MiB。为此上游套接字的收发缓冲是固定的，HTTP 路由的比 TLS 路由的小，离上游较远时单条连接较慢；应答本来就限 16 MiB，大的下载应走 TLS 路由。
    - **`agentd` 自己数连接**：每个 World 每种路由至多 64 条上游连接。以前只由网关自己限制，被攻破的网关可以不归还；现在 `agentd` 把已交出的连接登记在 epoll 里，网关真正关闭后才归还名额。
    - **修正**：连接正常结束后，网关至多再等 10 秒，让读得慢的客户端收完。此前 HTTP 路由不等；TLS 路由虽然等，但同时有很多短连接结束时，慢的客户端会被挤掉而收不全。
-   - **验证**：`linux_cold_fork_e2e` 的 `live_namespace_*`，其中有一个真实的 `CONNECT` 代理；`aos-gw-worker` 的 `live` 测试；`agentd` 单元测试的 `egress::proxy`、`egress::held` 与 `egress::gateway`。
+   - **验证**：`linux_cold_fork_e2e` 的 `live_namespace_*`，其中有一个真实的 `CONNECT` 代理；`aos-gw-worker` 的 `live` 测试；`agentd` 单元测试的 `egress::proxy`、`egress::held` 与 `egress::gateway`。另在两套单节点 K3s 上手工实测（2026-12-25，环境同第 16 项）：经属主套接字使用凭证，别的属主用不到；`extra_ca_file`；内网目标直连，其余经带认证的代理；两种路由；内存计数；密钥与密码不在日志、帧与元数据里。在 1.30.8 的云主机上用假密钥访问过两家公网的模型 API，直连与经代理都得到对方的 `401`。未测：真密钥与流式应答，商用的代理与会解密的代理。
 
 ## 三、下一阶段任务清单（Next：Phase 2 — Firecracker Live Hot-Fork Engine `v0.5`）
 

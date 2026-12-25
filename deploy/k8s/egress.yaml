@@ -1,7 +1,8 @@
 # The servers that the worlds of each owner may connect to, the keys that are added to their requests
 # there, and the proxy on the way, if there is one; README.md says more. An owner that is not in
 # `owners` has none. agentd reads the file whenever a world is made; a change gets there within about
-# a minute and a half, and is for new worlds only.
+# a minute and a half, and is for new worlds only. With a `proxy`, what `private_upstreams` or
+# `upstream_addresses` lists is still connected to directly.
 apiVersion: v1
 kind: Secret
 metadata:
