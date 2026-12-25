@@ -7,7 +7,7 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::io::{self, Read};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,8 +35,9 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout, timeout_at};
 use zeroize::Zeroizing;
 
-use super::config::Addresses;
+use super::config::Way;
 use super::held::Held;
+use super::proxy::{At, may_be_at};
 use super::{Approved, DEFAULT_GATEWAY_MEMORY_MAX, Egress, EgressStatus, Share, audit};
 
 /// `clone3` to `execve` of the worker.
@@ -76,7 +77,7 @@ impl Process for GatewayWorker {
 struct Upstream {
     host: String,
     port: u16,
-    addresses: Addresses,
+    way: Way,
 }
 
 /// The routes of one world, by [`RouteIndex`].
@@ -127,7 +128,7 @@ impl WorldEgress {
         let config = approved.config(world, egress.settings.epoch, http_over_tcp);
         let mut labels = Vec::with_capacity(approved.routes.len());
         let mut http = Vec::with_capacity(approved.routes.len());
-        for (r, addresses) in approved.routes {
+        for (r, way) in approved.routes {
             let mut rule = RouteRule::new(&r.host, r.port, &r.path_prefix, r.methods)?;
             if let Some(c) = r.credential {
                 let hidden = SecretValue::new("not kept here")?;
@@ -137,14 +138,14 @@ impl WorldEgress {
             http.push(Upstream {
                 host: r.host,
                 port: r.port,
-                addresses,
+                way,
             });
         }
         let tls = approved.tls_routes.into_iter();
-        let tls = tls.map(|(r, addresses)| Upstream {
+        let tls = tls.map(|(r, way)| Upstream {
             host: r.host,
             port: r.port,
-            addresses,
+            way,
         });
         let tls = tls.collect();
         Ok(Self {
@@ -562,19 +563,43 @@ impl Session {
     async fn open(&self, route: RouteIndex) -> Result<OwnedFd, ConnectFailure> {
         let to = self.upstreams.get(route).ok_or(ConnectFailure::Connect)?;
         let until = Instant::now() + CONNECT_TIMEOUT;
+        let addrs = match &to.way {
+            Way::Direct(_) => self.resolve(&to.host, to.port, until).await?,
+            Way::Proxy(p) => match &p.at {
+                At::Name(host, port) => self.resolve(host, *port, until).await?,
+                At::Address(a) => vec![*a],
+            },
+        };
+        let allow = |ip| match &to.way {
+            Way::Direct(a) => a.allow(ip),
+            Way::Proxy(_) => may_be_at(ip),
+        };
+        let connect = async {
+            let mut s = dial(&addrs, allow, route).await?;
+            if let Way::Proxy(p) = &to.way {
+                p.connect(&mut s, &to.host, to.port).await?;
+            }
+            let s = s.into_std().map_err(|_| ConnectFailure::Connect)?;
+            Ok(s.into())
+        };
+        let connect = timeout_at(until, connect);
+        connect.await.unwrap_or(Err(ConnectFailure::Connect))
+    }
+
+    async fn resolve(
+        &self,
+        host: &str,
+        port: u16,
+        until: Instant,
+    ) -> Result<Vec<SocketAddr>, ConnectFailure> {
         let addrs = timeout_at(until, async {
             let world = Arc::clone(&self.resolving).acquire_owned().await.ok()?;
             let owner = Arc::clone(&self.share.resolving);
             let places = [world, owner.acquire_owned().await.ok()?];
-            let addrs = self
-                .egress
-                .resolver
-                .resolve(to.host.clone(), to.port, places);
+            let addrs = self.egress.resolver.resolve(host.to_owned(), port, places);
             addrs.await.ok()
         });
-        let addrs = addrs.await.ok().flatten().ok_or(ConnectFailure::Dns)?;
-        let stream = timeout_at(until, dial(&addrs, &to.addresses, route));
-        stream.await.unwrap_or(Err(ConnectFailure::Connect))
+        addrs.await.ok().flatten().ok_or(ConnectFailure::Dns)
     }
 }
 
@@ -582,13 +607,13 @@ impl Session {
 /// points somewhere private is an attack or a mistake.
 async fn dial(
     addrs: &[SocketAddr],
-    allowed: &Addresses,
+    allow: impl Fn(IpAddr) -> bool,
     route: RouteIndex,
-) -> Result<OwnedFd, ConnectFailure> {
+) -> Result<TcpStream, ConnectFailure> {
     if addrs.is_empty() {
         return Err(ConnectFailure::Dns);
     }
-    if !addrs.iter().all(|a| allowed.allow(a.ip())) {
+    if !addrs.iter().all(|a| allow(a.ip())) {
         return Err(ConnectFailure::Ssrf);
     }
     for addr in addrs {
@@ -599,7 +624,7 @@ async fn dial(
     Err(ConnectFailure::Connect)
 }
 
-async fn open_socket(addr: SocketAddr, route: RouteIndex) -> io::Result<OwnedFd> {
+async fn open_socket(addr: SocketAddr, route: RouteIndex) -> io::Result<TcpStream> {
     let s = match addr {
         SocketAddr::V4(_) => TcpSocket::new_v4(),
         SocketAddr::V6(_) => TcpSocket::new_v6(),
@@ -617,7 +642,7 @@ async fn open_socket(addr: SocketAddr, route: RouteIndex) -> io::Result<OwnedFd>
     let s: TcpStream = s.connect(addr).await?;
     // The gateway has no `setsockopt`.
     s.set_nodelay(true)?;
-    Ok(s.into_std()?.into())
+    Ok(s)
 }
 
 fn violation(what: &'static str) -> io::Error {
@@ -704,6 +729,7 @@ mod tests {
     use crate::proto::{EgressRoute, TlsRoute};
 
     const SOON: Duration = Duration::from_secs(10);
+    const PASSWORD: &str = "only-the-proxy-knows";
 
     fn until(what: &str, mut ok: impl FnMut() -> bool) {
         let end = std::time::Instant::now() + SOON;
@@ -727,16 +753,21 @@ mod tests {
 
     impl Rig {
         fn new(limits: AuditLimits, resolve: Resolve) -> Self {
+            Self::with(limits, resolve, "")
+        }
+
+        /// `more` is further JSON for the operator's file.
+        fn with(limits: AuditLimits, resolve: Resolve, more: &str) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let audit = AuditStore::open(dir.path().join("audit"), dir.path().join("keys"));
             let audit = Arc::new(audit.unwrap());
             let free = Arc::new(AtomicU64::new(u64::MAX));
             // `llm.test` may be private, `a.test` may not, but for one address.
             let config = dir.path().join("gw.json");
-            let json = r#"{"private_upstreams": ["llm.test:443"],
+            let json = r#""private_upstreams": ["llm.test:443"],
                 "upstream_addresses": {"a.test:443": ["127.0.0.9"]}, "credentials":
-                {"key": {"kind": "bearer", "value": "0123456789abcdef", "host": "llm.test"}}}"#;
-            std::fs::write(&config, json).unwrap();
+                {"key": {"kind": "bearer", "value": "0123456789abcdef", "host": "llm.test"}}"#;
+            std::fs::write(&config, format!("{{{json}{more}}}")).unwrap();
             let mode = std::os::unix::fs::PermissionsExt::from_mode(0o600);
             std::fs::set_permissions(&config, mode).unwrap();
             let mut settings = EgressSettings::new("".into(), "".into(), EpochId::FIRST, &audit);
@@ -767,12 +798,16 @@ mod tests {
                 ..Default::default()
             };
             let routes = [route("llm.test", "key"), route("a.test", "")];
+            self.gateway_with(owner, &routes, "llm.test")
+        }
+
+        fn gateway_with(&self, owner: &str, routes: &[EgressRoute], tls: &str) -> Gateway {
             let world = WorldId::random();
             let tls = [TlsRoute {
-                host: "llm.test".into(),
+                host: tls.into(),
                 port: 0,
             }];
-            let approved = self.egress.approve(&routes, &tls, None).unwrap();
+            let approved = self.egress.approve(routes, &tls, None).unwrap();
             let launcher = self.egress.world(world, owner, approved, false).unwrap();
             let (ours, theirs) = StdUnixStream::pair().unwrap();
             theirs.set_read_timeout(Some(SOON)).unwrap();
@@ -798,8 +833,10 @@ mod tests {
             };
             let (msg, fds) = gw.hear();
             assert!(
-                matches!(msg, ToGateway::Config(c) if c.routes.len() == 2 && c.world_id == world)
+                matches!(msg, ToGateway::Config(c) if c.routes.len() == routes.len() && c.world_id == world)
             );
+            let config = String::from_utf8_lossy(&launcher.config);
+            assert!(!config.contains(PASSWORD) && !config.contains("proxy"));
             assert_eq!(fds.len(), 1);
             gw
         }
@@ -1157,6 +1194,124 @@ mod tests {
         rig.free.store(u64::MAX, Ordering::SeqCst);
         std::thread::sleep(Duration::from_millis(1100));
         check(0, ConnectFailure::Connect);
+        gw.assert_fine();
+    }
+
+    /// Routes of both kinds. What is behind the proxy is not looked up.
+    #[test]
+    fn a_proxy_is_asked_for_everything_that_is_not_listed_as_inside() {
+        for address in ["proxy.test:P", "127.0.0.1:P", "[::1]:P"] {
+            let ip = if address.starts_with('[') {
+                "[::1]:0"
+            } else {
+                "127.0.0.1:0"
+            };
+            let (proxy, inside) = (
+                TcpListener::bind(ip).unwrap(),
+                TcpListener::bind("127.0.0.1:0").unwrap(),
+            );
+            let (at, to) = (proxy.local_addr().unwrap(), inside.local_addr().unwrap());
+            let address = address.replace('P', &at.port().to_string());
+            let more = format!(
+                r#", "proxy": {{"address": "{address}", "username": "u", "password": "{PASSWORD}"}}"#
+            );
+            let resolve: Resolve = Arc::new(move |host, port| match (host, port) {
+                ("llm.test", 443) => Ok(vec![to]),
+                ("proxy.test", p) if p == at.port() => Ok(vec![at]),
+                _ => panic!("{host} was looked up"),
+            });
+            let rig = Rig::with(AuditLimits::default(), resolve, &more);
+            let route = |host: &str| EgressRoute {
+                host: host.into(),
+                methods: vec!["GET".into()],
+                ..Default::default()
+            };
+            let routes = [route("x.test"), route("llm.test")];
+            let mut gw = rig.gateway_with("one", &routes, "y.test");
+
+            let answer = |with: &str| {
+                let (mut s, _) = proxy.accept().unwrap();
+                s.set_read_timeout(Some(SOON)).unwrap();
+                let mut ask = Vec::new();
+                while !ask.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    s.read_exact(&mut byte).unwrap();
+                    ask.extend(byte);
+                }
+                s.write_all(with.as_bytes()).unwrap();
+                String::from_utf8(ask).unwrap()
+            };
+            let ok = "HTTP/1.1 200 OK\r\n\r\nfirst";
+            for (tls, host) in [(false, "x.test"), (true, "y.test")] {
+                if tls {
+                    gw.ask_tls(1, 0)
+                } else {
+                    gw.ask(1, 0)
+                }
+                let ask = answer(ok);
+                assert!(
+                    ask.starts_with(&format!("CONNECT {host}:443 HTTP/1.1\r\n")),
+                    "{ask}"
+                );
+                assert!(
+                    ask.contains("\r\nProxy-Authorization: Basic dTpvbmx5"),
+                    "{ask}"
+                );
+                // Its answer is not for the gateway, what comes after it is.
+                let mut s = gw.connection();
+                s.set_nonblocking(false).unwrap();
+                s.set_read_timeout(Some(SOON)).unwrap();
+                let mut first = String::new();
+                s.read_to_string(&mut first).unwrap();
+                assert_eq!(first, "first");
+            }
+            gw.ask(1, 1);
+            inside.accept().unwrap();
+            gw.connection();
+
+            gw.ask(1, 0);
+            answer("HTTP/1.1 407 Proxy Authentication Required\r\n\r\n");
+            assert_eq!(gw.refusal(), (1, ConnectFailure::Proxy));
+            // Nobody there.
+            drop(proxy);
+            gw.ask(1, 0);
+            assert_eq!(gw.refusal(), (1, ConnectFailure::Connect));
+            gw.assert_fine();
+        }
+    }
+
+    /// A proxy that says nothing, and a name for it that leads to where no proxy can be.
+    #[test]
+    fn a_proxy_has_as_long_as_an_upstream_and_must_be_where_one_can_be() {
+        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = silent.local_addr().unwrap();
+        let addrs = Arc::new(Mutex::new(vec![addr]));
+        let a = Arc::clone(&addrs);
+        let rig = Rig::with(
+            AuditLimits::default(),
+            Arc::new(move |_, _| Ok(a.lock().unwrap().clone())),
+            r#", "proxy": {"address": "proxy.test:3128"}"#,
+        );
+        let mut gw = rig.gateway_with("one", &[], "x.test");
+        for _ in 0..2 {
+            for i in 0..MAX_CONNECTS as u32 {
+                gw.ask_tls(i, 0);
+            }
+            for _ in 0..MAX_CONNECTS {
+                assert_eq!(gw.refusal().1, ConnectFailure::Connect);
+            }
+        }
+        for (ip, want) in [
+            ("169.254.169.254:3128", ConnectFailure::Ssrf),
+            ("100.100.100.200:3128", ConnectFailure::Ssrf),
+        ] {
+            *addrs.lock().unwrap() = vec![ip.parse().unwrap()];
+            gw.ask_tls(1, 0);
+            assert_eq!(gw.refusal(), (1, want));
+        }
+        *addrs.lock().unwrap() = Vec::new();
+        gw.ask_tls(1, 0);
+        assert_eq!(gw.refusal(), (1, ConnectFailure::Dns));
         gw.assert_fine();
     }
 

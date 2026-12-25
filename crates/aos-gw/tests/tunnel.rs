@@ -243,6 +243,11 @@ async fn a_failed_connection_is_told_apart_in_the_log_and_not_to_the_client() {
             AuditOutcome::UpstreamError,
             EventDetail::ConnectFailed,
         ),
+        (
+            ConnectFailure::Proxy,
+            AuditOutcome::UpstreamError,
+            EventDetail::ProxyRefused,
+        ),
         // These two only as a number.
         (
             ConnectFailure::Busy,

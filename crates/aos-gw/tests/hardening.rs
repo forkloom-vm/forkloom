@@ -745,6 +745,7 @@ async fn connect_failures_are_told_apart() {
         (ConnectFailure::Dns, "502", AuditOutcome::UpstreamError),
         (ConnectFailure::Ssrf, "403", AuditOutcome::SsrfBlocked),
         (ConnectFailure::Connect, "502", AuditOutcome::UpstreamError),
+        (ConnectFailure::Proxy, "502", AuditOutcome::UpstreamError),
     ] {
         let mut gw = Gw::with(
             ProxyLimits::default(),

@@ -6,9 +6,10 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::Read;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use aos_gw::control::{CredentialConfig, MAX_ROUTES, RouteConfig, TlsRouteConfig};
 use aos_gw::policy::{dns_name, path_matches_prefix};
@@ -20,6 +21,7 @@ use serde::Deserialize;
 use zeroize::Zeroizing;
 
 use super::EgressError;
+use super::proxy::{At, Proxy};
 use crate::proto;
 
 const MAX_FILE: u64 = 1024 * 1024;
@@ -61,7 +63,16 @@ struct RawFile {
     private_upstreams: Vec<String>,
     upstream_addresses: BTreeMap<String, Vec<IpAddr>>,
     owners: BTreeMap<String, RawOwner>,
+    proxy: Option<RawProxy>,
     extra_ca_file: Option<PathBuf>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawProxy {
+    address: String,
+    username: Option<String>,
+    password: Option<Zeroizing<String>>,
 }
 
 #[derive(Deserialize, Default)]
@@ -97,6 +108,7 @@ pub(super) struct OperatorConfig {
     private_upstreams: HashSet<Target>,
     upstream_addresses: BTreeMap<Target, Vec<IpAddr>>,
     owners: BTreeMap<String, Allowed>,
+    proxy: Option<Arc<Proxy>>,
     pub(super) extra_ca_pem: Option<String>,
 }
 
@@ -107,6 +119,15 @@ type Target = (String, u16);
 struct Allowed {
     upstreams: HashSet<Target>,
     credentials: HashSet<String>,
+}
+
+/// How `agentd` gets to an upstream.
+#[derive(Clone)]
+pub(super) enum Way {
+    /// To one of its addresses, if none is forbidden.
+    Direct(Addresses),
+    /// By name through this, which looks the name up itself.
+    Proxy(Arc<Proxy>),
 }
 
 /// Which addresses a route may lead to.
@@ -182,6 +203,24 @@ impl OperatorConfig {
             };
             out.owners.insert(owner, allowed);
         }
+        if let Some(p) = raw.proxy {
+            let at = match p.address.parse::<SocketAddr>() {
+                Ok(a) if a.port() != 0 => At::Address(a),
+                _ => {
+                    // Not quoted: some write the password into it.
+                    let at = target("", &p.address);
+                    let at = at.map_err(|_| file_error("proxy: address is not host:port"))?;
+                    At::Name(at.0, at.1)
+                }
+            };
+            let login = match (&p.username, &p.password) {
+                (Some(u), Some(p)) => Some((u.as_str(), p.as_str())),
+                (None, None) => None,
+                _ => return Err(file_error("proxy: only one of username and password")),
+            };
+            let p = Proxy::new(at, login).map_err(|why| file_error(format!("proxy: {why}")))?;
+            out.proxy = Some(Arc::new(p));
+        }
         if let Some(path) = raw.extra_ca_file {
             // Public data, but whoever can change it can impersonate every upstream.
             let pem = read_root_file(&path, "extra_ca_file", 0o022)?;
@@ -201,7 +240,7 @@ impl OperatorConfig {
 
 /// `listed` addresses are exceptions, but to this there is none. Of IPv6 the strict rules stay:
 /// they know the metadata services' networks, and those that lead to IPv4 addresses.
-fn never_listed(ip: IpAddr) -> bool {
+pub(super) fn never_listed(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => METADATA.contains(&ip),
         IpAddr::V6(_) => SsrfPolicy::allow_private().check_ip(ip).is_err(),
@@ -209,10 +248,10 @@ fn never_listed(ip: IpAddr) -> bool {
 }
 
 impl OperatorConfig {
-    /// Which addresses a route to `target` may lead to, or why there can be none. A request through
-    /// the socket of an owner, `bound`, can only use what the operator listed for it; through the
-    /// administrator's socket it can use anything.
-    fn addresses(&self, target: &Target, bound: Option<&str>) -> Result<Addresses, String> {
+    /// How a route gets to `target`, or why there can be none. A request through the socket of an
+    /// owner, `bound`, can only use what the operator listed for it; through the administrator's
+    /// socket it can use anything.
+    fn way(&self, target: &Target, bound: Option<&str>) -> Result<Way, String> {
         if let Some(owner) = bound
             && !(self.owners.get(owner)).is_some_and(|o| o.upstreams.contains(target))
         {
@@ -221,14 +260,22 @@ impl OperatorConfig {
                 target.0, target.1
             ));
         }
-        Ok(Addresses {
-            policy: if self.private_upstreams.contains(target) {
+        let private = self.private_upstreams.contains(target);
+        let listed = self.upstream_addresses.get(target);
+        if let Some(proxy) = &self.proxy
+            && !private
+            && listed.is_none()
+        {
+            return Ok(Way::Proxy(Arc::clone(proxy)));
+        }
+        Ok(Way::Direct(Addresses {
+            policy: if private {
                 SsrfPolicy::allow_private()
             } else {
                 SsrfPolicy::strict()
             },
-            listed: (self.upstream_addresses.get(target)).map_or_else(Vec::new, Clone::clone),
-        })
+            listed: listed.map_or_else(Vec::new, Clone::clone),
+        }))
     }
 
     /// The credential `label`, if `bound` may use it and `route` is within its scope.
@@ -358,18 +405,18 @@ impl Routes {
         Ok(Self(out))
     }
 
-    /// Attach the credentials, and say for each route which addresses it may lead to. `bound` as in
-    /// [`OperatorConfig::addresses`].
+    /// Attach the credentials, and say for each route how it gets to its upstream. `bound` as in
+    /// [`OperatorConfig::way`].
     pub(super) fn resolve(
         self,
         cfg: &OperatorConfig,
         bound: Option<&str>,
-    ) -> Result<Vec<(RouteConfig, Addresses)>, EgressError> {
+    ) -> Result<Vec<(RouteConfig, Way)>, EgressError> {
         let mut out = Vec::with_capacity(self.0.len());
         for (i, (rule, label)) in self.0.into_iter().enumerate() {
             let bad = |why: String| EgressError::Invalid(format!("egress route {i}: {why}"));
             let target = (rule.host.clone(), rule.upstream_port);
-            let addresses = cfg.addresses(&target, bound).map_err(bad)?;
+            let way = cfg.way(&target, bound).map_err(bad)?;
             let credential = if label.is_empty() {
                 None
             } else {
@@ -389,7 +436,7 @@ impl Routes {
                 methods: rule.allowed_methods,
                 credential,
             };
-            out.push((route, addresses));
+            out.push((route, way));
         }
         Ok(out)
     }
@@ -402,14 +449,14 @@ fn port(p: u32) -> Result<u16, String> {
     }
 }
 
-/// The servers whose TLS connections are passed through, each with the addresses it may lead to.
-/// Duplicates and numbers are left to [`aos_gw::control::GatewayConfig::policy`]. `bound` as in
-/// [`OperatorConfig::addresses`].
+/// The servers whose TLS connections are passed through, and how each is reached. Duplicates and
+/// numbers are left to [`aos_gw::control::GatewayConfig::policy`]. `bound` as in
+/// [`OperatorConfig::way`].
 pub(super) fn tls_routes(
     routes: &[proto::TlsRoute],
     cfg: &OperatorConfig,
     bound: Option<&str>,
-) -> Result<Vec<(TlsRouteConfig, Addresses)>, EgressError> {
+) -> Result<Vec<(TlsRouteConfig, Way)>, EgressError> {
     let check = |(i, r): (usize, &proto::TlsRoute)| {
         let bad = |why: String| EgressError::Invalid(format!("TLS route {i}: {why}"));
         let host =
@@ -422,9 +469,9 @@ pub(super) fn tls_routes(
             )));
         }
         let target = (host, port(r.port).map_err(bad)?);
-        let addresses = cfg.addresses(&target, bound).map_err(bad)?;
+        let way = cfg.way(&target, bound).map_err(bad)?;
         let (host, port) = target;
-        Ok((TlsRouteConfig { host, port }, addresses))
+        Ok((TlsRouteConfig { host, port }, way))
     };
     routes.iter().enumerate().map(check).collect()
 }
@@ -474,7 +521,15 @@ mod tests {
     }
 
     fn resolve(r: proto::EgressRoute) -> Result<(RouteConfig, Addresses), EgressError> {
-        Ok(Routes::parse(&[r])?.resolve(&file(), None)?.remove(0))
+        let (r, way) = Routes::parse(&[r])?.resolve(&file(), None)?.remove(0);
+        Ok((r, direct(way)))
+    }
+
+    fn direct(way: Way) -> Addresses {
+        match way {
+            Way::Direct(a) => a,
+            Way::Proxy(_) => panic!("through a proxy"),
+        }
     }
 
     fn strict() -> Addresses {
@@ -608,7 +663,7 @@ mod tests {
             OperatorConfig::parse(json.as_bytes())
         };
         let cfg = parse(r#""169.254.0.3", "::ffff:100.64.0.9""#).unwrap();
-        let at = |host: &str, port| cfg.addresses(&(host.into(), port), None).unwrap();
+        let at = |host: &str, port| direct(cfg.way(&(host.into(), port), None).unwrap());
         let ip = |s: &str| s.parse::<IpAddr>().unwrap();
         let mirror = at("mirror.test", 443);
         for ok in ["169.254.0.3", "::ffff:169.254.0.3", "100.64.0.9", "1.1.1.1"] {
@@ -647,6 +702,73 @@ mod tests {
     }
 
     #[test]
+    fn everything_goes_through_the_proxy_but_what_is_listed_with_its_addresses() {
+        let parse = |proxy: &str| {
+            let json = format!(
+                r#"{{"private_upstreams": ["git.corp.test:443"],
+                    "upstream_addresses": {{"mirror.test:443": ["169.254.0.3"]}},
+                    "owners": {{"a": {{"upstreams": ["x.test:443"]}}}},
+                    "proxy": {{{proxy}}}}}"#
+            );
+            OperatorConfig::parse(json.as_bytes())
+        };
+        let cfg = parse(r#""address": "Proxy.corp.test:3128""#).unwrap();
+        let way = |host: &str, port, bound| cfg.way(&(host.into(), port), bound);
+        assert_eq!(direct(way("git.corp.test", 443, None).unwrap()), private());
+        let Way::Direct(a) = way("mirror.test", 443, None).unwrap() else {
+            panic!("through the proxy");
+        };
+        assert_eq!(a.listed.len(), 1);
+        for (host, port) in [
+            ("git.corp.test", 8443),
+            ("mirror.test", 80),
+            ("x.test", 443),
+        ] {
+            assert!(matches!(way(host, port, None), Ok(Way::Proxy(_))), "{host}");
+        }
+        // It changes nothing about who may go where.
+        assert!(matches!(way("x.test", 443, Some("a")), Ok(Way::Proxy(_))));
+        assert!(way("y.test", 443, Some("a")).is_err());
+
+        for (address, at) in [
+            ("p.test:80", At::Name("p.test".into(), 80)),
+            (
+                "10.20.30.40:3128",
+                At::Address("10.20.30.40:3128".parse().unwrap()),
+            ),
+            (
+                "[fd00:1::1]:3128",
+                At::Address("[fd00:1::1]:3128".parse().unwrap()),
+            ),
+        ] {
+            let cfg = parse(&format!(r#""address": "{address}""#)).unwrap();
+            assert_eq!(cfg.proxy.unwrap().at, at);
+        }
+        for bad in [
+            "",
+            r#""address": "p.test""#,
+            r#""address": "p.test:0""#,
+            r#""address": "10.0.0.1:0""#,
+            r#""address": "10.0.0.1""#,
+            r#""address": "fd00:1::1:3128""#,
+            r#""address": "http://p.test:3128""#,
+            r#""address": "http://u:0123456789@p.test:3128""#,
+            r#""address": "169.254.169.254:80""#,
+            r#""address": "[fe80::1]:80""#,
+            r#""address": "p.test:1", "username": "u""#,
+            r#""address": "p.test:1", "password": "0123456789""#,
+            r#""address": "p.test:1", "username": "u:0123456789", "password": "x""#,
+            r#""address": "p.test:1", "username": "u", "password": "0123456789\n""#,
+            r#""address": "p.test:1", "user": "u""#,
+        ] {
+            match parse(bad) {
+                Err(EgressError::Config(m)) => assert!(!m.contains("0123456789"), "{m}"),
+                _ => panic!("{bad}"),
+            }
+        }
+    }
+
+    #[test]
     fn an_owner_has_what_the_operator_listed_for_it() {
         let json = format!(
             r#"{{"credentials": {{
@@ -670,7 +792,7 @@ mod tests {
         let tls = |bound, host: &str, port| {
             let host = host.into();
             match tls_routes(&[proto::TlsRoute { host, port }], &cfg, bound) {
-                Ok(mut r) => Ok(r.remove(0).1),
+                Ok(mut r) => Ok(direct(r.remove(0).1)),
                 Err(EgressError::Invalid(m)) => Err(m),
                 Err(e) => panic!("{e:?}"),
             }
@@ -724,9 +846,9 @@ mod tests {
         };
         let (r, addresses) = parse("PyPI.org.", 0).unwrap();
         assert_eq!((r.host.as_str(), r.port), ("pypi.org", 443));
-        assert_eq!(addresses, strict());
+        assert_eq!(direct(addresses), strict());
         let (_, addresses) = parse("llm.corp.internal", 8443).unwrap();
-        assert_eq!(addresses, private());
+        assert_eq!(direct(addresses), private());
         for (host, port) in [
             ("", 0),
             ("10.0.0.1", 0),

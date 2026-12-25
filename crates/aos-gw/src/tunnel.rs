@@ -379,6 +379,7 @@ async fn tunnel(
                 Some(AuditOutcome::UpstreamError),
                 EventDetail::ConnectFailed,
             ),
+            ConnectFailure::Proxy => (Some(AuditOutcome::UpstreamError), EventDetail::ProxyRefused),
         }),
         Err(_) => Err((
             Some(AuditOutcome::UpstreamError),

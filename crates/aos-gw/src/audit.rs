@@ -131,6 +131,7 @@ pub enum EventDetail {
     ForbiddenAddress,
     ConnectFailed,
     ConnectTimeout,
+    ProxyRefused,
     TlsFailed,
     TlsTimeout,
     UpstreamRequest,

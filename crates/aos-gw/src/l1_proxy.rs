@@ -921,6 +921,11 @@ async fn connect_tls(
                     "upstream connect failed",
                     EventDetail::ConnectFailed,
                 ),
+                ConnectFailure::Proxy => Reject::upstream(
+                    StatusCode::BAD_GATEWAY,
+                    "the proxy did not connect to the upstream",
+                    EventDetail::ProxyRefused,
+                ),
                 ConnectFailure::Audit => Reject::limit(
                     "audit records cannot be stored",
                     EventDetail::AuditUnavailable,

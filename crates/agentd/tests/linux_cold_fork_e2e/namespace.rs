@@ -4,6 +4,10 @@
 //! static `aos-gw-worker` and `aos-guest`, and the images in `FORKLOOM_OCI_ALPINE_DIR` (musl) and
 //! `FORKLOOM_OCI_PYTHON_DIR` (glibc); no KVM.
 
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::time::Instant;
+
 use agentd::error::decode_error_detail;
 use agentd::proto::world_service_client::WorldServiceClient;
 use agentd::proto::*;
@@ -55,6 +59,14 @@ fn live_namespace_http_routes_keep_the_secret_out_of_the_world() {
     assert_eq!(rig.state(&w), ACTIVE);
     assert_eq!(rig.get(&w, "api.test"), "hello\n", "{}", rig.log());
     assert!(last_head().starts_with("get /ok ") && last_head().contains(&bearer));
+    // Nor do its processes know the secret.
+    let all = "env; cat /proc/[0-9]*/environ /proc/[0-9]*/cmdline";
+    let said = rig.sh(&w, all);
+    assert!(
+        said.contains("PATH=") && said.contains("forkloom-guest"),
+        "{said}"
+    );
+    assert!(!said.contains(SECRET));
     let said = rig.get(&w, "other.test");
     assert!(said.contains(" 403 "), "{said}");
     // Without TLS routes there are no names, and the image keeps its files.
@@ -75,6 +87,7 @@ fn live_namespace_http_routes_keep_the_secret_out_of_the_world() {
     assert_eq!(rig.up.open(), 1, "the Checkpoint took too long");
     let state = "cat /tmp/l.end 2>/dev/null; wc -l < /tmp/l";
     wait_until("the client to end", 60, || rig.sh(&w, state) == "0\n200\n");
+    assert_eq!(rig.get(&w, "api.test"), "hello\n");
     let pool = rig.h.pool_dir.clone();
     assert!(!files_with(marker, std::slice::from_ref(&pool)).is_empty());
     let places = [
@@ -104,7 +117,156 @@ fn live_namespace_http_routes_keep_the_secret_out_of_the_world() {
     wait_until("the loss to be noticed", 20, || rig.state(&both) == FAILED);
     let said = rig.get(&both, "api.test");
     assert!(said.starts_with("wget: "), "{said}");
-    for w in [&none, &other, &both, &w] {
+    // A client that keeps its connection does not hold up the end of the world.
+    let api = rig.up.target("api.test");
+    let ask = format!("printf 'GET /{api}/ok HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n'; sleep 600");
+    rig.detach(&w, &format!("({ask}) | nc 127.0.0.1 19080 > /tmp/k"));
+    wait_until("the answer", 20, || {
+        rig.sh(&w, "cat /tmp/k").ends_with("hello\n")
+    });
+    // The gateway would close it after 10 seconds.
+    let start = Instant::now();
+    rig.destroy(&w);
+    assert!(start.elapsed() < Duration::from_secs(5));
+    for w in [&none, &other, &both] {
+        rig.destroy(w);
+    }
+    rig.assert_nothing_left("after the last world");
+}
+
+/// The operator's proxy: it wants `PROXY_LOGIN`, connects to `upstream` whatever it is asked for,
+/// and remembers what clients sent to it.
+struct Proxy {
+    heads: Arc<Mutex<Vec<String>>>,
+    sent: Arc<Mutex<Vec<u8>>>,
+}
+
+const PROXY_PASSWORD: &str = "only-agentd-and-the-proxy";
+/// `forkloom:` and the password.
+const PROXY_LOGIN: &str = "Zm9ya2xvb206b25seS1hZ2VudGQtYW5kLXRoZS1wcm94eQ==";
+
+impl Proxy {
+    fn start(listener: &TcpListener, upstream: SocketAddr) -> Self {
+        let proxy = Self {
+            heads: Arc::default(),
+            sent: Arc::default(),
+        };
+        let listener = listener.try_clone().unwrap();
+        let (heads, sent) = (proxy.heads.clone(), proxy.sent.clone());
+        std::thread::spawn(move || {
+            for sock in listener.incoming() {
+                let (sock, heads, sent) = (sock.unwrap(), heads.clone(), sent.clone());
+                std::thread::spawn(move || Self::serve(sock, upstream, &heads, &sent));
+            }
+        });
+        proxy
+    }
+
+    fn serve(
+        mut client: TcpStream,
+        upstream: SocketAddr,
+        heads: &Mutex<Vec<String>>,
+        sent: &Arc<Mutex<Vec<u8>>>,
+    ) -> std::io::Result<()> {
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            client.read_exact(&mut byte)?;
+            head.extend(byte);
+        }
+        let head = String::from_utf8(head).unwrap();
+        let known = head.contains(&format!("\r\nProxy-Authorization: Basic {PROXY_LOGIN}\r\n"));
+        heads.lock().unwrap().push(head);
+        if !known {
+            return client.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n");
+        }
+        let mut server = TcpStream::connect(upstream)?;
+        client.write_all(b"HTTP/1.1 200 Connection established\r\nVia: x\r\n\r\n")?;
+        let (mut from, mut to) = (client.try_clone()?, server.try_clone()?);
+        let sent = sent.clone();
+        std::thread::spawn(move || {
+            let mut some = [0; 4096];
+            while let Ok(n @ 1..) = from.read(&mut some) {
+                sent.lock().unwrap().extend(&some[..n]);
+                if to.write_all(&some[..n]).is_err() {
+                    break;
+                }
+            }
+            let _ = to.shutdown(Shutdown::Write);
+        });
+        std::io::copy(&mut server, &mut client)?;
+        client.shutdown(Shutdown::Write)
+    }
+}
+
+#[test]
+fn live_namespace_a_proxy_is_the_way_to_everything_not_listed_as_inside() {
+    let Some(rig) = Rig::namespace() else { return };
+    let port = rig.up.addr.port();
+    let proxy = Proxy::start(&rig.raw, rig.up.addr);
+    let asked = || proxy.heads.lock().unwrap().len();
+    // Read again for each world.
+    let config = |password: &str| {
+        let file = rig.h.base_dir.join("gateway.json");
+        let mut json = json_of(&fs::read_to_string(&file).unwrap());
+        json["private_upstreams"] = serde_json::json!([rig.up.target("api.test")]);
+        json["credentials"]["away"] = serde_json::json!({
+            "kind": "bearer", "value": SECRET, "host": "other.test", "port": port,
+        });
+        json["proxy"] = serde_json::json!({
+            "address": format!("raw.test:{}", rig.raw.local_addr().unwrap().port()),
+            "username": "forkloom", "password": password,
+        });
+        fs::write(&file, json.to_string()).unwrap();
+    };
+    config(PROXY_PASSWORD);
+    let last_head = || rig.up.heads.lock().unwrap().last().unwrap().to_lowercase();
+    let bearer = format!("authorization: bearer {SECRET}\r\n");
+
+    let routes = [
+        rig.route("api.test", "key"),
+        rig.route("other.test", "away"),
+    ];
+    let w = rig.create_with(&rig.block, &routes, &[rig.up.target("other.test")]);
+    assert_eq!(rig.get(&w, "api.test"), "hello\n", "{}", rig.log());
+    assert_eq!(asked(), 0);
+    assert_eq!(rig.get(&w, "other.test"), "hello\n", "{}", rig.log());
+    assert!(last_head().contains(&bearer));
+    assert_eq!(asked(), 1);
+    rig.trust_ca(&w);
+    let get = |path: &str| {
+        let url = rig.up.target("other.test");
+        rig.sh(&w, &format!("wget -T 20 -qO- https://{url}{path} 2>&1"))
+    };
+    assert_eq!(get("/ok"), "hello\n");
+    assert!(!last_head().contains("authorization"));
+    // More than the output of a command may be.
+    assert_eq!(get("/long | tr -cd z | wc -c"), format!("{LONG}\n"));
+    assert_eq!(asked(), 3);
+    let ask = format!("CONNECT other.test:{port} HTTP/1.1\r\nHost: other.test:{port}\r\n");
+    assert!((proxy.heads.lock().unwrap().iter()).all(|h| h.starts_with(&ask)));
+    // It passes the credential on and cannot read it.
+    let sent = proxy.sent.lock().unwrap().clone();
+    assert!(sent.len() > 500);
+    assert!(!sent.windows(SECRET.len()).any(|s| s == SECRET.as_bytes()));
+
+    config("another-password");
+    let refused = rig.create(&rig.block, &routes);
+    let said = rig.get(&refused, "other.test");
+    assert!(said.contains(" 502 "), "{said}");
+    assert_eq!(asked(), 4);
+    assert_eq!(rig.get(&refused, "api.test"), "hello\n");
+    assert_eq!(rig.get(&w, "other.test"), "hello\n");
+
+    let places = [
+        rig.h.pool_dir.clone(),
+        rig.h.meta_dir.clone(),
+        rig.h.base_dir.join("agentd.log"),
+    ];
+    for secret in [PROXY_PASSWORD, PROXY_LOGIN, "another-password", SECRET] {
+        assert_eq!(files_with(secret, &places), Vec::<String>::new());
+    }
+    for w in [&w, &refused] {
         rig.destroy(w);
     }
     rig.assert_nothing_left("after the last world");
@@ -435,6 +597,11 @@ async fn live_namespace_gateways_count_as_memory_of_the_container() {
     assert!(why.contains("512 of 512 MiB are in use"), "{why}");
     done(&c, sh(&w, "/bin/busybox nslookup -type=a api.test")).await;
     destroy(&c, w).await;
+    // The gateway of HTTP routes needs more than there is next to a world.
+    let routes = vec![http("api.test", port, "")];
+    let (code, why) = create_with(&c, &base, routes).await.unwrap_err();
+    assert_eq!(code, ErrorCode::ResourceExhausted, "{why}");
+    assert!(why.contains("no memory for another"), "{why}");
     assert_eq!(cgroups(), 0);
 }
 

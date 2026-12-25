@@ -6,6 +6,7 @@
 //! | `config` | request routes, the operator's credentials and what each owner may use |
 //! | `gateway` | one gateway process, its control channel and its connections |
 //! | `held` | how many of these connections still exist |
+//! | `proxy` | the way out through the operator's proxy |
 //! | `audit` | what a gateway reports, stored in batches within a quota |
 //! | `resolver` | DNS on threads of its own |
 
@@ -15,6 +16,7 @@ mod audit;
 mod config;
 mod gateway;
 mod held;
+mod proxy;
 mod resolver;
 
 use std::collections::HashMap;
@@ -180,8 +182,8 @@ impl Share {
 
 /// Egress a world may have: checked, and ready to be told to its gateway.
 pub struct Approved {
-    routes: Vec<(RouteConfig, config::Addresses)>,
-    tls_routes: Vec<(TlsRouteConfig, config::Addresses)>,
+    routes: Vec<(RouteConfig, config::Way)>,
+    tls_routes: Vec<(TlsRouteConfig, config::Way)>,
     extra_ca_pem: Option<String>,
 }
 

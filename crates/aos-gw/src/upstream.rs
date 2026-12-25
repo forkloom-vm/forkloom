@@ -48,6 +48,8 @@ pub enum ConnectFailure {
     Ssrf,
     /// The connection was refused, reset or timed out.
     Connect,
+    /// The proxy on the way refused to connect, or its answer was none.
+    Proxy,
     /// Audit records cannot be stored, so no request may go out.
     Audit,
 }
