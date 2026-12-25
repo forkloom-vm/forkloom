@@ -19,10 +19,11 @@ use std::time::Duration;
 
 /// `memory.max` of a gateway's cgroup (`memory.swap.max` is 0).
 pub const DEFAULT_GATEWAY_MEMORY_MAX: u64 = 256 * 1024 * 1024;
-/// What the sockets of a gateway's connections to upstreams may take: 64 times 1 MiB to receive and
-/// 256 KiB to send. `agentd` makes them, so the kernel charges them to its cgroup and not to the
-/// gateway's.
-pub const GATEWAY_SOCKETS_MEMORY: u64 = 80 * 1024 * 1024;
+/// What the sockets of a gateway's TLS connections to upstreams may take: 64 times 1 MiB to receive
+/// and 256 KiB to send, each of which the kernel exceeds by up to one segment. `agentd` makes them,
+/// so they are charged to its cgroup and not to the gateway's. The sockets a gateway accepts are
+/// charged to its own. Those for HTTP routes have no fixed size; only Firecracker worlds have such.
+pub const GATEWAY_SOCKETS_MEMORY: u64 = 96 * 1024 * 1024;
 /// What the name of a gateway's cgroup starts with; the memory promised for one includes
 /// [`GATEWAY_SOCKETS_MEMORY`].
 pub const GATEWAY_CGROUP_PREFIX: &str = "g-";
@@ -88,8 +89,8 @@ mod linux {
     impl GatewayWorker {
         /// Start a worker with `args`. It has only its control socket until told otherwise.
         pub fn spawn(cfg: &GatewayWorkerConfig, args: &[&str]) -> Result<Self, SandboxError> {
-            if cfg.cgroup_name.is_empty()
-                || cfg.cgroup_name.starts_with('.')
+            // The memory promised for it goes by the name.
+            if !cfg.cgroup_name.starts_with(super::GATEWAY_CGROUP_PREFIX)
                 || cfg.cgroup_name.contains('/')
             {
                 return Err(SandboxError::InvalidConfig(format!(

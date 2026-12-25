@@ -10,7 +10,7 @@ use super::*;
 /// The gateway's address in every world.
 pub(super) const GATEWAY: &str = "198.18.0.1";
 /// What `raw.test` sends after the client's last byte.
-const RAW_BYTES: usize = 8 << 20;
+pub(super) const RAW_BYTES: usize = 8 << 20;
 
 /// Python for the guest. `hello` is a ClientHello without the rest of a handshake.
 pub(super) const PRELUDE: &str = r#"

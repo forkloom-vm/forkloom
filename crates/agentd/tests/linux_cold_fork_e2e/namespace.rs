@@ -297,7 +297,8 @@ async fn live_namespace_gateways_count_as_memory_of_the_container() {
 }
 
 /// `agentd` makes the connections to upstreams, so the kernel charges their buffers to it. They are
-/// part of what is promised for a gateway.
+/// part of what is promised for a gateway. Those of the connections from the world are charged to
+/// the gateway, which accepts them, although `agentd` made the listeners.
 #[test]
 fn live_namespace_connections_take_no_more_of_agentds_memory_than_was_promised() {
     let Some(mut h) = E2eHarness::new() else {
@@ -318,34 +319,51 @@ fn live_namespace_connections_take_no_more_of_agentds_memory_than_was_promised()
     let raw = tunnel::Raw::start(&rig);
     let base = rig.import("FORKLOOM_OCI_PYTHON_DIR");
     let w = rig.create_with(&base, &[], &[format!("raw.test:{}", raw.port)]);
-    // Every connection is read fast, so that the kernel makes its buffers large, and then not at all.
+    // First as many as there may be that have ended, but whose last bytes nobody reads. Then every
+    // connection is read fast, so that the kernel makes its buffers large, and then not at all, and
+    // the upstream does not read either.
     let code = format!(
-        "h = hello('raw.test') + b's'\n\
-         keep = [dial('raw.test', {}, h) for _ in range(64)]\n\
-         for s in keep:\n    got = 0\n    while got < 4 << 20: got += len(s.recv(1 << 20))\n\
+        "h = hello('raw.test')\n\
+         def take(s, n):\n    while n > 0: n -= len(s.recv(min(n, 1 << 20)))\n\
+         ended = [dial('raw.test', {port}, h + b'h') for _ in range(64)]\n\
+         for s in ended: s.shutdown(socket.SHUT_WR)\n\
+         for s in ended: take(s, {})\n\
+         keep = [dial('raw.test', {port}, h + b's') for _ in range(64)]\n\
+         for s in keep: take(s, 4 << 20)\n\
+         for s in keep: s.settimeout(.2)\n\
+         for s in keep:\n    try:\n        while True: s.send(bytes(1 << 16))\n    except TimeoutError: pass\n\
          open('/tmp/full', 'w')\ntime.sleep(600)",
-        raw.port
+        tunnel::RAW_BYTES - (200 << 10),
+        port = raw.port
     );
     let script = format!(
         "/usr/local/bin/python3 - > /tmp/out 2>&1 <<'E'\n{}\n{code}\nE",
         tunnel::PRELUDE
     );
     rig.detach(&w, &script);
-    let sockets = || {
-        let stat = fs::read_to_string(pod.0.join("init/memory.stat")).unwrap();
+    let sockets = |cgroup: &str| {
+        let stat = fs::read_to_string(pod.0.join(cgroup).join("memory.stat")).unwrap();
         let sock = stat.lines().find_map(|l| l.strip_prefix("sock "));
         sock.unwrap().parse::<u64>().unwrap()
     };
-    wait_until("64 connections that nobody reads", 40, || {
+    let gateway = format!("forkloom/epoch-1/g-{}", w.0);
+    let mut most = 0;
+    let mut look = || {
+        let now = [sockets("init"), sockets(&gateway)];
+        most = now[0].max(most);
+        now
+    };
+    let mut last = [0; 2];
+    wait_until("connections that nobody reads", 60, || {
+        last = look();
         rig.sh(&w, "ls /tmp/full 2>/dev/null; cat /tmp/out") == "/tmp/full\n"
     });
-    let mut last = 0;
     wait_until("their buffers to be full", 20, || {
         std::thread::sleep(Duration::from_millis(500));
-        let before = std::mem::replace(&mut last, sockets());
+        let before = std::mem::replace(&mut last, look());
         last == before
     });
     assert_eq!((raw.open(), rig.state(&w)), (64, ACTIVE));
-    assert!(last > 16 << 20, "{last}");
-    assert!(last <= GATEWAY_SOCKETS_MEMORY, "{last}");
+    assert!(last.iter().all(|n| *n > 16 << 20), "{last:?}");
+    assert!(most <= GATEWAY_SOCKETS_MEMORY, "{most}");
 }
