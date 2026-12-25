@@ -33,7 +33,7 @@ mount /var/lib/forkloom/pool
 install -D -m 644 50-forkloom.conf /etc/systemd/system/cri-containerd-.scope.d/50-forkloom.conf
 ```
 
-`/var/lib/forkloom/meta`, which `agentd` makes, must stay outside the pool, on ext4 or XFS. Then, from anywhere:
+`/var/lib/forkloom/meta`, which `agentd` makes, must stay outside the pool, on ext4 or XFS: `df -T /var/lib/forkloom` on the node says what it will be on. If that is Btrfs, `agentd` does not start; mount an ext4 or XFS file system at `/var/lib/forkloom/meta`. Then, from anywhere:
 
 ```bash
 kubectl label node NODE forkloom.dev/node=true
@@ -43,7 +43,7 @@ kubectl label node NODE forkloom.dev/node=true
 
 The kernel ends a process of a sandbox that uses more memory than it may, and nothing else. But recent versions of runc (seen with 1.6.0; the change is also in 1.4.4 and 1.5.2) with systemd 253 to 258 (Ubuntu 24.04 has 255) then have systemd stop the whole container: one sandbox would end `agentd` and every other sandbox on the node. This is [a known bug](https://github.com/opencontainers/cgroups/issues/112).
 
-`OOMPolicy=continue` puts back what earlier versions of runc do. It holds for all containers of the node that start after the file was put there. With earlier versions the file changes nothing, but an update of runc can bring the bug at any time, so no Pod of `agentd` starts on a node without the file. Whether it works shows here, on the node:
+`OOMPolicy=continue` puts back what earlier versions of runc do. It holds for all containers of the node that start after the file was put there, and for those that already run from the next `systemctl daemon-reload` on. With earlier versions the file changes nothing, but an update of runc can bring the bug at any time, so no Pod of `agentd` starts on a node without the file. Whether it works shows here, on the node:
 
 ```bash
 systemctl show 'cri-containerd-*.scope' -p Id -p OOMPolicy   # "continue" for agentd's container
@@ -96,7 +96,7 @@ kubectl -n forkloom-system delete pod -l app.kubernetes.io/name=forkloom-agentd 
 - `policy.yaml` holds for namespaces with the label `forkloom.dev/owner=true`. Whoever can change the labels of namespaces can switch it off: give no one but cluster administrators `update` or `patch` on `namespaces`.
 - **All other namespaces must enforce the Baseline Pod Security Standard or a stricter one.** A Pod that may mount any `hostPath` can mount any owner's directory.
 - The policy looks at Pods, not at volumes behind a claim. A PersistentVolume of type `hostPath` or `local` reaches the node as well; only cluster administrators may create PersistentVolumes.
-- An owner's namespace cannot enforce Baseline because of its `hostPath`. The policy covers the part of Baseline that keeps owners apart: volumes, privileges, capabilities and host namespaces. It does not cover host ports, sysctls, `procMount`, or seccomp, AppArmor and SELinux options.
+- An owner's namespace cannot enforce Baseline because of its `hostPath`. The policy stands in for it: apart from that one `hostPath`, it refuses what Baseline refuses in volumes, privileges, capabilities (it allows none to be added), host namespaces, host ports, `procMount`, sysctls and SELinux options. It does not cover seccomp and AppArmor options, or the `host` of probes and lifecycle hooks, which Baseline refuses since Kubernetes 1.34.
 
 ## When something is wrong
 
@@ -105,6 +105,7 @@ kubectl -n forkloom-system delete pod -l app.kubernetes.io/name=forkloom-agentd 
 | `agentd` Pod waits, `FailedMount ... oom-policy` | The node lacks `50-forkloom.conf` |
 | `agentd` Pod waits, `FailedMount ... pool` | The node lacks `/var/lib/forkloom/pool` |
 | `agentd` ends with a message about Btrfs | The pool is not mounted, or has quotas or `autodefrag` |
+| `agentd` ends with `... are on the same filesystem` | `/var/lib/forkloom/meta` is on Btrfs |
 | Client Pod waits, `FailedMount ... /run/forkloom/owners/...` | The namespace is not in `owners.yaml`, or `agentd` does not run on this node |
 | `OWNER_MISMATCH` | The request names another owner; for `aos` set `FORKLOOM_OWNER` |
 | `no memory for another world or import` | All places are taken |
