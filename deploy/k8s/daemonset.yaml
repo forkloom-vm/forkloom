@@ -47,10 +47,12 @@ spec:
             # Through `..data`, because the file itself is a symbolic link, which agentd refuses.
             - --gateway-config=/etc/forkloom-egress/..data/egress.json
             # Memory: agentd keeps the reserve. The rest of the container's limit is given out:
-            # 1024 MiB to each running world, import or materialization, and 256 MiB more to a world
-            # with a network. Leave some for imports, and let no owner have all of the rest:
-            #   two owners with 2 worlds each, all with a network, and two imports:
-            #   4 x 1280 MiB + 2 x 1024 MiB = 8 GiB - 1 GiB.
+            # 1024 MiB to each running world, import or materialization, and more to a world with a
+            # network: 384 MiB with egress (HTTP) routes, else 256 MiB. Leave some for imports, and
+            # let no owner have all of the rest. Within 8 GiB - 1 GiB there is room for
+            #   two owners with 2 worlds each, all with TLS routes only, and two imports:
+            #   4 x 1280 MiB + 2 x 1024 MiB = 7 GiB;
+            #   or the same with egress routes, and one import: 4 x 1408 MiB + 1024 MiB = 6.5 GiB.
             - --agentd-memory-reserve-mib=1024
             - --world-memory-max-mib=1024
             - --unpack-memory-max-mib=1024

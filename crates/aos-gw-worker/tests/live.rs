@@ -27,7 +27,9 @@ use aos_gw::control::{
     MAX_TOTAL_SECRET_BYTES, RouteConfig, RouteIndex, TlsRouteConfig, ToGateway, encode,
 };
 use aos_gw::{AllowedMethod, AuditOutcome, ConnectFailure, EventDetail, EventKind, GatewayEvent};
-use aos_sandbox::gateway_worker::{DEFAULT_GATEWAY_MEMORY_MAX, GatewayWorker, GatewayWorkerConfig};
+use aos_sandbox::gateway_worker::{
+    DEFAULT_GATEWAY_MEMORY_MAX, GATEWAY_SOCKETS_MEMORY, GatewayWorker, GatewayWorkerConfig,
+};
 use aos_sandbox::linux_sys::{self, ChildExit, WorkerLaunchPlan, send_with_fd, send_with_fds};
 use aos_sandbox::{DEFAULT_CGROUP_SLICE_ROOT, DEFAULT_USERNS_HOST_BASE};
 use aos_types::{EpochId, WorldId};
@@ -35,6 +37,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use zeroize::Zeroizing;
 
 const SOON: Duration = Duration::from_secs(10);
+/// Bytes of an answer that fits into the buffers of one connection.
+const LONG: usize = 180_000;
 const SECRET: &str = "sk-live-worker-0123456789abcdef";
 
 fn worker_bin() -> PathBuf {
@@ -154,7 +158,11 @@ impl Gateway {
     }
 
     fn spawn_with(tag: &str, config: GatewayConfig, listeners: usize) -> Self {
-        let scratch = Scratch::new(tag);
+        let mut scratch = Scratch::new(tag);
+        if config.routes.is_empty() {
+            // As `agentd` does.
+            scratch.cfg.memory_max -= GATEWAY_SOCKETS_MEMORY;
+        }
         let socket = scratch.dir.join("s");
         let mut fds: Vec<OwnedFd> = Vec::new();
         // As in a World's network, but without its namespace.
@@ -359,7 +367,7 @@ async fn answer(
         s.write_all(&vec![b'z'; len]).await?;
         s.flush().await?;
     } else if path.ends_with("/long") {
-        let body = "z".repeat(100_000);
+        let body = "z".repeat(LONG);
         let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", body.len());
         s.write_all((head + &body).as_bytes()).await?;
     } else if path.ends_with("/stream") {
@@ -501,7 +509,7 @@ fn http_routes_over_tcp_lose_nothing() {
     let mut all = String::new();
     slow.read_to_string(&mut all).unwrap();
     // It comes in chunks, whose lengths are not part of it.
-    assert_eq!(all.matches('z').count(), 100_000);
+    assert_eq!(all.matches('z').count(), LONG);
     // It has not closed its end yet, and the gateway does not wait for that for ever.
     gw.tell(&ToGateway::Drain);
     gw.exits_with(0);
@@ -719,50 +727,72 @@ fn full_load_with_the_largest_secrets_fits_into_the_memory_limit() {
         .zip(&secrets)
         .map(|(p, s)| (p.as_str(), s.as_str()))
         .collect();
-    let mut gw = Gateway::ready("memory", config(&credentials));
+    let config = GatewayConfig {
+        routes_over_tcp: true,
+        tls_routes: tls_only().tls_routes,
+        ..config(&credentials)
+    };
+    let mut gw = Gateway::ready("memory", config);
+    let raw = TcpListener::bind("127.0.0.1:0").unwrap();
 
+    let start = Instant::now();
+    let mut held = gw.over_but_unread(&raw);
+    for i in 0..MAX_CONNECTS {
+        let client = gw.send_tcp(&get(&format!("/p{}/long", i % n)));
+        linux_sys::set_socket_buffers(client.as_raw_fd(), 4096).unwrap();
+        let (req_id, _) = gw.hear_connect();
+        gw.connected(req_id, up.addr);
+        assert_eq!(gw.hear_event().outcome, AuditOutcome::Allowed);
+        held.push(client);
+    }
     let body = "b".repeat(500_000);
     let half = MAX_CONNECTS / 2;
     let mut clients = Vec::new();
     for i in 0..MAX_CONNECTS {
         let client = if i < half {
             let len = body.len();
-            gw.send(&format!("POST /api.test/p{}/never-reads HTTP/1.1\r\nhost: gw\r\ncontent-length: {len}\r\n\r\n{body}", i % n))
+            gw.send_tcp(&format!("POST /api.test/p{}/never-reads HTTP/1.1\r\nhost: gw\r\ncontent-length: {len}\r\n\r\n{body}", i % n))
         } else {
-            gw.send(&get(&format!("/p{}/big", i % n)))
+            gw.send_tcp(&get(&format!("/p{}/big", i % n)))
         };
         clients.push(client);
         let (req_id, _) = gw.hear_connect();
         gw.connected(req_id, up.addr);
     }
     until("every request", || {
-        up.requests.load(Ordering::SeqCst) == MAX_CONNECTS
+        up.requests.load(Ordering::SeqCst) == 2 * MAX_CONNECTS
     });
-    std::thread::sleep(Duration::from_secs(1));
-    let events = gw.cgroup_file("memory.events");
-    for name in ["max", "oom", "oom_kill"] {
-        assert!(
-            events.lines().any(|l| l == format!("{name} 0")),
-            "not enough memory: {events}"
-        );
+    for _ in 0..MAX_CONNECTS {
+        let (client, upstream) = gw.tunnel(&raw);
+        assert_eq!(gw.hear_event().detail, Some(EventDetail::TunnelOpened));
+        held.extend([client, upstream]);
     }
+    fill(held.iter().chain(&clients));
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(start.elapsed() < SOON, "the first ones are gone already");
+    gw.assert_enough_memory();
 
     // Now the big responses all move at once.
     let readers: Vec<_> = clients
         .drain(half..)
         .map(|mut c| {
-            std::thread::spawn(move || std::io::copy(&mut c, &mut std::io::sink()).unwrap())
+            c.set_nonblocking(false).unwrap();
+            std::thread::spawn(move || {
+                let (mut got, mut chunk) = (0, vec![0; 65536]);
+                // The connection does not end, because more came after the request.
+                while got < 15 * 1024 * 1024 {
+                    let n = c.read(&mut chunk).unwrap();
+                    assert!(n > 0, "it ends after {got} bytes");
+                    got += n;
+                }
+            })
         })
         .collect();
     for r in readers {
-        assert!(r.join().unwrap() > 15 * 1024 * 1024);
+        r.join().unwrap();
     }
-    let events = gw.cgroup_file("memory.events");
-    assert!(
-        events.lines().any(|l| l == "max 0"),
-        "not enough memory: {events}"
-    );
-    drop(clients);
+    gw.assert_enough_memory();
+    drop((held, clients));
     assert_eq!(gw.worker.wait_exit(Duration::ZERO).unwrap(), None);
 }
 
@@ -815,6 +845,49 @@ impl Gateway {
         upstream.read_exact(&mut got).unwrap();
         assert_eq!(got, hello, "passed on as it came");
         (client, upstream)
+    }
+
+    /// As many tunnels as may be over and wait for their clients, each with much of an answer.
+    fn over_but_unread(&mut self, up: &TcpListener) -> Vec<TcpStream> {
+        let over = |_| {
+            let (client, mut upstream) = self.tunnel(up);
+            linux_sys::set_socket_buffers(client.as_raw_fd(), 4096).unwrap();
+            upstream.write_all(&vec![7; LONG]).unwrap();
+            drop(upstream);
+            client.shutdown(std::net::Shutdown::Write).unwrap();
+            for want in [EventDetail::TunnelOpened, EventDetail::TunnelClosed] {
+                assert_eq!(self.hear_event().detail, Some(want));
+            }
+            client
+        };
+        (0..MAX_CONNECTS).map(over).collect()
+    }
+
+    fn assert_enough_memory(&self) {
+        let events = self.cgroup_file("memory.events");
+        for name in ["max", "oom", "oom_kill"] {
+            assert!(
+                events.lines().any(|l| l == format!("{name} 0")),
+                "not enough memory: {events}"
+            );
+        }
+    }
+}
+
+/// Write to all of them until nothing moves any more.
+fn fill<'a>(socks: impl IntoIterator<Item = &'a TcpStream>) {
+    let socks: Vec<_> = socks.into_iter().collect();
+    let block = vec![0; 1 << 20];
+    let mut quiet = 0;
+    while quiet < 3 {
+        quiet += 1;
+        for mut s in socks.iter().copied() {
+            s.set_nonblocking(true).unwrap();
+            while s.write(&block).is_ok_and(|n| n > 0) {
+                quiet = 0;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -983,34 +1056,16 @@ fn stuck_tunnels_fit_into_the_memory_limit() {
         line.parse().unwrap()
     };
     let before = sock(&gw);
-    let mut held = Vec::new();
+    let start = Instant::now();
+    let mut held = gw.over_but_unread(&up);
     for _ in 0..MAX_CONNECTS {
         let (client, upstream) = gw.tunnel(&up);
         assert_eq!(gw.hear_event().detail, Some(EventDetail::TunnelOpened));
-        for mut s in [&client, &upstream] {
-            s.set_nonblocking(true).unwrap();
-            let block = vec![0; 1 << 20];
-            let mut full = 0;
-            // Until nothing moves any more.
-            while full < 3 {
-                match s.write(&block) {
-                    Ok(n) if n > 0 => full = 0,
-                    _ => {
-                        full += 1;
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                }
-            }
-        }
-        held.push((client, upstream));
+        held.extend([client, upstream]);
     }
-    let events = gw.cgroup_file("memory.events");
-    for name in ["max", "oom", "oom_kill"] {
-        assert!(
-            events.lines().any(|l| l == format!("{name} 0")),
-            "not enough memory: {events}"
-        );
-    }
+    fill(&held);
+    assert!(start.elapsed() < SOON, "the first ones are gone already");
+    gw.assert_enough_memory();
     // The sockets the gateway accepted are charged to it, not to whoever made the listener.
     assert!(sock(&gw) > before + (1 << 20), "{} {}", before, sock(&gw));
     assert_eq!(gw.worker.wait_exit(Duration::ZERO).unwrap(), None);

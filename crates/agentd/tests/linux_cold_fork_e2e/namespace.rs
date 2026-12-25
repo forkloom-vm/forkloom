@@ -488,7 +488,7 @@ fn live_namespace_connections_that_were_broken_off_take_no_memory() {
 }
 
 /// `agentd` makes the connections to upstreams, so the kernel charges their buffers to it. They are
-/// part of what is promised for a gateway. Those of the connections from the world are charged to
+/// part of what is promised for a gateway, those for routes of both kinds together. Those of the connections from the world are charged to
 /// the gateway, which accepts them, although `agentd` made the listeners.
 #[test]
 fn live_namespace_connections_take_no_more_of_agentds_memory_than_was_promised() {
@@ -497,10 +497,12 @@ fn live_namespace_connections_take_no_more_of_agentds_memory_than_was_promised()
     };
     let raw = tunnel::Raw::start(&rig);
     let base = rig.import("FORKLOOM_OCI_PYTHON_DIR");
-    let w = rig.create_with(&base, &[], &[format!("raw.test:{}", raw.port)]);
+    let mut http = rig.route("api.test", "key");
+    http["methods"] = serde_json::json!(["POST"]);
+    let w = rig.create_with(&base, &[http], &[format!("raw.test:{}", raw.port)]);
     // First as many as there may be that have ended, but whose last bytes nobody reads. Then every
-    // connection is read fast, so that the kernel makes its buffers large, and then not at all, and
-    // the upstream does not read either.
+    // connection is read fast, which would make the kernel give it large buffers, and then not at
+    // all, and the upstream does not read either.
     let code = format!(
         "h = hello('raw.test')\n\
          def take(s, n):\n    while n > 0: n -= len(s.recv(min(n, 1 << 20)))\n\
@@ -508,12 +510,15 @@ fn live_namespace_connections_take_no_more_of_agentds_memory_than_was_promised()
          for s in ended: s.shutdown(socket.SHUT_WR)\n\
          for s in ended: take(s, {})\n\
          keep = [dial('raw.test', {port}, h + b's') for _ in range(64)]\n\
+         ask = b'POST /{api}/stuck HTTP/1.1\\r\\nHost: x\\r\\nContent-Length: 500000\\r\\n\\r\\n'\n\
+         keep += [dial('127.0.0.1', 19080, ask + bytes(500000)) for _ in range(64)]\n\
          for s in keep: take(s, 4 << 20)\n\
-         for s in keep: s.settimeout(.2)\n\
+         for s in keep: s.settimeout(.05)\n\
          for s in keep:\n    try:\n        while True: s.send(bytes(1 << 16))\n    except TimeoutError: pass\n\
          open('/tmp/full', 'w')\ntime.sleep(600)",
         tunnel::RAW_BYTES - (200 << 10),
-        port = raw.port
+        port = raw.port,
+        api = rig.up.target("api.test"),
     );
     let script = format!(
         "/usr/local/bin/python3 - > /tmp/out 2>&1 <<'E'\n{}\n{code}\nE",
@@ -537,7 +542,8 @@ fn live_namespace_connections_take_no_more_of_agentds_memory_than_was_promised()
         let before = std::mem::replace(&mut last, look());
         last == before
     });
-    assert_eq!((raw.open(), rig.state(&w)), (64, ACTIVE));
+    assert_eq!((raw.open(), rig.up.open(), rig.state(&w)), (64, 64, ACTIVE));
+    assert_eq!(ooms(&pod.0.join(&gateway)), (0, 0));
     assert!(last.iter().all(|n| *n > 16 << 20), "{last:?}");
     assert!(most <= GATEWAY_SOCKETS_MEMORY, "{most}");
 }

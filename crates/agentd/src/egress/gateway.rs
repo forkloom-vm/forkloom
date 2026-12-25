@@ -53,10 +53,11 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 1
 const MAX_OVER_RATE: u32 = 200;
 const OVER_RATE_WINDOW: Duration = Duration::from_secs(10);
 
-/// `SO_RCVBUF` and `SO_SNDBUF` of an upstream connection that is passed through; the kernel
-/// doubles them. A guest that stops reading fills these, and they are not charged to its World:
-/// see [`GATEWAY_SOCKETS_MEMORY`].
+/// `SO_RCVBUF` and `SO_SNDBUF` of an upstream connection for a TLS route and for an HTTP route; the
+/// kernel doubles them. A guest that stops reading fills these, and they are not charged to its
+/// World: see [`GATEWAY_SOCKETS_MEMORY`]. Large downloads are for TLS routes.
 const TLS_BUFFERS: (i32, i32) = (512 * 1024, 128 * 1024);
+const HTTP_BUFFERS: (i32, i32) = (128 * 1024, 64 * 1024);
 
 /// The gateway's process.
 trait Process: Send {
@@ -586,10 +587,12 @@ async fn open_socket(addr: SocketAddr, route: RouteIndex) -> io::Result<OwnedFd>
     // minutes, at `agentd`'s expense, however many connections a guest breaks off. The gateway
     // waits before it closes one that has ended well.
     discard_on_close(s.as_raw_fd())?;
-    if matches!(route, RouteIndex::Tls(_)) {
-        // Before the connection, which settles how much the other side may send at once.
-        fix_socket_buffers(s.as_raw_fd(), TLS_BUFFERS.0, TLS_BUFFERS.1)?;
-    }
+    let (receive, send) = match route {
+        RouteIndex::Http(_) => HTTP_BUFFERS,
+        RouteIndex::Tls(_) => TLS_BUFFERS,
+    };
+    // Before the connection, which settles how much the other side may send at once.
+    fix_socket_buffers(s.as_raw_fd(), receive, send)?;
     let s: TcpStream = s.connect(addr).await?;
     // The gateway has no `setsockopt`.
     s.set_nodelay(true)?;

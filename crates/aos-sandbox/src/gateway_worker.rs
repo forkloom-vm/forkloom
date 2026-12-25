@@ -19,11 +19,11 @@ use std::time::Duration;
 
 /// `memory.max` of a gateway's cgroup (`memory.swap.max` is 0).
 pub const DEFAULT_GATEWAY_MEMORY_MAX: u64 = 256 * 1024 * 1024;
-/// What the sockets of a gateway's TLS connections to upstreams may take: 64 times 1 MiB to receive
-/// and 256 KiB to send, each of which the kernel exceeds by up to one segment. `agentd` makes them,
-/// so they are charged to its cgroup and not to the gateway's. The sockets a gateway accepts are
-/// charged to its own. Those for HTTP routes have no fixed size; only Firecracker worlds have such.
-pub const GATEWAY_SOCKETS_MEMORY: u64 = 96 * 1024 * 1024;
+/// What the sockets of a gateway's connections to upstreams may take: 64 for TLS routes, each with
+/// 1 MiB to receive and 256 KiB to send, and 64 for HTTP routes with 256 and 128 KiB. The kernel
+/// exceeds each number by up to one segment. `agentd` makes them, so they are charged to its cgroup
+/// and not to the gateway's. The sockets a gateway accepts are charged to its own.
+pub const GATEWAY_SOCKETS_MEMORY: u64 = 128 * 1024 * 1024;
 /// What the name of a gateway's cgroup starts with; the memory promised for one includes
 /// [`GATEWAY_SOCKETS_MEMORY`].
 pub const GATEWAY_CGROUP_PREFIX: &str = "g-";

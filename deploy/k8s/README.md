@@ -65,8 +65,8 @@ kubectl -n forkloom-system exec ds/agentd -- aos version
 
 `agentd` keeps `--agentd-memory-reserve-mib` of the container's memory limit. The rest is given out: a world or an import starts only if its own limit still fits, and is refused with `RESOURCE_EXHAUSTED` otherwise. So no owner can use up what another one was promised.
 
-    limit = reserve + worlds x --world-memory-max-mib + worlds with a network x 256 MiB
-                    + imports at the same time x --unpack-memory-max-mib
+    limit = reserve + worlds x --world-memory-max-mib + imports at the same time x --unpack-memory-max-mib
+                    + worlds with egress (HTTP) routes x 384 MiB + other worlds with a network x 256 MiB
 
 Set `--max-worlds-per-owner` so that one owner cannot have everything, and leave room for imports. What a world has is free again when the world is gone, not when its processes are.
 

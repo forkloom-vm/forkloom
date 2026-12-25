@@ -32,7 +32,8 @@ const FAILED: u64 = 2;
 const LONG: usize = 200_000;
 
 /// An HTTPS server: `/stream` sends a line every 50 ms until the client goes away, `/lines` 200 of
-/// them, `/long` [`LONG`] times `z`, anything else answers `hello`.
+/// them, `/long` [`LONG`] times `z`, `/stuck` as much as a gateway takes, without reading what
+/// comes after the head, anything else answers `hello`.
 struct Upstream {
     addr: SocketAddr,
     heads: Arc<Mutex<Vec<String>>>,
@@ -129,7 +130,7 @@ async fn answer(
 ) -> std::io::Result<()> {
     let mut sock = acceptor.accept(sock).await?;
     let (mut head, mut buf) = (Vec::new(), [0; 1024]);
-    while !head.ends_with(b"\r\n\r\n") {
+    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
         let n = sock.read(&mut buf).await?;
         if n == 0 {
             return Ok(());
@@ -147,7 +148,13 @@ async fn answer(
         Some("/long") => "z".repeat(LONG),
         _ => "hello\n".to_owned(),
     };
+    let stuck = head.starts_with("POST /stuck ");
     heads.lock().unwrap().push(head);
+    if stuck {
+        sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 16000000\r\n\r\n")
+            .await?;
+        sock.write_all(&vec![7; 16_000_000]).await?;
+    }
     if lines == 0 {
         let len = body.len();
         let res = format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n{body}");
