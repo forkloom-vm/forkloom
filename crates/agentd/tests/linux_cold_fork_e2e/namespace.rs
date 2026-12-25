@@ -655,8 +655,9 @@ fn live_namespace_connections_that_were_broken_off_take_no_memory() {
 }
 
 /// `agentd` makes the connections to upstreams, so the kernel charges their buffers to it. They are
-/// part of what is promised for a gateway, those for routes of both kinds together. Those of the connections from the world are charged to
-/// the gateway, which accepts them, although `agentd` made the listeners.
+/// part of what is promised for a gateway, those for routes of both kinds together. Those of the
+/// connections from the world are charged to the gateway, which accepts them, although `agentd`
+/// made the listeners.
 #[test]
 fn live_namespace_connections_take_no_more_of_agentds_memory_than_was_promised() {
     let Some((pod, rig)) = in_a_small_pod() else {
@@ -669,16 +670,18 @@ fn live_namespace_connections_take_no_more_of_agentds_memory_than_was_promised()
     let w = rig.create_with(&base, &[http], &[format!("raw.test:{}", raw.port)]);
     // First as many as there may be that have ended, but whose last bytes nobody reads. Then every
     // connection is read fast, which would make the kernel give it large buffers, and then not at
-    // all, and the upstream does not read either.
+    // all, and the upstream does not read either. The client's own buffer for an HTTP answer stays
+    // small: such an answer has an end, and buffers that take all of it would never be full.
     let code = format!(
         "h = hello('raw.test')\n\
-         def take(s, n):\n    while n > 0: n -= len(s.recv(min(n, 1 << 20)))\n\
+         def take(s, n):\n    while n > 0:\n        got = len(s.recv(min(n, 1 << 20)))\n        assert got, 'closed'\n        n -= got\n\
          ended = [dial('raw.test', {port}, h + b'h') for _ in range(64)]\n\
          for s in ended: s.shutdown(socket.SHUT_WR)\n\
          for s in ended: take(s, {})\n\
          keep = [dial('raw.test', {port}, h + b's') for _ in range(64)]\n\
          ask = b'POST /{api}/stuck HTTP/1.1\\r\\nHost: x\\r\\nContent-Length: 500000\\r\\n\\r\\n'\n\
          keep += [dial('127.0.0.1', 19080, ask + bytes(500000)) for _ in range(64)]\n\
+         for s in keep[64:]: s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 18)\n\
          for s in keep: take(s, 4 << 20)\n\
          for s in keep: s.settimeout(.05)\n\
          for s in keep:\n    try:\n        while True: s.send(bytes(1 << 16))\n    except TimeoutError: pass\n\
@@ -702,7 +705,13 @@ fn live_namespace_connections_take_no_more_of_agentds_memory_than_was_promised()
     let mut last = [0; 2];
     wait_until("connections that nobody reads", 60, || {
         last = look();
-        rig.sh(&w, "ls /tmp/full 2>/dev/null; cat /tmp/out") == "/tmp/full\n"
+        let said = rig.sh(&w, "ls /tmp/full 2>/dev/null; cat /tmp/out");
+        assert!(
+            ["", "/tmp/full\n"].contains(&&*said),
+            "{said}\n{}",
+            rig.log()
+        );
+        !said.is_empty()
     });
     wait_until("their buffers to be full", 20, || {
         std::thread::sleep(Duration::from_millis(500));
