@@ -19,8 +19,23 @@ use crate::error::{GwError, Result};
 use crate::policy::{RouteRule, SsrfPolicy};
 
 /// A connected byte stream.
-pub trait Io: AsyncRead + AsyncWrite + Send + Unpin {}
-impl<T: AsyncRead + AsyncWrite + Send + Unpin> Io for T {}
+pub trait Io: AsyncRead + AsyncWrite + Send + Unpin {
+    /// Once both directions are shut down: whether the other side has yet to confirm bytes, or the
+    /// end, sent to it. Closing an upstream connection discards them.
+    fn unconfirmed(&self) -> bool {
+        false
+    }
+}
+
+impl Io for TcpStream {
+    fn unconfirmed(&self) -> bool {
+        // Linux knows the peer until then.
+        cfg!(target_os = "linux") && self.peer_addr().is_ok()
+    }
+}
+
+#[cfg(unix)]
+impl Io for tokio::net::UnixStream {}
 
 /// Why there is no connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

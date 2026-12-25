@@ -49,11 +49,14 @@ def answer(host, port, data):
 "#;
 
 /// Counts its connections. A client sends a TLS record and then `h` and any number of bytes until
-/// it closes its side, for their number and `RAW_BYTES` bytes, or `s` for bytes without end.
+/// it closes its side, for their number and `RAW_BYTES` bytes, `s` for bytes without end, `w` for a
+/// server that never reads again, or `e` for one that ends first and then reads slowly.
 pub(super) struct Raw {
     pub(super) port: u16,
     open: Arc<AtomicUsize>,
     total: Arc<AtomicUsize>,
+    /// Bytes after an `e`, once the client has ended too.
+    late: Arc<AtomicUsize>,
 }
 
 impl Raw {
@@ -62,16 +65,18 @@ impl Raw {
             port: rig.raw.local_addr().unwrap().port(),
             open: Arc::default(),
             total: Arc::default(),
+            late: Arc::default(),
         };
         let listener = rig.raw.try_clone().unwrap();
         let (open, total) = (raw.open.clone(), raw.total.clone());
+        let late = raw.late.clone();
         std::thread::spawn(move || {
             for sock in listener.incoming() {
-                let (sock, open) = (sock.unwrap(), open.clone());
+                let (sock, open, late) = (sock.unwrap(), open.clone(), late.clone());
                 total.fetch_add(1, Ordering::SeqCst);
                 open.fetch_add(1, Ordering::SeqCst);
                 std::thread::spawn(move || {
-                    let _ = serve(sock);
+                    let _ = serve(sock, &late);
                     open.fetch_sub(1, Ordering::SeqCst);
                 });
             }
@@ -84,7 +89,7 @@ impl Raw {
     }
 }
 
-fn serve(mut sock: TcpStream) -> std::io::Result<()> {
+fn serve(mut sock: TcpStream, late: &AtomicUsize) -> std::io::Result<()> {
     let mut head = [0; 5];
     sock.read_exact(&mut head)?;
     let len = u16::from_be_bytes([head[3], head[4]]).into();
@@ -95,6 +100,22 @@ fn serve(mut sock: TcpStream) -> std::io::Result<()> {
         loop {
             sock.write_all(&[7; 4096])?;
         }
+    }
+    if what == *b"w" {
+        std::thread::sleep(Duration::from_secs(600));
+    }
+    if what == *b"e" {
+        sock.shutdown(Shutdown::Write)?;
+        let (mut got, mut some) = (0, vec![0; 20_000]);
+        loop {
+            std::thread::sleep(Duration::from_millis(5));
+            match sock.read(&mut some)? {
+                0 => break,
+                n => got += n,
+            }
+        }
+        late.store(got, Ordering::SeqCst);
+        return Ok(());
     }
     let got = std::io::copy(&mut sock, &mut std::io::sink())?;
     sock.write_all(&got.to_be_bytes())?;
@@ -119,7 +140,7 @@ impl Rig {
         self.sh(w, &format!("cat > /root/ca.pem <<'E'\n{ca}\nE"));
     }
 
-    fn py(&self, w: &(String, String), code: &str) -> String {
+    pub(super) fn py(&self, w: &(String, String), code: &str) -> String {
         let script = format!("/usr/local/bin/python3 - 2>&1 <<'E'\n{PRELUDE}\n{code}\nE");
         self.sh(w, &script)
     }
@@ -232,7 +253,14 @@ print(int.from_bytes(got[:8], 'big'), len(got) - 8, set(got[8:]))
         ),
     );
     assert_eq!(said, format!("{} {RAW_BYTES} {{7}}\n", 1 << 20));
+    // The server is done first and then reads slowly.
+    let code = format!(
+        "s = dial('raw.test', {port}, hello('raw.test') + b'e')\nprint(s.recv(1))\n\
+         s.sendall(bytes(1 << 20)); s.close()"
+    );
+    assert_eq!(rig.py(&w, &code), "b''\n");
     wait_until("the upstream connection to end", 20, || raw.open() == 0);
+    assert_eq!(raw.late.load(Ordering::SeqCst), 1 << 20);
     assert_eq!(rig.state(&w), ACTIVE);
     rig.destroy(&w);
     rig.assert_nothing_left("after the world");

@@ -34,7 +34,13 @@ struct Upstream {
 impl TunnelConnector for Upstream {
     fn connect(&self, route: usize) -> Pin<Box<dyn Future<Output = ConnectResult> + Send + '_>> {
         self.asked.lock().unwrap().push(route);
-        Box::pin(async move { Ok(Box::new(TcpStream::connect(self.to?).await.unwrap()) as _) })
+        Box::pin(async move {
+            let s = TcpStream::connect(self.to?).await.unwrap();
+            // As `agentd` makes them.
+            #[allow(deprecated)]
+            s.set_linger(Some(Duration::ZERO)).unwrap();
+            Ok(Box::new(s) as _)
+        })
     }
 }
 
@@ -352,6 +358,66 @@ async fn an_upstream_that_ends_first_is_heard_to_its_end() {
         tokio::time::sleep(Duration::from_millis(700)).await;
         assert_eq!(rest(s).await.len(), 100_000, "{upload}");
     }
+}
+
+/// Closing would discard what it has not read yet.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_upstream_that_ends_first_and_reads_slowly_gets_everything() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut gw = gateway(Ok(l.local_addr().unwrap()), TunnelLimits::default(), 64);
+    let hello = hello("api.test");
+    let mut client = connect(gw.tls[0], &hello).await;
+    let (mut up, _) = timeout(SOON, l.accept()).await.unwrap().unwrap();
+    up.shutdown().await.unwrap();
+    assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+    let upload = async {
+        client.write_all(&vec![1; 1_000_000]).await.unwrap();
+        client.shutdown().await.unwrap();
+    };
+    let slow = async {
+        let (mut got, mut b) = (0, vec![0; 20_000]);
+        loop {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            match up.read(&mut b).await {
+                Ok(0) => return got,
+                Ok(n) => got += n,
+                Err(e) => panic!("{e} after {got} bytes"),
+            }
+        }
+    };
+    let ((), got) = tokio::join!(upload, slow);
+    assert_eq!(got, hello.len() + 1_000_000);
+    assert_eq!(gw.event().await.3, Some(EventDetail::TunnelOpened));
+    assert_eq!(gw.event().await.3, Some(EventDetail::TunnelClosed));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_upstream_that_never_reads_is_given_up() {
+    let l = TcpSocket::new_v4().unwrap();
+    l.set_recv_buffer_size(4096).unwrap();
+    l.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let l = l.listen(1).unwrap();
+    let limits = TunnelLimits {
+        linger: Duration::from_millis(600),
+        ..TunnelLimits::default()
+    };
+    let mut gw = gateway(Ok(l.local_addr().unwrap()), limits, 64);
+    let mut client = connect(gw.tls[0], &hello("api.test")).await;
+    let (mut up, _) = timeout(SOON, l.accept()).await.unwrap().unwrap();
+    up.shutdown().await.unwrap();
+    // More than the upstream's kernel takes, but not more than the gateway's.
+    client.write_all(&[1; 10_000]).await.unwrap();
+    client.shutdown().await.unwrap();
+    assert_eq!(gw.event().await.3, Some(EventDetail::TunnelOpened));
+    let early = timeout(Duration::from_millis(300), gw.events.recv()).await;
+    assert!(early.is_err(), "{early:?}");
+    assert_eq!(gw.event().await.3, Some(EventDetail::TunnelClosed));
+    let end = timeout(SOON, up.read_to_end(&mut Vec::new()))
+        .await
+        .unwrap();
+    assert_eq!(end.unwrap_err().kind(), std::io::ErrorKind::ConnectionReset);
 }
 
 #[cfg(target_os = "linux")]

@@ -26,7 +26,7 @@ use aos_sandbox::egress::{EgressGuard, EgressLauncher, EgressListeners};
 use aos_sandbox::gateway_worker::{
     GATEWAY_CGROUP_PREFIX, GATEWAY_SOCKETS_MEMORY, GatewayWorker, GatewayWorkerConfig,
 };
-use aos_sandbox::linux_sys::{fix_socket_buffers, send_with_fd, send_with_fds};
+use aos_sandbox::linux_sys::{discard_on_close, fix_socket_buffers, send_with_fd, send_with_fds};
 use aos_types::WorldId;
 use tokio::io::Interest;
 use tokio::net::{TcpSocket, TcpStream, UnixStream};
@@ -581,6 +581,10 @@ async fn open_socket(addr: SocketAddr, route: RouteIndex) -> io::Result<OwnedFd>
         SocketAddr::V4(_) => TcpSocket::new_v4(),
         SocketAddr::V6(_) => TcpSocket::new_v6(),
     }?;
+    // Closing it discards what the upstream has not taken. Otherwise the kernel would keep that for
+    // minutes, at `agentd`'s expense, however many connections a guest breaks off. The gateway
+    // waits before it closes one that has ended well.
+    discard_on_close(s.as_raw_fd())?;
     if matches!(route, RouteIndex::Tls(_)) {
         // Before the connection, which settles how much the other side may send at once.
         fix_socket_buffers(s.as_raw_fd(), TLS_BUFFERS.0, TLS_BUFFERS.1)?;
@@ -943,9 +947,10 @@ mod tests {
         assert!(fds.is_empty() && upstream.nodelay().unwrap());
         let (mut peer, _) = l.accept().unwrap();
         peer.set_read_timeout(Some(SOON)).unwrap();
-        // No copy is left in agentd: closing this one ends the connection.
+        // No copy is left in agentd: closing this one ends the connection, and at once.
         drop(upstream);
-        assert_eq!(peer.read(&mut [0; 1]).unwrap(), 0);
+        let end = peer.read(&mut [0; 1]).unwrap_err();
+        assert_eq!(end.kind(), io::ErrorKind::ConnectionReset);
         gw.assert_fine();
     }
 

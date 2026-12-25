@@ -296,14 +296,9 @@ async fn live_namespace_gateways_count_as_memory_of_the_container() {
     assert_eq!(cgroups(), 0);
 }
 
-/// `agentd` makes the connections to upstreams, so the kernel charges their buffers to it. They are
-/// part of what is promised for a gateway. Those of the connections from the world are charged to
-/// the gateway, which accepts them, although `agentd` made the listeners.
-#[test]
-fn live_namespace_connections_take_no_more_of_agentds_memory_than_was_promised() {
-    let Some(mut h) = E2eHarness::new() else {
-        return;
-    };
+/// `agentd` in a container that has room for one world with a network.
+fn in_a_small_pod() -> Option<(Pod, Rig)> {
+    let mut h = E2eHarness::new()?;
     let pod = Pod::new(&(2048u64 << 20).to_string());
     h.agentd_wrapper = pod.wrapper(true);
     h.in_container = true;
@@ -313,7 +308,49 @@ fn live_namespace_connections_take_no_more_of_agentds_memory_than_was_promised()
         "--container-cgroup", "--agentd-memory-reserve-mib", "512",
         "--unpack-memory-max-mib", "512", "--materialize-memory-max-mib", "512",
     ];
-    let Some(rig) = Rig::namespace_with(h, &flags) else {
+    let rig = Rig::namespace_with(h, &flags)?;
+    Some((pod, rig))
+}
+
+/// Bytes the kernel charges to `cgroup` for the buffers of sockets.
+fn sockets_of(pod: &Pod, cgroup: &str) -> u64 {
+    let stat = fs::read_to_string(pod.0.join(cgroup).join("memory.stat")).unwrap();
+    let sock = stat.lines().find_map(|l| l.strip_prefix("sock "));
+    sock.unwrap().parse().unwrap()
+}
+
+/// A guest may break off any number of connections whose last bytes the upstream does not take.
+#[test]
+fn live_namespace_connections_that_were_broken_off_take_no_memory() {
+    let Some((pod, rig)) = in_a_small_pod() else {
+        return;
+    };
+    let raw = tunnel::Raw::start(&rig);
+    let base = rig.import("FORKLOOM_OCI_PYTHON_DIR");
+    let w = rig.create_with(&base, &[], &[format!("raw.test:{}", raw.port)]);
+    // Few enough at a time that none is refused.
+    let code = format!(
+        "import struct\nh = hello('raw.test')\nnow = struct.pack('ii', 1, 0)\n\
+         for _ in range(30):\n \
+         all = [dial('raw.test', {}, h + b'w' + bytes(260 << 10)) for _ in range(60)]\n \
+         time.sleep(.5)\n \
+         for s in all: s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, now); s.close()\n \
+         time.sleep(.3)\n\
+         print('done')",
+        raw.port
+    );
+    assert_eq!(rig.py(&w, &code), "done\n");
+    assert_eq!((raw.open(), rig.state(&w)), (1800, ACTIVE));
+    let left = sockets_of(&pod, "init");
+    assert!(left < 1 << 20, "{left}");
+}
+
+/// `agentd` makes the connections to upstreams, so the kernel charges their buffers to it. They are
+/// part of what is promised for a gateway. Those of the connections from the world are charged to
+/// the gateway, which accepts them, although `agentd` made the listeners.
+#[test]
+fn live_namespace_connections_take_no_more_of_agentds_memory_than_was_promised() {
+    let Some((pod, rig)) = in_a_small_pod() else {
         return;
     };
     let raw = tunnel::Raw::start(&rig);
@@ -341,15 +378,10 @@ fn live_namespace_connections_take_no_more_of_agentds_memory_than_was_promised()
         tunnel::PRELUDE
     );
     rig.detach(&w, &script);
-    let sockets = |cgroup: &str| {
-        let stat = fs::read_to_string(pod.0.join(cgroup).join("memory.stat")).unwrap();
-        let sock = stat.lines().find_map(|l| l.strip_prefix("sock "));
-        sock.unwrap().parse::<u64>().unwrap()
-    };
     let gateway = format!("forkloom/epoch-1/g-{}", w.0);
     let mut most = 0;
     let mut look = || {
-        let now = [sockets("init"), sockets(&gateway)];
+        let now = [sockets_of(&pod, "init"), sockets_of(&pod, &gateway)];
         most = now[0].max(most);
         now
     };

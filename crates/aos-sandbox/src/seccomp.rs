@@ -533,6 +533,7 @@ pub mod gateway_nr {
     pub const SENDTO: u32 = 44;
     pub const RECVFROM: u32 = 45;
     pub const SHUTDOWN: u32 = 48;
+    pub const GETPEERNAME: u32 = 52;
     pub const EPOLL_WAIT: u32 = 232;
     pub const EPOLL_CTL: u32 = 233;
     pub const EPOLL_PWAIT: u32 = 281;
@@ -553,6 +554,7 @@ pub const GATEWAY_WORKER_ALLOWED: &[u32] = &[
     worker_nr::RECVMSG,
     gateway_nr::RECVFROM,
     gateway_nr::SHUTDOWN,
+    gateway_nr::GETPEERNAME,
     gateway_nr::ACCEPT4,
     gateway_nr::EPOLL_WAIT,
     gateway_nr::EPOLL_PWAIT,

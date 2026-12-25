@@ -30,6 +30,8 @@ use crate::upstream::{ConnectFailure, Io, TunnelConnector};
 
 /// Pause after a failed `accept`, which is usually a lack of file descriptors.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
+/// Pause between two looks at whether an upstream has confirmed everything.
+const CONFIRM_POLL: Duration = Duration::from_millis(20);
 /// Buffer of each direction. The first of them holds the ClientHello.
 const BUFFER: usize = MAX_CLIENT_HELLO;
 
@@ -48,7 +50,8 @@ pub struct TunnelLimits {
     pub connect: Duration,
     /// Longest silence in both directions.
     pub idle: Duration,
-    /// How long a connection that has ended may take to deliver its last bytes.
+    /// How long a connection that has ended may take to deliver its last bytes, to the upstream
+    /// and then to the client.
     pub linger: Duration,
     /// How many may do that at a time. The oldest makes room.
     pub lingering: usize,
@@ -509,14 +512,29 @@ async fn pass_through(
             sleep_until(last + shared.limits.idle).await;
         }
     };
-    tokio::select! {
+    let how = tokio::select! {
         r = async { tokio::try_join!(up, down) } => match r {
             Ok(_) => End::Complete,
             Err(end) => end,
         },
         () = idle => End::Idle,
         () = shared.cut.cancelled() => End::Cut,
+    };
+    if let End::Complete = how {
+        // Closing discards what the upstream has not taken, and one that ended first may still be
+        // reading.
+        let upstream = from_upstream.unsplit(to_upstream);
+        let confirmed = async move {
+            while upstream.unconfirmed() {
+                sleep(CONFIRM_POLL).await;
+            }
+        };
+        tokio::select! {
+            _ = timeout(shared.limits.linger, confirmed) => {}
+            () = shared.cut.cancelled() => {}
+        }
     }
+    how
 }
 
 enum Side {

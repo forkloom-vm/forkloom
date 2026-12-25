@@ -416,6 +416,12 @@ struct Held {
     _place: OwnedSemaphorePermit,
 }
 
+impl Io for Held {
+    fn unconfirmed(&self) -> bool {
+        self.stream.unconfirmed()
+    }
+}
+
 impl AsyncRead for Held {
     fn poll_read(
         mut self: Pin<&mut Self>,
