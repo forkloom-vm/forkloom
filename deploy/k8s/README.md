@@ -96,7 +96,7 @@ A world has a network only if the request that makes it names servers: `aos worl
 ```
 
 - `owners`: exact names with their ports, no wildcards. A name that a server redirects to needs its own entry.
-- `private_upstreams`: those of them that have private addresses (RFC 1918 or ULA). Without this, a name that leads to one is refused.
+- `private_upstreams`: those of them that have private addresses (RFC 1918 or ULA). Without this, a name that leads to one is refused. **List only names that no owner can point elsewhere.** A Service in an owner's own namespace is not such a name: the owner can turn it into an `ExternalName` or give it endpoints of its own, and its worlds then reach, through `agentd`, any TLS server in the cluster or in your network.
 - `upstream_addresses`: single addresses for a name whose addresses are refused even then, such as a cloud's own package mirror at a link-local address: `{"mirrors.cloud.example:443": ["169.254.0.3"]}`. Never list the address of a cloud's metadata service, which gives credentials to whoever asks: the best known ones are refused, but not every cloud's.
 
 `kubectl apply -f egress.yaml` is all it takes; `agentd` need not restart. **A change is for new worlds only: to take a server away from a world that runs, destroy the world.**
@@ -107,7 +107,7 @@ Before you allow something:
 - **The connections come from `agentd`'s Pod.** The NetworkPolicies of an owner's namespace do not apply to its worlds. For one more limit put a NetworkPolicy on `forkloom-system`; it has to let `agentd` ask the cluster's DNS.
 - Only TLS works, over TCP and to names: no plain HTTP, no SSH, no QUIC or other UDP, no bare addresses. A program finds a server by its name as usual; any other name does not exist.
 - The world checks the server's certificate itself. If it comes from a private CA, the image must trust that CA.
-- `agentd` looks names up exactly as they are listed: search domains and names from `/etc/hosts` do not apply. A Service of the cluster is `NAME.NAMESPACE.svc.cluster.local`, and must be in `private_upstreams` too.
+- `agentd` looks names up exactly as they are listed: search domains and names from `/etc/hosts` do not apply. A Service of the cluster is `NAME.NAMESPACE.svc.cluster.local`, and must be in `private_upstreams` too, with the caution given there.
 - The worlds of one owner can have 64 connections being opened at the same time; more fail.
 - `agentd` keeps an encrypted record of the connections in `/var/lib/forkloom/meta/audit`, at most 64 MiB for each world and only as long as the world exists. While less than 1 GiB is free there, there are no new connections.
 
