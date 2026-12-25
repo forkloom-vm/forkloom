@@ -513,20 +513,31 @@ impl AgentdService {
         if routes.is_empty() && tls_routes.is_empty() {
             return Ok(None);
         }
-        if driver != DriverKind::Firecracker {
-            return Err(no_egress("only FIRECRACKER worlds can have egress routes"));
+        if driver != DriverKind::Firecracker && !routes.is_empty() {
+            return Err(no_egress(
+                "only FIRECRACKER worlds can have HTTP egress routes; others can have TLS routes",
+            ));
         }
         let egress = self.inner.egress.as_ref().map_err(|why| no_egress(why))?;
         if !tls_routes.is_empty() {
             self.inner
                 .sandbox
-                .network()
+                .network(driver)
                 .map_err(|why| no_egress(&why))?;
         }
-        let approved = egress.approve(routes, tls_routes).map_err(|e| {
+        let approved = egress.approve(routes, tls_routes, self.bound()).map_err(|e| {
             let (grpc, code, msg) = match e {
                 EgressError::Invalid(m) => (Code::InvalidArgument, ErrorCode::InvalidArgument, m),
-                EgressError::Config(m) => (Code::FailedPrecondition, ErrorCode::InvalidArgument, m),
+                EgressError::Config(mut m) => {
+                    // It may name other owners' credentials and servers.
+                    if let Some(owner) = self.bound() {
+                        eprintln!("agentd: owner {owner:?} cannot have egress: {m}");
+                        m = "the administrator's egress configuration is not valid; agentd's log \
+                             says why"
+                            .to_owned();
+                    }
+                    (Code::FailedPrecondition, ErrorCode::InvalidArgument, m)
+                }
                 EgressError::NoSpace(m) => {
                     (Code::ResourceExhausted, ErrorCode::ResourceExhausted, m)
                 }
@@ -1861,7 +1872,7 @@ impl WorldService for AgentdService {
             // its first instruction.
             #[cfg(target_os = "linux")]
             let egress = match approved
-                .map(|(gw, a)| gw.world(world_rec.world_id, a))
+                .map(|(gw, a)| gw.world(world_rec.world_id, &req.owner, a))
                 .transpose()
             {
                 Ok(e) => e.map(Arc::new),

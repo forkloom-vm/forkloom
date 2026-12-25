@@ -19,8 +19,7 @@ use aos_gw::control::{
     RouteIndex, ToGateway, encode, tls_ports,
 };
 use aos_gw::{
-    BindingKey, ConnectFailure, CredentialInjection, RouteRule, SecretValue, SlotId, SsrfPolicy,
-    TokenBucket,
+    BindingKey, ConnectFailure, CredentialInjection, RouteRule, SecretValue, SlotId, TokenBucket,
 };
 use aos_sandbox::SandboxError;
 use aos_sandbox::egress::{EgressGuard, EgressLauncher, EgressListeners};
@@ -34,7 +33,8 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout, timeout_at};
 use zeroize::Zeroizing;
 
-use super::{Approved, DEFAULT_GATEWAY_MEMORY_MAX, Egress, EgressStatus, audit};
+use super::config::Addresses;
+use super::{Approved, DEFAULT_GATEWAY_MEMORY_MAX, Egress, EgressStatus, Share, audit};
 
 /// `clone3` to `execve` of the worker.
 const SPAWN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -71,7 +71,7 @@ impl Process for GatewayWorker {
 struct Upstream {
     host: String,
     port: u16,
-    addresses: SsrfPolicy,
+    addresses: Addresses,
 }
 
 /// The routes of one world, by [`RouteIndex`].
@@ -93,6 +93,7 @@ impl Upstreams {
 /// What the driver needs to start one world's gateway.
 pub struct WorldEgress {
     egress: Arc<Egress>,
+    share: Arc<Share>,
     world: WorldId,
     upstreams: Arc<Upstreams>,
     /// The HTTP routes as audit records see them: labels, but no secrets.
@@ -114,6 +115,7 @@ impl WorldEgress {
     pub(super) fn new(
         egress: &Arc<Egress>,
         world: WorldId,
+        share: Arc<Share>,
         approved: Approved,
     ) -> aos_gw::Result<Self> {
         let config = approved.config(world, egress.settings.epoch);
@@ -141,6 +143,7 @@ impl WorldEgress {
         let tls = tls.collect();
         Ok(Self {
             egress: Arc::clone(egress),
+            share,
             world,
             upstreams: Arc::new(Upstreams { http, tls }),
             labels: labels.into(),
@@ -214,12 +217,17 @@ impl EgressLauncher for WorldEgress {
                 epoch: settings.epoch.get(),
                 cgroup_name: format!("g-{}", self.world),
                 memory_max: DEFAULT_GATEWAY_MEMORY_MAX,
+                memory_total: settings.memory_total,
                 spawn_timeout: SPAWN_TIMEOUT,
                 stop_timeout: STOP_TIMEOUT,
             },
             &[],
         )
-        .map_err(|e| failed("spawn", e))?;
+        .map_err(|e| match e {
+            // The client may try again later.
+            SandboxError::ResourceExhausted(_) => e,
+            e => failed("spawn", e),
+        })?;
         let control = worker
             .take_control()
             .ok_or_else(|| failed("spawn", "no control socket"))?;
@@ -255,6 +263,7 @@ impl WorldEgress {
         let (out, outbox) = mpsc::unbounded_channel();
         let session = Arc::new(Session {
             egress: Arc::clone(&self.egress),
+            share: Arc::clone(&self.share),
             world: self.world,
             upstreams: Arc::clone(&self.upstreams),
             labels: Arc::clone(&self.labels),
@@ -321,9 +330,9 @@ impl Drop for Guard {
 
 /// A message to the gateway.
 enum Out {
-    /// With its place among the connections of all worlds, which it keeps until it is sent:
-    /// until then `agentd` holds the socket.
-    Connected(u32, OwnedFd, OwnedSemaphorePermit),
+    /// With its places among the connections of its owner and of all worlds, which it keeps until
+    /// it is sent: until then `agentd` holds the socket.
+    Connected(u32, OwnedFd, [OwnedSemaphorePermit; 2]),
     Failed(u32, ConnectFailure),
     Drain,
 }
@@ -331,6 +340,7 @@ enum Out {
 /// What the tasks of one gateway share.
 pub(super) struct Session {
     pub(super) egress: Arc<Egress>,
+    share: Arc<Share>,
     pub(super) world: WorldId,
     upstreams: Arc<Upstreams>,
     labels: Arc<[RouteRule]>,
@@ -501,14 +511,17 @@ impl Session {
         if self.draining.load(Ordering::Acquire) || !self.egress.has_space() {
             return self.refuse(req_id, ConnectFailure::Audit);
         }
-        let Ok(place) = Arc::clone(&self.egress.connects).try_acquire_owned() else {
+        let place = |of: &Arc<Semaphore>| Arc::clone(of).try_acquire_owned();
+        let places = place(&self.share.connects)
+            .and_then(|owner| Ok([owner, place(&self.egress.connects)?]));
+        let Ok(places) = places else {
             return self.refuse(req_id, ConnectFailure::Busy);
         };
         let s = Arc::clone(self);
         connects.spawn(async move {
             match s.open(route).await {
                 Ok(fd) => {
-                    let _ = s.out.send(Out::Connected(req_id, fd, place));
+                    let _ = s.out.send(Out::Connected(req_id, fd, places));
                 }
                 Err(kind) => s.refuse(req_id, kind),
             }
@@ -519,15 +532,17 @@ impl Session {
         let to = self.upstreams.get(route).ok_or(ConnectFailure::Connect)?;
         let until = Instant::now() + CONNECT_TIMEOUT;
         let addrs = timeout_at(until, async {
-            let place = Arc::clone(&self.resolving).acquire_owned().await.ok()?;
+            let world = Arc::clone(&self.resolving).acquire_owned().await.ok()?;
+            let owner = Arc::clone(&self.share.resolving);
+            let places = [world, owner.acquire_owned().await.ok()?];
             let addrs = self
                 .egress
                 .resolver
-                .resolve(to.host.clone(), to.port, place);
+                .resolve(to.host.clone(), to.port, places);
             addrs.await.ok()
         });
         let addrs = addrs.await.ok().flatten().ok_or(ConnectFailure::Dns)?;
-        let stream = timeout_at(until, dial(&addrs, to.addresses, route));
+        let stream = timeout_at(until, dial(&addrs, &to.addresses, route));
         stream.await.unwrap_or(Err(ConnectFailure::Connect))
     }
 }
@@ -536,13 +551,13 @@ impl Session {
 /// points somewhere private is an attack or a mistake.
 async fn dial(
     addrs: &[SocketAddr],
-    allowed: SsrfPolicy,
+    allowed: &Addresses,
     route: RouteIndex,
 ) -> Result<OwnedFd, ConnectFailure> {
     if addrs.is_empty() {
         return Err(ConnectFailure::Dns);
     }
-    if addrs.iter().any(|a| allowed.check_ip(a.ip()).is_err()) {
+    if !addrs.iter().all(|a| allowed.allow(a.ip())) {
         return Err(ConnectFailure::Ssrf);
     }
     for addr in addrs {
@@ -581,10 +596,10 @@ async fn write(
     while let Some(msg) = outbox.recv().await {
         // An answered request stops counting just before the answer goes out, because the gateway
         // may ask again as soon as it has it.
-        let (msg, fd, _place) = match msg {
-            Out::Connected(req_id, fd, place) => {
+        let (msg, fd, _places) = match msg {
+            Out::Connected(req_id, fd, places) => {
                 session.waiting().remove(&req_id);
-                (ToGateway::Connected { req_id }, Some(fd), Some(place))
+                (ToGateway::Connected { req_id }, Some(fd), Some(places))
             }
             Out::Failed(req_id, kind) => {
                 session.waiting().remove(&req_id);
@@ -678,9 +693,10 @@ mod tests {
             let audit = AuditStore::open(dir.path().join("audit"), dir.path().join("keys"));
             let audit = Arc::new(audit.unwrap());
             let free = Arc::new(AtomicU64::new(u64::MAX));
-            // `llm.test` may be private, `a.test` may not.
+            // `llm.test` may be private, `a.test` may not, but for one address.
             let config = dir.path().join("gw.json");
-            let json = r#"{"private_upstreams": ["llm.test:443"], "credentials":
+            let json = r#"{"private_upstreams": ["llm.test:443"],
+                "upstream_addresses": {"a.test:443": ["127.0.0.9"]}, "credentials":
                 {"key": {"kind": "bearer", "value": "0123456789abcdef", "host": "llm.test"}}}"#;
             std::fs::write(&config, json).unwrap();
             let mode = std::os::unix::fs::PermissionsExt::from_mode(0o600);
@@ -701,6 +717,11 @@ mod tests {
         }
 
         fn gateway(&self) -> Gateway {
+            self.gateway_of("one")
+        }
+
+        /// The gateway of a new world of `owner`'s.
+        fn gateway_of(&self, owner: &str) -> Gateway {
             let route = |host: &str, credential: &str| EgressRoute {
                 host: host.into(),
                 methods: vec!["GET".into()],
@@ -713,8 +734,8 @@ mod tests {
                 host: "llm.test".into(),
                 port: 0,
             }];
-            let approved = self.egress.approve(&routes, &tls).unwrap();
-            let launcher = self.egress.world(world, approved).unwrap();
+            let approved = self.egress.approve(&routes, &tls, None).unwrap();
+            let launcher = self.egress.world(world, owner, approved).unwrap();
             let (ours, theirs) = StdUnixStream::pair().unwrap();
             theirs.set_read_timeout(Some(SOON)).unwrap();
             (&theirs)
@@ -963,6 +984,11 @@ mod tests {
         check(1, ConnectFailure::Ssrf);
         set(&["127.0.0.1:443", "169.254.169.254:443"]);
         check(0, ConnectFailure::Ssrf);
+        // Also next to a listed one, which alone is let through. Nothing listens there.
+        set(&["127.0.0.9:1", "127.0.0.8:1"]);
+        check(1, ConnectFailure::Ssrf);
+        set(&["127.0.0.9:1"]);
+        check(1, ConnectFailure::Connect);
         // A closed port.
         let closed = TcpListener::bind("127.0.0.1:0")
             .unwrap()
@@ -980,7 +1006,8 @@ mod tests {
                 &[TlsRoute {
                     host: "a.test".into(),
                     port: 0
-                }]
+                }],
+                None
             ),
             Err(super::super::EgressError::NoSpace(_))
         ));
@@ -1028,6 +1055,57 @@ mod tests {
         gw.assert_killed();
         second.assert_fine();
         release.store(true, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn the_worlds_of_one_owner_leave_places_to_others() {
+        let busy = Arc::new(AtomicU64::new(0));
+        let release = Arc::new(AtomicBool::new(false));
+        let (b, r) = (Arc::clone(&busy), Arc::clone(&release));
+        let rig = Rig::new(
+            AuditLimits::default(),
+            Arc::new(move |_, _| {
+                b.fetch_add(1, Ordering::SeqCst);
+                until("the test to end", || r.load(Ordering::SeqCst));
+                Err(io::Error::other("too late"))
+            }),
+        );
+        let threads = || busy.load(Ordering::SeqCst);
+        // Four worlds, two threads, 64 connections.
+        let mut greedy: Vec<_> = (0..4).map(|_| rig.gateway_of("greedy")).collect();
+        for gw in &greedy {
+            for i in 0..MAX_CONNECTS as u32 / 4 {
+                gw.ask(i, 0);
+            }
+        }
+        let free = || rig.egress.connects.available_permits();
+        until("the connections", || {
+            free() == super::super::MAX_CONNECTS_TOTAL - MAX_CONNECTS && threads() == 2
+        });
+        greedy[0].ask(100, 0);
+        assert_eq!(greedy[0].refusal(), (100, ConnectFailure::Busy));
+        let mut other = rig.gateway_of("other");
+        other.ask(1, 0);
+        until("a thread for the other owner", || threads() == 3);
+        assert_eq!(other.refusal(), (1, ConnectFailure::Dns));
+
+        // The threads are still taken when the worlds are gone, and new ones get no more.
+        for gw in &mut greedy {
+            gw.guard.stop().unwrap();
+        }
+        drop(greedy);
+        let mut again = rig.gateway_of("greedy");
+        again.ask(1, 0);
+        assert_eq!(again.refusal(), (1, ConnectFailure::Dns));
+        assert_eq!(threads(), 3);
+        release.store(true, Ordering::SeqCst);
+
+        // Nothing is kept of owners without worlds.
+        drop((again, other));
+        until("the shares to end", || {
+            rig.egress.share("last");
+            rig.egress.shares.lock().unwrap().len() == 1
+        });
     }
 
     #[test]

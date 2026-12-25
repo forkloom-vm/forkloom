@@ -535,6 +535,7 @@ async fn run(mut cli: Cli) -> Result<()> {
                     meta.daemon_epoch(),
                     &audit_store,
                 );
+                settings.memory_total = memory_total;
                 settings.config_file = cli.gateway_config;
                 settings.ready_timeout = Duration::from_secs(cli.fc_handshake_timeout_secs);
                 egress = Egress::new(settings, audit_store.clone());

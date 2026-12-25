@@ -33,6 +33,8 @@ pub struct GatewayWorkerConfig {
     pub cgroup_name: String,
     /// `memory.max` of the cgroup.
     pub memory_max: u64,
+    /// See [`crate::config::SpawnWorldSpec::memory_total`].
+    pub memory_total: Option<u64>,
     /// How long the child may take to reach `execve`.
     pub spawn_timeout: Duration,
     /// How long to wait for the cgroup to empty after `cgroup.kill`.
@@ -97,7 +99,7 @@ mod linux {
             };
             fs::create_dir_all(&epoch_dir).map_err(|e| SandboxError::cgroup(&epoch_dir, e))?;
             enable_cgroup_controllers(&epoch_dir, &limits)?;
-            create_cgroup(&cgroup, &limits, None)?;
+            create_cgroup(&cgroup, &limits, cfg.memory_total)?;
             let launch = WorkerLaunch {
                 program: "aos-gw-worker",
                 worker_bin: &cfg.worker_bin,

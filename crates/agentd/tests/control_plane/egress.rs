@@ -1,5 +1,5 @@
-//! Egress of Firecracker worlds as clients see it (R-023 design, sections 3 and 6). No VM boots
-//! here: a stub driver starts the gateway the way the real one does, and the test speaks to the
+//! Egress of worlds as clients see it (R-023 design, sections 3 and 6; R-040 design, section 4). No
+//! VM boots here: a stub driver starts the gateway the way the real one does, and the test speaks to the
 //! gateway in the guest's place.
 //!
 //! Tests with a gateway need root and the static worker: `cargo build -p aos-gw-worker --release
@@ -71,7 +71,7 @@ impl SandboxBackend for GatewayVm {
     fn enabled_drivers(&self) -> Vec<String> {
         self.vm.enabled_drivers()
     }
-    fn network(&self) -> Result<(), String> {
+    fn network(&self, _driver: DriverKind) -> Result<(), String> {
         let net = self.net.load(Ordering::SeqCst);
         net.then_some(()).ok_or("no --fc-net".into())
     }
@@ -329,7 +329,7 @@ impl Drop for Live {
 }
 
 #[tokio::test]
-async fn egress_needs_a_firecracker_world_and_a_gateway() {
+async fn egress_needs_a_gateway_and_http_routes_a_firecracker_world() {
     let env = TestEnv::new("egress-none");
     let svc = env
         .boot_service_with(Arc::new(FirecrackerStub::default()))
@@ -345,6 +345,13 @@ async fn egress_needs_a_firecracker_world_and_a_gateway() {
     req.driver = DriverKind::Namespace as i32;
     let err = create(&svc, &req).await.unwrap_err();
     assert_refused(&err, unavailable.0, unavailable.1, "FIRECRACKER");
+    req.egress.clear();
+    req.tls_routes = vec![TlsRoute {
+        host: "a.test".into(),
+        port: 0,
+    }];
+    let err = create(&svc, &req).await.unwrap_err();
+    assert_refused(&err, unavailable.0, unavailable.1, "no worker here");
     assert_eq!(world_entries(&env), Vec::<String>::new());
 
     // The refusals did not use up the key, and a world without routes needs no gateway.
@@ -399,6 +406,51 @@ async fn a_wrong_request_and_a_wrong_configuration_are_told_apart_and_leave_noth
         invalid,
         "--gateway-config",
     );
+    live.assert_nothing_left();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_owners_socket_gets_what_the_operator_listed_for_that_owner() {
+    let Some(live) = Live::new("egress-owner").await else {
+        return;
+    };
+    let path = live.env.root.join("gateway.json");
+    let plain = std::fs::read_to_string(&path).unwrap();
+    let owners = |json: &str| {
+        let owners = format!(r#"{{"owners": {json}, "#);
+        std::fs::write(&path, plain.replacen('{', &owners, 1)).unwrap();
+    };
+    let bob = live.svc.bound_to("bob");
+    let ask = async |svc: &AgentdService, key: &str, label: &str| {
+        let req = with_egress(&live.disk, key, vec![route("api.test", label)]);
+        create(svc, &req).await
+    };
+    let (wrong, invalid) = (tonic::Code::InvalidArgument, ErrorCode::InvalidArgument);
+
+    let nobody = ask(&bob, "k", "").await.unwrap_err();
+    let says = "api.test:443 is not allowed for this owner";
+    assert_refused(&nobody, wrong, invalid, says);
+    owners(r#"{"eve": {"upstreams": ["api.test:443"], "credentials": ["key"]}}"#);
+    let another = ask(&bob, "k", "key").await.unwrap_err();
+    assert_eq!(another.message(), nobody.message());
+    owners(r#"{"bob": {"upstreams": ["api.test:443"]}}"#);
+    let err = ask(&bob, "k", "key").await.unwrap_err();
+    assert_refused(&err, wrong, invalid, "no credential");
+    let w = ask(&bob, "k", "").await.unwrap();
+    assert_eq!(w.egress_state(), EgressState::Active);
+    live.destroy(&w).await;
+
+    // What is wrong with the file is for the administrator, who is not limited by it either.
+    owners(r#"{"eve": {"upstreams": ["eves-server"]}}"#);
+    let failed = tonic::Code::FailedPrecondition;
+    let err = ask(&live.svc, "k2", "").await.unwrap_err();
+    assert_refused(&err, failed, invalid, "eves-server");
+    let err = ask(&bob, "k2", "").await.unwrap_err();
+    assert_refused(&err, failed, invalid, "administrator");
+    assert!(!err.message().contains("eve"), "{}", err.message());
+    owners("{}");
+    let w = ask(&live.svc, "k2", "key").await.unwrap();
+    live.destroy(&w).await;
     live.assert_nothing_left();
 }
 
@@ -524,10 +576,6 @@ async fn tls_routes_need_a_network_and_a_server_of_ones_own() {
     let err = ask(&[("api.test", 0)]).await.unwrap_err();
     let unavailable = (tonic::Code::Unimplemented, ErrorCode::DriverUnavailable);
     assert_refused(&err, unavailable.0, unavailable.1, "--fc-net");
-    let mut namespace = with_tls(&live.disk, "k", &[("api.test", 0)]);
-    namespace.driver = DriverKind::Namespace as i32;
-    let err = create(&live.svc, &namespace).await.unwrap_err();
-    assert_refused(&err, unavailable.0, unavailable.1, "FIRECRACKER");
 
     live.vm.net.store(true, Ordering::SeqCst);
     let ports: Vec<_> = (1..10).map(|p| ("a.test", p)).collect();

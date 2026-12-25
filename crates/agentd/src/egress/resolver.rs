@@ -9,20 +9,25 @@ use tokio::sync::{OwnedSemaphorePermit, oneshot};
 
 const THREADS: usize = 8;
 
+/// A world's place and its owner's.
+pub(super) type Places = [OwnedSemaphorePermit; 2];
+
 /// Resolves a name and port. May block.
 pub type Resolve = Arc<dyn Fn(&str, u16) -> io::Result<Vec<SocketAddr>> + Send + Sync>;
 
-/// The system's resolver.
+/// The system's resolver, asked for `host` and nothing else. Without the dot at the end it would try
+/// the search domains of `/etc/resolv.conf` first. In a cluster these belong to the cluster, and
+/// whoever may create a service there could stand in for a name outside.
 pub(super) fn system() -> Resolve {
-    Arc::new(|host, port| Ok((host, port).to_socket_addrs()?.collect()))
+    Arc::new(|host, port| Ok((format!("{host}."), port).to_socket_addrs()?.collect()))
 }
 
 struct Job {
     host: String,
     port: u16,
-    /// The world's only place. It is held until the thread is free again, not until the caller
-    /// gives up, so one world can never occupy two threads.
-    _place: OwnedSemaphorePermit,
+    /// The world's only place and one of its owner's. They are held until the thread is free again,
+    /// not until the caller gives up, so nobody can ever occupy more threads than that.
+    _places: Places,
     answer: oneshot::Sender<io::Result<Vec<SocketAddr>>>,
 }
 
@@ -52,18 +57,18 @@ impl Pool {
         Ok(Self { jobs })
     }
 
-    /// Resolve on one of the threads, holding `place` for as long as that takes.
+    /// Resolve on one of the threads, holding `places` for as long as that takes.
     pub(super) async fn resolve(
         &self,
         host: String,
         port: u16,
-        place: OwnedSemaphorePermit,
+        places: Places,
     ) -> io::Result<Vec<SocketAddr>> {
         let (answer, wait) = oneshot::channel();
         let job = Job {
             host,
             port,
-            _place: place,
+            _places: places,
             answer,
         };
         let gone = || io::Error::other("the resolver threads are gone");
@@ -93,7 +98,8 @@ mod tests {
         .unwrap();
         let world = Arc::new(Semaphore::new(1));
         let place = || Arc::clone(&world).try_acquire_owned();
-        let slow = pool.resolve("slow.test".into(), 1, place().unwrap());
+        let any = || Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+        let slow = pool.resolve("slow.test".into(), 1, [any(), place().unwrap()]);
         assert!(
             tokio::time::timeout(Duration::from_millis(50), slow)
                 .await
@@ -101,11 +107,8 @@ mod tests {
         );
         assert!(place().is_err(), "the thread is still busy for this world");
         // Another world is served meanwhile.
-        let other = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-        assert_eq!(
-            pool.resolve("a.test".into(), 7, other).await.unwrap()[0].port(),
-            7
-        );
+        let other = pool.resolve("a.test".into(), 7, [any(), any()]).await;
+        assert_eq!(other.unwrap()[0].port(), 7);
         release.send(()).unwrap();
         let back = tokio::time::timeout(Duration::from_secs(5), Arc::clone(&world).acquire_owned());
         let _place = back.await.unwrap().unwrap();

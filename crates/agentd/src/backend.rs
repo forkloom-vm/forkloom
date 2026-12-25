@@ -331,7 +331,7 @@ pub struct SpawnWorldSpec {
     /// A Firecracker world's tmpfs staging file (`VOL/worlds/w-<id>.mem.vsnap`), opened
     /// through the `VOL` root fd; `None` when `Volatile` is off (R-016 design §六).
     pub vmem_staging: Option<Arc<std::fs::File>>,
-    /// Starts a Firecracker world's egress gateway; `None` for a world without egress.
+    /// Starts the world's egress gateway; `None` for a world without egress.
     #[cfg(target_os = "linux")]
     pub egress: Option<Arc<dyn aos_sandbox::egress::EgressLauncher>>,
 }
@@ -425,9 +425,9 @@ pub trait SandboxBackend: Send + Sync {
     /// Deterministically destroy the sandbox (`cgroup.kill` + `netns` teardown; idempotent).
     fn destroy_world(&self, world_id: WorldId) -> Result<(), BackendError>;
 
-    /// Whether Firecracker worlds have a network, or why not.
+    /// Whether worlds of `driver` can have a network, or why not.
     #[cfg(target_os = "linux")]
-    fn network(&self) -> Result<(), String> {
+    fn network(&self, _driver: DriverKind) -> Result<(), String> {
         Err("this sandbox backend has no networks".to_owned())
     }
 
@@ -1979,6 +1979,10 @@ impl SandboxBackend for NamespaceSandboxBackend {
         drv_spec.netns_mode = self.cfg.netns_mode;
         drv_spec.seccomp_policy = self.cfg.seccomp_policy;
         drv_spec.handshake_timeout = self.cfg.handshake_timeout;
+        #[cfg(target_os = "linux")]
+        {
+            drv_spec.egress = spec.egress;
+        }
 
         let handle = self
             .driver
@@ -2065,7 +2069,13 @@ impl SandboxBackend for NamespaceSandboxBackend {
     }
 
     #[cfg(target_os = "linux")]
-    fn network(&self) -> Result<(), String> {
+    fn network(&self, driver: DriverKind) -> Result<(), String> {
+        if driver != DriverKind::Firecracker {
+            let own = self.cfg.enable_userns && self.cfg.netns_mode == NetnsMode::IsolatedLoopback;
+            return own.then_some(()).ok_or_else(|| {
+                "worlds have no network without namespaces of their own".to_owned()
+            });
+        }
         match &self.firecracker {
             Some(d) if d.has_net() => Ok(()),
             Some(d) => Err(match d.net_error() {

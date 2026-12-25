@@ -4,8 +4,10 @@
 //!
 //! agentd runs in a mount namespace of its own, where `api.test`, `other.test`, `raw.test` and
 //! `inner.test` lead to the loopback, `meta.test` to the metadata address and every other name to
-//! a server that never answers. Its operator approved the first three.
+//! a server that never answers. Its operator approved the first three, and the first for `alice`.
 
+#[path = "namespace.rs"]
+mod namespace;
 #[path = "../../../aos-gw/tests/common/mod.rs"]
 mod tls;
 #[path = "tunnel.rs"]
@@ -35,7 +37,7 @@ struct Upstream {
     most: Arc<AtomicUsize>,
     /// All connections there ever were.
     total: Arc<AtomicUsize>,
-    _runtime: tokio::runtime::Runtime,
+    runtime: Option<tokio::runtime::Runtime>,
 }
 
 struct Conn {
@@ -94,7 +96,7 @@ impl Upstream {
             conns,
             most,
             total,
-            _runtime: runtime,
+            runtime: Some(runtime),
         }
     }
 
@@ -105,6 +107,13 @@ impl Upstream {
     /// `name:port`, as in the guest's URLs.
     fn target(&self, name: &str) -> String {
         format!("{name}:{}", self.addr.port())
+    }
+}
+
+impl Drop for Upstream {
+    fn drop(&mut self) {
+        // Asynchronous tests may not wait for it.
+        self.runtime.take().unwrap().shutdown_background();
     }
 }
 
@@ -155,12 +164,16 @@ async fn answer(
     }
 }
 
-/// agentd with gateways, an Alpine block frame and the upstream.
+/// agentd with gateways, an Alpine frame for worlds of `driver` and the upstream.
 struct Rig {
     // Dropped first: agentd and its gateways go before the upstream.
     h: E2eHarness,
     up: Upstream,
     aos: PathBuf,
+    driver: &'static str,
+    /// Whose worlds the methods below are about; `e2e` where nothing else is said.
+    owner: String,
+    /// A block frame for Firecracker, else a tree.
     block: String,
     flags: Vec<String>,
     worker: PathBuf,
@@ -175,8 +188,11 @@ impl Rig {
         Self::with(firecracker_flags()?)
     }
 
-    fn with(mut flags: Vec<String>) -> Option<Self> {
-        let mut h = E2eHarness::new()?;
+    fn with(flags: Vec<String>) -> Option<Self> {
+        Some(Self::start(E2eHarness::new()?, flags, "firecracker"))
+    }
+
+    fn start(mut h: E2eHarness, mut flags: Vec<String>, driver: &'static str) -> Self {
         let built = std::env::var_os("FORKLOOM_GATEWAY_WORKER").map_or_else(
             || {
                 Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -194,8 +210,9 @@ impl Rig {
             .find_map(|i| UdpSocket::bind((format!("127.9.9.{i}"), 53)).ok())
             .expect("a free loopback address");
         let raw = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let names =
-            "127.0.0.1 api.test other.test raw.test inner.test\n169.254.169.254 meta.test\n";
+        // agentd asks for names as they are, which is with a dot at the end.
+        let names = "127.0.0.1 api.test. other.test. raw.test. inner.test.\n\
+                     169.254.169.254 meta.test.\n";
         fs::write(&hosts, names).unwrap();
         let ns = dead_dns.local_addr().unwrap().ip();
         fs::write(
@@ -208,9 +225,8 @@ impl Rig {
             hosts.display(),
             resolv.display()
         );
-        h.agentd_wrapper = ["unshare", "-m", "sh", "-c", &script, "sh"]
-            .map(str::to_owned)
-            .to_vec();
+        h.agentd_wrapper
+            .extend(["unshare", "-m", "sh", "-c", &script, "sh"].map(str::to_owned));
 
         let (ca, config) = (h.base_dir.join("ca.pem"), h.base_dir.join("gateway.json"));
         fs::write(&ca, tls::CA).unwrap();
@@ -223,6 +239,7 @@ impl Rig {
                 up.target("other.test"),
                 format!("raw.test:{}", raw.local_addr().unwrap().port()),
             ],
+            "owners": {"alice": {"upstreams": [up.target("api.test")]}},
             "extra_ca_file": ca,
         });
         fs::write(&config, json.to_string()).unwrap();
@@ -235,17 +252,50 @@ impl Rig {
         ] {
             flags.extend([flag.to_owned(), path.to_str().unwrap().to_owned()]);
         }
-        let (aos, _, block) = start_with_block_frame(&mut h, &flags);
-        Some(Self {
+        let (aos, block) = match driver {
+            "firecracker" => {
+                let (aos, _, block) = start_with_block_frame(&mut h, &flags);
+                (aos, block)
+            }
+            _ => {
+                let args: Vec<&str> = flags.iter().map(String::as_str).collect();
+                h.start_agentd_with(&PathBuf::from(env!("CARGO_BIN_EXE_agentd")), &args);
+                (build_aos(), String::new())
+            }
+        };
+        Self {
             h,
             up,
             aos,
+            driver,
+            owner: "e2e".to_owned(),
             block,
             flags,
             worker,
             dead_dns,
             raw,
-        })
+        }
+    }
+
+    fn run(&self, args: &[&str]) -> (bool, String, String) {
+        run_aos_as(&self.owner, &self.aos, &self.h.sock_path, args)
+    }
+
+    /// The tree frame of the image in the directory that the variable `layout` names.
+    fn import(&self, layout: &str) -> String {
+        let layout = std::env::var(layout).unwrap_or_else(|_| panic!("needs {layout}"));
+        let (ok, out, err) = self.run(&["--json", "frame", "import-oci", &layout]);
+        assert!(ok, "import-oci: {err}");
+        json_of(&out)["frame_id"].as_str().unwrap().to_owned()
+    }
+
+    /// The same as a block frame of `mib` MiB.
+    fn import_block(&self, layout: &str, mib: &str) -> String {
+        let tree = self.import(layout);
+        let args = ["--json", "frame", "materialize-block", &tree];
+        let (ok, out, err) = self.run(&[&args[..], &["--disk-size-mib", mib]].concat());
+        assert!(ok, "materialize-block: {err}");
+        json_of(&out)["frame_id"].as_str().unwrap().to_owned()
     }
 
     fn route(&self, name: &str, credential: &str) -> serde_json::Value {
@@ -269,14 +319,14 @@ impl Rig {
             "--base",
             base,
             "--driver",
-            "firecracker",
+            self.driver,
         ];
         let mut args = args.to_vec();
         if !routes.is_empty() {
             args.extend(["--egress-file", file.to_str().unwrap()]);
         }
         args.extend(tls.iter().flat_map(|name| ["--allow-tls", name]));
-        let (ok, out, err) = run_aos(&self.aos, &self.h.sock_path, &args);
+        let (ok, out, err) = self.run(&args);
         if !ok {
             return Err(err);
         }
@@ -311,7 +361,7 @@ impl Rig {
         let args = [
             "world", "exec", wid, "--fence", fence, "--detach", "--", "sh", "-c", script,
         ];
-        let (ok, _, err) = run_aos(&self.aos, &self.h.sock_path, &args);
+        let (ok, _, err) = self.run(&args);
         assert!(ok, "detach: {err}");
     }
 
@@ -328,18 +378,14 @@ impl Rig {
     }
 
     fn state(&self, (wid, _): &(String, String)) -> u64 {
-        let (ok, out, err) = run_aos(
-            &self.aos,
-            &self.h.sock_path,
-            &["--json", "world", "get", wid],
-        );
+        let (ok, out, err) = self.run(&["--json", "world", "get", wid]);
         assert!(ok, "{err}");
         json_of(&out)["egress_state"].as_u64().unwrap()
     }
 
     fn destroy(&self, (wid, fence): &(String, String)) {
         let args = ["world", "destroy", wid, "--fence", fence];
-        let (ok, _, err) = run_aos(&self.aos, &self.h.sock_path, &args);
+        let (ok, _, err) = self.run(&args);
         assert!(ok, "destroy: {err}");
     }
 
@@ -550,19 +596,29 @@ fn live_egress_gateways_die_alone_and_with_agentd() {
 
 #[test]
 fn live_egress_a_dead_name_server_holds_up_no_world_operation() {
-    let Some(rig) = Rig::new() else { return };
-    // More worlds than there are resolver threads.
+    let Some(mut rig) = Rig::new() else { return };
+    // More worlds than there are resolver threads, and no owner has more than two of these.
     let hang = serde_json::json!({"host": "hang.test", "methods": ["GET"]});
-    let worlds: Vec<_> = (0..9)
-        .map(|_| rig.create(&rig.block, std::slice::from_ref(&hang)))
-        .collect();
+    let owner = |i: usize| ["e2e", "b", "c", "d", "e"][i % 5].to_owned();
+    let mut blocks = vec![rig.block.clone()];
+    for i in 1..5 {
+        rig.owner = owner(i);
+        blocks.push(rig.import_block("FORKLOOM_OCI_ALPINE_DIR", "128"));
+    }
+    let mut worlds = Vec::new();
+    for i in 0..9 {
+        rig.owner = owner(i);
+        worlds.push(rig.create(&blocks[i % 5], std::slice::from_ref(&hang)));
+    }
     let ask = "while :; do wget -qO- http://127.0.0.1:19080/hang.test/ >/dev/null 2>&1; done";
-    for w in &worlds {
+    for (i, w) in worlds.iter().enumerate() {
+        rig.owner = owner(i);
         rig.detach(
             w,
             &format!("for i in 1 2 3 4; do {{ {ask}; }} & done; wait"),
         );
     }
+    rig.owner = owner(0);
     // Eight queries at once, one per thread, are all there can be.
     rig.dead_dns
         .set_read_timeout(Some(Duration::from_secs(20)))
@@ -576,7 +632,12 @@ fn live_egress_a_dead_name_server_holds_up_no_world_operation() {
     let frame = checkpoint_as(&rig.aos, &rig.h, &worlds[0].0, &worlds[0].1, "durable");
     let clone = rig.create(&frame, std::slice::from_ref(&hang));
     assert_eq!(rig.sh(&clone, "echo runs"), "runs\n");
-    for w in worlds.iter().chain([&new, &clone]) {
+    for w in [&new, &clone] {
+        assert_eq!(rig.state(w), ACTIVE, "{}", rig.log());
+        rig.destroy(w);
+    }
+    for (i, w) in worlds.iter().enumerate() {
+        rig.owner = owner(i);
         assert_eq!(rig.state(w), ACTIVE, "{}", rig.log());
         rig.destroy(w);
     }

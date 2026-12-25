@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::Read;
+use std::net::{IpAddr, Ipv4Addr};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
@@ -37,6 +38,17 @@ const METHODS: [AllowedMethod; 7] = [
     AllowedMethod::Options,
 ];
 
+/// Metadata services of clouds, which hand out credentials to whoever asks: the usual address,
+/// Tencent Cloud's, Alibaba Cloud's, those of AWS for containers, and Azure's platform address.
+const METADATA: [Ipv4Addr; 6] = [
+    Ipv4Addr::new(169, 254, 169, 254),
+    Ipv4Addr::new(169, 254, 0, 23),
+    Ipv4Addr::new(100, 100, 100, 200),
+    Ipv4Addr::new(169, 254, 170, 2),
+    Ipv4Addr::new(169, 254, 170, 23),
+    Ipv4Addr::new(168, 63, 129, 16),
+];
+
 fn file_error(why: impl Into<String>) -> EgressError {
     EgressError::Config(why.into())
 }
@@ -47,7 +59,16 @@ fn file_error(why: impl Into<String>) -> EgressError {
 struct RawFile {
     credentials: BTreeMap<String, RawCredential>,
     private_upstreams: Vec<String>,
+    upstream_addresses: BTreeMap<String, Vec<IpAddr>>,
+    owners: BTreeMap<String, RawOwner>,
     extra_ca_file: Option<PathBuf>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+struct RawOwner {
+    upstreams: Vec<String>,
+    credentials: HashSet<String>,
 }
 
 #[derive(Deserialize)]
@@ -73,8 +94,33 @@ enum Kind {
 #[derive(Default)]
 pub(super) struct OperatorConfig {
     credentials: BTreeMap<String, Credential>,
-    private_upstreams: HashSet<(String, u16)>,
+    private_upstreams: HashSet<Target>,
+    upstream_addresses: BTreeMap<Target, Vec<IpAddr>>,
+    owners: BTreeMap<String, Allowed>,
     pub(super) extra_ca_pem: Option<String>,
+}
+
+/// Host and port.
+type Target = (String, u16);
+
+/// What requests through one owner's socket may use.
+struct Allowed {
+    upstreams: HashSet<Target>,
+    credentials: HashSet<String>,
+}
+
+/// Which addresses a route may lead to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Addresses {
+    policy: SsrfPolicy,
+    /// Those the operator listed for this upstream, which `policy` may refuse.
+    listed: Vec<IpAddr>,
+}
+
+impl Addresses {
+    pub(super) fn allow(&self, ip: IpAddr) -> bool {
+        self.listed.contains(&ip.to_canonical()) || self.policy.check_ip(ip).is_ok()
+    }
 }
 
 struct Credential {
@@ -107,12 +153,34 @@ impl OperatorConfig {
                 .map_err(|why| file_error(format!("credential {label:?}: {why}")))?;
             out.credentials.insert(label, c);
         }
-        for u in raw.private_upstreams {
-            let target = u
-                .rsplit_once(':')
+        let target = |what: &str, u: &str| {
+            u.rsplit_once(':')
                 .and_then(|(h, p)| Some((dns_name(h)?, p.parse().ok().filter(|p| *p != 0)?)))
-                .ok_or_else(|| file_error(format!("private_upstreams: {u:?} is not host:port")))?;
-            out.private_upstreams.insert(target);
+                .ok_or_else(|| file_error(format!("{what}: {u:?} is not host:port")))
+        };
+        for u in raw.private_upstreams {
+            let u = target("private_upstreams", &u)?;
+            out.private_upstreams.insert(u);
+        }
+        for (u, ips) in raw.upstream_addresses {
+            let of = target("upstream_addresses", &u)?;
+            let ips: Vec<_> = ips.iter().map(IpAddr::to_canonical).collect();
+            if let Some(ip) = ips.iter().find(|ip| never_listed(**ip)) {
+                return Err(file_error(format!(
+                    "upstream_addresses: {u:?} cannot have {ip}, which is or may stand for a \
+                     cloud's metadata service"
+                )));
+            }
+            out.upstream_addresses.entry(of).or_default().extend(ips);
+        }
+        for (owner, o) in raw.owners {
+            let what = format!("owners: {owner:?}: upstreams");
+            let upstreams = o.upstreams.iter().map(|u| target(&what, u));
+            let allowed = Allowed {
+                upstreams: upstreams.collect::<Result<_, _>>()?,
+                credentials: o.credentials,
+            };
+            out.owners.insert(owner, allowed);
         }
         if let Some(path) = raw.extra_ca_file {
             // Public data, but whoever can change it can impersonate every upstream.
@@ -131,14 +199,51 @@ impl OperatorConfig {
     }
 }
 
+/// `listed` addresses are exceptions, but to this there is none. Of IPv6 the strict rules stay:
+/// they know the metadata services' networks, and those that lead to IPv4 addresses.
+fn never_listed(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => METADATA.contains(&ip),
+        IpAddr::V6(_) => SsrfPolicy::allow_private().check_ip(ip).is_err(),
+    }
+}
+
 impl OperatorConfig {
-    /// Which addresses a route to `target` may resolve to.
-    fn addresses(&self, target: &(String, u16)) -> SsrfPolicy {
-        if self.private_upstreams.contains(target) {
-            SsrfPolicy::allow_private()
-        } else {
-            SsrfPolicy::strict()
+    /// Which addresses a route to `target` may lead to, or why there can be none. A request through
+    /// the socket of an owner, `bound`, can only use what the operator listed for it; through the
+    /// administrator's socket it can use anything.
+    fn addresses(&self, target: &Target, bound: Option<&str>) -> Result<Addresses, String> {
+        if let Some(owner) = bound
+            && !(self.owners.get(owner)).is_some_and(|o| o.upstreams.contains(target))
+        {
+            return Err(format!(
+                "{}:{} is not allowed for this owner",
+                target.0, target.1
+            ));
         }
+        Ok(Addresses {
+            policy: if self.private_upstreams.contains(target) {
+                SsrfPolicy::allow_private()
+            } else {
+                SsrfPolicy::strict()
+            },
+            listed: (self.upstream_addresses.get(target)).map_or_else(Vec::new, Clone::clone),
+        })
+    }
+
+    /// The credential `label`, if `bound` may use it and `route` is within its scope.
+    fn credential(
+        &self,
+        label: &str,
+        route: &RouteRule,
+        bound: Option<&str>,
+    ) -> Option<&Credential> {
+        let may = |owner| {
+            let o = self.owners.get(owner);
+            o.is_some_and(|o| o.credentials.contains(label))
+        };
+        let c = self.credentials.get(label)?;
+        (bound.is_none_or(may) && c.covers(route)).then_some(c)
     }
 }
 
@@ -253,31 +358,30 @@ impl Routes {
         Ok(Self(out))
     }
 
-    /// Attach the credentials, and say for each route which addresses it may resolve to.
+    /// Attach the credentials, and say for each route which addresses it may lead to. `bound` as in
+    /// [`OperatorConfig::addresses`].
     pub(super) fn resolve(
         self,
         cfg: &OperatorConfig,
-    ) -> Result<Vec<(RouteConfig, SsrfPolicy)>, EgressError> {
+        bound: Option<&str>,
+    ) -> Result<Vec<(RouteConfig, Addresses)>, EgressError> {
         let mut out = Vec::with_capacity(self.0.len());
         for (i, (rule, label)) in self.0.into_iter().enumerate() {
+            let bad = |why: String| EgressError::Invalid(format!("egress route {i}: {why}"));
+            let target = (rule.host.clone(), rule.upstream_port);
+            let addresses = cfg.addresses(&target, bound).map_err(bad)?;
             let credential = if label.is_empty() {
                 None
             } else {
-                // One message for both cases: which labels exist is not the caller's business.
-                let c = cfg.credentials.get(&label).filter(|c| c.covers(&rule));
-                let c = c.ok_or_else(|| {
-                    EgressError::Invalid(format!(
-                        "egress route {i}: no credential {label:?} for this target"
-                    ))
-                })?;
+                // One message for all cases: which labels exist is not the caller's business.
+                let c = cfg.credential(&label, &rule, bound);
+                let c = c.ok_or_else(|| bad(format!("no credential {label:?} for this target")))?;
                 Some(CredentialConfig {
                     label,
                     header: c.header.clone(),
                     value: c.value.clone(),
                 })
             };
-            let target = (rule.host, rule.upstream_port);
-            let ssrf = cfg.addresses(&target);
             let route = RouteConfig {
                 host: target.0,
                 port: target.1,
@@ -285,7 +389,7 @@ impl Routes {
                 methods: rule.allowed_methods,
                 credential,
             };
-            out.push((route, ssrf));
+            out.push((route, addresses));
         }
         Ok(out)
     }
@@ -298,12 +402,14 @@ fn port(p: u32) -> Result<u16, String> {
     }
 }
 
-/// The servers whose TLS connections are passed through, each with the addresses it may resolve
-/// to. Duplicates and numbers are left to [`aos_gw::control::GatewayConfig::policy`].
+/// The servers whose TLS connections are passed through, each with the addresses it may lead to.
+/// Duplicates and numbers are left to [`aos_gw::control::GatewayConfig::policy`]. `bound` as in
+/// [`OperatorConfig::addresses`].
 pub(super) fn tls_routes(
     routes: &[proto::TlsRoute],
     cfg: &OperatorConfig,
-) -> Result<Vec<(TlsRouteConfig, SsrfPolicy)>, EgressError> {
+    bound: Option<&str>,
+) -> Result<Vec<(TlsRouteConfig, Addresses)>, EgressError> {
     let check = |(i, r): (usize, &proto::TlsRoute)| {
         let bad = |why: String| EgressError::Invalid(format!("TLS route {i}: {why}"));
         let host =
@@ -316,7 +422,7 @@ pub(super) fn tls_routes(
             )));
         }
         let target = (host, port(r.port).map_err(bad)?);
-        let addresses = cfg.addresses(&target);
+        let addresses = cfg.addresses(&target, bound).map_err(bad)?;
         let (host, port) = target;
         Ok((TlsRouteConfig { host, port }, addresses))
     };
@@ -367,8 +473,22 @@ mod tests {
         OperatorConfig::parse(json.as_bytes()).unwrap()
     }
 
-    fn resolve(r: proto::EgressRoute) -> Result<(RouteConfig, SsrfPolicy), EgressError> {
-        Ok(Routes::parse(&[r])?.resolve(&file())?.remove(0))
+    fn resolve(r: proto::EgressRoute) -> Result<(RouteConfig, Addresses), EgressError> {
+        Ok(Routes::parse(&[r])?.resolve(&file(), None)?.remove(0))
+    }
+
+    fn strict() -> Addresses {
+        Addresses {
+            policy: SsrfPolicy::strict(),
+            listed: vec![],
+        }
+    }
+
+    fn private() -> Addresses {
+        Addresses {
+            policy: SsrfPolicy::allow_private(),
+            ..strict()
+        }
     }
 
     #[test]
@@ -476,22 +596,137 @@ mod tests {
     #[test]
     fn private_addresses_are_only_for_listed_upstreams() {
         let at = |host: &str, port| resolve(route(host, port, "", &["GET"], "")).unwrap().1;
-        assert_eq!(at("llm.corp.internal", 8443), SsrfPolicy::allow_private());
-        assert_eq!(at("llm.corp.internal", 443), SsrfPolicy::strict());
-        assert_eq!(at("other.internal", 8443), SsrfPolicy::strict());
+        assert_eq!(at("llm.corp.internal", 8443), private());
+        assert_eq!(at("llm.corp.internal", 443), strict());
+        assert_eq!(at("other.internal", 8443), strict());
+    }
+
+    #[test]
+    fn listed_addresses_are_for_one_upstream_and_never_a_metadata_service() {
+        let parse = |ips: &str| {
+            let json = format!(r#"{{"upstream_addresses": {{"Mirror.test:443": [{ips}]}}}}"#);
+            OperatorConfig::parse(json.as_bytes())
+        };
+        let cfg = parse(r#""169.254.0.3", "::ffff:100.64.0.9""#).unwrap();
+        let at = |host: &str, port| cfg.addresses(&(host.into(), port), None).unwrap();
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let mirror = at("mirror.test", 443);
+        for ok in ["169.254.0.3", "::ffff:169.254.0.3", "100.64.0.9", "1.1.1.1"] {
+            assert!(mirror.allow(ip(ok)), "{ok}");
+        }
+        for no in ["169.254.0.4", "169.254.169.254", "100.64.0.8", "10.0.0.1"] {
+            assert!(!mirror.allow(ip(no)), "{no}");
+        }
+        assert_eq!(at("mirror.test", 8443), strict());
+        assert_eq!(at("a.test", 443), strict());
+
+        for no in [
+            "169.254.169.254",
+            "::ffff:169.254.169.254",
+            "169.254.0.23",
+            "100.100.100.200",
+            "169.254.170.2",
+            "169.254.170.23",
+            "168.63.129.16",
+            "fd00:ec2::254",
+            "fd20:ce::254",
+            "fd00:42::42",
+            // `169.254.169.254` behind NAT64.
+            "64:ff9b::a9fe:a9fe",
+        ] {
+            assert!(parse(&format!("\"{no}\"")).is_err(), "{no}");
+            assert!(
+                parse(&format!("\"169.254.0.3\", \"{no}\"")).is_err(),
+                "{no}"
+            );
+        }
+        for no in ["169.254.0.0/16", "a.test", "1.2.3"] {
+            assert!(parse(&format!("\"{no}\"")).is_err(), "{no}");
+        }
+        parse(r#""fd00:1::1""#).unwrap();
+    }
+
+    #[test]
+    fn an_owner_has_what_the_operator_listed_for_it() {
+        let json = format!(
+            r#"{{"credentials": {{
+                "a": {{"kind": "bearer", "value": "{SECRET}", "host": "llm.test"}},
+                "b": {{"kind": "bearer", "value": "{SECRET}", "host": "llm.test"}}}},
+               "private_upstreams": ["git.test:443"],
+               "owners": {{
+                "team-a": {{"upstreams": ["LLM.test:443", "git.test:443"], "credentials": ["a", "gone"]}},
+                "team-b": {{"upstreams": ["b.test:8443", "llm.test:443"], "credentials": ["b"]}},
+                "nothing": {{}}}}}}"#
+        );
+        let cfg = OperatorConfig::parse(json.as_bytes()).unwrap();
+        let http = |bound, host: &str, label: &str| {
+            let r = Routes::parse(&[route(host, 0, "", &["GET"], label)]).unwrap();
+            match r.resolve(&cfg, bound) {
+                Ok(_) => String::new(),
+                Err(EgressError::Invalid(m)) => m.replace(&format!("{label:?}"), "L"),
+                Err(e) => panic!("{e:?}"),
+            }
+        };
+        let tls = |bound, host: &str, port| {
+            let host = host.into();
+            match tls_routes(&[proto::TlsRoute { host, port }], &cfg, bound) {
+                Ok(mut r) => Ok(r.remove(0).1),
+                Err(EgressError::Invalid(m)) => Err(m),
+                Err(e) => panic!("{e:?}"),
+            }
+        };
+        let (a, b) = (Some("team-a"), Some("team-b"));
+        assert_eq!(tls(a, "Git.test.", 0), Ok(private()));
+        assert_eq!(tls(a, "llm.test", 443), Ok(strict()));
+        assert_eq!(tls(b, "b.test", 8443), Ok(strict()));
+        for (host, label) in [("llm.test", ""), ("git.test", ""), ("llm.test", "a")] {
+            assert_eq!(http(a, host, label), "", "{host} {label}");
+        }
+        // Another port, another owner's, nobody's: all the same. So is an owner that has no entry.
+        for (bound, host, port) in [
+            (a, "git.test", 8443),
+            (a, "b.test", 8443),
+            (a, "x.test", 443),
+            (b, "git.test", 443),
+            (Some("nothing"), "llm.test", 443),
+            (Some("team-c"), "llm.test", 443),
+            (Some(""), "llm.test", 443),
+        ] {
+            let why = format!("TLS route 0: {host}:{port} is not allowed for this owner");
+            assert_eq!(tls(bound, host, port), Err(why), "{bound:?}");
+        }
+        let why = "egress route 0: b.test:443 is not allowed for this owner";
+        assert_eq!(http(a, "b.test", ""), why);
+        // Another owner's credential, one that is gone, and one that never was.
+        for label in ["b", "gone", "nope"] {
+            let why = "egress route 0: no credential L for this target";
+            assert_eq!(http(a, "llm.test", label), why, "{label}");
+        }
+        // The administrator is not limited, and without a file an owner has nothing.
+        for label in ["a", "b"] {
+            assert_eq!(http(None, "llm.test", label), "");
+        }
+        assert_eq!(tls(None, "x.test", 443), Ok(strict()));
+        let none = OperatorConfig::default();
+        let r = proto::TlsRoute {
+            host: "llm.test".into(),
+            port: 0,
+        };
+        assert!(tls_routes(std::slice::from_ref(&r), &none, a).is_err());
+        assert!(tls_routes(&[r], &none, None).is_ok());
     }
 
     #[test]
     fn tls_routes_name_a_server_of_ones_own() {
         let parse = |host: &str, port| {
             let host = host.into();
-            tls_routes(&[proto::TlsRoute { host, port }], &file()).map(|mut r| r.remove(0))
+            tls_routes(&[proto::TlsRoute { host, port }], &file(), None).map(|mut r| r.remove(0))
         };
         let (r, addresses) = parse("PyPI.org.", 0).unwrap();
         assert_eq!((r.host.as_str(), r.port), ("pypi.org", 443));
-        assert_eq!(addresses, SsrfPolicy::strict());
+        assert_eq!(addresses, strict());
         let (_, addresses) = parse("llm.corp.internal", 8443).unwrap();
-        assert_eq!(addresses, SsrfPolicy::allow_private());
+        assert_eq!(addresses, private());
         for (host, port) in [
             ("", 0),
             ("10.0.0.1", 0),
@@ -547,6 +782,9 @@ mod tests {
             r#"{"private_upstreams": ["10.0.0.1:443"]}"#.to_owned(),
             r#"{"private_upstreams": ["a.test"]}"#.to_owned(),
             r#"{"private_upstreams": ["a.test:0"]}"#.to_owned(),
+            r#"{"upstream_addresses": {"a.test": ["10.0.0.1"]}}"#.to_owned(),
+            r#"{"owners": {"a": {"upstreams": ["a.test"]}}}"#.to_owned(),
+            r#"{"owners": {"a": {"upstream": ["a.test:443"]}}}"#.to_owned(),
         ] {
             match OperatorConfig::parse(json.as_bytes()) {
                 Err(EgressError::Config(m)) => {

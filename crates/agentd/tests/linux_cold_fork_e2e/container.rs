@@ -16,10 +16,10 @@ use super::*;
 const MIB: u64 = 1 << 20;
 
 /// A container's cgroup, on the host.
-struct Pod(PathBuf);
+pub(super) struct Pod(pub(super) PathBuf);
 
 impl Pod {
-    fn new(memory_max: &str) -> Self {
+    pub(super) fn new(memory_max: &str) -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         for dir in ["/sys/fs/cgroup", "/sys/fs/cgroup/forkloom.slice"] {
             fs::write(
@@ -45,7 +45,7 @@ impl Pod {
     /// Runs the command after it in this cgroup; with `namespace` as in a container.
     /// (In WSL 2 worlds start even if `agentd` does not mount a whole `/proc`. On a node they do
     /// not.)
-    fn wrapper(&self, namespace: bool) -> Vec<String> {
+    pub(super) fn wrapper(&self, namespace: bool) -> Vec<String> {
         const SETUP: &str = r#"
             umount /sys/fs/cgroup && mount -t cgroup2 cgroup2 /sys/fs/cgroup &&
             mount -o remount,bind,ro,nosuid,nodev,noexec /sys/fs/cgroup &&

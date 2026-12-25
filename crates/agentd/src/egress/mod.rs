@@ -1,9 +1,9 @@
-//! Egress of Firecracker worlds: `agentd`'s side of the per-world gateway (R-023 design,
-//! sections 3 to 6; R-030 design, section 6).
+//! Egress of worlds: `agentd`'s side of the per-world gateway (R-023 design, sections 3 to 6;
+//! R-030 design, section 6; R-040 design, section 4).
 //!
 //! | module | purpose |
 //! | --- | --- |
-//! | `config` | request routes and the operator's credentials |
+//! | `config` | request routes, the operator's credentials and what each owner may use |
 //! | `gateway` | one gateway process, its control channel and its connections |
 //! | `audit` | what a gateway reports, stored in batches within a quota |
 //! | `resolver` | DNS on threads of its own |
@@ -15,16 +15,18 @@ mod config;
 mod gateway;
 mod resolver;
 
+use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use aos_gw::AuditStore;
 use aos_gw::control::{
-    GatewayConfig, MAX_TO_GATEWAY_FRAME, RouteConfig, TlsRouteConfig, ToGateway, encode,
+    GatewayConfig, MAX_CONNECTS, MAX_TO_GATEWAY_FRAME, RouteConfig, TlsRouteConfig, ToGateway,
+    encode,
 };
-use aos_gw::{AuditStore, SsrfPolicy};
 use aos_sandbox::gateway_worker::{DEFAULT_GATEWAY_MEMORY_MAX, gateway_worker_unavailable};
 use aos_types::{EpochId, WorldId};
 use tokio::sync::Semaphore;
@@ -36,6 +38,10 @@ use crate::proto;
 
 /// Most `Connect` requests being worked on for all worlds together.
 const MAX_CONNECTS_TOTAL: usize = 256;
+/// Most of them for the worlds of one owner, as many as one world may have.
+const MAX_CONNECTS_PER_OWNER: usize = MAX_CONNECTS;
+/// Most resolver threads for the worlds of one owner.
+const MAX_RESOLVING_PER_OWNER: usize = 2;
 /// Open files `agentd` must be allowed: four times the connections above, for everything else.
 const MIN_OPEN_FILES: u64 = 1024;
 /// How long a measurement of the audit file system's free space is used.
@@ -74,6 +80,8 @@ pub struct EgressSettings {
     /// Directory of the `epoch-<e>` cgroups, shared with the worlds.
     pub cgroup_root: PathBuf,
     pub epoch: EpochId,
+    /// See [`aos_sandbox::SpawnWorldSpec::memory_total`].
+    pub memory_total: Option<u64>,
     /// `--gateway-config`; without it no route can have a credential.
     pub config_file: Option<PathBuf>,
     /// How long a gateway may take to start.
@@ -98,6 +106,7 @@ impl EgressSettings {
             worker_bin,
             cgroup_root,
             epoch,
+            memory_total: None,
             config_file: None,
             ready_timeout: Duration::from_secs(10),
             limits: AuditLimits::default(),
@@ -140,14 +149,37 @@ pub struct Egress {
     audit: Arc<AuditStore>,
     resolver: resolver::Pool,
     connects: Arc<Semaphore>,
+    shares: Mutex<HashMap<String, Arc<Share>>>,
     space: Mutex<Option<(Instant, bool)>>,
     closing: AtomicBool,
 }
 
+/// The places the worlds of one owner have together, so that they cannot take everybody's.
+struct Share {
+    connects: Arc<Semaphore>,
+    resolving: Arc<Semaphore>,
+}
+
+impl Share {
+    fn new() -> Self {
+        Self {
+            connects: Arc::new(Semaphore::new(MAX_CONNECTS_PER_OWNER)),
+            resolving: Arc::new(Semaphore::new(MAX_RESOLVING_PER_OWNER)),
+        }
+    }
+
+    /// A place may be taken for longer than there is a world.
+    fn in_use(self: &Arc<Self>) -> bool {
+        Arc::strong_count(self) > 1
+            || self.connects.available_permits() < MAX_CONNECTS_PER_OWNER
+            || self.resolving.available_permits() < MAX_RESOLVING_PER_OWNER
+    }
+}
+
 /// Egress a world may have: checked, and ready to be told to its gateway.
 pub struct Approved {
-    routes: Vec<(RouteConfig, SsrfPolicy)>,
-    tls_routes: Vec<(TlsRouteConfig, SsrfPolicy)>,
+    routes: Vec<(RouteConfig, config::Addresses)>,
+    tls_routes: Vec<(TlsRouteConfig, config::Addresses)>,
     extra_ca_pem: Option<String>,
 }
 
@@ -174,17 +206,20 @@ impl Egress {
             audit,
             resolver,
             connects: Arc::new(Semaphore::new(MAX_CONNECTS_TOTAL)),
+            shares: Mutex::default(),
             space: Mutex::new(None),
             closing: AtomicBool::new(false),
         }))
     }
 
     /// Check a request's routes against the operator's configuration, read anew, before
-    /// anything of the world exists.
+    /// anything of the world exists. `bound` is the owner whose socket it came through; it only
+    /// gets what the configuration lists for it.
     pub fn approve(
         &self,
         routes: &[proto::EgressRoute],
         tls_routes: &[proto::TlsRoute],
+        bound: Option<&str>,
     ) -> Result<Approved, EgressError> {
         let routes = config::Routes::parse(routes)?;
         let cfg = match &self.settings.config_file {
@@ -192,8 +227,8 @@ impl Egress {
             None => config::OperatorConfig::default(),
         };
         let approved = Approved {
-            routes: routes.resolve(&cfg)?,
-            tls_routes: config::tls_routes(tls_routes, &cfg)?,
+            routes: routes.resolve(&cfg, bound)?,
+            tls_routes: config::tls_routes(tls_routes, &cfg, bound)?,
             extra_ca_pem: cfg.extra_ca_pem,
         };
         // Whatever the gateway would refuse must be found here, where it can be explained. The
@@ -215,15 +250,23 @@ impl Egress {
         Ok(approved)
     }
 
-    /// Create the world's audit key and what the driver needs to start its gateway.
+    /// Create the audit key of `owner`'s world and what the driver needs to start its gateway.
     pub fn world(
         self: &Arc<Self>,
         world: WorldId,
+        owner: &str,
         approved: Approved,
     ) -> aos_gw::Result<WorldEgress> {
-        let egress = WorldEgress::new(self, world, approved)?;
+        let egress = WorldEgress::new(self, world, self.share(owner), approved)?;
         self.audit.ensure_world(world)?;
         Ok(egress)
+    }
+
+    fn share(&self, owner: &str) -> Arc<Share> {
+        let mut shares = self.shares.lock().unwrap_or_else(PoisonError::into_inner);
+        shares.retain(|_, s| s.in_use());
+        let new = || Arc::new(Share::new());
+        Arc::clone(shares.entry(owner.to_owned()).or_insert_with(new))
     }
 
     /// Destroy the world's audit key, then its records. Only once its gateway is stopped.

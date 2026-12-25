@@ -86,6 +86,7 @@ impl Scratch {
             epoch: 5,
             cgroup_name: "g-test".into(),
             memory_max: DEFAULT_GATEWAY_MEMORY_MAX,
+            memory_total: None,
             spawn_timeout: Duration::from_secs(5),
             stop_timeout: Duration::from_secs(5),
         };

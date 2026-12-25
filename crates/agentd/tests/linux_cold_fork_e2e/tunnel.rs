@@ -8,7 +8,7 @@ use std::net::{Shutdown, TcpStream};
 use super::*;
 
 /// The gateway's address in every world.
-const GATEWAY: &str = "198.18.0.1";
+pub(super) const GATEWAY: &str = "198.18.0.1";
 /// What `raw.test` sends after the client's last byte.
 const RAW_BYTES: usize = 8 << 20;
 
@@ -111,15 +111,7 @@ impl Rig {
 
     /// A block frame of the Python image.
     fn python_block(&self) -> String {
-        let layout = std::env::var("FORKLOOM_OCI_PYTHON_DIR").expect("FORKLOOM_OCI_PYTHON_DIR");
-        let frame = |args: &[&str]| {
-            let args = [&["--json", "frame"], args].concat();
-            let (ok, out, err) = run_aos(&self.aos, &self.h.sock_path, &args);
-            assert!(ok, "{args:?}: {err}");
-            json_of(&out)["frame_id"].as_str().unwrap().to_owned()
-        };
-        let tree = frame(&["import-oci", &layout]);
-        frame(&["materialize-block", &tree, "--disk-size-mib", "512"])
+        self.import_block("FORKLOOM_OCI_PYTHON_DIR", "512")
     }
 
     fn write_ca(&self, w: &(String, String)) {
@@ -133,13 +125,13 @@ impl Rig {
     }
 
     /// Fetch `path` of `api.test` with busybox, which checks the certificate.
-    fn wget(&self, w: &(String, String), path: &str) -> String {
+    pub(super) fn wget(&self, w: &(String, String), path: &str) -> String {
         let url = self.up.target("api.test");
         self.sh(w, &format!("wget -T 20 -qO- https://{url}{path} 2>&1"))
     }
 
     /// Alpine's own CA list, with the test CA.
-    fn trust_ca(&self, w: &(String, String)) {
+    pub(super) fn trust_ca(&self, w: &(String, String)) {
         self.write_ca(w);
         self.sh(w, "cat /root/ca.pem >> /etc/ssl/cert.pem");
     }
@@ -148,7 +140,12 @@ impl Rig {
 #[test]
 fn live_tls_leads_to_approved_names_only_and_the_guest_checks_the_certificate() {
     let Some(rig) = Rig::with_net() else { return };
-    let raw = Raw::start(&rig);
+    names_and_certificates(&rig, &rig.python_block(), &[rig.route("api.test", "key")]);
+}
+
+/// In a world of the Python image `base`, which also has the HTTP `routes`.
+pub(super) fn names_and_certificates(rig: &Rig, base: &str, routes: &[serde_json::Value]) {
+    let raw = Raw::start(rig);
     let (https, port) = (rig.up.addr.port(), raw.port);
     let tls = [
         format!("api.test:{https}"),
@@ -156,7 +153,7 @@ fn live_tls_leads_to_approved_names_only_and_the_guest_checks_the_certificate() 
         format!("meta.test:{https}"),
         format!("raw.test:{port}"),
     ];
-    let w = rig.create_with(&rig.python_block(), &[rig.route("api.test", "key")], &tls);
+    let w = rig.create_with(base, routes, &tls);
     rig.write_ca(&w);
 
     let get = |ca: &str| {
@@ -174,13 +171,15 @@ fn live_tls_leads_to_approved_names_only_and_the_guest_checks_the_certificate() 
     assert!(!head.contains("authorization"), "{head}");
     // It is the upstream's certificate: without its CA the guest does not accept it.
     assert_eq!(get("None"), "SSLCertVerificationError\n");
-    // The other way into the network works next to it.
-    let l1 = format!(
-        "c = http.client.HTTPConnection('127.0.0.1', 19080, timeout=20)\n\
-         c.request('GET', '/{}/ok')\nprint(c.getresponse().read())",
-        rig.up.target("api.test")
-    );
-    assert_eq!(rig.py(&w, &l1), "b'hello\\n'\n");
+    if !routes.is_empty() {
+        // The other way into the network works next to it.
+        let l1 = format!(
+            "c = http.client.HTTPConnection('127.0.0.1', 19080, timeout=20)\n\
+             c.request('GET', '/{}/ok')\nprint(c.getresponse().read())",
+            rig.up.target("api.test")
+        );
+        assert_eq!(rig.py(&w, &l1), "b'hello\\n'\n");
+    }
 
     let before = rig.up.total.load(Ordering::SeqCst);
     let said = rig.py(
@@ -452,11 +451,7 @@ fn live_tls_names_resolve_whatever_the_image_has_as_resolv_conf() {
     };
     flags.push("--fc-net".into());
     let Some(rig) = Rig::with(flags) else { return };
-    let layout = std::env::var("FORKLOOM_OCI_ALPINE_DIR").unwrap();
-    let args = ["--json", "frame", "import-oci", &layout];
-    let (ok, out, err) = run_aos(&rig.aos, &rig.h.sock_path, &args);
-    assert!(ok, "{err}");
-    let tree = json_of(&out)["frame_id"].as_str().unwrap().to_owned();
+    let tree = rig.import("FORKLOOM_OCI_ALPINE_DIR");
     let api = [rig.up.target("api.test")];
     for before in [
         "rm -f /etc/resolv.conf",

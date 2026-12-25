@@ -446,11 +446,20 @@ fn prepare_clean_rootfs_tar(base_dir: &Path) -> PathBuf {
 }
 
 fn run_aos(aos_bin: &Path, sock: &Path, args: &[&str]) -> (bool, String, String) {
+    run_aos_as("e2e", aos_bin, sock, args)
+}
+
+fn run_aos_as(
+    owner: &str,
+    aos_bin: &Path,
+    sock: &Path,
+    args: &[&str],
+) -> (bool, String, String) {
     let out = Command::new(aos_bin)
         .arg("--socket")
         .arg(sock)
         .arg("--owner")
-        .arg("e2e")
+        .arg(owner)
         .args(args)
         .output()
         .expect("run aos CLI");

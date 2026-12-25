@@ -1,0 +1,295 @@
+//! TLS connections of real Namespace worlds (R-040 design, section 9): listeners on the world's own
+//! loopback, `aos-guest`'s name server, the gateway in its sandbox and a local upstream. Needs the
+//! static `aos-gw-worker` and `aos-guest`, and the images in `FORKLOOM_OCI_ALPINE_DIR` (musl) and
+//! `FORKLOOM_OCI_PYTHON_DIR` (glibc); no KVM.
+
+use agentd::error::decode_error_detail;
+use agentd::proto::world_service_client::WorldServiceClient;
+use agentd::proto::*;
+use tonic::transport::Channel;
+
+use super::container::Pod;
+use super::owners::{connect, done, import, sh, socket_of};
+use super::*;
+
+/// `None` for a world without a gateway.
+const NONE: u64 = 0;
+
+impl Rig {
+    fn namespace() -> Option<Self> {
+        let mut rig = Self::namespace_with(E2eHarness::new()?, &[])?;
+        rig.block = rig.import("FORKLOOM_OCI_ALPINE_DIR");
+        Some(rig)
+    }
+
+    fn namespace_with(h: E2eHarness, flags: &[&str]) -> Option<Self> {
+        if std::env::var_os("FORKLOOM_OCI_ALPINE_DIR").is_none() {
+            eprintln!("skipping: FORKLOOM_OCI_ALPINE_DIR is not set");
+            return None;
+        }
+        let agent = "../../target/x86_64-unknown-linux-musl/release/aos-guest";
+        let agent = Path::new(env!("CARGO_MANIFEST_DIR")).join(agent);
+        let mut all = vec!["--guest-agent-host-bin", agent.to_str().unwrap()];
+        all.extend(flags);
+        let all = all.into_iter().map(str::to_owned).collect();
+        Some(Self::start(h, all, "namespace"))
+    }
+}
+
+#[test]
+fn live_namespace_tls_leads_to_approved_names_only_and_the_world_checks_the_certificate() {
+    let Some(rig) = Rig::namespace() else { return };
+    let base = rig.import("FORKLOOM_OCI_PYTHON_DIR");
+    tunnel::names_and_certificates(&rig, &base, &[]);
+
+    let routes = [rig.route("api.test", "")];
+    let err = rig.try_create(&rig.block, &routes, &[]).unwrap_err();
+    assert!(err.contains("FIRECRACKER"), "{err}");
+    rig.assert_nothing_left("after a world with an HTTP route");
+}
+
+#[test]
+fn live_namespace_downloads_survive_a_checkpoint_and_clones_have_their_own_routes() {
+    let Some(rig) = Rig::namespace() else { return };
+    let api = [rig.up.target("api.test")];
+    let w = rig.create_with(&rig.block, &[], &api);
+    rig.trust_ca(&w);
+    assert_eq!(rig.wget(&w, "/ok"), "hello\n", "{}", rig.log());
+    assert_eq!(rig.state(&w), ACTIVE);
+
+    let url = format!("https://{}/lines", api[0]);
+    rig.detach(&w, &format!("wget -qO /tmp/l {url}; echo $? > /tmp/l.end"));
+    wait_until("the download", 20, || rig.up.open() == 1);
+    let frame = checkpoint_as(&rig.aos, &rig.h, &w.0, &w.1, "durable");
+    assert_eq!(rig.up.open(), 1, "the Checkpoint took too long");
+    let state = "cat /tmp/l.end 2>/dev/null; wc -l < /tmp/l";
+    wait_until("the client to end", 60, || rig.sh(&w, state) == "0\n200\n");
+
+    // Only the disk is in the frame, and nothing of the network is on that.
+    let same = rig.create_with(&frame, &[], &api);
+    assert_eq!(rig.wget(&same, "/ok"), "hello\n");
+    let none = rig.create_with(&frame, &[], &[]);
+    let other = rig.create_with(&frame, &[], &[rig.up.target("other.test")]);
+    assert_eq!((rig.state(&none), rig.state(&other)), (NONE, ACTIVE));
+    let before = rig.up.total.load(Ordering::SeqCst);
+    for w in [&none, &other] {
+        let said = rig.wget(w, "/ok");
+        assert!(said.starts_with("wget: "), "{said}");
+    }
+    assert_eq!(rig.up.total.load(Ordering::SeqCst), before);
+    assert!(
+        rig.sh(&other, "nslookup other.test")
+            .contains(tunnel::GATEWAY)
+    );
+    let resolv = "cat /etc/resolv.conf 2>&1; ss -lntu 2>/dev/null; netstat -lntu | grep -c :53";
+    assert!(rig.sh(&none, resolv).contains("No such file"));
+    assert!(rig.sh(&none, resolv).ends_with("\n0\n"));
+    let (ok, patch, err) = rig.run(&["frame", "patch", &frame, "--base", &rig.block]);
+    assert!(ok, "{err}");
+    assert!(
+        patch.contains("root/ca.pem") && !patch.contains("resolv"),
+        "{patch}"
+    );
+
+    for w in [&none, &other, &same, &w] {
+        rig.destroy(w);
+    }
+    rig.assert_nothing_left("after the last world");
+}
+
+#[test]
+fn live_namespace_gateways_die_alone_and_with_agentd() {
+    let Some(mut rig) = Rig::namespace() else {
+        return;
+    };
+    let api = [rig.up.target("api.test")];
+    let worlds: Vec<_> = (0..3)
+        .map(|_| rig.create_with(&rig.block, &[], &api))
+        .collect();
+    let stream = format!("wget -qO /dev/null https://{}/stream", api[0]);
+    for w in &worlds {
+        rig.trust_ca(w);
+        rig.detach(w, &format!("{stream}; echo cut > /tmp/end"));
+    }
+    wait_until("three streams", 20, || rig.up.open() == 3);
+    let [lost, gone, left] = &worlds[..] else {
+        unreachable!()
+    };
+
+    fs::write(rig.gateway_cgroup(lost).join("cgroup.kill"), "1").unwrap();
+    wait_until("the loss to be noticed", 20, || rig.state(lost) == FAILED);
+    wait_until("the client to notice", 20, || {
+        rig.sh(lost, "cat /tmp/end 2>/dev/null") == "cut\n"
+    });
+    let said = rig.wget(lost, "/ok");
+    assert!(said.starts_with("wget: "), "{said}");
+    wait_until("its upstream connection to end", 20, || rig.up.open() == 2);
+    rig.destroy(gone);
+    wait_until("its upstream connection to end", 20, || rig.up.open() == 1);
+    assert_eq!(rig.wget(left, "/ok"), "hello\n");
+    assert_eq!(rig.state(left), ACTIVE);
+    rig.destroy(lost);
+
+    // agentd is killed, and the last gateway and world end before the next one starts.
+    let mut daemon = rig.h.daemon.take().unwrap();
+    daemon.kill().unwrap();
+    daemon.wait().unwrap();
+    wait_until("the last upstream connection to end", 20, || {
+        rig.up.open() == 0
+    });
+    let args: Vec<&str> = rig.flags.iter().map(String::as_str).collect();
+    let agentd_bin = PathBuf::from(env!("CARGO_BIN_EXE_agentd"));
+    rig.h.start_agentd_with(&agentd_bin, &args);
+    assert!(!rig.h.cgroup_root.join("epoch-1").exists());
+    let w = rig.create_with(&rig.block, &[], &api);
+    rig.trust_ca(&w);
+    assert_eq!(rig.wget(&w, "/ok"), "hello\n");
+}
+
+async fn create(
+    c: &Channel,
+    base: &str,
+    host: &str,
+    port: u16,
+) -> Result<ExecRequest, (ErrorCode, String)> {
+    let tls = TlsRoute {
+        host: host.into(),
+        port: port.into(),
+    };
+    let req = CreateWorldRequest {
+        base_frame_id: base.into(),
+        tls_routes: (!host.is_empty()).then_some(tls).into_iter().collect(),
+        ..Default::default()
+    };
+    let res = WorldServiceClient::new(c.clone()).create_world(req).await;
+    let res = res.map_err(|e| (decode_error_detail(&e).unwrap().code(), e.message().into()))?;
+    let w = res.into_inner().world.unwrap();
+    Ok(ExecRequest {
+        world_id: w.world_id,
+        fencing_token: w.fencing_token,
+        ..Default::default()
+    })
+}
+
+async fn destroy(c: &Channel, w: ExecRequest) {
+    let req = DestroyWorldRequest {
+        world_id: w.world_id,
+        fencing_token: w.fencing_token,
+        ..Default::default()
+    };
+    let mut c = WorldServiceClient::new(c.clone());
+    c.destroy_world(req).await.unwrap();
+}
+
+/// The rootfs of most tests, and the same with a directory as `/etc/resolv.conf`. (The TLS client
+/// of its busybox gets no answer from the upstream here, with or without a gateway.)
+fn tars(h: &E2eHarness) -> [Vec<u8>; 2] {
+    let tar = prepare_clean_rootfs_tar(&h.base_dir);
+    let good = fs::read(&tar).unwrap();
+    let dir = h.base_dir.join("bad");
+    fs::create_dir_all(dir.join("etc/resolv.conf")).unwrap();
+    let st = Command::new("tar")
+        .args(["--owner=0", "--group=0", "-rf"])
+        .arg(&tar)
+        .arg("-C")
+        .arg(&dir)
+        .arg("./etc/resolv.conf")
+        .status()
+        .unwrap();
+    assert!(st.success());
+    [good, fs::read(&tar).unwrap()]
+}
+
+/// Nothing is allowed that is not listed, and a world that does not start gives everything back:
+/// here an owner has only one.
+#[tokio::test(flavor = "multi_thread")]
+async fn live_namespace_owners_reach_what_is_listed_for_them() {
+    let Some(h) = E2eHarness::new() else { return };
+    let file = h.base_dir.join("owners.json");
+    fs::write(&file, r#"{"owners":["alice","bob"]}"#).unwrap();
+    let flags = ["--max-worlds-per-owner", "1", "--owners-file"];
+    let flags = [&flags[..], &[file.to_str().unwrap()]].concat();
+    let rig = tokio::task::block_in_place(|| Rig::namespace_with(h, &flags));
+    let Some(mut rig) = rig else { return };
+    let port = rig.up.addr.port();
+    let [good, bad] = tars(&rig.h);
+    rig.owner = "alice".to_owned();
+    let a = rig.import("FORKLOOM_OCI_ALPINE_DIR");
+    let alice = connect(socket_of(&rig.h, "alice")).await;
+    let bob = connect(socket_of(&rig.h, "bob")).await;
+    let a_bad = import(&alice, bad).await;
+    let b = import(&bob, good).await;
+
+    for (c, base, host, port) in [
+        (&alice, &a, "other.test", port),
+        (&alice, &a, "api.test", 443),
+        (&bob, &b, "api.test", port),
+    ] {
+        let (code, why) = create(c, base, host, port).await.unwrap_err();
+        assert_eq!(code, ErrorCode::InvalidArgument);
+        let says = format!("{host}:{port} is not allowed for this owner");
+        assert!(why.contains(&says), "{why}");
+    }
+    for _ in 0..2 {
+        let (_, why) = create(&alice, &a_bad, "api.test", port).await.unwrap_err();
+        assert!(why.contains("cover_etc_resolv_conf"), "{why}");
+        rig.assert_nothing_left("after a world that did not start");
+    }
+    // Without a network it is no matter what the image has there.
+    let w = create(&alice, &a_bad, "", 0).await.unwrap();
+    destroy(&alice, w).await;
+
+    let w = create(&alice, &a, "api.test", port).await.unwrap();
+    let get = format!(
+        "[ \"$(wget --no-check-certificate -T 20 -qO- https://api.test:{port}/ok)\" = hello ]"
+    );
+    done(&alice, sh(&w, &get)).await;
+    destroy(&alice, w).await;
+    rig.assert_nothing_left("after the last world");
+}
+
+/// Room for `agentd`, a world and a gateway.
+#[tokio::test(flavor = "multi_thread")]
+async fn live_namespace_gateways_count_as_memory_of_the_container() {
+    let Some(mut h) = E2eHarness::new() else {
+        return;
+    };
+    let pod = Pod::new(&(768u64 << 20).to_string());
+    h.agentd_wrapper = pod.wrapper(true);
+    h.in_container = true;
+    h.world_memory_max_mib = "256";
+    let file = h.base_dir.join("owners.json");
+    fs::write(&file, r#"{"owners":["alice"]}"#).unwrap();
+    #[rustfmt::skip]
+    let flags = [
+        "--container-cgroup", "--agentd-memory-reserve-mib", "256",
+        "--unpack-memory-max-mib", "256", "--materialize-memory-max-mib", "256",
+        "--owners-file", file.to_str().unwrap(),
+    ];
+    let rig = tokio::task::block_in_place(|| Rig::namespace_with(h, &flags));
+    let Some(rig) = rig else { return };
+    let port = rig.up.addr.port();
+    let [good, _] = tars(&rig.h);
+    let c = connect(socket_of(&rig.h, "alice")).await;
+    let base = import(&c, good).await;
+    let cgroups = || {
+        let mut all = dir_entries(&pod.0.join("forkloom/epoch-1"));
+        all.retain(|n| n.starts_with("w-") || n.starts_with("g-"));
+        all.len()
+    };
+
+    let plain = create(&c, &base, "", 0).await.unwrap();
+    // There is room for this world, but not for its gateway.
+    let (code, why) = create(&c, &base, "api.test", port).await.unwrap_err();
+    assert_eq!(code, ErrorCode::ResourceExhausted, "{why}");
+    assert!(why.contains("no memory for another"), "{why}");
+    assert_eq!(cgroups(), 1);
+    destroy(&c, plain).await;
+    let w = create(&c, &base, "api.test", port).await.unwrap();
+    assert_eq!(cgroups(), 2);
+    let (code, _) = create(&c, &base, "", 0).await.unwrap_err();
+    assert_eq!(code, ErrorCode::ResourceExhausted);
+    done(&c, sh(&w, "/bin/busybox nslookup -type=a api.test")).await;
+    destroy(&c, w).await;
+    assert_eq!(cgroups(), 0);
+}
