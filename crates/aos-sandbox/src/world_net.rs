@@ -1,13 +1,15 @@
-//! The network of a Firecracker World (R-030 design, section 5): a tap, one address and a
-//! constant nftables table, all inside the World's own network namespace. The guest's packets
-//! end there. The host neither forwards them nor changes its own firewall, so everything goes
-//! away with the namespace.
+//! The network of a World, all inside its own network namespace, so that everything goes away with
+//! that. For a Firecracker World (R-030 design, section 5): a tap, one address and a constant
+//! nftables table. The guest's packets end there; the host neither forwards them nor changes its
+//! own firewall. For a Namespace World (R-040 design, section 3) the address is on `lo`, the only
+//! interface there is, and no packet leaves it.
 //!
 //! The only way out of the namespace are the listening sockets made here, which the driver
 //! hands to the World's gateway.
 
 #![forbid(unsafe_code)]
 
+use std::fs::File;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, TcpListener};
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -92,25 +94,37 @@ pub(crate) fn set_up(
     // A thread of its own, because it stays in the namespace until it ends. It makes the namespace
     // itself instead of opening `netns`: children that other threads start meanwhile would have
     // a copy of that fd until their `exec`, and the file could not be unmounted for so long.
+    on_own_thread(|| {
+        linux_sys::move_to_new_netns(netns).map_err(|e| at("namespace", e))?;
+        load_rules(nft).map_err(|e| at("nft", e))?;
+        linux_sys::create_tap(TAP, owner, HOST_MAC, HOST_ADDR, NETMASK)
+            .map_err(|e| at("tap", e))?;
+        if tls_ports.is_empty() {
+            return Ok(None);
+        }
+        listen_all(tls_ports).map(Some)
+    })
+}
+
+/// Listen on [`DNS_PORT`] and on each of `tls_ports` in the network namespace of the child `pid`,
+/// at [`HOST_ADDR`] on its `lo`. The child must be waiting to be let go: later it can no longer be
+/// looked into, and until then nobody can connect.
+pub(crate) fn set_up_loopback(pid: i32, tls_ports: &[u16]) -> io::Result<NetListeners> {
+    on_own_thread(|| {
+        File::open(format!("/proc/{pid}/ns/net"))
+            .and_then(|ns| linux_sys::enter_netns(&ns))
+            .map_err(|e| at("namespace", e))?;
+        linux_sys::add_loopback_address(HOST_ADDR).map_err(|e| at("lo", e))?;
+        listen_all(tls_ports)
+    })
+}
+
+/// Run `f`, which moves its thread to another network namespace, on a thread that then ends.
+fn on_own_thread<T: Send>(f: impl FnOnce() -> io::Result<T> + Send) -> io::Result<T> {
     thread::scope(|s| {
         thread::Builder::new()
             .name("world-net".to_owned())
-            .spawn_scoped(s, || {
-                linux_sys::move_to_new_netns(netns).map_err(|e| at("namespace", e))?;
-                load_rules(nft).map_err(|e| at("nft", e))?;
-                linux_sys::create_tap(TAP, owner, HOST_MAC, HOST_ADDR, NETMASK)
-                    .map_err(|e| at("tap", e))?;
-                if tls_ports.is_empty() {
-                    return Ok(None);
-                }
-                Ok(Some(NetListeners {
-                    dns: listen(DNS_PORT)?,
-                    tls: tls_ports
-                        .iter()
-                        .map(|p| listen(*p))
-                        .collect::<io::Result<_>>()?,
-                }))
-            })?
+            .spawn_scoped(s, f)?
             .join()
             .unwrap_or_else(|_| Err(io::Error::other("the thread panicked")))
     })
@@ -120,7 +134,17 @@ fn at(what: &str, e: io::Error) -> io::Error {
     io::Error::new(e.kind(), format!("{what}: {e}"))
 }
 
-/// The guest cannot connect yet: its VM does not exist. So the options are in place before the
+fn listen_all(tls_ports: &[u16]) -> io::Result<NetListeners> {
+    Ok(NetListeners {
+        dns: listen(DNS_PORT)?,
+        tls: tls_ports
+            .iter()
+            .map(|p| listen(*p))
+            .collect::<io::Result<_>>()?,
+    })
+}
+
+/// The guest cannot connect yet: it does not run. So the options are in place before the
 /// first connection, which inherits them.
 ///
 /// Closing a connection discards it at once (`SO_LINGER` of zero). Otherwise a guest that stops

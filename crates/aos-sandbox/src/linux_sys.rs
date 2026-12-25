@@ -37,6 +37,7 @@ const SYS_MOUNT_SETATTR: libc::c_long = 442;
 
 const OPEN_TREE_CLONE: libc::c_uint = 1;
 const MOVE_MOUNT_F_EMPTY_PATH: libc::c_uint = 0x4;
+const MOVE_MOUNT_T_EMPTY_PATH: libc::c_uint = 0x40;
 const MOUNT_ATTR_RDONLY: u64 = 0x1;
 const MOUNT_ATTR_IDMAP: u64 = 0x0010_0000;
 
@@ -134,6 +135,8 @@ pub enum ChildStage {
     WorkerRoot = 26,
     WorkerMount = 27,
     WorkerRecvMounts = 28,
+    ListenDns = 29,
+    CoverResolvConf = 30,
 }
 
 impl ChildStage {
@@ -167,6 +170,8 @@ impl ChildStage {
             26 => "worker_root",
             27 => "worker_mount",
             28 => "worker_recv_mounts",
+            29 => "listen_dns",
+            30 => "cover_etc_resolv_conf",
             _ => "unknown_child_stage",
         }
     }
@@ -199,6 +204,9 @@ pub struct ChildLaunchPlan {
     pub hostname: Vec<u8>,
     /// Fds (all above [`GUEST_CONTROL_FD`]) left open across `execve` for `aos-guest`.
     pub inherit_fds: Vec<RawFd>,
+    /// The World's name server (UDP, TCP): two of `inherit_fds`, which the child replaces with
+    /// sockets at `127.0.0.1:53`. It also makes `/etc/resolv.conf` name that address.
+    pub dns_fds: Option<[RawFd; 2]>,
     pub exec_path: CString,
     pub argv_storage: Vec<CString>,
     pub argv_ptrs: Vec<*const libc::c_char>,
@@ -593,6 +601,118 @@ unsafe fn child_make_root_private(err_wr_fd: RawFd) {
     }
 }
 
+/// Put sockets at `127.0.0.1:53` in place of `fds` (UDP, TCP). Returns 0 or an errno.
+unsafe fn child_listen_dns(fds: [RawFd; 2]) -> i32 {
+    let addr = libc::sockaddr_in {
+        sin_family: libc::AF_INET as libc::sa_family_t,
+        sin_port: crate::world_net::DNS_PORT.to_be(),
+        sin_addr: libc::in_addr {
+            s_addr: libc::INADDR_LOOPBACK.to_be(),
+        },
+        sin_zero: [0; 8],
+    };
+    for (kind, to) in [(libc::SOCK_DGRAM, fds[0]), (libc::SOCK_STREAM, fds[1])] {
+        // SAFETY: raw system calls; `addr` outlives them.
+        unsafe {
+            let fd = libc::socket(libc::AF_INET, kind | libc::SOCK_CLOEXEC, 0);
+            if fd < 0
+                || libc::bind(
+                    fd,
+                    ptr::from_ref(&addr).cast(),
+                    mem::size_of_val(&addr) as libc::socklen_t,
+                ) != 0
+                || (kind == libc::SOCK_STREAM && libc::listen(fd, 64) != 0)
+                || libc::dup3(fd, to, libc::O_CLOEXEC) < 0
+            {
+                return raw_errno();
+            }
+            libc::close(fd);
+        }
+    }
+    0
+}
+
+/// Mount a read-only file that names `127.0.0.1` over `/etc/resolv.conf`. The image's own file,
+/// checkpoints and patches do not change. An image without the file needs none: resolvers then ask
+/// `127.0.0.1` by themselves.
+///
+/// The image is not trusted, and this process still has files of `agentd`'s open, which a link to
+/// `/proc/self/fd` would lead to. So the path is resolved once, without such links and without
+/// leaving the root file system, and what was found is what gets mounted on.
+///
+/// Runs between `clone3` and `execve`: system calls only, and no memory is allocated.
+fn child_cover_resolv_conf() -> io::Result<()> {
+    let own = |fd: libc::c_long| match fd {
+        0.. => {
+            // SAFETY: the kernel just returned this fd and nothing else owns it.
+            Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
+        }
+        _ => Err(io::Error::last_os_error()),
+    };
+    // SAFETY: a plain C struct; all zeroes is valid.
+    let mut how: libc::open_how = unsafe { mem::zeroed() };
+    how.flags = (libc::O_PATH | libc::O_CLOEXEC) as u64;
+    how.resolve = libc::RESOLVE_NO_MAGICLINKS | libc::RESOLVE_NO_XDEV;
+    // SAFETY: the path is static and `how` outlives the call, which gets its size.
+    let target = own(unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            libc::AT_FDCWD,
+            c"/etc/resolv.conf".as_ptr(),
+            ptr::from_ref(&how),
+            mem::size_of_val(&how),
+        )
+    });
+    let target = match target {
+        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return Ok(()),
+        t => t?,
+    };
+    // SAFETY: a plain C struct that `fstat` fills in.
+    let mut st: libc::stat = unsafe { mem::zeroed() };
+    // SAFETY: `target` is open and `st` a valid place for the result.
+    if unsafe { libc::fstat(target.as_raw_fd(), &mut st) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if st.st_mode & libc::S_IFMT != libc::S_IFREG {
+        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+    }
+
+    // In the World's own `/dev`, a tmpfs that nothing of the image has touched yet.
+    let name = c"/dev/.resolv.conf";
+    let flags = libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY | libc::O_CLOEXEC;
+    // SAFETY: the path is static.
+    let source = own(unsafe { libc::open(name.as_ptr(), flags, 0o444) }.into())?;
+    let text = b"nameserver 127.0.0.1\n";
+    // SAFETY: `source` is open and `text` static. `agentd`'s umask does not apply to `fchmod`.
+    let written = unsafe {
+        match libc::fchmod(source.as_raw_fd(), 0o444) {
+            0 => libc::write(source.as_raw_fd(), text.as_ptr().cast(), text.len()),
+            _ => -1,
+        }
+    };
+    if written != text.len() as isize {
+        return Err(io::Error::last_os_error());
+    }
+    let mount = clone_detached_mount_fd(source.as_raw_fd(), true)?;
+    lock_down_mount(mount.as_raw_fd())?;
+    // SAFETY: both paths are empty and stand for the open fds.
+    let rc = unsafe {
+        libc::syscall(
+            SYS_MOVE_MOUNT,
+            mount.as_raw_fd(),
+            c"".as_ptr(),
+            target.as_raw_fd(),
+            c"".as_ptr(),
+            MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_EMPTY_PATH,
+        )
+    };
+    // SAFETY: the path is static. The mount keeps the file.
+    if rc != 0 || unsafe { libc::unlink(name.as_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Attach the detached mount `mnt_fd` at `target`; returns the raw syscall result.
 unsafe fn child_move_mount(mnt_fd: RawFd, target: *const libc::c_char) -> libc::c_long {
     // SAFETY: `target` points into the pre-allocated launch plan; the source path is static.
@@ -679,6 +799,7 @@ unsafe fn child_drop_all_caps() -> i32 {
 
 unsafe fn run_child_setup(
     plan: &ChildLaunchPlan,
+    close: &[(libc::c_uint, libc::c_uint)],
     mut guest_sock_fd: RawFd,
     sync_rd_fd: RawFd,
     mut err_wr_fd: RawFd,
@@ -687,6 +808,15 @@ unsafe fn run_child_setup(
     // borrowed from `plan` was pre-allocated in the parent before `clone3` and stays valid
     // until `execve` replaces the address space.
     unsafe {
+        // 0. This process has a copy of every fd `agentd` had open, and the wait below may take as
+        //    long as a gateway needs to start. Whoever waits for the end of another world's pipe
+        //    or socket would wait for this one too.
+        for &(first, last) in close {
+            if libc::syscall(SYS_CLOSE_RANGE, first, last, 0 as libc::c_uint) != 0 {
+                fail_child(err_wr_fd, ChildStage::CloseRange, raw_errno());
+            }
+        }
+
         // 1. Wait for parent to finish writing uid_map / gid_map and send 1 sync byte.
         let mut go = [0u8; 1];
         loop {
@@ -731,6 +861,13 @@ unsafe fn run_child_setup(
             let rc = child_raise_loopback();
             if rc != 0 {
                 fail_child(err_wr_fd, ChildStage::RaiseLoopback, rc);
+            }
+        }
+        // The port needs a capability, which is gone when `aos-guest` starts.
+        if let Some(fds) = plan.dns_fds {
+            let rc = child_listen_dns(fds);
+            if rc != 0 {
+                fail_child(err_wr_fd, ChildStage::ListenDns, rc);
             }
         }
 
@@ -924,6 +1061,14 @@ unsafe fn run_child_setup(
             fail_child(err_wr_fd, ChildStage::MountDevShm, raw_errno());
         }
 
+        // After every mount of the World's own, so that a path into one of them shows.
+        if plan.dns_fds.is_some()
+            && let Err(e) = child_cover_resolv_conf()
+        {
+            let errno = e.raw_os_error().unwrap_or(libc::EIO);
+            fail_child(err_wr_fd, ChildStage::CoverResolvConf, errno);
+        }
+
         // 9. Relocate `err_wr_fd` and `guest_sock_fd` away from 0..=3 to prevent any
         //    FD collision when duping `/dev/null` -> 0..=2 and `guest_sock_fd` -> 3.
         if err_wr_fd <= GUEST_CONTROL_FD {
@@ -1058,6 +1203,17 @@ pub fn spawn_isolated_child(
         }
         None => 0,
     };
+    let mut kept = vec![guest_sock_fd, sync_rd_fd, err_wr_fd];
+    kept.extend(plan.rootfs_mount_fd);
+    if let Some((AgentBindSource::DetachedMount(fd), _)) = &plan.agent_bind {
+        kept.push(*fd);
+    }
+    kept.extend(&plan.inherit_fds);
+    if (1..kept.len()).any(|i| kept[..i].contains(&kept[i])) {
+        return Err(io::Error::other("two uses of one fd number"));
+    }
+    kept.extend(0..=2);
+    let close = close_ranges_around(&kept);
 
     let args = CloneArgs {
         flags,
@@ -1075,7 +1231,7 @@ pub fn spawn_isolated_child(
 
     // SAFETY: `args` has exact Linux `struct clone_args` layout (88 bytes). On return == 0
     // (child), `run_child_setup` executes ONLY async-signal-safe raw syscalls using
-    // pre-allocated data in `plan` and never returns to Rust parent stack frames.
+    // pre-allocated data in `plan` and `close` and never returns to Rust parent stack frames.
     let pid = unsafe {
         libc::syscall(
             SYS_CLONE3,
@@ -1089,7 +1245,7 @@ pub fn spawn_isolated_child(
     }
     if pid == 0 {
         // SAFETY: We are in the cloned child; `run_child_setup` diverges via `execve` or `_exit`.
-        unsafe { run_child_setup(plan, guest_sock_fd, sync_rd_fd, err_wr_fd) };
+        unsafe { run_child_setup(plan, &close, guest_sock_fd, sync_rd_fd, err_wr_fd) };
     }
     Ok(pid as i32)
 }
@@ -2081,25 +2237,21 @@ pub fn volatile_copy(cgroup_dirfd: &impl AsRawFd, src: &File, dst: &File, len: u
     )
 }
 
-/// The ranges `close_range` gets in the child: every fd except the two in `kept`, as closed
+/// The ranges `close_range` gets in a child: every fd except those in `kept`, as closed
 /// ranges `first..=last` with `first <= last`, from fd 0 (R-016 design §七, R-016 P2 C7.2).
-fn close_ranges_around(kept: [RawFd; 2]) -> ([(libc::c_uint, libc::c_uint); 3], usize) {
-    let lo = kept[0].min(kept[1]) as libc::c_uint;
-    let hi = kept[0].max(kept[1]) as libc::c_uint;
-    let candidates = [
-        lo.checked_sub(1).map(|last| (0, last)),
-        lo.checked_add(1).zip(hi.checked_sub(1)),
-        hi.checked_add(1).map(|first| (first, libc::c_uint::MAX)),
-    ];
-    let mut out = [(0, 0); 3];
-    let mut n = 0;
-    for (first, last) in candidates.into_iter().flatten() {
-        if first <= last {
-            out[n] = (first, last);
-            n += 1;
+fn close_ranges_around(kept: &[RawFd]) -> Vec<(libc::c_uint, libc::c_uint)> {
+    let mut kept: Vec<_> = kept.iter().map(|fd| *fd as libc::c_uint).collect();
+    kept.sort_unstable();
+    let mut out = Vec::with_capacity(kept.len() + 1);
+    let mut next = 0;
+    for fd in kept {
+        if next < fd {
+            out.push((next, fd - 1));
         }
+        next = fd + 1;
     }
-    (out, n)
+    out.push((next, libc::c_uint::MAX));
+    out
 }
 
 /// Run `op` in a child made by `clone3(CLONE_INTO_CGROUP)` into `cgroup_dirfd` and reap it.
@@ -2111,7 +2263,7 @@ fn run_volatile_child(cgroup_dirfd: RawFd, op: VolatileOp, len: u64) -> io::Resu
         VolatileOp::Reserve(fds) => fds,
         VolatileOp::Copy { src, dst, .. } => [src, dst],
     };
-    let (ranges, n_ranges) = close_ranges_around(kept);
+    let ranges = close_ranges_around(&kept);
     let parent = std::process::id() as libc::pid_t;
     let args = CloneArgs {
         flags: CLONE_INTO_CGROUP,
@@ -2134,7 +2286,7 @@ fn run_volatile_child(cgroup_dirfd: RawFd, op: VolatileOp, len: u64) -> io::Resu
     }
     if pid == 0 {
         // SAFETY: we are the cloned child; see `volatile_child`.
-        unsafe { volatile_child(parent, &ranges[..n_ranges], op, len) }
+        unsafe { volatile_child(parent, &ranges, op, len) }
     }
     match wait_child(pid as i32, false)? {
         Some(ChildExit::Exited(0)) => Ok(()),
@@ -2278,7 +2430,7 @@ unsafe fn child_copy(src: RawFd, dst: RawFd, len: libc::off_t, mut use_cfr: bool
     0
 }
 
-// ---- The network of a Firecracker World (R-030 design, section 5) ----
+// ---- The network of a World (R-030 design, section 5; R-040 design, section 3) ----
 
 const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
 const TUNSETPERSIST: libc::c_ulong = 0x4004_54cb;
@@ -2307,6 +2459,53 @@ pub fn move_to_new_netns(target: &Path) -> io::Result<()> {
         }
     };
     if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Move the calling thread, and only it, into the network namespace `netns` for good.
+pub fn enter_netns(netns: &File) -> io::Result<()> {
+    // SAFETY: `netns` is open, and which namespace a thread is in is no matter of memory safety.
+    if unsafe { libc::setns(netns.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Bring up `lo` in the calling thread's network namespace and give it `addr` next to
+/// `127.0.0.1`.
+pub fn add_loopback_address(addr: std::net::Ipv4Addr) -> io::Result<()> {
+    // First, because the kernel adds `127.0.0.1` only to an interface that has no address.
+    // SAFETY: it only makes system calls on data of its own.
+    let rc = unsafe { child_raise_loopback() };
+    if rc != 0 {
+        return Err(io::Error::from_raw_os_error(rc));
+    }
+    // With a label of its own; as `lo` it would replace `127.0.0.1`.
+    set_address("lo:0", addr, std::net::Ipv4Addr::BROADCAST)
+}
+
+/// Give the interface `name` in the calling thread's network namespace an address.
+fn set_address(
+    name: &str,
+    addr: std::net::Ipv4Addr,
+    netmask: std::net::Ipv4Addr,
+) -> io::Result<()> {
+    for (op, a) in [(SIOCSIFADDR, addr), (SIOCSIFNETMASK, netmask)] {
+        let mut ifr = named_ifreq(name)?;
+        ifr.ifr_ifru.ifru_addr = ipv4_sockaddr(a);
+        set_interface(op, &ifr)?;
+    }
+    Ok(())
+}
+
+/// Change an interface in the calling thread's network namespace.
+fn set_interface(op: libc::c_ulong, ifr: &libc::ifreq) -> io::Result<()> {
+    // Any socket of the namespace does.
+    let sock = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))?;
+    // SAFETY: `sock` is open and `ifr` a valid `ifreq` with the member `op` reads.
+    if unsafe { libc::ioctl(sock.as_raw_fd(), op as _, ptr::from_ref(ifr)) } < 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
@@ -2371,12 +2570,6 @@ pub fn create_tap(
         ))?;
     }
 
-    // Any socket of the namespace does for configuring its interfaces.
-    let sock = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))?;
-    let set = |op: libc::c_ulong, ifr: &libc::ifreq| {
-        // SAFETY: `sock` is open and `ifr` a valid `ifreq` with the member `op` reads.
-        check(unsafe { libc::ioctl(sock.as_raw_fd(), op as _, ptr::from_ref(ifr)) })
-    };
     let mut ifr = named;
     // SAFETY: a union member of plain integers.
     let hw = unsafe { &mut ifr.ifr_ifru.ifru_hwaddr };
@@ -2384,15 +2577,11 @@ pub fn create_tap(
     for (to, from) in hw.sa_data.iter_mut().zip(mac) {
         *to = from as libc::c_char;
     }
-    set(SIOCSIFHWADDR, &ifr)?;
-    for (op, a) in [(SIOCSIFADDR, addr), (SIOCSIFNETMASK, netmask)] {
-        let mut ifr = named;
-        ifr.ifr_ifru.ifru_addr = ipv4_sockaddr(a);
-        set(op, &ifr)?;
-    }
+    set_interface(SIOCSIFHWADDR, &ifr)?;
+    set_address(name, addr, netmask)?;
     let mut ifr = named;
     ifr.ifr_ifru.ifru_flags = libc::IFF_UP as libc::c_short;
-    set(SIOCSIFFLAGS, &ifr)
+    set_interface(SIOCSIFFLAGS, &ifr)
 }
 
 fn ipv4_sockaddr(addr: std::net::Ipv4Addr) -> libc::sockaddr {
@@ -2548,10 +2737,7 @@ mod tests {
 
     #[test]
     fn the_child_keeps_exactly_its_two_fds() {
-        let all = |kept| {
-            let (r, n) = close_ranges_around(kept);
-            r[..n].to_vec()
-        };
+        let all = |kept: [RawFd; 2]| close_ranges_around(&kept);
         let max = libc::c_uint::MAX;
         assert_eq!(all([3, 4]), [(0, 2), (5, max)]);
         assert_eq!(all([4, 3]), [(0, 2), (5, max)]);
@@ -2559,6 +2745,10 @@ mod tests {
         assert_eq!(all([5, 5]), [(0, 4), (6, max)]);
         assert_eq!(all([9, 4]), [(0, 3), (5, 8), (10, max)]);
         assert_eq!(all([0, 1]), [(2, max)]);
+        assert_eq!(
+            close_ranges_around(&[12, 0, 5, 1, 2, 6]),
+            [(3, 4), (7, 11), (13, max)]
+        );
     }
 
     #[test]

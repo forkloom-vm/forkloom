@@ -24,6 +24,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut root_device: Option<String> = None;
     let mut inspect = false;
     let mut net = false;
+    let mut dns_fds: Option<[i32; 2]> = None;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -62,6 +63,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         .map_err(|_| "--exec-cgroup-fds expects PROCS_FD,KILL_FD,DETACHED_FD")?,
                 );
             }
+            "--dns-fds" => {
+                let val = args.next().ok_or("missing value for --dns-fds")?;
+                let fds = val
+                    .split(',')
+                    .map(str::parse)
+                    .collect::<Result<Vec<i32>, _>>()?;
+                dns_fds = Some(
+                    fds.try_into()
+                        .map_err(|_| "--dns-fds expects UDP_FD,TCP_FD")?,
+                );
+            }
             "--pid1" => {
                 pid1_mode = true;
             }
@@ -79,7 +91,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--help" | "-h" => {
                 eprintln!(
-                    "aos-guest [--vsock-port PORT | --socketpair-fd FD] [--workload-cgroup PATH] [--no-cgroup] [--exec-cgroup-fds PROCS_FD,KILL_FD,DETACHED_FD] [--pid1] [--root-device DEV [--net] | --inspect]"
+                    "aos-guest [--vsock-port PORT | --socketpair-fd FD] [--workload-cgroup PATH] [--no-cgroup] [--exec-cgroup-fds PROCS_FD,KILL_FD,DETACHED_FD] [--dns-fds UDP_FD,TCP_FD] [--pid1] [--root-device DEV [--net] | --inspect]"
                 );
                 return Ok(());
             }
@@ -163,6 +175,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 linux_sys::reap_orphans_nonblocking();
                 thread::sleep(Duration::from_millis(50));
             })?;
+    }
+
+    // Namespace worlds with egress: `127.0.0.1:53` was bound before the capability for it was
+    // dropped. A world without name service would be of no use, so an error ends it.
+    if let Some([udp, tcp]) = dns_fds {
+        use aos_guest::dns::{DNS_GATEWAY, serve};
+        let udp = linux_sys::file_from_inherited_fd(udp)?;
+        let tcp = linux_sys::file_from_inherited_fd(tcp)?;
+        serve(
+            std::os::fd::OwnedFd::from(udp).into(),
+            std::os::fd::OwnedFd::from(tcp).into(),
+            DNS_GATEWAY,
+        )?;
     }
 
     let backend = match exec_cgroup_fds {

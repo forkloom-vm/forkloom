@@ -1,5 +1,5 @@
-//! DNS inside a Firecracker guest with a network (R-030 design, section 7): `127.0.0.1:53`, UDP
-//! and TCP, whose queries are carried over TCP to the World's gateway on the host.
+//! DNS inside a World with a network (R-030 design, section 7): `127.0.0.1:53`, UDP and TCP,
+//! whose queries are carried over TCP to the World's gateway on the host.
 //!
 //! This is a convenience for resolvers, not a security boundary. It copies messages and only
 //! looks at one to say that there is no answer.

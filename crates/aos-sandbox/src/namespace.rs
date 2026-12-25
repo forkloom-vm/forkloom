@@ -68,11 +68,13 @@ pub(crate) mod linux_impl {
         USERNS_HOST_RANGES, WorldInfo,
     };
     use crate::driver::{WorldBackend, WorldHandle};
+    use crate::egress::{EgressGuard, EgressListeners};
     use crate::error::SandboxError;
     use crate::linux_sys::{
         self, AgentBindSource, ChildLaunchPlan, ChildStage, GUEST_CONTROL_FD,
     };
     use crate::seccomp::build_x86_64_baseline_filter;
+    use crate::world_net;
 
     const HANDSHAKE_NONCE: u64 = 0x464C_4F4F_4D01;
     const EXEC_SOCKET_TIMEOUT_GRACE: Duration = Duration::from_secs(2);
@@ -131,18 +133,49 @@ pub(crate) mod linux_impl {
         }
     }
 
+    /// What there is of a World outside this process, from its first process on. It ends with
+    /// [`Self::end`], or when this is dropped.
+    struct Running {
+        gateway: Option<Box<dyn EgressGuard>>,
+        child_pid: i32,
+        cgroup: Option<PathBuf>,
+        host_ids: Option<HostIdRange>,
+        ended: bool,
+    }
+
+    impl Running {
+        /// Stop the gateway, then the World. A gateway that would not stop does not keep the World
+        /// alive. Only the first call does anything.
+        fn end(&mut self) -> Result<(), SandboxError> {
+            if std::mem::replace(&mut self.ended, true) {
+                return Ok(());
+            }
+            let gateway = self.gateway.take().map_or(Ok(()), |mut g| g.stop());
+            let world = teardown_world_resources(self.child_pid, self.cgroup.as_deref());
+            if let (Err(_), Some(ids)) = (&world, &self.host_ids) {
+                ids.keep_reserved();
+            }
+            self.host_ids = None;
+            world.and(gateway)
+        }
+    }
+
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let _ = self.end();
+        }
+    }
+
     struct NamespaceWorldBackend {
         info: WorldInfo,
         client: GuestRpcClient<File, File>,
         sock_raw_fd: RawFd,
-        child_pid: i32,
-        world_cgroup: Option<PathBuf>,
+        running: Running,
         rootfs_dir: PathBuf,
         frozen: bool,
         frozen_disk_clean: bool,
         poisoned: bool,
         destroyed: bool,
-        host_ids: Option<HostIdRange>,
     }
 
     impl NamespaceWorldBackend {
@@ -214,7 +247,7 @@ pub(crate) mod linux_impl {
             let _ = linux_sys::set_socket_timeout(self.sock_raw_fd, None);
 
             // Host-enforced §7.1: nothing of this Exec survives it, whatever aos-guest did.
-            let killed = match &self.world_cgroup {
+            let killed = match &self.running.cgroup {
                 Some(cg) => match kill_exec_cgroup(&cg.join(EXEC_CGROUP)) {
                     Ok(killed) => killed,
                     Err(e) => {
@@ -278,7 +311,7 @@ pub(crate) mod linux_impl {
             }
 
             // 2. Host freezes the world cgroup `w-<id>` (which contains both workload and aos-guest).
-            let cg = self.world_cgroup.as_ref().ok_or_else(|| {
+            let cg = self.running.cgroup.as_ref().ok_or_else(|| {
                 SandboxError::InvalidConfig(
                     "freeze_and_sync requires enable_cgroup=true on NamespaceDriver".to_owned(),
                 )
@@ -334,7 +367,7 @@ pub(crate) mod linux_impl {
                     "unfreeze timeout must be > 0".to_owned(),
                 ));
             }
-            let cg = self.world_cgroup.as_ref().ok_or_else(|| {
+            let cg = self.running.cgroup.as_ref().ok_or_else(|| {
                 SandboxError::InvalidConfig(
                     "unfreeze requires enable_cgroup=true on NamespaceDriver".to_owned(),
                 )
@@ -352,16 +385,8 @@ pub(crate) mod linux_impl {
         }
 
         fn destroy(&mut self) -> Result<(), SandboxError> {
-            if self.destroyed {
-                return Ok(());
-            }
             self.destroyed = true;
-            let res = teardown_world_resources(self.child_pid, self.world_cgroup.as_deref());
-            if let (Err(_), Some(ids)) = (&res, &self.host_ids) {
-                ids.keep_reserved();
-            }
-            self.host_ids = None;
-            res
+            self.running.end()
         }
     }
 
@@ -433,7 +458,7 @@ pub(crate) mod linux_impl {
         };
 
         // 3. Build async-signal-safe ChildLaunchPlan in parent BEFORE `clone3`.
-        let (plan, idmapped_mounts, exec_cgroup_fds) =
+        let (plan, idmapped_mounts, inherited_fds) =
             match build_launch_plan(&spec, world_cgroup.as_deref()) {
                 Ok(p) => p,
                 Err(e) => {
@@ -468,48 +493,45 @@ pub(crate) mod linux_impl {
         drop(sync_rd);
         drop(err_wr);
         drop(cgroup_dirfd);
-        drop(exec_cgroup_fds);
+        drop(inherited_fds);
 
-        let cleanup_on_error = |cg: Option<&PathBuf>| {
-            if teardown_world_resources(child_pid, cg.map(|p| p.as_path())).is_err()
-                && let Some(ids) = &host_ids
-            {
-                ids.keep_reserved();
-            }
+        // From here on an error drops, and so ends, what there is of the World.
+        let mut running = Running {
+            gateway: None,
+            child_pid,
+            cgroup: world_cgroup,
+            host_ids,
+            ended: false,
         };
 
         // 5. Configure UID/GID maps if userns is enabled, then idmap the still-detached mounts
         //    (shared with the child through inherited fds) with the child's user namespace.
-        if spec.enable_userns
-            && let Err(e) = configure_userns_maps(child_pid, &uid_map, &gid_map, remap_root)
-                .and_then(|()| idmap_detached_mounts(child_pid, &idmapped_mounts))
-        {
-            drop(sync_wr);
-            cleanup_on_error(world_cgroup.as_ref());
-            return Err(e);
+        if spec.enable_userns {
+            configure_userns_maps(child_pid, &uid_map, &gid_map, remap_root)?;
+            idmap_detached_mounts(child_pid, &idmapped_mounts)?;
         }
         drop(idmapped_mounts);
 
-        // 6. Release child to execute pivot_root, cap drop, seccomp, and execve.
-        {
-            let mut sync_file = File::from(sync_wr);
-            if let Err(e) = sync_file.write_all(b"G") {
-                cleanup_on_error(world_cgroup.as_ref());
-                return Err(SandboxError::spawn("sync_pipe_write", e));
-            }
+        // The gateway is ready before anything of the image runs (R-040 design, D2).
+        if let Some(egress) = &spec.egress {
+            let net = world_net::set_up_loopback(child_pid, egress.tls_ports())
+                .map_err(|e| SandboxError::spawn("egress_listeners", e))?;
+            running.gateway = Some(egress.launch(EgressListeners {
+                vsock: None,
+                net: Some(net),
+            })?);
         }
+
+        // 6. Release child to execute pivot_root, cap drop, seccomp, and execve.
+        File::from(sync_wr)
+            .write_all(b"G")
+            .map_err(|e| SandboxError::spawn("sync_pipe_write", e))?;
 
         // 7. Read child error pipe until EOF (FD_CLOEXEC closes it automatically on execve). A
         //    child stuck before `execve` must not block the caller forever.
-        let err_buf = match linux_sys::read_to_end_within(err_rd, spec.handshake_timeout) {
-            Ok(buf) => buf,
-            Err(e) => {
-                cleanup_on_error(world_cgroup.as_ref());
-                return Err(SandboxError::spawn("err_pipe_read", e));
-            }
-        };
+        let err_buf = linux_sys::read_to_end_within(err_rd, spec.handshake_timeout)
+            .map_err(|e| SandboxError::spawn("err_pipe_read", e))?;
         if !err_buf.is_empty() {
-            cleanup_on_error(world_cgroup.as_ref());
             if err_buf.len() >= 8 {
                 let stage_num = u32::from_ne_bytes([err_buf[0], err_buf[1], err_buf[2], err_buf[3]]);
                 let errno = i32::from_ne_bytes([err_buf[4], err_buf[5], err_buf[6], err_buf[7]]);
@@ -526,36 +548,20 @@ pub(crate) mod linux_impl {
         }
 
         // 8. Perform initial framed v1 `Ping -> Pong` handshake with bounded timeout.
-        if let Err(e) =
-            linux_sys::set_socket_timeout(host_sock.as_raw_fd(), Some(spec.handshake_timeout))
-        {
-            cleanup_on_error(world_cgroup.as_ref());
-            return Err(SandboxError::HandshakeFailed(format!(
-                "failed to set handshake timeout: {e}"
-            )));
-        }
+        linux_sys::set_socket_timeout(host_sock.as_raw_fd(), Some(spec.handshake_timeout))
+            .map_err(|e| {
+                SandboxError::HandshakeFailed(format!("failed to set handshake timeout: {e}"))
+            })?;
 
-        let (reader, writer) = match linux_sys::split_owned_fd(host_sock) {
-            Ok(pair) => pair,
-            Err(e) => {
-                cleanup_on_error(world_cgroup.as_ref());
-                return Err(SandboxError::Io(e));
-            }
-        };
+        let (reader, writer) = linux_sys::split_owned_fd(host_sock)?;
         let sock_raw_fd = reader.as_raw_fd();
         let mut client = GuestRpcClient::new(reader, writer);
 
-        let pong = match client.ping(HANDSHAKE_NONCE) {
-            Ok(p) => p,
-            Err(e) => {
-                drop(client);
-                cleanup_on_error(world_cgroup.as_ref());
-                return Err(SandboxError::HandshakeFailed(e.to_string()));
-            }
-        };
+        let pong = client
+            .ping(HANDSHAKE_NONCE)
+            .map_err(|e| SandboxError::HandshakeFailed(e.to_string()))?;
         if pong.state != AgentState::Ready {
             drop(client);
-            cleanup_on_error(world_cgroup.as_ref());
             return Err(SandboxError::HandshakeFailed(format!(
                 "expected guest Ready state on spawn, got {:?}",
                 pong.state
@@ -570,7 +576,7 @@ pub(crate) mod linux_impl {
             epoch: spec.epoch,
             driver_name: "namespace",
             host_pid: Some(child_pid as u32),
-            cgroup_path: world_cgroup.clone(),
+            cgroup_path: running.cgroup.clone(),
             seccomp_enabled: spec.seccomp_policy == SeccompPolicy::StrictBaseline,
             userns_enabled: spec.enable_userns,
             netns_isolated: spec.netns_mode == NetnsMode::IsolatedLoopback,
@@ -580,14 +586,12 @@ pub(crate) mod linux_impl {
             info,
             client,
             sock_raw_fd,
-            child_pid,
-            world_cgroup,
+            running,
             rootfs_dir: spec.rootfs_dir,
             frozen: false,
             frozen_disk_clean: false,
             poisoned: false,
             destroyed: false,
-            host_ids,
         };
 
         Ok(WorldHandle::from_backend(Box::new(backend)))
@@ -791,12 +795,14 @@ pub(crate) mod linux_impl {
     }
 
     /// Returns the plan plus the fds it refers to by number: detached mounts (to be kept open
-    /// until they have been idmapped) and exec cgroup files (until `clone3` has returned).
+    /// until they have been idmapped) and [`ChildLaunchPlan::inherit_fds`] (until `clone3` has
+    /// returned).
     fn build_launch_plan(
         spec: &SpawnWorldSpec,
         world_cgroup: Option<&Path>,
     ) -> Result<(ChildLaunchPlan, Vec<OwnedFd>, Vec<OwnedFd>), SandboxError> {
-        let mut exec_cgroup_fds = Vec::new();
+        let mut inherited = Vec::new();
+        let mut guest_args = Vec::new();
         if let Some(cg) = world_cgroup {
             // Opened with host credentials, which is what the kernel checks on migration.
             for (dir, file, read) in [
@@ -811,10 +817,27 @@ pub(crate) mod linux_impl {
                     .open(&path)
                     .and_then(|f| linux_sys::dup_above_control_fd(f.as_raw_fd()))
                     .map_err(|e| SandboxError::cgroup(&path, e))?;
-                exec_cgroup_fds.push(fd);
+                inherited.push(fd);
             }
+            let fds: Vec<_> = inherited
+                .iter()
+                .map(|f| f.as_raw_fd().to_string())
+                .collect();
+            guest_args.extend(["--exec-cgroup-fds".to_owned(), fds.join(",")]);
         }
-        let inherit_fds: Vec<RawFd> = exec_cgroup_fds.iter().map(|f| f.as_raw_fd()).collect();
+        let dns_fds = if spec.egress.is_some() {
+            // The arguments name them, so their numbers are taken before the sockets exist.
+            let null = File::open("/dev/null")?;
+            let udp = linux_sys::dup_above_control_fd(null.as_raw_fd())?;
+            let tcp = linux_sys::dup_above_control_fd(null.as_raw_fd())?;
+            let fds = [udp.as_raw_fd(), tcp.as_raw_fd()];
+            guest_args.extend(["--dns-fds".to_owned(), format!("{},{}", fds[0], fds[1])]);
+            inherited.extend([udp, tcp]);
+            Some(fds)
+        } else {
+            None
+        };
+        let inherit_fds = inherited.iter().map(AsRawFd::as_raw_fd).collect();
 
         // Verify no symlinks at mount targets inside untrusted rootfs (P0-2). Everything below
         // `dev` lives in the fresh tmpfs the child mounts there, so only `dev` itself matters.
@@ -902,17 +925,7 @@ pub(crate) mod linux_impl {
             CString::new(GUEST_CONTROL_FD.to_string())
                 .map_err(|e| SandboxError::InvalidConfig(e.to_string()))?,
         );
-        if let [procs, kill, detached] = inherit_fds[..] {
-            for arg in [
-                "--exec-cgroup-fds".to_owned(),
-                format!("{procs},{kill},{detached}"),
-            ] {
-                argv_storage.push(
-                    CString::new(arg).map_err(|e| SandboxError::InvalidConfig(e.to_string()))?,
-                );
-            }
-        }
-        for extra in &spec.extra_guest_args {
+        for extra in guest_args.iter().chain(&spec.extra_guest_args) {
             argv_storage.push(
                 CString::new(extra.as_str())
                     .map_err(|e| SandboxError::InvalidConfig(e.to_string()))?,
@@ -947,6 +960,7 @@ pub(crate) mod linux_impl {
             agent_in_dev_tmpfs,
             hostname: spec.effective_hostname().into_bytes(),
             inherit_fds,
+            dns_fds,
             exec_path,
             argv_storage,
             argv_ptrs,
@@ -954,7 +968,7 @@ pub(crate) mod linux_impl {
             envp_ptrs,
             seccomp_filter,
         };
-        Ok((plan, idmapped_mounts, exec_cgroup_fds))
+        Ok((plan, idmapped_mounts, inherited))
     }
 
     pub(crate) fn configure_userns_maps(
