@@ -445,7 +445,7 @@ python3 -m venv ~/work/forkloom-vm/venv
 
      - 不在名单里返回 `INVALID_ARGUMENT`（"is not allowed for this owner"）。文件有误时，属主只看到"管理员的配置无效"，细节在 `agentd` 的日志里，因为其中可能有别的属主的名字；
      - `upstream_addresses` 为一个 `host:port` 放行确切的地址，用于云厂商放在链路本地地址上的镜像站；已知的云元数据地址不能列，但这份名单不完整，管理员不要列任何元数据地址。一个名字解析出的**所有**地址都要被允许，否则拒绝连接；
-     - `private_upstreams` 只能列属主改不了指向的名字。属主自己命名空间里的 Service 不行：它可以被改成 `ExternalName` 或换上任意的后端，沙箱就能经 `agentd` 连到集群和内网里的任何 TLS 服务器；
+     - `private_upstreams` 只能列属主改不了指向的名字。属主自己命名空间里的 Service 不行：它可以被改成 `ExternalName` 或换上任意的后端，沙箱就能经 `agentd` 连到集群和内网里的任何 TLS 服务器。把这种 Service 的地址写进 `upstream_addresses` 也一样，后端仍由属主决定；
      - 修改只影响之后创建的 World。要立即收回，须销毁正在运行的 World。
    - **`agentd` 按原样查找域名**：不套用 `/etc/resolv.conf` 的搜索域，`/etc/hosts` 里的普通条目也不再起作用。这同样适用于 Firecracker World；以前靠 hosts 条目指路的部署，要改用真正的 DNS。
    - **份额**：一个属主的全部 World 合计至多 64 个正在建立的连接、2 个解析线程（全部属主合计 256 与 8）。

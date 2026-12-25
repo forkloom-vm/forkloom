@@ -96,7 +96,7 @@ A world has a network only if the request that makes it names servers: `aos worl
 ```
 
 - `owners`: exact names with their ports, no wildcards. A name that a server redirects to needs its own entry.
-- `private_upstreams`: those of them that have private addresses (RFC 1918 or ULA). Without this, a name that leads to one is refused. **List only names that no owner can point elsewhere.** A Service in an owner's own namespace is not such a name: the owner can turn it into an `ExternalName` or give it endpoints of its own, and its worlds then reach, through `agentd`, any TLS server in the cluster or in your network.
+- `private_upstreams`: those of them that have private addresses (RFC 1918 or ULA). Without this, a name that leads to one is refused. **List only names that no owner can point elsewhere.** A Service in an owner's own namespace is not such a name: the owner can turn it into an `ExternalName` or give it endpoints of its own, and its worlds then reach, through `agentd`, any TLS server in the cluster or in your network. Listing the address of such a Service in `upstream_addresses` does not help: the owner still decides which endpoints are behind it.
 - `upstream_addresses`: single addresses for a name whose addresses are refused even then, such as a cloud's own package mirror at a link-local address: `{"mirrors.cloud.example:443": ["169.254.0.3"]}`. Never list the address of a cloud's metadata service, which gives credentials to whoever asks: the best known ones are refused, but not every cloud's.
 
 `kubectl apply -f egress.yaml` is all it takes; `agentd` need not restart. **A change is for new worlds only: to take a server away from a world that runs, destroy the world.**
