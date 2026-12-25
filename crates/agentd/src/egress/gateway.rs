@@ -36,6 +36,7 @@ use tokio::time::{Instant, timeout, timeout_at};
 use zeroize::Zeroizing;
 
 use super::config::Addresses;
+use super::held::Held;
 use super::{Approved, DEFAULT_GATEWAY_MEMORY_MAX, Egress, EgressStatus, Share, audit};
 
 /// `clone3` to `execve` of the worker.
@@ -270,6 +271,8 @@ impl WorldEgress {
                 .and_then(|()| UnixStream::from_std(control))
                 .map_err(|e| failed("control socket", e))?
         };
+        let held = || Held::new().map_err(|e| failed("counting connections", e));
+        let held = [held()?, held()?];
         let (out, outbox) = mpsc::unbounded_channel();
         let session = Arc::new(Session {
             egress: Arc::clone(&self.egress),
@@ -281,6 +284,7 @@ impl WorldEgress {
             process: Mutex::new(Box::new(process)),
             stopping: AtomicBool::new(false),
             draining: AtomicBool::new(false),
+            held,
             waiting: Mutex::default(),
             resolving: Arc::new(Semaphore::new(1)),
             out,
@@ -361,6 +365,8 @@ pub(super) struct Session {
     /// The world is being destroyed, so the gateway's end is no failure.
     stopping: AtomicBool,
     draining: AtomicBool,
+    /// The connections it has, for HTTP routes and for TLS routes.
+    held: [Arc<Held>; 2],
     /// `Connect` requests whose answer has not been sent, [`MAX_CONNECTS`] at most.
     waiting: Mutex<HashSet<u32>>,
     /// One resolver thread per world.
@@ -524,12 +530,27 @@ impl Session {
         let place = |of: &Arc<Semaphore>| Arc::clone(of).try_acquire_owned();
         let places = place(&self.share.connects)
             .and_then(|owner| Ok([owner, place(&self.egress.connects)?]));
-        let Ok(places) = places else {
+        let held = match route {
+            RouteIndex::Http(_) => &self.held[0],
+            RouteIndex::Tls(_) => &self.held[1],
+        };
+        let (Ok(places), Some(held)) = (places, held.place()) else {
             return self.refuse(req_id, ConnectFailure::Busy);
         };
         let s = Arc::clone(self);
         connects.spawn(async move {
-            match s.open(route).await {
+            // The answer goes out last, because the gateway may ask again as soon as it has it.
+            let fd = match s.open(route).await {
+                Ok(fd) => held
+                    .take(&fd)
+                    .map(|()| fd)
+                    .map_err(|_| ConnectFailure::Connect),
+                Err(kind) => {
+                    drop(held);
+                    Err(kind)
+                }
+            };
+            match fd {
                 Ok(fd) => {
                     let _ = s.out.send(Out::Connected(req_id, fd, places));
                 }
@@ -669,6 +690,7 @@ async fn retry(stream: &UnixStream, mut op: impl FnMut() -> io::Result<()>) -> i
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
     use std::io::Write;
     use std::net::{Ipv4Addr, TcpListener};
     use std::sync::atomic::AtomicU64;
@@ -858,6 +880,15 @@ mod tests {
             }
         }
 
+        /// The connection that is the next answer.
+        fn connection(&mut self) -> std::net::TcpStream {
+            match self.hear() {
+                (ToGateway::Connected { .. }, mut fds) if fds.len() == 1 => fds.remove(0).into(),
+                (ToGateway::Failed { kind, .. }, _) => panic!("refused: {kind:?}"),
+                _ => panic!("expected a connection"),
+            }
+        }
+
         fn refusal(&mut self) -> (u32, ConnectFailure) {
             match self.hear() {
                 (ToGateway::Failed { req_id, kind }, fds) if fds.is_empty() => (req_id, kind),
@@ -960,19 +991,114 @@ mod tests {
 
     /// The kernel lets a connection take megabytes, which no cgroup of the world's pays for.
     #[test]
-    fn a_connection_that_is_passed_through_has_small_fixed_buffers() {
+    fn connections_have_small_fixed_buffers() {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
         let rig = Rig::new(AuditLimits::default(), Arc::new(move |_, _| Ok(vec![addr])));
         let mut gw = rig.gateway();
         gw.ask_tls(1, 0);
-        let (msg, mut fds) = gw.hear();
-        assert!(matches!(msg, ToGateway::Connected { req_id: 1 }));
-        let s = std::net::TcpStream::from(fds.remove(0));
-        assert!(s.nodelay().unwrap());
-        let s = TcpSocket::from_std_stream(s);
-        assert_eq!(s.recv_buffer_size().unwrap(), 1 << 20);
-        assert_eq!(s.send_buffer_size().unwrap(), 256 << 10);
+        let tls = gw.connection();
+        gw.ask(1, 0);
+        for (s, receive, send) in [(tls, 1024, 256), (gw.connection(), 256, 128)] {
+            assert!(s.nodelay().unwrap());
+            let s = TcpSocket::from_std_stream(s);
+            assert_eq!(s.recv_buffer_size().unwrap(), receive << 10);
+            assert_eq!(s.send_buffer_size().unwrap(), send << 10);
+        }
+        gw.assert_fine();
+    }
+
+    /// The memory `agentd` sets aside is for so many, and a gateway that has been broken into may
+    /// just not close them.
+    #[test]
+    fn a_gateway_has_no_more_connections_than_its_places_even_if_it_never_closes_one() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let addrs = Arc::new(Mutex::new(vec![addr]));
+        let a = Arc::clone(&addrs);
+        let rig = Rig::new(
+            AuditLimits::default(),
+            Arc::new(move |_, _| Ok(a.lock().unwrap().clone())),
+        );
+        let mut gw = rig.gateway();
+        let all = MAX_CONNECTS as u32;
+        let mut have: Vec<_> = (1..all)
+            .map(|i| {
+                gw.ask(i, 0);
+                gw.connection()
+            })
+            .collect();
+        // They end, and the gateway keeps them.
+        for s in &have {
+            drop(l.accept().unwrap());
+            s.shutdown(std::net::Shutdown::Both).unwrap();
+        }
+        // One place is left, and failures do not use it up.
+        *addrs.lock().unwrap() = Vec::new();
+        for _ in 0..3 {
+            gw.ask(1, 0);
+            assert_eq!(gw.refusal(), (1, ConnectFailure::Dns));
+        }
+        *addrs.lock().unwrap() = vec![addr];
+        // The bucket is for others to test.
+        std::thread::sleep(Duration::from_secs(1));
+        for i in 0..all {
+            gw.ask(i, 0);
+        }
+        let (mut made, mut busy) = (Vec::new(), 0);
+        let mut fds = Vec::new();
+        for _ in 0..all {
+            let (msg, f) = gw.hear();
+            // An fd may arrive with the end of the frame before its own.
+            fds.extend(f);
+            match msg {
+                ToGateway::Connected { .. } => made.push(()),
+                ToGateway::Failed { kind, .. } => {
+                    assert_eq!(kind, ConnectFailure::Busy);
+                    busy += 1;
+                }
+                _ => panic!("no answer"),
+            }
+        }
+        assert_eq!((made.len(), fds.len(), busy), (1, 1, all - 1));
+        // Those for the other kind of routes are counted on their own.
+        gw.ask_tls(1, 0);
+        let _tls = gw.connection();
+        // Closing them is all it takes.
+        have.truncate(10);
+        for i in 0..all - 11 {
+            gw.ask(i, 0);
+            have.push(gw.connection());
+        }
+        gw.ask(1, 0);
+        assert_eq!(gw.refusal(), (1, ConnectFailure::Busy));
+        gw.assert_fine();
+    }
+
+    /// As the gateway does it: it closes one and asks for another at once, and always has all.
+    #[test]
+    fn a_gateway_that_keeps_to_its_places_is_never_refused() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let rig = Rig::new(AuditLimits::default(), Arc::new(move |_, _| Ok(vec![addr])));
+        let mut gw = rig.gateway();
+        std::thread::spawn(move || {
+            let mut peers = VecDeque::new();
+            while let Ok((s, _)) = l.accept() {
+                peers.push_back(s);
+                peers.truncate(2 * MAX_CONNECTS);
+            }
+        });
+        let mut have = VecDeque::new();
+        for i in 0..5 * MAX_CONNECTS as u32 {
+            if have.len() == MAX_CONNECTS {
+                have.pop_front();
+            }
+            // Within the rate.
+            std::thread::sleep(Duration::from_millis(5));
+            gw.ask(i, 0);
+            have.push_back(gw.connection());
+        }
         gw.assert_fine();
     }
 

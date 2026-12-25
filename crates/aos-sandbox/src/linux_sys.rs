@@ -2619,6 +2619,27 @@ fn set_socket_option<T>(
     Ok(())
 }
 
+/// An epoll instance.
+pub fn epoll_create() -> io::Result<OwnedFd> {
+    // SAFETY: no pointers are passed.
+    let fd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` was just created and nobody else has it.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Put `fd` into `epoll`, to be told of nothing.
+pub fn epoll_add(epoll: RawFd, fd: RawFd) -> io::Result<()> {
+    let mut event = libc::epoll_event { events: 0, u64: 0 };
+    // SAFETY: `event` is valid for the call, and the kernel checks both descriptors.
+    if unsafe { libc::epoll_ctl(epoll, libc::EPOLL_CTL_ADD, fd, &mut event) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// `SO_LINGER` of zero: closing the socket resets the connection and frees it at once. Accepted
 /// connections inherit it from their listener.
 pub fn discard_on_close(sock: RawFd) -> io::Result<()> {

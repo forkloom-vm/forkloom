@@ -5,6 +5,7 @@
 //! | --- | --- |
 //! | `config` | request routes, the operator's credentials and what each owner may use |
 //! | `gateway` | one gateway process, its control channel and its connections |
+//! | `held` | how many of these connections still exist |
 //! | `audit` | what a gateway reports, stored in batches within a quota |
 //! | `resolver` | DNS on threads of its own |
 
@@ -13,6 +14,7 @@
 mod audit;
 mod config;
 mod gateway;
+mod held;
 mod resolver;
 
 use std::collections::HashMap;
