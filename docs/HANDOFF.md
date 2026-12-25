@@ -444,13 +444,13 @@ python3 -m venv ~/work/forkloom-vm/venv
      ```
 
      - 不在名单里返回 `INVALID_ARGUMENT`（"is not allowed for this owner"）。文件有误时，属主只看到"管理员的配置无效"，细节在 `agentd` 的日志里，因为其中可能有别的属主的名字；
-     - `upstream_addresses` 为一个 `host:port` 放行确切的地址，用于云厂商放在链路本地地址上的镜像站；已知的云元数据地址不能列。一个名字解析出的**所有**地址都要被允许，否则拒绝连接；
+     - `upstream_addresses` 为一个 `host:port` 放行确切的地址，用于云厂商放在链路本地地址上的镜像站；已知的云元数据地址不能列，但这份名单不完整，管理员不要列任何元数据地址。一个名字解析出的**所有**地址都要被允许，否则拒绝连接；
      - 修改只影响之后创建的 World。要立即收回，须销毁正在运行的 World。
    - **`agentd` 按原样查找域名**：不套用 `/etc/resolv.conf` 的搜索域，`/etc/hosts` 里的普通条目也不再起作用。这同样适用于 Firecracker World；以前靠 hosts 条目指路的部署，要改用真正的 DNS。
    - **份额**：一个属主的全部 World 合计至多 64 个正在建立的连接、2 个解析线程（全部属主合计 256 与 8）。
    - **内存**：每个联网的 World 另计 256 MiB：网关进程至多 176 MiB，其余 80 MiB 是它的上游套接字（由 `agentd` 创建，内核记在 `agentd` 名下）。使用 `--container-cgroup` 时计入容器的总额。
    - **限制**：与第 14 项相同（只有到域名的 TLS；放行一个域名等于允许向它发送任何数据；私有 CA 要装进镜像）。连接从 `agentd` 所在的网络发出，在 Kubernetes 里业务命名空间的 NetworkPolicy 管不到它。镜像里的 `/etc/resolv.conf` 若不是普通文件或不存在的文件（例如目录，或指向别的挂载点的链接），带路由的 World 不能启动。
-   - **验证**：`linux_cold_fork_e2e` 的 `live_namespace_*`（真实网关与本地 HTTPS 上游，glibc 与 musl 镜像各一），`linux_hardening_tests` 的 `net` 模块，`control_plane` 的 `egress` 模块，`agentd` 单元测试的 `egress::config` 与 `egress::gateway`。
+   - **验证**：`linux_cold_fork_e2e` 的 `live_namespace_*`（真实网关与本地 HTTPS 上游，glibc 与 musl 镜像各一），`linux_hardening_tests` 的 `net` 模块，`control_plane` 的 `egress` 模块，`agentd` 单元测试的 `egress::config` 与 `egress::gateway`。另在两套单节点 K3s 上手工实测（2026-12-25，环境同第 16 项）：没有 Secret、空名单、更新名单后生效、别的属主不受影响、集群里同名的 Service 不能冒充公网域名、内存计数。真实的公网只在 1.30.8 的云主机上试过：`pip install`、`npm install`、`git clone`（glibc 镜像），`apk add` 与 `git clone`（musl 镜像），以及经 `upstream_addresses` 访问云厂商链路本地地址上的镜像站；没有放行的域名、明文 HTTP、直接连接 IP、元数据地址、SSH，以及在放行的连接上改用别的 SNI，都被拒绝。未测：多节点、IPv6 单栈的上游。
 
 ## 三、下一阶段任务清单（Next：Phase 2 — Firecracker Live Hot-Fork Engine `v0.5`）
 

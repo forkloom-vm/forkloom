@@ -97,7 +97,7 @@ A world has a network only if the request that makes it names servers: `aos worl
 
 - `owners`: exact names with their ports, no wildcards. A name that a server redirects to needs its own entry.
 - `private_upstreams`: those of them that have private addresses (RFC 1918 or ULA). Without this, a name that leads to one is refused.
-- `upstream_addresses`: single addresses for a name whose addresses are refused even then, such as a cloud's own package mirror at a link-local address: `{"mirrors.cloud.example:443": ["169.254.0.3"]}`. The clouds' metadata services cannot be listed.
+- `upstream_addresses`: single addresses for a name whose addresses are refused even then, such as a cloud's own package mirror at a link-local address: `{"mirrors.cloud.example:443": ["169.254.0.3"]}`. Never list the address of a cloud's metadata service, which gives credentials to whoever asks: the best known ones are refused, but not every cloud's.
 
 `kubectl apply -f egress.yaml` is all it takes; `agentd` need not restart. **A change is for new worlds only: to take a server away from a world that runs, destroy the world.**
 
