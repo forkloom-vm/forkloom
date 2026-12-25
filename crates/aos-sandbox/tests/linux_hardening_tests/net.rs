@@ -65,14 +65,15 @@ impl EgressLauncher for Gateway {
     }
 
     fn launch(&self, listeners: EgressListeners) -> Result<Box<dyn EgressGuard>, SandboxError> {
-        assert!(listeners.vsock.is_none());
-        let net = listeners.net.unwrap();
-        assert_eq!(net.tls.len(), self.ports.len());
+        assert_eq!(listeners.http.is_some(), self.http);
+        let http = listeners.http.map(|l| (l, 19080));
+        let net = listeners.net.map(|net| {
+            assert_eq!(net.tls.len(), self.ports.len());
+            std::iter::once((net.dns, 53)).chain(net.tls.into_iter().zip(self.ports.clone()))
+        });
         let over = Arc::new(AtomicBool::new(false));
         let mut threads = Vec::new();
-        for (l, port) in
-            std::iter::once((net.dns, 53)).chain(net.tls.into_iter().zip(self.ports.clone()))
-        {
+        for (l, port) in http.into_iter().chain(net.into_iter().flatten()) {
             let (l, over) = (TcpListener::from(l), Arc::clone(&over));
             l.set_nonblocking(true).unwrap();
             threads.push(thread::spawn(move || {
@@ -136,6 +137,10 @@ impl Rig {
     }
 
     fn spec(&self, ports: &[u16], hook: Hook) -> SpawnWorldSpec {
+        self.spec_with(false, ports, hook)
+    }
+
+    fn spec_with(&self, http: bool, ports: &[u16], hook: Hook) -> SpawnWorldSpec {
         let agent = "../../target/x86_64-unknown-linux-musl/release/aos-guest";
         let mut spec = self.scratch.spec();
         spec.guest_agent = GuestAgentSource::BindMountHostBinary {
@@ -144,7 +149,7 @@ impl Rig {
         };
         spec.egress = Some(Arc::new(Gateway {
             ports: ports.to_vec(),
-            http: false,
+            http,
             hook,
             procs: spec.world_cgroup_path().join("cgroup.procs"),
             stopped: Arc::clone(&self.stopped),
@@ -274,6 +279,41 @@ fn a_world_reaches_its_listeners_and_nothing_else() {
         assert!(Instant::now() < end, "the network namespace is still there");
         thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// HTTP routes need no names, so the image's own `/etc/resolv.conf` stays in sight, whatever it is.
+#[test]
+fn http_routes_have_a_listener_of_their_own() {
+    let Some(rig) = Rig::new("http") else { return };
+    rig.host("mkdir etc/resolv.conf");
+    let spec = rig.spec_with(true, &[], Box::new(|| Ok(())));
+    let mut w = NamespaceDriver::new().spawn_world(spec).unwrap();
+    let ask = "nc 127.0.0.1 19080 < /dev/null";
+    assert_eq!(out(&mut w, ask), "port 19080");
+    assert_eq!(out(&mut w, "stat -c %F /etc/resolv.conf"), "directory");
+    // Not even root in the World can listen there as well, or in its place.
+    for cmd in [
+        "nc -l -s 127.0.0.1 -p 19080",
+        "nc -l -s 0.0.0.0 -p 19080",
+        "nc 127.0.0.1 53 < /dev/null",
+        "nc 198.18.0.1 53 < /dev/null",
+        "nc 198.18.0.1 19080 < /dev/null",
+    ] {
+        assert!(sh(&mut w, "no", cmd).exit_code != Some(0), "{cmd}");
+    }
+    assert_eq!(out(&mut w, ask), "port 19080");
+    w.destroy().unwrap();
+    rig.assert_stopped_first();
+    rig.assert_no_world();
+
+    rig.host("rmdir etc/resolv.conf");
+    let spec = rig.spec_with(true, &[443], Box::new(|| Ok(())));
+    let mut w = NamespaceDriver::new().spawn_world(spec).unwrap();
+    assert_eq!(out(&mut w, ask), "port 19080");
+    assert_eq!(out(&mut w, "nc 198.18.0.1 443 < /dev/null"), "port 443");
+    assert!(out(&mut w, "nslookup -type=a a.test").contains("Address: 198.18.0.1"));
+    w.destroy().unwrap();
+    rig.assert_stopped_first();
 }
 
 /// What an image may have as `/etc/resolv.conf` (the table in section 3 of the design).
@@ -408,7 +448,7 @@ fn a_world_that_waits_for_its_gateway_holds_nobody_elses_files() {
 }
 
 #[test]
-fn egress_needs_namespaces_of_the_worlds_own_and_tls_routes_only() {
+fn egress_needs_namespaces_of_the_worlds_own() {
     let Some(rig) = Rig::new("args") else { return };
     let refused = |change: &dyn Fn(&mut SpawnWorldSpec), says: &str| {
         let mut spec = rig.spec(&[443], Box::new(|| panic!("a gateway was started")));
@@ -418,20 +458,9 @@ fn egress_needs_namespaces_of_the_worlds_own_and_tls_routes_only() {
             r => panic!("{says}: {:?}", r.err()),
         }
     };
-    let with = |ports: &[u16], http| {
-        Some(Arc::new(Gateway {
-            ports: ports.to_vec(),
-            http,
-            hook: Box::new(|| panic!("a gateway was started")),
-            procs: PathBuf::new(),
-            stopped: Arc::default(),
-        }) as Arc<dyn EgressLauncher>)
-    };
     refused(
         &|s| s.netns_mode = NetnsMode::InheritHost,
         "isolated network",
     );
     refused(&|s| s.enable_userns = false, "user namespace");
-    refused(&|s| s.egress = with(&[443], true), "TLS routes only");
-    refused(&|s| s.egress = with(&[], false), "TLS routes only");
 }

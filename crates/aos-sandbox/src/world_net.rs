@@ -2,7 +2,8 @@
 //! that. For a Firecracker World (R-030 design, section 5): a tap, one address and a constant
 //! nftables table. The guest's packets end there; the host neither forwards them nor changes its
 //! own firewall. For a Namespace World (R-040 design, section 3) the address is on `lo`, the only
-//! interface there is, and no packet leaves it.
+//! interface there is, and no packet leaves it. There its HTTP routes have a listener too, while a
+//! Firecracker World reaches them through vsock.
 //!
 //! The only way out of the namespace are the listening sockets made here, which the driver
 //! hands to the World's gateway.
@@ -11,14 +12,14 @@
 
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, TcpListener};
+use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::egress::NetListeners;
+use crate::egress::{EgressListeners, NetListeners};
 use crate::linux_sys;
 
 /// The tap Firecracker opens. A snapshot names it, so it never changes.
@@ -37,6 +38,9 @@ pub const MAX_GUEST_PACKETS_PER_SEC: u32 = 50_000;
 
 /// Port of the DNS listener.
 pub const DNS_PORT: u16 = 53;
+/// Where a Namespace World finds its HTTP routes: the same address as in a Firecracker World, whose
+/// `aos-guest` listens there.
+pub const HTTP_ADDR: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 19080);
 /// Connections of a guest that may wait for its gateway to accept them.
 const BACKLOG: i32 = 64;
 /// `SO_RCVBUF` and `SO_SNDBUF` of a connection; the kernel doubles it. A guest that does not
@@ -106,16 +110,26 @@ pub(crate) fn set_up(
     })
 }
 
-/// Listen on [`DNS_PORT`] and on each of `tls_ports` in the network namespace of the child `pid`,
-/// at [`HOST_ADDR`] on its `lo`. The child must be waiting to be let go: later it can no longer be
-/// looked into, and until then nobody can connect.
-pub(crate) fn set_up_loopback(pid: i32, tls_ports: &[u16]) -> io::Result<NetListeners> {
+/// Listen in the network namespace of the child `pid`: on [`HTTP_ADDR`] if it `serves_http`, and
+/// with `tls_ports` on [`DNS_PORT`] and on each of them, at [`HOST_ADDR`] on its `lo`. The child
+/// must be waiting to be let go: later it can no longer be looked into, and until then nobody can
+/// connect or take a port.
+pub(crate) fn set_up_loopback(
+    pid: i32,
+    serves_http: bool,
+    tls_ports: &[u16],
+) -> io::Result<EgressListeners> {
     on_own_thread(|| {
         File::open(format!("/proc/{pid}/ns/net"))
             .and_then(|ns| linux_sys::enter_netns(&ns))
             .map_err(|e| at("namespace", e))?;
         linux_sys::add_loopback_address(HOST_ADDR).map_err(|e| at("lo", e))?;
-        listen_all(tls_ports)
+        Ok(EgressListeners {
+            http: serves_http.then(|| listen(HTTP_ADDR)).transpose()?,
+            net: (!tls_ports.is_empty())
+                .then(|| listen_all(tls_ports))
+                .transpose()?,
+        })
     })
 }
 
@@ -136,10 +150,10 @@ fn at(what: &str, e: io::Error) -> io::Error {
 
 fn listen_all(tls_ports: &[u16]) -> io::Result<NetListeners> {
     Ok(NetListeners {
-        dns: listen(DNS_PORT)?,
+        dns: listen(SocketAddrV4::new(HOST_ADDR, DNS_PORT))?,
         tls: tls_ports
             .iter()
-            .map(|p| listen(*p))
+            .map(|p| listen(SocketAddrV4::new(HOST_ADDR, *p)))
             .collect::<io::Result<_>>()?,
     })
 }
@@ -150,9 +164,9 @@ fn listen_all(tls_ports: &[u16]) -> io::Result<NetListeners> {
 /// Closing a connection discards it at once (`SO_LINGER` of zero). Otherwise a guest that stops
 /// reading could keep a closed connection, and with it the namespace of a destroyed World, in
 /// the kernel for minutes.
-fn listen(port: u16) -> io::Result<OwnedFd> {
+fn listen(addr: SocketAddrV4) -> io::Result<OwnedFd> {
     let open = || {
-        let l = TcpListener::bind((HOST_ADDR, port))?;
+        let l = TcpListener::bind(addr)?;
         linux_sys::discard_on_close(l.as_raw_fd())?;
         linux_sys::set_socket_buffers(l.as_raw_fd(), SOCKET_BUFFER)?;
         // The gateway passes on what others wrote, and has no `setsockopt`.
@@ -160,7 +174,7 @@ fn listen(port: u16) -> io::Result<OwnedFd> {
         linux_sys::set_backlog(l.as_raw_fd(), BACKLOG)?;
         Ok(l.into())
     };
-    open().map_err(|e| at(&format!("port {port}"), e))
+    open().map_err(|e| at(&format!("port {}", addr.port()), e))
 }
 
 /// Run `nft -f -` in this thread's namespace. It is in no World's cgroup, so it is killed here

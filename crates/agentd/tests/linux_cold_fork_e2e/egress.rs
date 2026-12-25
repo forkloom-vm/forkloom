@@ -4,7 +4,8 @@
 //!
 //! agentd runs in a mount namespace of its own, where `api.test`, `other.test`, `raw.test` and
 //! `inner.test` lead to the loopback, `meta.test` to the metadata address and every other name to
-//! a server that never answers. Its operator approved the first three, and the first for `alice`.
+//! a server that never answers. Its operator approved the first three, and the first for `alice`,
+//! with one of its two credentials.
 
 #[path = "namespace.rs"]
 mod namespace;
@@ -27,8 +28,11 @@ const SECRET: &str = "sk-e2e-0123456789abcdef-only-the-gateway";
 const ACTIVE: u64 = 1;
 const FAILED: u64 = 2;
 
+/// Bytes of the long answer.
+const LONG: usize = 200_000;
+
 /// An HTTPS server: `/stream` sends a line every 50 ms until the client goes away, `/lines` 200 of
-/// them, anything else answers `hello`.
+/// them, `/long` [`LONG`] times `z`, anything else answers `hello`.
 struct Upstream {
     addr: SocketAddr,
     heads: Arc<Mutex<Vec<String>>>,
@@ -139,10 +143,15 @@ async fn answer(
         Some("/lines") => 200,
         _ => 0,
     };
+    let body = match head.split(' ').nth(1) {
+        Some("/long") => "z".repeat(LONG),
+        _ => "hello\n".to_owned(),
+    };
     heads.lock().unwrap().push(head);
     if lines == 0 {
-        let res = b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nhello\n";
-        sock.write_all(res).await?;
+        let len = body.len();
+        let res = format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n{body}");
+        sock.write_all(res.as_bytes()).await?;
         return sock.shutdown().await;
     }
     sock.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
@@ -231,15 +240,21 @@ impl Rig {
         let (ca, config) = (h.base_dir.join("ca.pem"), h.base_dir.join("gateway.json"));
         fs::write(&ca, tls::CA).unwrap();
         let json = serde_json::json!({
-            "credentials": {"key": {
-                "kind": "bearer", "value": SECRET, "host": "api.test", "port": up.addr.port(),
-            }},
+            "credentials": {
+                "key": {
+                    "kind": "bearer", "value": SECRET, "host": "api.test", "port": up.addr.port(),
+                },
+                "key2": {
+                    "kind": "bearer", "value": "for-somebody-else", "host": "api.test",
+                    "port": up.addr.port(),
+                },
+            },
             "private_upstreams": [
                 up.target("api.test"),
                 up.target("other.test"),
                 format!("raw.test:{}", raw.local_addr().unwrap().port()),
             ],
-            "owners": {"alice": {"upstreams": [up.target("api.test")]}},
+            "owners": {"alice": {"upstreams": [up.target("api.test")], "credentials": ["key"]}},
             "extra_ca_file": ca,
         });
         fs::write(&config, json.to_string()).unwrap();

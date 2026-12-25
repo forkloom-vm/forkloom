@@ -1,5 +1,6 @@
-//! TLS connections of real Namespace worlds (R-040 design, section 9): listeners on the world's own
-//! loopback, `aos-guest`'s name server, the gateway in its sandbox and a local upstream. Needs the
+//! Egress of real Namespace worlds (R-040 design, section 9; R-042 design, section 11): listeners on
+//! the world's own loopback, `aos-guest`'s name server, the gateway in its sandbox and a local
+//! upstream. Needs the
 //! static `aos-gw-worker` and `aos-guest`, and the images in `FORKLOOM_OCI_ALPINE_DIR` (musl) and
 //! `FORKLOOM_OCI_PYTHON_DIR` (glibc); no KVM.
 
@@ -41,12 +42,96 @@ impl Rig {
 fn live_namespace_tls_leads_to_approved_names_only_and_the_world_checks_the_certificate() {
     let Some(rig) = Rig::namespace() else { return };
     let base = rig.import("FORKLOOM_OCI_PYTHON_DIR");
-    tunnel::names_and_certificates(&rig, &base, &[]);
+    tunnel::names_and_certificates(&rig, &base, &[rig.route("api.test", "key")]);
+}
 
-    let routes = [rig.route("api.test", "")];
-    let err = rig.try_create(&rig.block, &routes, &[]).unwrap_err();
-    assert!(err.contains("FIRECRACKER"), "{err}");
-    rig.assert_nothing_left("after a world with an HTTP route");
+#[test]
+fn live_namespace_http_routes_keep_the_secret_out_of_the_world() {
+    let Some(rig) = Rig::namespace() else { return };
+    let bearer = format!("authorization: bearer {SECRET}");
+    let last_head = || rig.up.heads.lock().unwrap().last().unwrap().to_lowercase();
+    let routes = [rig.route("api.test", "key")];
+    let w = rig.create(&rig.block, &routes);
+    assert_eq!(rig.state(&w), ACTIVE);
+    assert_eq!(rig.get(&w, "api.test"), "hello\n", "{}", rig.log());
+    assert!(last_head().starts_with("get /ok ") && last_head().contains(&bearer));
+    let said = rig.get(&w, "other.test");
+    assert!(said.contains(" 403 "), "{said}");
+    // Without TLS routes there are no names, and the image keeps its files.
+    let names = "ls /etc/resolv.conf 2>&1; netstat -lntu | grep -c :53";
+    let said = rig.sh(&w, names);
+    assert!(
+        said.contains("No such file") && said.ends_with("\n0\n"),
+        "{said}"
+    );
+
+    // The gateway stays with its world during a Checkpoint, and is not part of the frame.
+    let url = rig.url("api.test", "/lines");
+    rig.detach(&w, &format!("wget -qO /tmp/l {url}; echo $? > /tmp/l.end"));
+    wait_until("the download", 20, || rig.up.open() == 1);
+    let marker = "in-the-files-of-the-world-only";
+    rig.sh(&w, &format!("echo {marker} > /root/m"));
+    let frame = checkpoint_as(&rig.aos, &rig.h, &w.0, &w.1, "durable");
+    assert_eq!(rig.up.open(), 1, "the Checkpoint took too long");
+    let state = "cat /tmp/l.end 2>/dev/null; wc -l < /tmp/l";
+    wait_until("the client to end", 60, || rig.sh(&w, state) == "0\n200\n");
+    let pool = rig.h.pool_dir.clone();
+    assert!(!files_with(marker, std::slice::from_ref(&pool)).is_empty());
+    let places = [
+        pool,
+        rig.h.meta_dir.clone(),
+        rig.h.base_dir.join("agentd.log"),
+    ];
+    assert_eq!(files_with(SECRET, &places), Vec::<String>::new());
+
+    // Clones have the egress they were created with, or none.
+    let none = rig.create(&frame, &[]);
+    assert_eq!(rig.state(&none), NONE);
+    let said = rig.get(&none, "api.test");
+    assert!(said.starts_with("wget: "), "{said}");
+    let other = rig.create(&frame, &[rig.route("other.test", "")]);
+    assert_eq!(rig.get(&other, "other.test"), "hello\n");
+    assert!(!last_head().contains("authorization"), "{}", last_head());
+    let both = rig.create_with(&frame, &routes, &[rig.up.target("api.test")]);
+    rig.trust_ca(&both);
+    assert_eq!(rig.wget(&both, "/ok"), "hello\n");
+    assert!(!last_head().contains("authorization"), "{}", last_head());
+    assert_eq!(rig.get(&both, "api.test"), "hello\n");
+    assert!(last_head().contains(&bearer));
+
+    // A gateway that is gone takes the way out with it, and the credential.
+    fs::write(rig.gateway_cgroup(&both).join("cgroup.kill"), "1").unwrap();
+    wait_until("the loss to be noticed", 20, || rig.state(&both) == FAILED);
+    let said = rig.get(&both, "api.test");
+    assert!(said.starts_with("wget: "), "{said}");
+    for w in [&none, &other, &both, &w] {
+        rig.destroy(w);
+    }
+    rig.assert_nothing_left("after the last world");
+}
+
+/// A client that reads slowly gets all of an answer, although the gateway closes first and others
+/// come and go meanwhile.
+#[test]
+fn live_namespace_a_slow_client_gets_all_of_an_answer() {
+    let Some(rig) = Rig::namespace() else { return };
+    let base = rig.import("FORKLOOM_OCI_PYTHON_DIR");
+    let w = rig.create(&base, &[rig.route("api.test", "key")]);
+    let api = rig.up.target("api.test");
+    let code = format!(
+        "def ask(path, size):\n \
+         s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, size)\n \
+         s.settimeout(20); s.connect(('127.0.0.1', 19080))\n \
+         s.sendall(b'GET /{api}' + path + b' HTTP/1.1\\r\\nHost: x\\r\\nConnection: close\\r\\n\\r\\n')\n \
+         return s\n\
+         def rest(s):\n all = b''\n \
+         while True:\n  d = s.recv(65536)\n  if not d: return all\n  all += d\n\
+         slow = ask(b'/long', 4096)\ntime.sleep(1)\n\
+         ok = [rest(ask(b'/ok', 65536)).count(b'hello') for _ in range(100)]\n\
+         print(sum(ok), rest(slow).count(b'z'))"
+    );
+    let said = rig.py(&w, &code);
+    assert_eq!(said, format!("100 {LONG}\n"), "{}", rig.log());
 }
 
 #[test]
@@ -157,11 +242,45 @@ async fn create(
         host: host.into(),
         port: port.into(),
     };
+    let tls_routes = (!host.is_empty()).then_some(tls).into_iter().collect();
+    create_as(
+        c,
+        CreateWorldRequest {
+            base_frame_id: base.into(),
+            tls_routes,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+fn http(host: &str, port: u16, credential: &str) -> EgressRoute {
+    EgressRoute {
+        host: host.into(),
+        port: port.into(),
+        methods: vec!["GET".into()],
+        credential: credential.into(),
+        ..Default::default()
+    }
+}
+
+async fn create_with(
+    c: &Channel,
+    base: &str,
+    egress: Vec<EgressRoute>,
+) -> Result<ExecRequest, (ErrorCode, String)> {
     let req = CreateWorldRequest {
         base_frame_id: base.into(),
-        tls_routes: (!host.is_empty()).then_some(tls).into_iter().collect(),
+        egress,
         ..Default::default()
     };
+    create_as(c, req).await
+}
+
+async fn create_as(
+    c: &Channel,
+    req: CreateWorldRequest,
+) -> Result<ExecRequest, (ErrorCode, String)> {
     let res = WorldServiceClient::new(c.clone()).create_world(req).await;
     let res = res.map_err(|e| (decode_error_detail(&e).unwrap().code(), e.message().into()))?;
     let w = res.into_inner().world.unwrap();
@@ -226,6 +345,12 @@ async fn live_namespace_owners_reach_what_is_listed_for_them() {
         (&alice, &a, "api.test", 443),
         (&bob, &b, "api.test", port),
     ] {
+        // Routes of the other kind need the same permission.
+        let route = http(host, port, "");
+        let (code, why) = create_with(c, base, vec![route]).await.unwrap_err();
+        assert_eq!(code, ErrorCode::InvalidArgument);
+        let says = format!("{host}:{port} is not allowed for this owner");
+        assert!(why.contains(&says), "{why}");
         let (code, why) = create(c, base, host, port).await.unwrap_err();
         assert_eq!(code, ErrorCode::InvalidArgument);
         let says = format!("{host}:{port} is not allowed for this owner");
@@ -245,6 +370,23 @@ async fn live_namespace_owners_reach_what_is_listed_for_them() {
         "[ \"$(wget --no-check-certificate -T 20 -qO- https://api.test:{port}/ok)\" = hello ]"
     );
     done(&alice, sh(&w, &get)).await;
+    destroy(&alice, w).await;
+
+    // Two credentials for the same upstream, of which one is Alice's.
+    let route = http("api.test", port, "key2");
+    let (code, why) = create_with(&alice, &a, vec![route]).await.unwrap_err();
+    assert_eq!(code, ErrorCode::InvalidArgument);
+    assert!(why.contains("no credential \"key2\" for this"), "{why}");
+    let route = http("api.test", port, "key");
+    let w = create_with(&alice, &a, vec![route]).await.unwrap();
+    let get =
+        format!("[ \"$(wget -T 20 -qO- http://127.0.0.1:19080/api.test:{port}/ok)\" = hello ]");
+    done(&alice, sh(&w, &get)).await;
+    let head = rig.up.heads.lock().unwrap().last().unwrap().to_lowercase();
+    assert!(
+        head.contains(&format!("authorization: bearer {SECRET}\r\n")),
+        "{head}"
+    );
     destroy(&alice, w).await;
     rig.assert_nothing_left("after the last world");
 }

@@ -83,6 +83,9 @@ pub struct GatewayConfig {
     pub world_id: WorldId,
     pub epoch: EpochId,
     pub routes: Vec<RouteConfig>,
+    /// Whether the listener for `routes` is a TCP one, in the World's network; else it is a Unix
+    /// socket.
+    pub routes_over_tcp: bool,
     pub tls_routes: Vec<TlsRouteConfig>,
     /// PEM certificates trusted in addition to the built-in roots.
     pub extra_ca_pem: Option<String>,
@@ -292,6 +295,7 @@ mod tests {
                     }),
                 })
                 .collect(),
+            routes_over_tcp: false,
             tls_routes: Vec::new(),
             extra_ca_pem: None,
         }

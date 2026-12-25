@@ -233,7 +233,7 @@ impl Egress {
         };
         // Whatever the gateway would refuse must be found here, where it can be explained. The
         // ids do not matter.
-        let msg = approved.config(WorldId::from_bytes([0; 16]), EpochId::FIRST);
+        let msg = approved.config(WorldId::from_bytes([0; 16]), EpochId::FIRST, false);
         msg.policy()
             .map_err(|e| EgressError::Invalid(e.to_string()))?;
         let frame = encode(&ToGateway::Config(Box::new(msg)));
@@ -251,13 +251,15 @@ impl Egress {
     }
 
     /// Create the audit key of `owner`'s world and what the driver needs to start its gateway.
+    /// `http_over_tcp`: see [`GatewayConfig::routes_over_tcp`].
     pub fn world(
         self: &Arc<Self>,
         world: WorldId,
         owner: &str,
         approved: Approved,
+        http_over_tcp: bool,
     ) -> aos_gw::Result<WorldEgress> {
-        let egress = WorldEgress::new(self, world, self.share(owner), approved)?;
+        let egress = WorldEgress::new(self, world, self.share(owner), approved, http_over_tcp)?;
         self.audit.ensure_world(world)?;
         Ok(egress)
     }
@@ -298,11 +300,12 @@ impl Egress {
 }
 
 impl Approved {
-    fn config(&self, world_id: WorldId, epoch: EpochId) -> GatewayConfig {
+    fn config(&self, world_id: WorldId, epoch: EpochId, http_over_tcp: bool) -> GatewayConfig {
         GatewayConfig {
             world_id,
             epoch,
             routes: self.routes.iter().map(|(r, _)| r.clone()).collect(),
+            routes_over_tcp: http_over_tcp,
             tls_routes: self.tls_routes.iter().map(|(r, _)| r.clone()).collect(),
             extra_ca_pem: self.extra_ca_pem.clone(),
         }

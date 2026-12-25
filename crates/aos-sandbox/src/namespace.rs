@@ -69,7 +69,7 @@ pub(crate) mod linux_impl {
         USERNS_HOST_RANGES, WorldInfo,
     };
     use crate::driver::{WorldBackend, WorldHandle};
-    use crate::egress::{EgressGuard, EgressListeners};
+    use crate::egress::EgressGuard;
     use crate::error::SandboxError;
     use crate::gateway_worker::{GATEWAY_CGROUP_PREFIX, GATEWAY_SOCKETS_MEMORY};
     use crate::linux_sys::{
@@ -516,12 +516,10 @@ pub(crate) mod linux_impl {
 
         // The gateway is ready before anything of the image runs (R-040 design, D2).
         if let Some(egress) = &spec.egress {
-            let net = world_net::set_up_loopback(child_pid, egress.tls_ports())
-                .map_err(|e| SandboxError::spawn("egress_listeners", e))?;
-            running.gateway = Some(egress.launch(EgressListeners {
-                vsock: None,
-                net: Some(net),
-            })?);
+            let listeners =
+                world_net::set_up_loopback(child_pid, egress.serves_http(), egress.tls_ports())
+                    .map_err(|e| SandboxError::spawn("egress_listeners", e))?;
+            running.gateway = Some(egress.launch(listeners)?);
         }
 
         // 6. Release child to execute pivot_root, cap drop, seccomp, and execve.
@@ -837,7 +835,9 @@ pub(crate) mod linux_impl {
                 .collect();
             guest_args.extend(["--exec-cgroup-fds".to_owned(), fds.join(",")]);
         }
-        let dns_fds = if spec.egress.is_some() {
+        // Names are only needed for TLS routes. Without any the image keeps its `resolv.conf`.
+        let resolves = (spec.egress.as_ref()).is_some_and(|e| !e.tls_ports().is_empty());
+        let dns_fds = if resolves {
             // The arguments name them, so their numbers are taken before the sockets exist.
             let null = File::open("/dev/null")?;
             let udp = linux_sys::dup_above_control_fd(null.as_raw_fd())?;

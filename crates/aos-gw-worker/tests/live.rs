@@ -125,6 +125,7 @@ fn config(credentials: &[(&str, &str)]) -> GatewayConfig {
                 }),
             })
             .collect(),
+        routes_over_tcp: false,
         tls_routes: Vec::new(),
         extra_ca_pem: Some(String::from_utf8(tls::CA.to_vec()).unwrap()),
     }
@@ -136,6 +137,8 @@ struct Gateway {
     worker: GatewayWorker,
     control: UnixStream,
     socket: PathBuf,
+    /// Where the HTTP routes are served, if that is over TCP.
+    http: Option<SocketAddr>,
     /// Where DNS and the TLS routes' only port are served, if there are any.
     net: Option<[SocketAddr; 2]>,
     /// Everything the gateway says, in order; ends with the channel.
@@ -154,9 +157,6 @@ impl Gateway {
         let scratch = Scratch::new(tag);
         let socket = scratch.dir.join("s");
         let mut fds: Vec<OwnedFd> = Vec::new();
-        if !config.routes.is_empty() {
-            fds.push(UnixListener::bind(&socket).unwrap().into());
-        }
         // As in a World's network, but without its namespace.
         let tcp = || {
             let l = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -165,6 +165,14 @@ impl Gateway {
             linux_sys::set_nodelay(l.as_raw_fd()).unwrap();
             l
         };
+        let mut http = None;
+        if config.routes_over_tcp {
+            let l = tcp();
+            http = Some(l.local_addr().unwrap());
+            fds.push(l.into());
+        } else if !config.routes.is_empty() {
+            fds.push(UnixListener::bind(&socket).unwrap().into());
+        }
         let net = (!config.tls_routes.is_empty()).then(|| [tcp(), tcp()]);
         let addrs = net
             .as_ref()
@@ -196,6 +204,7 @@ impl Gateway {
             worker,
             control,
             socket,
+            http,
             net: addrs,
             says,
             _scratch: scratch,
@@ -248,6 +257,13 @@ impl Gateway {
         s
     }
 
+    fn send_tcp(&self, request: &str) -> TcpStream {
+        let mut s = TcpStream::connect(self.http.unwrap()).unwrap();
+        s.set_read_timeout(Some(SOON)).unwrap();
+        s.write_all(request.as_bytes()).unwrap();
+        s
+    }
+
     fn exits_with(&mut self, code: i32) {
         // A TLS connection that has ended may linger for as long as `SOON`.
         assert_eq!(
@@ -265,7 +281,7 @@ fn get(path: &str) -> String {
     format!("GET /api.test{path} HTTP/1.1\r\nhost: gw\r\nconnection: close\r\n\r\n")
 }
 
-fn read_all(mut s: UnixStream) -> String {
+fn read_all(mut s: impl Read) -> String {
     let mut out = String::new();
     s.read_to_string(&mut out).unwrap();
     out
@@ -342,6 +358,10 @@ async fn answer(
             .await?;
         s.write_all(&vec![b'z'; len]).await?;
         s.flush().await?;
+    } else if path.ends_with("/long") {
+        let body = "z".repeat(100_000);
+        let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", body.len());
+        s.write_all((head + &body).as_bytes()).await?;
     } else if path.ends_with("/stream") {
         let start = "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n7d0\r\n";
         s.write_all(format!("{start}{}\r\n", "x".repeat(2000)).as_bytes())
@@ -448,6 +468,43 @@ fn a_request_goes_through_and_the_process_is_isolated() {
     gw.control.shutdown(std::net::Shutdown::Both).unwrap();
     gw.exits_with(0);
     up.all_closed();
+}
+
+/// As in a Namespace World. The gateway closes first and discards what it closes, so it has to wait
+/// for its clients, without a system call that it does not have.
+#[test]
+fn http_routes_over_tcp_lose_nothing() {
+    if !can_run() {
+        return;
+    }
+    let up = Upstream::start();
+    let config = GatewayConfig {
+        routes_over_tcp: true,
+        ..both()
+    };
+    let mut gw = Gateway::ready("tcp", config);
+    // It takes little without reading, so most of the answer waits at the gateway's end.
+    let mut slow = gw.send_tcp(&get("/long"));
+    linux_sys::set_socket_buffers(slow.as_raw_fd(), 4096).unwrap();
+    let (req_id, _) = gw.hear_connect();
+    gw.connected(req_id, up.addr);
+    assert_eq!(gw.hear_event().outcome, AuditOutcome::Allowed);
+    for _ in 0..3 {
+        let client = gw.send_tcp(&get("/v1/x"));
+        let (req_id, route) = gw.hear_connect();
+        assert_eq!(route, RouteIndex::Http(0));
+        gw.connected(req_id, up.addr);
+        assert!(read_all(client).contains("true "));
+        assert_eq!(gw.hear_event().outcome, AuditOutcome::Allowed);
+    }
+    up.all_closed();
+    let mut all = String::new();
+    slow.read_to_string(&mut all).unwrap();
+    // It comes in chunks, whose lengths are not part of it.
+    assert_eq!(all.matches('z').count(), 100_000);
+    // It has not closed its end yet, and the gateway does not wait for that for ever.
+    gw.tell(&ToGateway::Drain);
+    gw.exits_with(0);
 }
 
 /// `CreateWorld` runs on a pool thread that ends when it is idle.

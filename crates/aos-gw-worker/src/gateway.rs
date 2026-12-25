@@ -106,7 +106,7 @@ async fn serve(stream: UnixStream) -> io::Result<()> {
     }
 }
 
-/// What the gateway serves: HTTP over vsock, TLS and DNS in the World's network, or both.
+/// What the gateway serves: HTTP routes, TLS and DNS, or both.
 struct Servers {
     proxy: Option<L1ProxyHandle>,
     tunnels: Option<TunnelHandle>,
@@ -132,7 +132,7 @@ impl Servers {
                 .next()
                 .ok_or_else(|| protocol("a listener is missing"))
         };
-        let vsock = (!config.routes.is_empty()).then(&mut next).transpose()?;
+        let http = (!config.routes.is_empty()).then(&mut next).transpose()?;
         let tunnels = if config.tls_routes.is_empty() {
             None
         } else {
@@ -151,7 +151,7 @@ impl Servers {
             };
             Some(server.spawn())
         };
-        let proxy = vsock
+        let proxy = http
             .map(|l| start_proxy(config, l, Arc::clone(broker), audit))
             .transpose()?;
         Ok(Self { proxy, tunnels })
@@ -173,7 +173,12 @@ fn start_proxy(
     broker: Arc<Broker>,
     audit: Arc<Reporter>,
 ) -> io::Result<L1ProxyHandle> {
-    let listener = GatewayListener::Uds(UnixListener::from_std(listener.into())?);
+    let listener = if config.routes_over_tcp {
+        // As it is: there is no `setsockopt` and no `getsockname` here, and an `ioctl` neither.
+        GatewayListener::Tcp(TcpListener::from_std(listener.into())?, None)
+    } else {
+        GatewayListener::Uds(UnixListener::from_std(listener.into())?)
+    };
     let registry = EpochFenceRegistry::new(config.epoch);
     let slot = SlotId::new("gateway").map_err(io::Error::other)?;
     let key = BindingKey::new(slot, config.world_id, config.epoch);

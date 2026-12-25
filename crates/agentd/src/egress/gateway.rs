@@ -120,8 +120,9 @@ impl WorldEgress {
         world: WorldId,
         share: Arc<Share>,
         approved: Approved,
+        http_over_tcp: bool,
     ) -> aos_gw::Result<Self> {
-        let config = approved.config(world, egress.settings.epoch);
+        let config = approved.config(world, egress.settings.epoch, http_over_tcp);
         let mut labels = Vec::with_capacity(approved.routes.len());
         let mut http = Vec::with_capacity(approved.routes.len());
         for (r, addresses) in approved.routes {
@@ -242,7 +243,7 @@ impl EgressLauncher for WorldEgress {
         // In the order of `GatewayConfig::listeners`.
         let net = listeners.net.into_iter();
         let net = net.flat_map(|n| std::iter::once(n.dns).chain(n.tls));
-        let all = listeners.vsock.into_iter().chain(net).collect();
+        let all = listeners.http.into_iter().chain(net).collect();
         self.start(worker, control.into(), all)
     }
 }
@@ -747,7 +748,7 @@ mod tests {
                 port: 0,
             }];
             let approved = self.egress.approve(&routes, &tls, None).unwrap();
-            let launcher = self.egress.world(world, owner, approved).unwrap();
+            let launcher = self.egress.world(world, owner, approved, false).unwrap();
             let (ours, theirs) = StdUnixStream::pair().unwrap();
             theirs.set_read_timeout(Some(SOON)).unwrap();
             (&theirs)

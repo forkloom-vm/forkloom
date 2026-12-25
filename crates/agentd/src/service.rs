@@ -513,13 +513,9 @@ impl AgentdService {
         if routes.is_empty() && tls_routes.is_empty() {
             return Ok(None);
         }
-        if driver != DriverKind::Firecracker && !routes.is_empty() {
-            return Err(no_egress(
-                "only FIRECRACKER worlds can have HTTP egress routes; others can have TLS routes",
-            ));
-        }
         let egress = self.inner.egress.as_ref().map_err(|why| no_egress(why))?;
-        if !tls_routes.is_empty() {
+        // The HTTP routes of a FIRECRACKER world do without.
+        if driver != DriverKind::Firecracker || !tls_routes.is_empty() {
             self.inner
                 .sandbox
                 .network(driver)
@@ -1872,7 +1868,10 @@ impl WorldService for AgentdService {
             // its first instruction.
             #[cfg(target_os = "linux")]
             let egress = match approved
-                .map(|(gw, a)| gw.world(world_rec.world_id, &req.owner, a))
+                .map(|(gw, a)| {
+                    let tcp = driver != DriverKind::Firecracker;
+                    gw.world(world_rec.world_id, &req.owner, a, tcp)
+                })
                 .transpose()
             {
                 Ok(e) => e.map(Arc::new),

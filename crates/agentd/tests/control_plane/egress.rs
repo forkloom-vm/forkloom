@@ -78,7 +78,7 @@ impl SandboxBackend for GatewayVm {
     fn spawn_world(&self, spec: SpawnWorldSpec) -> Result<(), BackendError> {
         let id = spec.world_id;
         let gateway = spec.egress.as_ref().map(|egress| {
-            let vsock = egress
+            let http = egress
                 .serves_http()
                 .then(|| UnixListener::bind(self.dir.join(id.to_string())).unwrap());
             let tcp = || TcpListener::bind("127.0.0.1:0").unwrap();
@@ -86,7 +86,7 @@ impl SandboxBackend for GatewayVm {
             let first = tls.first().map(|l| (id, l.local_addr().unwrap()));
             self.tls.lock().unwrap().extend(first);
             let listeners = EgressListeners {
-                vsock: vsock.map(Into::into),
+                http: http.map(Into::into),
                 net: first.map(|_| NetListeners {
                     dns: tcp().into(),
                     tls: tls.into_iter().map(Into::into).collect(),
@@ -329,7 +329,7 @@ impl Drop for Live {
 }
 
 #[tokio::test]
-async fn egress_needs_a_gateway_and_http_routes_a_firecracker_world() {
+async fn egress_needs_a_gateway() {
     let env = TestEnv::new("egress-none");
     let svc = env
         .boot_service_with(Arc::new(FirecrackerStub::default()))
@@ -344,7 +344,7 @@ async fn egress_needs_a_gateway_and_http_routes_a_firecracker_world() {
     req.base_frame_id = tree;
     req.driver = DriverKind::Namespace as i32;
     let err = create(&svc, &req).await.unwrap_err();
-    assert_refused(&err, unavailable.0, unavailable.1, "FIRECRACKER");
+    assert_refused(&err, unavailable.0, unavailable.1, "no worker here");
     req.egress.clear();
     req.tls_routes = vec![TlsRoute {
         host: "a.test".into(),
@@ -567,7 +567,7 @@ fn with_tls(disk: &str, key: &str, routes: &[(&str, u32)]) -> CreateWorldRequest
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn tls_routes_need_a_network_and_a_server_of_ones_own() {
+async fn routes_need_a_network_and_tls_routes_a_server_of_ones_own() {
     let Some(live) = Live::new("tls-refused").await else {
         return;
     };
@@ -575,6 +575,11 @@ async fn tls_routes_need_a_network_and_a_server_of_ones_own() {
         async |routes: &[(&str, u32)]| create(&live.svc, &with_tls(&live.disk, "k", routes)).await;
     let err = ask(&[("api.test", 0)]).await.unwrap_err();
     let unavailable = (tonic::Code::Unimplemented, ErrorCode::DriverUnavailable);
+    assert_refused(&err, unavailable.0, unavailable.1, "--fc-net");
+    // Only a FIRECRACKER world has another way to its HTTP routes.
+    let mut http = with_egress(&live.disk, "k", vec![route("api.test", "")]);
+    http.driver = DriverKind::Namespace as i32;
+    let err = create(&live.svc, &http).await.unwrap_err();
     assert_refused(&err, unavailable.0, unavailable.1, "--fc-net");
 
     live.vm.net.store(true, Ordering::SeqCst);

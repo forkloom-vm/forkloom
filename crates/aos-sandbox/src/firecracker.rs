@@ -1110,13 +1110,13 @@ mod linux_impl {
             let net = self.create_netns(&world.netns, h, tls_ports)?;
             if let Some(egress) = egress {
                 // Before the jailer: no process of H exists yet that could swap the socket.
-                let vsock = egress
+                let http = egress
                     .serves_http()
                     .then(|| bind_egress_socket(&world.dir.join("root"), h))
                     .transpose()
                     .map_err(|e| SandboxError::spawn("bind_egress_socket", e))?
                     .map(Into::into);
-                world.egress = Some(egress.launch(EgressListeners { vsock, net })?);
+                world.egress = Some(egress.launch(EgressListeners { http, net })?);
             }
             let fsize = disk_size.max(cfg.mem_mib.saturating_mul(1 << 20));
             let root_fd = self.start_jailer(world, name, h, &limits, fsize, &Abort::default())?;

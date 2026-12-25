@@ -158,8 +158,7 @@ pub struct SpawnWorldSpec {
     pub handshake_timeout: Duration,
     /// Additional CLI arguments passed to `aos-guest` (besides `--socketpair-fd 3`).
     pub extra_guest_args: Vec<String>,
-    /// Starts the World's egress gateway, which must have TLS routes and nothing else. Without it
-    /// the World reaches nothing outside itself.
+    /// Starts the World's egress gateway. Without it the World reaches nothing outside itself.
     #[cfg(target_os = "linux")]
     pub egress: Option<std::sync::Arc<dyn crate::egress::EgressLauncher>>,
 }
@@ -260,18 +259,13 @@ impl SpawnWorldSpec {
             ));
         }
         #[cfg(target_os = "linux")]
-        if let Some(egress) = &self.egress {
-            // Otherwise the listeners would be on the host's own `lo`.
-            if !self.enable_userns || self.netns_mode != NetnsMode::IsolatedLoopback {
-                return Err(SandboxError::InvalidConfig(
-                    "egress needs a user namespace and an isolated network namespace".to_owned(),
-                ));
-            }
-            if egress.serves_http() || egress.tls_ports().is_empty() {
-                return Err(SandboxError::InvalidConfig(
-                    "a namespace world has TLS routes only".to_owned(),
-                ));
-            }
+        // Otherwise the listeners would be on the host's own `lo`.
+        if self.egress.is_some()
+            && (!self.enable_userns || self.netns_mode != NetnsMode::IsolatedLoopback)
+        {
+            return Err(SandboxError::InvalidConfig(
+                "egress needs a user namespace and an isolated network namespace".to_owned(),
+            ));
         }
         Ok(())
     }

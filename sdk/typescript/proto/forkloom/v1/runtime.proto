@@ -413,8 +413,9 @@ message CreateWorldRequest {
   map<string, string> labels = 4;
   uint64 lease_ttl_ms = 5;
   IdempotencyKey idempotency_key = 6;
-  // What a FIRECRACKER world may reach through http://127.0.0.1:19080/<host>[:<port>]/<path>;
-  // at most 64 routes. Empty: nothing. Never inherited from the base frame. Since api_minor 6.
+  // What the world may reach through http://127.0.0.1:19080/<host>[:<port>]/<path>; at most 64
+  // routes. Empty: nothing. Never inherited from the base frame. Since api_minor 6; daemons
+  // before v0.3 refuse it for NAMESPACE worlds.
   repeated EgressRoute egress = 7;
   // TLS servers the world may connect to directly, by name; at most 64, with at most 8 different
   // ports. For FIRECRACKER worlds the daemon must run with --fc-net. The connections are passed
