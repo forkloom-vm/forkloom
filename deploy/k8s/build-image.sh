@@ -7,11 +7,12 @@ image=${1:?usage: build-image.sh <name:tag> [options of docker build...]}
 shift
 cd "$(dirname "$0")/../.."
 target=x86_64-unknown-linux-musl
-cargo build --locked --release --target "$target" -p agentd -p aos-cli -p aos-guest -p aos-unpack
+cargo build --locked --release --target "$target" \
+  -p agentd -p aos-cli -p aos-guest -p aos-gw-worker -p aos-unpack
 context=$(mktemp -d)
 trap 'rm -rf "$context"' EXIT
 out=${CARGO_TARGET_DIR:-target}/$target/release
 cp deploy/k8s/Dockerfile "$context"
 # Not only for root, whatever the umask is.
-install -m 755 "$out"/{agentd,aos,aos-guest,aos-unpack} "$context"
+install -m 755 "$out"/{agentd,aos,aos-guest,aos-gw-worker,aos-unpack} "$context"
 "${DOCKER:-docker}" build -t "$image" "$@" "$context"

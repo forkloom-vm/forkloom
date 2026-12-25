@@ -523,8 +523,8 @@ class ForkloomClient:
         """Create a stateful sandbox World from a Base Frame (`WorldService.CreateWorld`).
 
         ``egress`` lists the HTTPS upstreams a Firecracker World may use through the gateway's
-        proxy, ``tls_routes`` the names it may open TLS connections to by itself; without both the
-        World has no network. The World can send anything to a host in ``tls_routes``.
+        proxy, ``tls_routes`` the names any World may open TLS connections to by itself; without
+        both the World has no network. The World can send anything to a host in ``tls_routes``.
         """
         self._ensure_negotiated(timeout=timeout)
         egress = list(egress)

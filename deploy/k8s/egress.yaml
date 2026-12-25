@@ -1,0 +1,11 @@
+# The servers that the worlds of each owner may connect to; README.md says more. An owner that is not
+# in `owners` has none. agentd reads the file whenever a world is made; a change gets there within
+# about a minute and a half, and is for new worlds only.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: forkloom-egress
+  namespace: forkloom-system
+stringData:
+  egress.json: |
+    {"owners": {}}

@@ -44,16 +44,18 @@ spec:
             - --container-cgroup
             - --guest-agent-host-bin=/var/lib/forkloom/bin/aos-guest
             - --owners-file=/etc/forkloom/owners.json
-            # Memory: agentd keeps the reserve; the rest of the container's limit is given out in
-            # whole places, one for each running world, import or materialization:
-            #   (8 GiB - 1 GiB) / 1 GiB = 7 places.
-            # Leave places for imports, and let no owner have all of the others:
-            #   two owners with 3 worlds each, and one import.
+            # Through `..data`, because the file itself is a symbolic link, which agentd refuses.
+            - --gateway-config=/etc/forkloom-egress/..data/egress.json
+            # Memory: agentd keeps the reserve. The rest of the container's limit is given out:
+            # 1024 MiB to each running world, import or materialization, and 256 MiB more to a world
+            # with a network. Leave some for imports, and let no owner have all of the rest:
+            #   two owners with 2 worlds each, all with a network, and two imports:
+            #   4 x 1280 MiB + 2 x 1024 MiB = 8 GiB - 1 GiB.
             - --agentd-memory-reserve-mib=1024
             - --world-memory-max-mib=1024
             - --unpack-memory-max-mib=1024
             - --materialize-memory-max-mib=1024
-            - --max-worlds-per-owner=3
+            - --max-worlds-per-owner=2
           resources:
             requests: {cpu: "1", memory: 8Gi}
             limits: {memory: 8Gi}
@@ -74,6 +76,7 @@ spec:
             - {name: bin, mountPath: /var/lib/forkloom/bin, readOnly: true}
             # A directory, not a subPath: that would never change.
             - {name: owners, mountPath: /etc/forkloom, readOnly: true}
+            - {name: egress, mountPath: /etc/forkloom-egress, readOnly: true}
       volumes:
         - name: run
           emptyDir: {}
@@ -91,3 +94,6 @@ spec:
           hostPath: {path: /etc/systemd/system/cri-containerd-.scope.d/50-forkloom.conf, type: File}
         - name: owners
           configMap: {name: forkloom-owners}
+        # Without it no world has a network.
+        - name: egress
+          secret: {secretName: forkloom-egress, defaultMode: 0400, optional: true}

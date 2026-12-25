@@ -2,12 +2,13 @@
 
 `agentd` runs as a DaemonSet on the nodes you choose. Each business namespace is an *owner*: its Pods get a socket of their own, through which they see and use only their own frames and worlds.
 
-On Kubernetes there are `NAMESPACE` worlds only: they share the node's kernel, have no network, and a checkpoint holds files, not running processes. `FIRECRACKER` worlds, `Volatile` checkpoints and `MaterializeBlock` are not available.
+On Kubernetes there are `NAMESPACE` worlds only: they share the node's kernel, can connect to nothing but [the TLS servers you allow](#let-worlds-use-the-network), and a checkpoint holds files, not running processes. `FIRECRACKER` worlds, `Volatile` checkpoints and `MaterializeBlock` are not available.
 
 | File | What it is |
 | :--- | :--- |
 | `namespace.yaml` | The namespace of `agentd`, `forkloom-system` |
 | `owners.yaml` | The list of owners |
+| `egress.yaml` | The servers each owner's worlds may connect to: none, until you list some |
 | `daemonset.yaml` | `agentd` itself |
 | `policy.yaml` | What Pods in an owner's namespace may ask for |
 | `example-client.yaml` | An owner's namespace and a Pod in it |
@@ -56,19 +57,20 @@ What it means for the node's other containers: they are still killed as a whole 
 ```bash
 ./build-image.sh REGISTRY/forkloom-agentd:TAG && docker push REGISTRY/forkloom-agentd:TAG
 # put that name into daemonset.yaml (twice) and example-client.yaml, and look at the memory in the former
-kubectl apply -f namespace.yaml -f policy.yaml -f owners.yaml -f daemonset.yaml
+kubectl apply -f namespace.yaml -f policy.yaml -f owners.yaml -f egress.yaml -f daemonset.yaml
 kubectl -n forkloom-system exec ds/agentd -- aos version
 ```
 
 ### Memory
 
-`agentd` keeps `--agentd-memory-reserve-mib` of the container's memory limit. The rest is given out in whole places: a world or an import starts only if its own limit still fits, and is refused with `RESOURCE_EXHAUSTED` otherwise. So no owner can use up what another one was promised.
+`agentd` keeps `--agentd-memory-reserve-mib` of the container's memory limit. The rest is given out: a world or an import starts only if its own limit still fits, and is refused with `RESOURCE_EXHAUSTED` otherwise. So no owner can use up what another one was promised.
 
-    places = (limit - reserve) / --world-memory-max-mib
+    limit = reserve + worlds x --world-memory-max-mib + worlds with a network x 256 MiB
+                    + imports at the same time x --unpack-memory-max-mib
 
-Set `--max-worlds-per-owner` so that one owner cannot have all places, and leave places for imports. A world's place is free again when the world is gone, not when its processes are.
+Set `--max-worlds-per-owner` so that one owner cannot have everything, and leave room for imports. What a world has is free again when the world is gone, not when its processes are.
 
-If the kubelet has a `podPidsLimit`, it must be at least 512 (`--world-pids-max`) for each place, and 1024 for `agentd`.
+If the kubelet has a `podPidsLimit`, it must be at least 512 (`--world-pids-max`) for each world and import, and 1024 for `agentd`.
 
 ## Add an owner
 
@@ -79,6 +81,35 @@ If the kubelet has a `podPidsLimit`, it must be at least 512 (`--world-pids-max`
 Frames and worlds are on one node and do not move. If more than one node has the label, keep each client on the node that has its frames.
 
 A world ends when its lease does: ten minutes after it was made, or `lease_ttl_ms`, unless its client renews it with `RenewWorldLease`; running a command does not renew it, but a command that runs may finish first (`timeout_ms`, at most an hour). So the place of a world whose client is gone becomes free again, the sooner the shorter the lease.
+
+## Let worlds use the network
+
+A world has a network only if the request that makes it names servers: `aos world create --allow-tls pypi.org`, or `tls_routes` in the SDKs. An owner can only name what `egress.yaml` lists for it. For example, for `pip` and a Git server of your own:
+
+```json
+{
+  "owners": {
+    "team-a": {"upstreams": ["pypi.org:443", "files.pythonhosted.org:443", "git.corp.example:443"]}
+  },
+  "private_upstreams": ["git.corp.example:443"]
+}
+```
+
+- `owners`: exact names with their ports, no wildcards. A name that a server redirects to needs its own entry.
+- `private_upstreams`: those of them that have private addresses (RFC 1918 or ULA). Without this, a name that leads to one is refused.
+- `upstream_addresses`: single addresses for a name whose addresses are refused even then, such as a cloud's own package mirror at a link-local address: `{"mirrors.cloud.example:443": ["169.254.0.3"]}`. The clouds' metadata services cannot be listed.
+
+`kubectl apply -f egress.yaml` is all it takes; `agentd` need not restart. **A change is for new worlds only: to take a server away from a world that runs, destroy the world.**
+
+Before you allow something:
+
+- **A server that is allowed can be sent anything.** The connection is encrypted between the world and the server, and `agentd` sees only the name: whoever may use `github.com` may also upload to it.
+- **The connections come from `agentd`'s Pod.** The NetworkPolicies of an owner's namespace do not apply to its worlds. For one more limit put a NetworkPolicy on `forkloom-system`; it has to let `agentd` ask the cluster's DNS.
+- Only TLS works, over TCP and to names: no plain HTTP, no SSH, no QUIC or other UDP, no bare addresses. A program finds a server by its name as usual; any other name does not exist.
+- The world checks the server's certificate itself. If it comes from a private CA, the image must trust that CA.
+- `agentd` looks names up exactly as they are listed: search domains and names from `/etc/hosts` do not apply. A Service of the cluster is `NAME.NAMESPACE.svc.cluster.local`, and must be in `private_upstreams` too.
+- The worlds of one owner can have 64 connections being opened at the same time; more fail.
+- `agentd` keeps an encrypted record of the connections in `/var/lib/forkloom/meta/audit`, at most 64 MiB for each world and only as long as the world exists. While less than 1 GiB is free there, there are no new connections.
 
 ## Update
 
@@ -96,7 +127,7 @@ kubectl -n forkloom-system delete pod -l app.kubernetes.io/name=forkloom-agentd 
 - `policy.yaml` holds for namespaces with the label `forkloom.dev/owner=true`. Whoever can change the labels of namespaces can switch it off: give no one but cluster administrators `update` or `patch` on `namespaces`.
 - **All other namespaces must enforce the Baseline Pod Security Standard or a stricter one.** A Pod that may mount any `hostPath` can mount any owner's directory.
 - The policy looks at Pods, not at volumes behind a claim. A PersistentVolume of type `hostPath` or `local` reaches the node as well; only cluster administrators may create PersistentVolumes.
-- An owner's namespace cannot enforce Baseline because of its `hostPath`. The policy stands in for it: apart from that one `hostPath`, it refuses what Baseline refuses in volumes, privileges, capabilities (it allows none to be added), host namespaces, host ports, `procMount`, sysctls and SELinux options. It does not cover seccomp and AppArmor options, or the `host` of probes and lifecycle hooks, which Baseline refuses since Kubernetes 1.34.
+- An owner's namespace cannot enforce Baseline because of its `hostPath`. The policy stands in for it: apart from that one `hostPath`, it refuses what Baseline refuses in volumes, privileges, capabilities (it allows none to be added), host namespaces, host ports, `procMount`, sysctls (only those that Baseline allows in every version since 1.30, so fewer than a newer one does) and SELinux options (`level` is free, as in Baseline). Windows Pods with `hostProcess` are refused because they need `hostNetwork`; that is not tested. It does not cover seccomp and AppArmor options, or the `host` of probes and lifecycle hooks, which Baseline refuses since Kubernetes 1.34.
 
 ## When something is wrong
 
@@ -108,6 +139,10 @@ kubectl -n forkloom-system delete pod -l app.kubernetes.io/name=forkloom-agentd 
 | `agentd` ends with `... are on the same filesystem` | `/var/lib/forkloom/meta` is on Btrfs |
 | Client Pod waits, `FailedMount ... /run/forkloom/owners/...` | The namespace is not in `owners.yaml`, or `agentd` does not run on this node |
 | `OWNER_MISMATCH` | The request names another owner; for `aos` set `FORKLOOM_OWNER` |
-| `no memory for another world or import` | All places are taken |
+| `no memory for another world or import` | All memory is given out |
+| `... is not allowed for this owner` | `egress.yaml` does not list this name with this port for the owner |
+| `the administrator's egress configuration is not valid` | There is no Secret `forkloom-egress`, or a mistake in it; `agentd`'s log says which |
+| In a world, a name that is allowed does not connect | Its address is private and not in `private_upstreams`, or `agentd`'s Pod cannot reach it |
+| In a world, `certificate verify failed` | The image does not trust the CA of the server |
 | `owner "..." has N running worlds` | `--max-worlds-per-owner` |
 | `agentd` ran before and its last state says `OOMKilled` with exit code 0 | containerd says so once any sandbox has met its limit. If that also ended `agentd`, `50-forkloom.conf` has no effect: see the check above |

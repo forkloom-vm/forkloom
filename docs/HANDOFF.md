@@ -55,7 +55,7 @@ cp target/x86_64-unknown-linux-musl/release/aos-guest $R/sbin/init
 # 否则用 --unpack-worker-bin 指定；cargo 构建产物在 target/x86_64-unknown-linux-musl/release/，
 # 不在 agentd 旁边，测试经 FORKLOOM_UNPACK_WORKER 或该默认路径找到它。
 cargo build -p aos-unpack --locked --release --target x86_64-unknown-linux-musl --features fake-worker
-# 出网网关 worker（S5；带 egress 的 Firecracker World 必需）。agentd 默认在自身可执行文件同目录找
+# 出网网关 worker（S5；带 egress 或 tls_routes 的 World 必需）。agentd 默认在自身可执行文件同目录找
 # aos-gw-worker，否则用 --gateway-worker-bin 指定；测试经 FORKLOOM_GATEWAY_WORKER 或上面的构建目录找到它
 cargo build -p aos-gw-worker --locked --release --target x86_64-unknown-linux-musl
 # OCI 导入的实机测试用两个真实镜像（仓库之外；未设置下面的环境变量时打印 skipping）
@@ -349,7 +349,7 @@ python3 -m venv ~/work/forkloom-vm/venv
      | 参数 | 默认 | 说明 |
      |---|---|---|
      | `--gateway-worker-bin` | 与 `agentd` 同目录的 `aos-gw-worker` | 静态网关程序；不可用时 `agentd` 告警后照常启动，只是拒绝带 `egress` 的请求 |
-     | `--gateway-config` | 无 | 凭证、`private_upstreams` 与 `extra_ca_file`；须为 root 所有且组和其他用户无任何权限。每次 `CreateWorld` 重新读取，已运行的 World 继续用旧值 |
+     | `--gateway-config` | 无 | 凭证、`private_upstreams`、`upstream_addresses`、`owners`（后两项见第 17 项）与 `extra_ca_file`；须为 root 所有且组和其他用户无任何权限。每次 `CreateWorld` 重新读取，已运行的 World 继续用旧值 |
      | `--audit-dir` | `<meta-dir>/audit` | 加密的出网审计，宜放在单独的盘上 |
 
      ```json
@@ -363,7 +363,7 @@ python3 -m venv ~/work/forkloom-vm/venv
      }
      ```
 
-     `private_upstreams` 只为列出的 `host:port` 放行回环、RFC 1918 与 ULA 地址；链路本地与云元数据地址始终拒绝。
+     `private_upstreams` 只为列出的 `host:port` 放行回环、RFC 1918 与 ULA 地址；链路本地地址要用 `upstream_addresses` 逐个列出，云元数据地址始终拒绝。
    - **使用时要知道的行为**：
      - Checkpoint 会中断正在进行的请求，客户端须自己重试；Checkpoint 之后可以立即发新请求；
      - 路由不记录在帧里：从快照创建的 World 只有它自己的请求里写明的 `egress`；
@@ -380,12 +380,12 @@ python3 -m venv ~/work/forkloom-vm/venv
      - `agentd` 的打开文件数上限低于 1024 时不提供出网。
    - **验证**：`linux_cold_fork_e2e` 的 `live_egress_*`（真实客体、真实网关、本地 HTTPS 上游），`control_plane` 的 `egress` 模块（真实网关，不启动 VM），`agentd` 单元测试中 `egress::gateway` 的违规网关用例。
 
-14. **Firecracker World 的 L3 网络：按域名放行 TLS（R-030 设计，R-031、R-032 实现）**：
+14. **Firecracker World 的 L3 网络：按域名放行 TLS（R-030 设计，R-031、R-032 实现；Namespace World 见第 17 项）**：
    - **放行一个域名，等于允许沙箱里的代码向它发送任何数据。** 例如放行 `github.com`，不可信代码就能把数据推到别人的仓库。网关不解密，不能限制路径或方法；需要这类控制，或需要注入凭证时，用第 13 项的 `egress`。
    - **用途**：`pip`、`npm`、经 HTTPS 的 `git` 等自己建立 TLS 连接的程序，无需改配置或安装 CA。
    - **接口**（`api_minor = 7`）：
      - `CreateWorldRequest.tls_routes`：至多 64 条，每条含 `host`（精确 DNS 名，不接受 IP 与通配符）与 `port`（省略即 443，不能是 53，不同端口至多 8 个）。CLI 为 `aos world create --allow-tls pypi.org --allow-tls files.pythonhosted.org`（可写 `host:port`），SDK 为 `tls_routes=[TlsRoute(host="pypi.org")]` / `tlsRoutes: [{ host: "pypi.org" }]`。可与 `egress` 同时使用；`agentd` 低于 7 时拒绝发送；
-     - 共享平台分配给任何人的域名（`*.github.io`、`*.cloudfront.net` 等）、重复或格式有误的条目返回 `INVALID_ARGUMENT`；Namespace World 或本机未启用网卡返回 `UNIMPLEMENTED` + `DRIVER_UNAVAILABLE`；其余错误与 `egress_state` 同第 13 项。
+     - 共享平台分配给任何人的域名（`*.github.io`、`*.cloudfront.net` 等）、重复或格式有误的条目返回 `INVALID_ARGUMENT`；Firecracker World 而本机未启用网卡时返回 `UNIMPLEMENTED` + `DRIVER_UNAVAILABLE`；其余错误与 `egress_state` 同第 13 项。
    - **新参数 `--fc-net`**（默认关闭）：
      - 开启后每个 Firecracker World 都有网卡，没有路由的 World 什么也连不上；
      - 需要 `/dev/net/tun`、nf_tables（`inet` 与 `arp` 族）与 `nft` 命令。启动时完整试建一次，失败则告警并按未启用处理；
@@ -421,13 +421,36 @@ python3 -m venv ~/work/forkloom-vm/venv
 
 16. **在 Kubernetes 上部署（R-036 设计，R-038 实现）**：
    - **用法**：清单、镜像的构建方法与说明都在 `deploy/k8s/`，以其中的 `README.md` 为准（面向集群管理员）。没有发布镜像，须自行构建。每个业务命名空间是一个属主（第 15 项），其 Pod 不需要特权。
-   - **只有 Namespace World**：与节点共用内核、没有网络，Checkpoint 只保存文件。`FIRECRACKER`、`Volatile` 与 `MaterializeBlock` 不可用。
+   - **只有 Namespace World**：与节点共用内核，只能连接管理员放行的 TLS 服务器（第 17 项），Checkpoint 只保存文件。`FIRECRACKER`、`Volatile` 与 `MaterializeBlock` 不可用。
    - **新参数 `--container-cgroup`**：`agentd` 作为容器的第一个进程运行时使用。它把自己移进容器 cgroup 的 `init` 子组，World 与 worker 放进 `forkloom` 子组，并挂载一份完整的 `/proc`（内核要求，World 看不到它）；需要 cgroup v2 命名空间、内存上限与 `CAP_SYS_ADMIN`。不在这样的容器里时拒绝启动，且不改动任何东西。
    - **内存按承诺分配**：容器上限减去 `--agentd-memory-reserve-mib`（1024），其余按每个 World 与 worker 的 `memory.max` 整份分配，不够就返回 `RESOURCE_EXHAUSTED`；cgroup 确实删除后才归还。因此一个属主用满自己的内存，不会让别的属主或 `agentd` 被杀。`--allow-memory-overcommit` 关闭这项检查。
    - **每个节点要装一个 systemd 设置**（`50-forkloom.conf`）：较新的 runc（实测 1.6.0；1.4.4 与 1.5.2 也含同一改动）与 systemd 253–258 搭配时有一个上游缺陷（`opencontainers/cgroups#112`，2026-12-24 时未修复）：任何一个沙箱超出内存，整个 `agentd` 容器都会被停止。缺少该文件的节点上 `agentd` 的 Pod 不会启动；对节点上其他容器的影响见 `deploy/k8s/README.md`。
    - **停止**：`agentd` 收到 SIGTERM 或 SIGINT 后，立即关闭各属主的套接字，管理套接字的请求最多再执行 `--shutdown-grace-secs`（10）秒，之后至多 5 秒退出。不用 `--container-cgroup` 时同样如此。
    - **更新或重启节点会结束该节点上的全部 World**，帧保留。客户端不用重新挂载，等新套接字出现后从帧继续。
    - **验证**：`linux_cold_fork_e2e` 的 `container` 模块（用 `unshare` 模拟容器）。另在两套单节点 K3s 上手工实测（2026-12-24，Ubuntu 24.04，Linux 6.8，systemd 255；Kubernetes 1.30.8 与 1.37.4）：安装、隔离、冒充、内存用尽、准入策略、更新与重启节点。未测：多节点、CRI-O、SELinux enforcing。
+
+17. **Namespace World 的网络：按域名放行 TLS（R-040 设计，R-041 实现）**：
+   - **用法与 Firecracker World 相同**（第 14 项）：`tls_routes`、`aos world create --allow-tls`。不需要 `--fc-net`、KVM、tap 或 nftables；需要 `aos-gw-worker` 与本版本的 `aos-guest`（旧的不认识 `--dns-fds`，带路由的 World 起不来，不带路由的不受影响）。`egress`（L1，带凭证的 HTTP 路由）仍只有 Firecracker 支持，Namespace World 使用时返回 `UNIMPLEMENTED` + `DRIVER_UNAVAILABLE`；计划在 R-042 支持。
+   - **属主能连什么由 `--gateway-config` 决定，默认什么都不能连**。经属主套接字的请求，域名与凭证都必须列在 `owners` 里；管理套接字不受限制。名单对两种 World 都有效，**升级后，已经在用属主套接字的 Firecracker World 也要先列名单**：
+
+     ```json
+     {
+       "owners": {
+         "team-a": {"upstreams": ["pypi.org:443", "git.corp.example:443"], "credentials": ["openai"]}
+       },
+       "private_upstreams": ["git.corp.example:443"],
+       "upstream_addresses": {"mirrors.cloud.example:443": ["169.254.0.3"]}
+     }
+     ```
+
+     - 不在名单里返回 `INVALID_ARGUMENT`（"is not allowed for this owner"）。文件有误时，属主只看到"管理员的配置无效"，细节在 `agentd` 的日志里，因为其中可能有别的属主的名字；
+     - `upstream_addresses` 为一个 `host:port` 放行确切的地址，用于云厂商放在链路本地地址上的镜像站；已知的云元数据地址不能列。一个名字解析出的**所有**地址都要被允许，否则拒绝连接；
+     - 修改只影响之后创建的 World。要立即收回，须销毁正在运行的 World。
+   - **`agentd` 按原样查找域名**：不套用 `/etc/resolv.conf` 的搜索域，`/etc/hosts` 里的普通条目也不再起作用。这同样适用于 Firecracker World；以前靠 hosts 条目指路的部署，要改用真正的 DNS。
+   - **份额**：一个属主的全部 World 合计至多 64 个正在建立的连接、2 个解析线程（全部属主合计 256 与 8）。
+   - **内存**：每个联网的 World 另计 256 MiB：网关进程至多 176 MiB，其余 80 MiB 是它的上游套接字（由 `agentd` 创建，内核记在 `agentd` 名下）。使用 `--container-cgroup` 时计入容器的总额。
+   - **限制**：与第 14 项相同（只有到域名的 TLS；放行一个域名等于允许向它发送任何数据；私有 CA 要装进镜像）。连接从 `agentd` 所在的网络发出，在 Kubernetes 里业务命名空间的 NetworkPolicy 管不到它。镜像里的 `/etc/resolv.conf` 若不是普通文件或不存在的文件（例如目录，或指向别的挂载点的链接），带路由的 World 不能启动。
+   - **验证**：`linux_cold_fork_e2e` 的 `live_namespace_*`（真实网关与本地 HTTPS 上游，glibc 与 musl 镜像各一），`linux_hardening_tests` 的 `net` 模块，`control_plane` 的 `egress` 模块，`agentd` 单元测试的 `egress::config` 与 `egress::gateway`。
 
 ## 三、下一阶段任务清单（Next：Phase 2 — Firecracker Live Hot-Fork Engine `v0.5`）
 

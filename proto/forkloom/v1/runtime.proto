@@ -416,10 +416,11 @@ message CreateWorldRequest {
   // What a FIRECRACKER world may reach through http://127.0.0.1:19080/<host>[:<port>]/<path>;
   // at most 64 routes. Empty: nothing. Never inherited from the base frame. Since api_minor 6.
   repeated EgressRoute egress = 7;
-  // TLS servers a FIRECRACKER world may connect to directly, by name; at most 64, with at most 8
-  // different ports. The daemon must run with --fc-net. The connections are passed through and
-  // not decrypted: whatever a listed server accepts can be sent to it. Empty: none. Never
-  // inherited from the base frame. Since api_minor 7.
+  // TLS servers the world may connect to directly, by name; at most 64, with at most 8 different
+  // ports. For FIRECRACKER worlds the daemon must run with --fc-net. The connections are passed
+  // through and not decrypted: whatever a listed server accepts can be sent to it. Empty: none.
+  // Never inherited from the base frame. Since api_minor 7; daemons before v0.3 refuse it for
+  // NAMESPACE worlds.
   repeated TlsRoute tls_routes = 8;
 }
 
