@@ -460,6 +460,7 @@ enum End {
     Complete,
     /// This side broke off.
     Client,
+    /// This side did, or did not take everything in time.
     Upstream,
     Idle,
     /// The gateway is draining, or gone.
@@ -512,7 +513,7 @@ async fn pass_through(
             sleep_until(last + shared.limits.idle).await;
         }
     };
-    let how = tokio::select! {
+    let mut how = tokio::select! {
         r = async { tokio::try_join!(up, down) } => match r {
             Ok(_) => End::Complete,
             Err(end) => end,
@@ -529,10 +530,13 @@ async fn pass_through(
                 sleep(CONFIRM_POLL).await;
             }
         };
-        tokio::select! {
-            _ = timeout(shared.limits.linger, confirmed) => {}
-            () = shared.cut.cancelled() => {}
-        }
+        how = tokio::select! {
+            r = timeout(shared.limits.linger, confirmed) => match r {
+                Ok(()) => End::Complete,
+                Err(_) => End::Upstream,
+            },
+            () = shared.cut.cancelled() => End::Cut,
+        };
     }
     how
 }

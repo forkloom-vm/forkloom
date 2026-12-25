@@ -392,17 +392,13 @@ async fn an_upstream_that_ends_first_and_reads_slowly_gets_everything() {
     assert_eq!(gw.event().await.3, Some(EventDetail::TunnelClosed));
 }
 
+/// A connection that both sides have ended, to an upstream that has not read what it was sent.
 #[cfg(target_os = "linux")]
-#[tokio::test]
-async fn an_upstream_that_never_reads_is_given_up() {
+async fn ended_but_unread(limits: TunnelLimits) -> (Gw, TcpStream, TcpStream) {
     let l = TcpSocket::new_v4().unwrap();
     l.set_recv_buffer_size(4096).unwrap();
     l.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let l = l.listen(1).unwrap();
-    let limits = TunnelLimits {
-        linger: Duration::from_millis(600),
-        ..TunnelLimits::default()
-    };
     let mut gw = gateway(Ok(l.local_addr().unwrap()), limits, 64);
     let mut client = connect(gw.tls[0], &hello("api.test")).await;
     let (mut up, _) = timeout(SOON, l.accept()).await.unwrap().unwrap();
@@ -413,11 +409,44 @@ async fn an_upstream_that_never_reads_is_given_up() {
     assert_eq!(gw.event().await.3, Some(EventDetail::TunnelOpened));
     let early = timeout(Duration::from_millis(300), gw.events.recv()).await;
     assert!(early.is_err(), "{early:?}");
-    assert_eq!(gw.event().await.3, Some(EventDetail::TunnelClosed));
+    (gw, client, up)
+}
+
+/// What it did not take is lost, so the connection did not end well.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_upstream_that_never_reads_is_given_up() {
+    let limits = TunnelLimits {
+        linger: Duration::from_millis(600),
+        ..TunnelLimits::default()
+    };
+    let (mut gw, _client, mut up) = ended_but_unread(limits).await;
+    let e = gw.event().await;
+    assert_eq!(
+        (e.2, e.3),
+        (AuditOutcome::UpstreamError, Some(EventDetail::TunnelClosed))
+    );
     let end = timeout(SOON, up.read_to_end(&mut Vec::new()))
         .await
         .unwrap();
     assert_eq!(end.unwrap_err().kind(), std::io::ErrorKind::ConnectionReset);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn draining_gives_up_an_upstream_that_does_not_read() {
+    let limits = TunnelLimits {
+        linger: Duration::from_secs(60),
+        drain: Duration::from_millis(100),
+        ..TunnelLimits::default()
+    };
+    let (mut gw, _client, _up) = ended_but_unread(limits).await;
+    gw.server.drain();
+    let e = gw.event().await;
+    assert_eq!(
+        (e.2, e.3),
+        (AuditOutcome::LimitExceeded, Some(EventDetail::Draining))
+    );
 }
 
 #[cfg(target_os = "linux")]
