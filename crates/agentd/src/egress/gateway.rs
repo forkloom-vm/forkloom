@@ -23,7 +23,9 @@ use aos_gw::{
 };
 use aos_sandbox::SandboxError;
 use aos_sandbox::egress::{EgressGuard, EgressLauncher, EgressListeners};
-use aos_sandbox::gateway_worker::{GatewayWorker, GatewayWorkerConfig};
+use aos_sandbox::gateway_worker::{
+    GATEWAY_CGROUP_PREFIX, GATEWAY_SOCKETS_MEMORY, GatewayWorker, GatewayWorkerConfig,
+};
 use aos_sandbox::linux_sys::{fix_socket_buffers, send_with_fd, send_with_fds};
 use aos_types::WorldId;
 use tokio::io::Interest;
@@ -52,7 +54,8 @@ const MAX_OVER_RATE: u32 = 200;
 const OVER_RATE_WINDOW: Duration = Duration::from_secs(10);
 
 /// `SO_RCVBUF` and `SO_SNDBUF` of an upstream connection that is passed through; the kernel
-/// doubles them. A guest that stops reading fills these, and they are not charged to its World.
+/// doubles them. A guest that stops reading fills these, and they are not charged to its World:
+/// see [`GATEWAY_SOCKETS_MEMORY`].
 const TLS_BUFFERS: (i32, i32) = (512 * 1024, 128 * 1024);
 
 /// The gateway's process.
@@ -215,8 +218,13 @@ impl EgressLauncher for WorldEgress {
                 worker_bin: settings.worker_bin.clone(),
                 cgroup_root: settings.cgroup_root.clone(),
                 epoch: settings.epoch.get(),
-                cgroup_name: format!("g-{}", self.world),
-                memory_max: DEFAULT_GATEWAY_MEMORY_MAX,
+                cgroup_name: format!("{GATEWAY_CGROUP_PREFIX}{}", self.world),
+                // Without requests to scan there is room for the sockets in it.
+                memory_max: if self.serves_http() {
+                    DEFAULT_GATEWAY_MEMORY_MAX
+                } else {
+                    DEFAULT_GATEWAY_MEMORY_MAX - GATEWAY_SOCKETS_MEMORY
+                },
                 memory_total: settings.memory_total,
                 spawn_timeout: SPAWN_TIMEOUT,
                 stop_timeout: STOP_TIMEOUT,

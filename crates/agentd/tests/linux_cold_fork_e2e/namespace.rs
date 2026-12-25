@@ -6,6 +6,7 @@
 use agentd::error::decode_error_detail;
 use agentd::proto::world_service_client::WorldServiceClient;
 use agentd::proto::*;
+use aos_sandbox::gateway_worker::GATEWAY_SOCKETS_MEMORY;
 use tonic::transport::Channel;
 
 use super::container::Pod;
@@ -287,9 +288,64 @@ async fn live_namespace_gateways_count_as_memory_of_the_container() {
     destroy(&c, plain).await;
     let w = create(&c, &base, "api.test", port).await.unwrap();
     assert_eq!(cgroups(), 2);
-    let (code, _) = create(&c, &base, "", 0).await.unwrap_err();
+    let (code, why) = create(&c, &base, "", 0).await.unwrap_err();
     assert_eq!(code, ErrorCode::ResourceExhausted);
+    assert!(why.contains("512 of 512 MiB are in use"), "{why}");
     done(&c, sh(&w, "/bin/busybox nslookup -type=a api.test")).await;
     destroy(&c, w).await;
     assert_eq!(cgroups(), 0);
+}
+
+/// `agentd` makes the connections to upstreams, so the kernel charges their buffers to it. They are
+/// part of what is promised for a gateway.
+#[test]
+fn live_namespace_connections_take_no_more_of_agentds_memory_than_was_promised() {
+    let Some(mut h) = E2eHarness::new() else {
+        return;
+    };
+    let pod = Pod::new(&(2048u64 << 20).to_string());
+    h.agentd_wrapper = pod.wrapper(true);
+    h.in_container = true;
+    h.world_memory_max_mib = "512";
+    #[rustfmt::skip]
+    let flags = [
+        "--container-cgroup", "--agentd-memory-reserve-mib", "512",
+        "--unpack-memory-max-mib", "512", "--materialize-memory-max-mib", "512",
+    ];
+    let Some(rig) = Rig::namespace_with(h, &flags) else {
+        return;
+    };
+    let raw = tunnel::Raw::start(&rig);
+    let base = rig.import("FORKLOOM_OCI_PYTHON_DIR");
+    let w = rig.create_with(&base, &[], &[format!("raw.test:{}", raw.port)]);
+    // Every connection is read fast, so that the kernel makes its buffers large, and then not at all.
+    let code = format!(
+        "h = hello('raw.test') + b's'\n\
+         keep = [dial('raw.test', {}, h) for _ in range(64)]\n\
+         for s in keep:\n    got = 0\n    while got < 4 << 20: got += len(s.recv(1 << 20))\n\
+         open('/tmp/full', 'w')\ntime.sleep(600)",
+        raw.port
+    );
+    let script = format!(
+        "/usr/local/bin/python3 - > /tmp/out 2>&1 <<'E'\n{}\n{code}\nE",
+        tunnel::PRELUDE
+    );
+    rig.detach(&w, &script);
+    let sockets = || {
+        let stat = fs::read_to_string(pod.0.join("init/memory.stat")).unwrap();
+        let sock = stat.lines().find_map(|l| l.strip_prefix("sock "));
+        sock.unwrap().parse::<u64>().unwrap()
+    };
+    wait_until("64 connections that nobody reads", 40, || {
+        rig.sh(&w, "ls /tmp/full 2>/dev/null; cat /tmp/out") == "/tmp/full\n"
+    });
+    let mut last = 0;
+    wait_until("their buffers to be full", 20, || {
+        std::thread::sleep(Duration::from_millis(500));
+        let before = std::mem::replace(&mut last, sockets());
+        last == before
+    });
+    assert_eq!((raw.open(), rig.state(&w)), (64, ACTIVE));
+    assert!(last > 16 << 20, "{last}");
+    assert!(last <= GATEWAY_SOCKETS_MEMORY, "{last}");
 }

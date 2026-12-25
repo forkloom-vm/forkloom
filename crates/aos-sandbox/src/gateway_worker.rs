@@ -19,6 +19,13 @@ use std::time::Duration;
 
 /// `memory.max` of a gateway's cgroup (`memory.swap.max` is 0).
 pub const DEFAULT_GATEWAY_MEMORY_MAX: u64 = 256 * 1024 * 1024;
+/// What the sockets of a gateway's connections to upstreams may take: 64 times 1 MiB to receive and
+/// 256 KiB to send. `agentd` makes them, so the kernel charges them to its cgroup and not to the
+/// gateway's.
+pub const GATEWAY_SOCKETS_MEMORY: u64 = 80 * 1024 * 1024;
+/// What the name of a gateway's cgroup starts with; the memory promised for one includes
+/// [`GATEWAY_SOCKETS_MEMORY`].
+pub const GATEWAY_CGROUP_PREFIX: &str = "g-";
 
 /// Where and how to run one gateway.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +37,7 @@ pub struct GatewayWorkerConfig {
     /// `agentd`'s current epoch.
     pub epoch: u64,
     /// Name of the cgroup inside `epoch-<e>`.
+    /// Starts with [`GATEWAY_CGROUP_PREFIX`].
     pub cgroup_name: String,
     /// `memory.max` of the cgroup.
     pub memory_max: u64,

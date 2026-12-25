@@ -47,10 +47,11 @@ impl SandboxDriver for NamespaceDriver {
 
 #[cfg(target_os = "linux")]
 pub(crate) mod linux_impl {
-    use std::ffi::CString;
+    use std::ffi::{CString, OsStr};
     use std::fs::{self, File, OpenOptions};
     use std::io::{self, Write};
     use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+    use std::os::unix::ffi::OsStrExt;
     use std::collections::BTreeSet;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -70,6 +71,7 @@ pub(crate) mod linux_impl {
     use crate::driver::{WorldBackend, WorldHandle};
     use crate::egress::{EgressGuard, EgressListeners};
     use crate::error::SandboxError;
+    use crate::gateway_worker::{GATEWAY_CGROUP_PREFIX, GATEWAY_SOCKETS_MEMORY};
     use crate::linux_sys::{
         self, AgentBindSource, ChildLaunchPlan, ChildStage, GUEST_CONTROL_FD,
     };
@@ -640,6 +642,7 @@ pub(crate) mod linux_impl {
         left_behind.retain(|cg| remove_cgroup_tree(cg).is_err());
         if let (Some(total), Some(dir)) = (memory_total, cgroup.parent()) {
             let own = limits.memory_max_bytes.unwrap_or(u64::MAX);
+            let own = own.saturating_add(outside(cgroup.file_name().unwrap_or_default()));
             let promised = promised_memory(dir).map_err(|e| SandboxError::cgroup(dir, e))?;
             if promised.saturating_add(own) > total {
                 return Err(SandboxError::ResourceExhausted(format!(
@@ -662,7 +665,13 @@ pub(crate) mod linux_impl {
         left_behind.push(cgroup.to_owned());
     }
 
-    /// The `memory.max` of all cgroups in `dir` together.
+    /// What the kernel charges to `agentd` instead of the cgroup of this name.
+    fn outside(cgroup_name: &OsStr) -> u64 {
+        let gateway = cgroup_name.as_bytes().starts_with(GATEWAY_CGROUP_PREFIX.as_bytes());
+        if gateway { GATEWAY_SOCKETS_MEMORY } else { 0 }
+    }
+
+    /// The `memory.max` of all cgroups in `dir` together, and what is [`outside`] them.
     fn promised_memory(dir: &Path) -> io::Result<u64> {
         let mut sum = 0u64;
         for entry in fs::read_dir(dir)? {
@@ -672,7 +681,10 @@ pub(crate) mod linux_impl {
             }
             match fs::read_to_string(entry.path().join("memory.max")) {
                 // `max` is no number.
-                Ok(s) => sum = sum.saturating_add(s.trim().parse().unwrap_or(u64::MAX)),
+                Ok(s) => {
+                    let max = s.trim().parse().unwrap_or(u64::MAX);
+                    sum = sum.saturating_add(max).saturating_add(outside(&entry.file_name()));
+                }
                 // Removed a moment ago.
                 Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENODEV)) => {}
                 Err(e) => return Err(e),

@@ -13,7 +13,7 @@ pub(super) const GATEWAY: &str = "198.18.0.1";
 const RAW_BYTES: usize = 8 << 20;
 
 /// Python for the guest. `hello` is a ClientHello without the rest of a handshake.
-const PRELUDE: &str = r#"
+pub(super) const PRELUDE: &str = r#"
 import hashlib, http.client, resource, socket, ssl, threading, time
 resource.setrlimit(resource.RLIMIT_NOFILE, (4096, 4096))
 def hello(name):
@@ -50,14 +50,14 @@ def answer(host, port, data):
 
 /// Counts its connections. A client sends a TLS record and then `h` and any number of bytes until
 /// it closes its side, for their number and `RAW_BYTES` bytes, or `s` for bytes without end.
-struct Raw {
-    port: u16,
+pub(super) struct Raw {
+    pub(super) port: u16,
     open: Arc<AtomicUsize>,
     total: Arc<AtomicUsize>,
 }
 
 impl Raw {
-    fn start(rig: &Rig) -> Self {
+    pub(super) fn start(rig: &Rig) -> Self {
         let raw = Self {
             port: rig.raw.local_addr().unwrap().port(),
             open: Arc::default(),
@@ -79,7 +79,7 @@ impl Raw {
         raw
     }
 
-    fn open(&self) -> usize {
+    pub(super) fn open(&self) -> usize {
         self.open.load(Ordering::SeqCst)
     }
 }
