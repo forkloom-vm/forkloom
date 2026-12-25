@@ -899,6 +899,10 @@ pub struct ProxyLimits {
     pub body_total_timeout: Duration,
     /// Client connections at a time. Further ones are accepted and closed at once.
     pub max_connections: usize,
+    /// How long a connection that has ended may take to deliver its last bytes.
+    pub linger: Duration,
+    /// How many may do that at a time. The oldest makes room.
+    pub lingering: usize,
     /// Memory for the request bodies of all connections together.
     pub request_body_budget: usize,
     /// Requests per second, on average.
@@ -926,6 +930,8 @@ impl Default for ProxyLimits {
             body_read_timeout: Duration::from_secs(30),
             body_total_timeout: Duration::from_secs(120),
             max_connections: 64,
+            linger: Duration::from_secs(10),
+            lingering: 64,
             request_body_budget: 32 * 1024 * 1024,
             requests_per_second: 100,
             request_burst: 200,

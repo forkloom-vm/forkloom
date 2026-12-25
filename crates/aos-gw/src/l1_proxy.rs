@@ -43,6 +43,7 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use rustls::ClientConfig;
 use rustls_pki_types::ServerName;
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::{JoinHandle, JoinSet};
@@ -55,6 +56,7 @@ use crate::audit::{AuditOutcome, EventDetail, EventKind, GatewayEvent, MAX_EVENT
 use crate::epoch::{BindingKey, EpochFenceRegistry, SlotBinding};
 use crate::error::{GwError, Result};
 use crate::guard::{BudgetedBuf, StallGuard};
+use crate::linger::Lingering;
 use crate::policy::{
     AllowedMethod, CLIENT_CREDENTIAL_HEADERS, CredentialInjection, HOP_BY_HOP_HEADERS, ProxyLimits,
     RouteMatch, RouteRule, parse_http_host_header, split_target, validate_request_path,
@@ -76,8 +78,10 @@ const UPSTREAM_BUFFER: usize = 64 * 1024;
 ///   relying on spoofable source IPs)
 /// - Unix Domain Socket (`0600` on Unix)
 pub enum GatewayListener {
-    /// Async TCP listener (local bind or pre-bound `netns` loopback listener fd).
-    Tcp(TcpListener),
+    /// Async TCP listener. With its address if it was made here. Otherwise its maker has also set
+    /// the options its connections inherit: the gateway's process has no `setsockopt`, and no
+    /// `getsockname` either.
+    Tcp(TcpListener, Option<SocketAddr>),
     /// Async Unix Domain Socket listener (Unix only).
     #[cfg(unix)]
     Uds(tokio::net::UnixListener),
@@ -87,7 +91,8 @@ impl GatewayListener {
     /// Bind a TCP listener on `addr` (e.g. `127.0.0.1:0` for tests).
     pub async fn bind_tcp(addr: SocketAddr) -> Result<Self> {
         let listener = TcpListener::bind(addr).await?;
-        Ok(Self::Tcp(listener))
+        let addr = listener.local_addr()?;
+        Ok(Self::Tcp(listener, Some(addr)))
     }
 
     /// Wrap a pre-bound `std::net::TcpListener` (e.g. bound inside a sandbox's isolated `netns`
@@ -95,7 +100,8 @@ impl GatewayListener {
     pub fn from_std_tcp(std_listener: std::net::TcpListener) -> Result<Self> {
         std_listener.set_nonblocking(true)?;
         let listener = TcpListener::from_std(std_listener)?;
-        Ok(Self::Tcp(listener))
+        let addr = listener.local_addr()?;
+        Ok(Self::Tcp(listener, Some(addr)))
     }
 
     /// Wrap a pre-bound TCP listener `OwnedFd` (§7.4 `netns` fd handoff, zero `unsafe`).
@@ -132,10 +138,10 @@ impl GatewayListener {
         Self::from_std_uds(std_listener)
     }
 
-    /// Return the bound TCP socket address, if this is a TCP listener.
+    /// Return the bound TCP socket address, if this is a TCP listener made here.
     pub fn local_tcp_addr(&self) -> Option<SocketAddr> {
         match self {
-            Self::Tcp(l) => l.local_addr().ok(),
+            Self::Tcp(_, addr) => *addr,
             #[cfg(unix)]
             Self::Uds(_) => None,
         }
@@ -143,9 +149,11 @@ impl GatewayListener {
 
     async fn accept(&self) -> io::Result<Box<dyn Io>> {
         Ok(match self {
-            Self::Tcp(l) => {
+            Self::Tcp(l, addr) => {
                 let (stream, _) = l.accept().await?;
-                let _ = stream.set_nodelay(true);
+                if addr.is_some() {
+                    let _ = stream.set_nodelay(true);
+                }
                 Box::new(stream)
             }
             #[cfg(unix)]
@@ -176,7 +184,7 @@ pub struct L1ProxyHandle {
 }
 
 impl L1ProxyHandle {
-    /// Bound TCP address if started on a TCP listener.
+    /// Bound TCP address if started on a TCP listener made by [`GatewayListener`].
     #[must_use]
     pub const fn local_tcp_addr(&self) -> Option<SocketAddr> {
         self.local_tcp_addr
@@ -227,6 +235,7 @@ impl L1ProxyServer {
             limits,
             connections: Arc::new(Semaphore::new(limits.max_connections)),
             body_budget: Arc::new(Semaphore::new(limits.request_body_budget)),
+            lingering: Lingering::new(limits.lingering, limits.linger),
             drain: CancellationToken::new(),
         });
         let local_tcp_addr = listener.local_tcp_addr();
@@ -248,6 +257,7 @@ struct Shared {
     limits: ProxyLimits,
     connections: Arc<Semaphore>,
     body_budget: Arc<Semaphore>,
+    lingering: Lingering,
     drain: CancellationToken,
 }
 
@@ -315,8 +325,8 @@ async fn accept_until_drained(
 
 /// Serve one client connection. Everything a request uses (its upstream connection, buffers and
 /// pending audit event) is owned by this future, and nothing is spawned: when the client leaves
-/// or the binding is revoked, dropping the future ends it all before `_permit` is returned.
-async fn serve_connection(stream: Box<dyn Io>, shared: Arc<Shared>, _permit: OwnedSemaphorePermit) {
+/// or the binding is revoked, dropping the future ends it all before `permit` is returned.
+async fn serve_connection(stream: Box<dyn Io>, shared: Arc<Shared>, permit: OwnedSemaphorePermit) {
     let _active = shared.binding.track_connection();
     let limits = shared.limits;
     let svc_shared = Arc::clone(&shared);
@@ -324,7 +334,7 @@ async fn serve_connection(stream: Box<dyn Io>, shared: Arc<Shared>, _permit: Own
         let shared = Arc::clone(&svc_shared);
         async move { Ok::<_, std::convert::Infallible>(handle_request(req, &shared).await) }
     });
-    let conn = hyper::server::conn::http1::Builder::new()
+    let mut conn = hyper::server::conn::http1::Builder::new()
         .timer(TokioTimer::new())
         .header_read_timeout(limits.header_read_timeout)
         .max_buf_size(limits.max_header_bytes.max(8192))
@@ -332,7 +342,6 @@ async fn serve_connection(stream: Box<dyn Io>, shared: Arc<Shared>, _permit: Own
             TokioIo::new(StallGuard::new(stream, limits.client_write_timeout)),
             service,
         );
-    tokio::pin!(conn);
     let mut draining = false;
     let res = loop {
         tokio::select! {
@@ -340,9 +349,9 @@ async fn serve_connection(stream: Box<dyn Io>, shared: Arc<Shared>, _permit: Own
             () = shared.drain.cancelled(), if !draining => {
                 draining = true;
                 // Closes an idle connection now, a busy one after its current response.
-                conn.as_mut().graceful_shutdown();
+                Pin::new(&mut conn).graceful_shutdown();
             }
-            res = conn.as_mut() => break res,
+            res = &mut conn => break res,
         }
     };
     if let Err(e) = res {
@@ -350,7 +359,13 @@ async fn serve_connection(stream: Box<dyn Io>, shared: Arc<Shared>, _permit: Own
             shared.count_refused(EventDetail::Malformed);
         }
         tracing::debug!(error = %e, "L1 HTTP/1.1 connection closed");
+        return;
     }
+    drop(permit);
+    let mut client = conn.into_parts().io.into_inner().into_inner();
+    // hyper has done this already, but not after a CONNECT.
+    let _ = client.shutdown().await;
+    shared.lingering.close(client).await;
 }
 
 /// The audit event of one request and its reserved place in the queue. Exactly one event comes

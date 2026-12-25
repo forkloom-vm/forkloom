@@ -44,14 +44,6 @@ impl TunnelConnector for Upstream {
     }
 }
 
-fn listen() -> TcpListener {
-    let s = TcpSocket::new_v4().unwrap();
-    #[allow(deprecated)]
-    s.set_linger(Some(Duration::ZERO)).unwrap();
-    s.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-    s.listen(64).unwrap()
-}
-
 struct Gw {
     server: TunnelHandle,
     dns: SocketAddr,
@@ -72,7 +64,7 @@ fn gateway(to: Result<SocketAddr, ConnectFailure>, limits: TunnelLimits, queue: 
         asked: Mutex::default(),
     });
     let (tx, events) = mpsc::channel(queue);
-    let (dns, standard, other) = (listen(), listen(), listen());
+    let (dns, standard, other) = (common::listen(), common::listen(), common::listen());
     let addr = |l: &TcpListener| l.local_addr().unwrap();
     let (dns_at, tls) = (addr(&dns), [addr(&standard), addr(&other)]);
     let server = TunnelServer {
@@ -449,6 +441,39 @@ async fn draining_gives_up_an_upstream_that_does_not_read() {
     );
 }
 
+/// A connection that is over, but whose client has not read the answer yet.
+#[cfg(target_os = "linux")]
+async fn over_but_unread(gw: &mut Gw) -> TcpStream {
+    let mut s = common::slow_client(gw.tls[0]).await;
+    s.write_all(&hello("api.test")).await.unwrap();
+    s.shutdown().await.unwrap();
+    for want in [EventDetail::TunnelOpened, EventDetail::TunnelClosed] {
+        assert_eq!(gw.event().await.3, Some(want));
+    }
+    s
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_client_that_has_everything_does_not_take_the_place_of_one_that_reads_slowly() {
+    let limits = TunnelLimits {
+        lingering: 1,
+        linger: Duration::from_secs(60),
+        ..TunnelLimits::default()
+    };
+    let mut gw = gateway(Ok(answers_after_the_end(100_000).await), limits, 64);
+    let slow = over_but_unread(&mut gw).await;
+    for _ in 0..5 {
+        let mut quick = connect(gw.tls[0], &hello("api.test")).await;
+        quick.shutdown().await.unwrap();
+        assert_eq!(rest(&mut quick).await.len(), 100_000);
+        for want in [EventDetail::TunnelOpened, EventDetail::TunnelClosed] {
+            assert_eq!(gw.event().await.3, Some(want));
+        }
+    }
+    assert_eq!(rest(slow).await.len(), 100_000);
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn the_oldest_lingering_connection_makes_room() {
@@ -458,19 +483,10 @@ async fn the_oldest_lingering_connection_makes_room() {
         ..TunnelLimits::default()
     };
     let mut gw = gateway(Ok(answers_after_the_end(100_000).await), limits, 64);
-    let mut over = Vec::new();
-    for _ in 0..2 {
-        // It takes little without being read, so most of the answer waits at the gateway.
-        let s = TcpSocket::new_v4().unwrap();
-        s.set_recv_buffer_size(4096).unwrap();
-        let mut s = s.connect(gw.tls[0]).await.unwrap();
-        s.write_all(&hello("api.test")).await.unwrap();
-        s.shutdown().await.unwrap();
-        for want in [EventDetail::TunnelOpened, EventDetail::TunnelClosed] {
-            assert_eq!(gw.event().await.3, Some(want));
-        }
-        over.push(s);
-    }
+    let mut over = vec![
+        over_but_unread(&mut gw).await,
+        over_but_unread(&mut gw).await,
+    ];
     assert_eq!(rest(over.pop().unwrap()).await.len(), 100_000);
     let mut lost = Vec::new();
     let end = timeout(SOON, over.pop().unwrap().read_to_end(&mut lost)).await;

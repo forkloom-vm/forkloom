@@ -122,6 +122,10 @@ impl<S> StallGuard<S> {
         }
     }
 
+    pub(crate) fn into_inner(self) -> S {
+        self.inner
+    }
+
     fn watch<T>(&mut self, cx: &mut Context<'_>, res: Poll<io::Result<T>>) -> Poll<io::Result<T>> {
         if res.is_ready() {
             self.armed = false;

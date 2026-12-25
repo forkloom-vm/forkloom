@@ -3,15 +3,14 @@
 //!
 //! The listeners discard a connection that is closed (`SO_LINGER` of zero), so that a guest
 //! cannot keep the network namespace of a destroyed World alive. Whatever is to arrive must
-//! therefore be waited for: [`reply`] and [`Lingering`] do that for a limited time.
+//! therefore be waited for: [`reply`] and `Lingering` do that for a limited time.
 //!
 //! As in the reverse proxy, a connection's future owns all it uses, and nothing is detached.
 
-use std::collections::VecDeque;
 use std::future::pending;
 use std::io;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -25,13 +24,12 @@ use crate::audit::{AuditOutcome, EventDetail, EventKind, GatewayEvent};
 use crate::client_hello::{ClientHello, HelloError, MAX_CLIENT_HELLO};
 use crate::control::TlsRouteConfig;
 use crate::dns;
+use crate::linger::{CONFIRM_POLL, Lingering};
 use crate::report::Reporter;
 use crate::upstream::{ConnectFailure, Io, TunnelConnector};
 
 /// Pause after a failed `accept`, which is usually a lack of file descriptors.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
-/// Pause between two looks at whether an upstream has confirmed everything.
-const CONFIRM_POLL: Duration = Duration::from_millis(20);
 /// Buffer of each direction. The first of them holds the ClientHello.
 const BUFFER: usize = MAX_CLIENT_HELLO;
 
@@ -141,7 +139,7 @@ impl TunnelServer {
             connector: self.connector,
             audit: self.audit,
             limits,
-            lingering: Lingering::default(),
+            lingering: Lingering::new(limits.lingering, limits.linger),
             drain: drain.clone(),
             cut: CancellationToken::new(),
         });
@@ -413,7 +411,10 @@ async fn tunnel(
     end.finish(&how);
     if let End::Complete = how {
         drop(place);
-        shared.lingering.wait(limits, &shared.cut).await;
+        tokio::select! {
+            () = shared.lingering.close(Box::new(client)) => {}
+            () = shared.cut.cancelled() => {}
+        }
     }
 }
 
@@ -571,32 +572,5 @@ async fn copy(
         if buf.len == 0 {
             return to.shutdown().await.map_err(|_| Side::Writer);
         }
-    }
-}
-
-/// Connections that are over, but whose last bytes may still be on their way. That the client is
-/// done too does not show that it has them: it may have said so at any time.
-#[derive(Default)]
-struct Lingering(Mutex<VecDeque<Arc<CancellationToken>>>);
-
-impl Lingering {
-    /// Return when the connection may be closed, which is at once when `cut` is cancelled.
-    async fn wait(&self, limits: &TunnelLimits, cut: &CancellationToken) {
-        let me = Arc::new(cut.child_token());
-        {
-            let mut all = self.list();
-            all.push_back(Arc::clone(&me));
-            if all.len() > limits.lingering
-                && let Some(oldest) = all.pop_front()
-            {
-                oldest.cancel();
-            }
-        }
-        let _ = timeout(limits.linger, me.cancelled()).await;
-        self.list().retain(|t| !Arc::ptr_eq(t, &me));
-    }
-
-    fn list(&self) -> std::sync::MutexGuard<'_, VecDeque<Arc<CancellationToken>>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }

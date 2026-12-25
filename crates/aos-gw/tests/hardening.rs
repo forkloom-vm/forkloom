@@ -131,12 +131,12 @@ impl Gw {
             tls: client_tls_config(Some(common::CA)).unwrap(),
             audit: Arc::new(Reporter::new(tx, &limits)),
         };
-        let l = GatewayListener::bind_tcp("127.0.0.1:0".parse().unwrap())
-            .await
-            .unwrap();
+        let l = common::listen();
+        let addr = l.local_addr().unwrap();
+        let l = GatewayListener::Tcp(l, None);
         let proxy = L1ProxyServer::spawn(l, &key, &registry, services).unwrap();
         Self {
-            addr: proxy.local_tcp_addr().unwrap(),
+            addr,
             proxy,
             registry,
             binding,
@@ -999,4 +999,62 @@ async fn a_large_exact_response_streams_through_unchanged() {
     let ev = gw.event().await;
     assert_eq!((ev.outcome, ev.bytes_out), (AuditOutcome::Allowed, 200_000));
     gw.finish().await;
+}
+
+/// A response of `n` bytes, and how much of one there is.
+#[cfg(target_os = "linux")]
+fn long_answer(n: usize) -> String {
+    let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {n}\r\n\r\n");
+    head + &"x".repeat(n)
+}
+
+#[cfg(target_os = "linux")]
+fn body_len(answer: &str) -> usize {
+    let (_, body) = answer.split_once("\r\n\r\n").unwrap();
+    // It comes in chunks.
+    body.matches('x').count()
+}
+
+/// Every connection of the gateway's is discarded when it is closed, and here it is the one to
+/// close first.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_slow_client_gets_all_of_the_answer_that_ends_its_connection() {
+    const LONG: usize = 100_000;
+    let up = Upstream::reply(long_answer(LONG), Then::Close).await;
+    let mut gw = Gw::new(&up, ProxyLimits::default()).await;
+    let last = "GET /api.test/ HTTP/1.1\r\nhost: gw\r\nconnection: close\r\n\r\n";
+    let mut slow = common::slow_client(gw.addr).await;
+    slow.write_all(last.as_bytes()).await.unwrap();
+    assert_eq!(gw.event().await.outcome, AuditOutcome::Allowed);
+    // More of them than may wait at a time.
+    for _ in 0..70 {
+        assert_eq!(body_len(&gw.talk(last).await), LONG);
+        assert_eq!(gw.event().await.outcome, AuditOutcome::Allowed);
+    }
+    assert_eq!(body_len(&read_all(slow).await), LONG);
+}
+
+/// A client may read everything and then just keep its end.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_client_that_does_not_close_is_given_up() {
+    let up = Upstream::reply(OK, Then::Close).await;
+    let limits = ProxyLimits {
+        max_connections: 1,
+        linger: Duration::from_millis(500),
+        ..ProxyLimits::default()
+    };
+    let mut gw = Gw::new(&up, limits).await;
+    let last = "GET /api.test/ HTTP/1.1\r\nhost: gw\r\nconnection: close\r\n\r\n";
+    let mut s = gw.send(last).await;
+    assert!(read_one(&mut s).await.ends_with("ok"));
+    // Its place is free at once.
+    assert!(gw.talk(last).await.ends_with("ok"));
+    for _ in 0..2 {
+        assert_eq!(gw.event().await.outcome, AuditOutcome::Allowed);
+    }
+    gw.proxy.drain();
+    tokio::time::timeout(SOON, gw.proxy.join()).await.unwrap();
+    drop(s);
 }

@@ -20,8 +20,8 @@ use crate::policy::{RouteRule, SsrfPolicy};
 
 /// A connected byte stream.
 pub trait Io: AsyncRead + AsyncWrite + Send + Unpin {
-    /// Once both directions are shut down: whether the other side has yet to confirm bytes, or the
-    /// end, sent to it. Closing an upstream connection discards them.
+    /// Once this side is shut down: whether the other side has yet to confirm bytes, or the end,
+    /// sent to it, or to end its own side. Closing the connection discards what is not confirmed.
     fn unconfirmed(&self) -> bool {
         false
     }
