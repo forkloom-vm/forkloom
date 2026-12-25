@@ -126,7 +126,7 @@ with `--fc-inspector-initrd` (and its `--fc-inspector-initrd-sha256`); otherwise
 `UNIMPLEMENTED` and `DRIVER_UNAVAILABLE`. At most `--max-concurrent-inspections` (2) run at
 once; more fail with `RESOURCE_EXHAUSTED`.
 
-A world has no network unless its request asks for it. `egress`, for Firecracker worlds only, lists
+A world has no network unless its request asks for it. `egress` lists
 HTTPS upstreams the world may use, each with an optional credential that agentd's operator
 configured (`--gateway-config`). The world never sees the credential. Inside the world the upstream is the first part of the path:
 
@@ -143,9 +143,9 @@ created = client.create_world(
 ```
 
 Routes are not part of a Checkpoint: a world created from one has only what its own request
-lists. A Checkpoint cuts requests in progress. `world.egress_state` turns to
+lists. A Checkpoint of a Firecracker world cuts requests in progress. `world.egress_state` turns to
 `EGRESS_STATE_FAILED` when the gateway is lost; the world runs on without egress. This needs a
-daemon with `api_minor` 6 or later.
+daemon with `api_minor` 6 or later, and for namespace worlds one of v0.3 or later.
 
 Tools that open their own TLS connections (`pip`, `npm`, `git` over HTTPS) need `tls_routes`: the
 names, each with a port (443 by default), that the world may connect to. **The world can send

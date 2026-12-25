@@ -237,7 +237,7 @@ enum WorldCmd {
         lease_ttl_ms: u64,
         #[arg(long = "label", value_parser = parse_label_kv)]
         labels: Vec<(String, String)>,
-        /// JSON file with the HTTPS routes a Firecracker World may use:
+        /// JSON file with the HTTPS routes the World may use:
         /// `[{"host": "api.example.com", "methods": ["GET"], "credential": "label"}]`, and
         /// optionally `port` and `path_prefix`.
         #[arg(long)]

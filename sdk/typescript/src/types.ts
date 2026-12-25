@@ -139,7 +139,7 @@ export interface WorldInfo {
   egressState: EgressState;
 }
 
-/** HTTPS requests a Firecracker World may send to one upstream. */
+/** HTTPS requests a World may send to one upstream. */
 export interface EgressRoute {
   /** DNS name. */
   host: string;
@@ -333,9 +333,9 @@ export interface CreateWorldRequest {
   driver?: DriverKind;
   labels?: Record<string, string>;
   leaseTtlMs?: Uint64Input;
-  /** HTTPS upstreams a Firecracker World may use through the gateway's proxy. */
+  /** HTTPS upstreams the World may use through the gateway's proxy. */
   egress?: EgressRoute[];
-  /** Hosts any World may open TLS connections to by itself, and so send anything to. */
+  /** Hosts the World may open TLS connections to by itself, and so send anything to. */
   tlsRoutes?: TlsRoute[];
   idempotencyKey?: IdempotencyKey;
 }

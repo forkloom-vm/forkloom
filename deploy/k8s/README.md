@@ -2,13 +2,13 @@
 
 `agentd` runs as a DaemonSet on the nodes you choose. Each business namespace is an *owner*: its Pods get a socket of their own, through which they see and use only their own frames and worlds.
 
-On Kubernetes there are `NAMESPACE` worlds only: they share the node's kernel, can connect to nothing but [the TLS servers you allow](#let-worlds-use-the-network), and a checkpoint holds files, not running processes. `FIRECRACKER` worlds, `Volatile` checkpoints and `MaterializeBlock` are not available.
+On Kubernetes there are `NAMESPACE` worlds only: they share the node's kernel, can connect to nothing but [the servers you allow](#let-worlds-use-the-network), and a checkpoint holds files, not running processes. `FIRECRACKER` worlds, `Volatile` checkpoints and `MaterializeBlock` are not available.
 
 | File | What it is |
 | :--- | :--- |
 | `namespace.yaml` | The namespace of `agentd`, `forkloom-system` |
 | `owners.yaml` | The list of owners |
-| `egress.yaml` | The servers each owner's worlds may connect to: none, until you list some |
+| `egress.yaml` | The servers each owner's worlds may connect to, and the keys they may use there: none, until you list some |
 | `daemonset.yaml` | `agentd` itself |
 | `policy.yaml` | What Pods in an owner's namespace may ask for |
 | `example-client.yaml` | An owner's namespace and a Pod in it |
@@ -84,32 +84,79 @@ A world ends when its lease does: ten minutes after it was made, or `lease_ttl_m
 
 ## Let worlds use the network
 
-A world has a network only if the request that makes it names servers: `aos world create --allow-tls pypi.org`, or `tls_routes` in the SDKs. An owner can only name what `egress.yaml` lists for it. For example, for `pip` and a Git server of your own:
+A world has a network only if the request that makes it names servers. There are two kinds of routes, and a world can have both:
+
+| | TLS routes | HTTP routes |
+| :--- | :--- | :--- |
+| For | Programs that make their own TLS connections: `pip`, `npm`, `git` | APIs that want a key which the world must not see, such as those of language models |
+| `aos world create` | `--allow-tls pypi.org` | `--egress-file routes.json` |
+| SDKs | `tls_routes` | `egress` |
+| What you can limit | The name | The name, methods and path |
+| The gateway, a process of `agentd`'s for each world, sees | The name | The whole request and answer |
+
+An owner can only name what `egress.yaml` lists for it. For example, for `pip`, a Git server of your own and a model:
 
 ```json
 {
   "owners": {
-    "team-a": {"upstreams": ["pypi.org:443", "files.pythonhosted.org:443", "git.corp.example:443"]}
+    "team-a": {
+      "upstreams": ["pypi.org:443", "files.pythonhosted.org:443", "git.corp.example:443", "api.openai.com:443"],
+      "credentials": ["openai"]
+    }
   },
-  "private_upstreams": ["git.corp.example:443"]
+  "private_upstreams": ["git.corp.example:443"],
+  "credentials": {
+    "openai": {"kind": "bearer", "value": "sk-...", "host": "api.openai.com", "path_prefix": "/v1", "methods": ["GET", "POST"]}
+  }
 }
 ```
 
-- `owners`: exact names with their ports, no wildcards. A name that a server redirects to needs its own entry.
+- `owners`: exact names with their ports, no wildcards, for routes of both kinds. A name that a server redirects to needs its own entry. `credentials` are labels of keys below.
 - `private_upstreams`: those of them that have private addresses (RFC 1918 or ULA). Without this, a name that leads to one is refused. **List only names that no owner can point elsewhere.** A Service in an owner's own namespace is not such a name: the owner can turn it into an `ExternalName` or give it endpoints of its own, and its worlds then reach, through `agentd`, any TLS server in the cluster or in your network. Listing the address of such a Service in `upstream_addresses` does not help: the owner still decides which endpoints are behind it.
 - `upstream_addresses`: single addresses for a name whose addresses are refused even then, such as a cloud's own package mirror at a link-local address: `{"mirrors.cloud.example:443": ["169.254.0.3"]}`. Never list the address of a cloud's metadata service, which gives credentials to whoever asks: the best known ones are refused, but not every cloud's.
+- `credentials`: a key and where it may go: `host`, and if you like `port` (443), `path_prefix` (`/`) and `methods` (all). `"kind": "bearer"` sends it as `Authorization: Bearer`, `"kind": "header"` in the `header` you name, such as `x-api-key`. 16 to 4096 characters.
+- `extra_ca_file`: CA certificates that the gateway accepts for HTTP routes in addition to the public ones. Put them into the Secret as `ca.pem`, and here `/etc/forkloom-egress/..data/ca.pem`.
 
-`kubectl apply -f egress.yaml` is all it takes; `agentd` need not restart. **A change is for new worlds only: to take a server away from a world that runs, destroy the world.**
+`kubectl apply -f egress.yaml` is all it takes; `agentd` need not restart. (With keys in it, keep the file out of Git, or have your secret manager make the Secret.) **A change is for new worlds only: to take a server or a key away from a world that runs, destroy the world.**
 
 Before you allow something:
 
-- **A server that is allowed can be sent anything.** The connection is encrypted between the world and the server, and `agentd` sees only the name: whoever may use `github.com` may also upload to it.
+- **A server that is allowed can be sent anything.** Over a TLS route the connection is encrypted between the world and the server, and `agentd` sees only the name: whoever may use `github.com` may also upload to it. Any owner that may use a server through an HTTP route can choose a TLS route instead, without the key.
 - **The connections come from `agentd`'s Pod.** The NetworkPolicies of an owner's namespace do not apply to its worlds. For one more limit put a NetworkPolicy on `forkloom-system`; it has to let `agentd` ask the cluster's DNS.
-- Only TLS works, over TCP and to names: no plain HTTP, no SSH, no QUIC or other UDP, no bare addresses. A program finds a server by its name as usual; any other name does not exist.
-- The world checks the server's certificate itself. If it comes from a private CA, the image must trust that CA.
+- All connections to servers use TLS, over TCP and to names: no plain HTTP, no SSH, no QUIC or other UDP, no bare addresses. In a world with TLS routes a program finds those servers by their names as usual; any other name does not exist.
+- Over a TLS route the world checks the server's certificate itself. If it comes from a private CA, the image must trust that CA.
 - `agentd` looks names up exactly as they are listed: search domains and names from `/etc/hosts` do not apply. A Service of the cluster is `NAME.NAMESPACE.svc.cluster.local`, and must be in `private_upstreams` too, with the caution given there.
 - The worlds of one owner can have 64 connections being opened at the same time; more fail.
 - `agentd` keeps an encrypted record of the connections in `/var/lib/forkloom/meta/audit`, at most 64 MiB for each world and only as long as the world exists. While less than 1 GiB is free there, there are no new connections.
+
+### Keys that the world does not see
+
+In the world, an HTTP route is a path at `http://127.0.0.1:19080`, which begins with the server's name. The gateway sends the request on with TLS, checks the certificate and adds the key:
+
+```bash
+echo '[{"host": "api.openai.com", "path_prefix": "/v1", "methods": ["GET", "POST"], "credential": "openai"}]' > routes.json
+aos world create --base FRAME --egress-file routes.json
+# and in the world:
+export OPENAI_BASE_URL=http://127.0.0.1:19080/api.openai.com/v1 OPENAI_API_KEY=unused
+```
+
+- The key is in none of the world's files, processes and checkpoints. But **the world can use it** for whatever `methods` and `path_prefix` allow: keep them narrow, and set a spending limit where the key comes from.
+- Worlds here share the node's kernel. Whoever breaks out through a bug in it has the node, and with it the keys of all owners. A `FIRECRACKER` world, outside Kubernetes, puts a virtual machine in between.
+- It is not an `HTTP_PROXY`: clients need the address above. The gateway does not follow redirects. Requests may have 4 MiB and answers 16 MiB, so downloads are for TLS routes.
+
+### Behind a company proxy
+
+If nodes reach the outside only through an HTTP proxy, name it in the same file:
+
+```json
+{
+  "proxy": {"address": "proxy.corp.example:3128", "username": "forkloom", "password": "..."}
+}
+```
+
+- `agentd` asks it for every connection, of both kinds of routes, with `CONNECT`. Many proxies allow that only to port 443. `address` is a full name or an address, `[fd00::1]:3128` for IPv6; leave out `username` and `password` if it wants none: they go to the proxy unencrypted, as is usual. Environment variables such as `HTTPS_PROXY` have no effect.
+- **What `private_upstreams` or `upstream_addresses` lists is always connected to directly.** Everything else goes through the proxy, and there `agentd` neither looks up names nor checks addresses: **the proxy itself must refuse to connect to addresses inside your network**, and to cloud metadata services.
+- A proxy that decrypts connections works if its CA is trusted: in the image for TLS routes, in `extra_ca_file` for HTTP routes. It then sees the keys, too.
 
 ## Update
 
@@ -123,7 +170,7 @@ kubectl -n forkloom-system delete pod -l app.kubernetes.io/name=forkloom-agentd 
 ## Who can do what
 
 - Whoever can create Pods in an owner's namespace, or exec into them, is that owner.
-- `agentd` is as powerful as root on its node. Only cluster administrators may create or exec into Pods in `forkloom-system`, or change its ConfigMap.
+- `agentd` is as powerful as root on its node. Only cluster administrators may create or exec into Pods in `forkloom-system`, change its ConfigMap, or read or change its Secrets, which hold the keys of all owners.
 - `policy.yaml` holds for namespaces with the label `forkloom.dev/owner=true`. Whoever can change the labels of namespaces can switch it off: give no one but cluster administrators `update` or `patch` on `namespaces`.
 - **All other namespaces must enforce the Baseline Pod Security Standard or a stricter one.** A Pod that may mount any `hostPath` can mount any owner's directory.
 - The policy looks at Pods, not at volumes behind a claim. A PersistentVolume of type `hostPath` or `local` reaches the node as well; only cluster administrators may create PersistentVolumes.
@@ -142,7 +189,9 @@ kubectl -n forkloom-system delete pod -l app.kubernetes.io/name=forkloom-agentd 
 | `no memory for another world or import` | All memory is given out |
 | `... is not allowed for this owner` | `egress.yaml` does not list this name with this port for the owner |
 | `the administrator's egress configuration is not valid` | There is no Secret `forkloom-egress`, or a mistake in it; `agentd`'s log says which |
-| In a world, a name that is allowed does not connect | Its address is private and not in `private_upstreams`, or `agentd`'s Pod cannot reach it |
+| In a world, a name that is allowed does not connect | Its address is private and not in `private_upstreams`, or `agentd`'s Pod cannot reach it, or the proxy refuses |
+| In a world, `502` with `the proxy did not connect to the upstream` | The proxy refuses the server, its port, or the `username` and `password` |
+| `no credential "..." for this target` | There is no such label, it is not in the owner's `credentials`, or the route allows more than the credential |
 | In a world, `certificate verify failed` | The image does not trust the CA of the server |
 | `owner "..." has N running worlds` | `--max-worlds-per-owner` |
 | `agentd` ran before and its last state says `OOMKilled` with exit code 0 | containerd says so once any sandbox has met its limit. If that also ended `agentd`, `50-forkloom.conf` has no effect: see the check above |
