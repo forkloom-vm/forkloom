@@ -336,7 +336,12 @@ struct Waiting {
 }
 
 impl Broker {
-    fn ask(&self, route: RouteIndex) -> Result<oneshot::Receiver<ConnectResult>, ConnectFailure> {
+    /// `name` as in [`FromGateway::Connect`].
+    fn ask(
+        &self,
+        route: RouteIndex,
+        name: Option<&str>,
+    ) -> Result<oneshot::Receiver<ConnectResult>, ConnectFailure> {
         let places = match route {
             RouteIndex::Http(_) => &self.http,
             RouteIndex::Tls(_) | RouteIndex::Tcp(_) => &self.tunnels,
@@ -361,7 +366,13 @@ impl Broker {
         waiting.last_id = req_id;
         waiting.by_id.insert(req_id, (tx, place, asking));
         drop(waiting);
-        let _ = self.connects.send(FromGateway::Connect { req_id, route });
+        let name = name.map(Into::into);
+        let connect = FromGateway::Connect {
+            req_id,
+            route,
+            name,
+        };
+        let _ = self.connects.send(connect);
         Ok(rx)
     }
 
@@ -384,9 +395,9 @@ impl Broker {
         Ok(())
     }
 
-    async fn connected(&self, route: RouteIndex) -> ConnectResult {
+    async fn connected(&self, route: RouteIndex, name: Option<&str>) -> ConnectResult {
         // The sender is only dropped with the whole gateway.
-        self.ask(route)?
+        self.ask(route, name)?
             .await
             .unwrap_or(Err(ConnectFailure::Connect))
     }
@@ -408,16 +419,17 @@ impl Connector for Broker {
         route: usize,
         _rule: &'a RouteRule,
     ) -> Pin<Box<dyn Future<Output = ConnectResult> + Send + 'a>> {
-        Box::pin(self.connected(RouteIndex::Http(index(route))))
+        Box::pin(self.connected(RouteIndex::Http(index(route)), None))
     }
 }
 
 impl TunnelConnector for Broker {
-    fn connect(
-        &self,
+    fn connect<'a>(
+        &'a self,
         route: RouteIndex,
-    ) -> Pin<Box<dyn Future<Output = ConnectResult> + Send + '_>> {
-        Box::pin(self.connected(route))
+        name: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = ConnectResult> + Send + 'a>> {
+        Box::pin(self.connected(route, name))
     }
 }
 
@@ -508,11 +520,11 @@ mod tests {
         // 192 requests are within the 200 that may come at once.
         for _ in 0..3 {
             for _ in 0..MAX_CONNECTS {
-                assert!(b.ask(RouteIndex::Tls(0)).is_ok());
+                assert!(b.ask(RouteIndex::Tls(0), None).is_ok());
             }
             for i in 0..1000 {
                 let route = [RouteIndex::Tcp(0), RouteIndex::Http(0)][i % 2];
-                assert!(matches!(b.ask(route), Err(ConnectFailure::Busy)));
+                assert!(matches!(b.ask(route, None), Err(ConnectFailure::Busy)));
             }
             let ids = drain(&mut asked);
             assert_eq!(ids.len(), MAX_CONNECTS);
@@ -522,7 +534,7 @@ mod tests {
             }
         }
         // Then the rate is what ends it, for both kinds together, and nobody is asked any more.
-        while let Ok(_waiting) = b.ask(RouteIndex::Http(0)) {
+        while let Ok(_waiting) = b.ask(RouteIndex::Http(0), None) {
             for id in drain(&mut asked) {
                 b.answer(id, Err(ConnectFailure::Dns)).unwrap();
             }
@@ -530,7 +542,7 @@ mod tests {
         }
         assert!((200..230).contains(&sent), "{sent}");
         assert!(matches!(
-            b.ask(RouteIndex::Tls(0)),
+            b.ask(RouteIndex::Tls(0), None),
             Err(ConnectFailure::Busy)
         ));
         assert!(drain(&mut asked).is_empty());
@@ -542,33 +554,33 @@ mod tests {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let mut open = Vec::new();
         for _ in 0..MAX_CONNECTS {
-            let waiting = b.ask(RouteIndex::Tls(0)).unwrap();
+            let waiting = b.ask(RouteIndex::Tls(0), None).unwrap();
             let id = drain(&mut asked)[0];
             let s = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
             b.answer(id, Ok(s.into())).unwrap();
             open.push(waiting.await.unwrap().ok().unwrap());
         }
         assert!(matches!(
-            b.ask(RouteIndex::Tls(0)),
+            b.ask(RouteIndex::Tls(0), None),
             Err(ConnectFailure::Busy)
         ));
         let http: Vec<_> = (0..MAX_CONNECTS)
-            .map(|_| b.ask(RouteIndex::Http(0)).unwrap())
+            .map(|_| b.ask(RouteIndex::Http(0), None).unwrap())
             .collect();
         // Whoever asked is gone, but the questions are not answered.
         drop(http);
         assert!(matches!(
-            b.ask(RouteIndex::Http(0)),
+            b.ask(RouteIndex::Http(0), None),
             Err(ConnectFailure::Busy)
         ));
         open.pop();
         // A place for the connection, but none for the question.
         assert!(matches!(
-            b.ask(RouteIndex::Tls(0)),
+            b.ask(RouteIndex::Tls(0), None),
             Err(ConnectFailure::Busy)
         ));
         b.answer(drain(&mut asked)[0], Err(ConnectFailure::Dns))
             .unwrap();
-        assert!(b.ask(RouteIndex::Tls(0)).is_ok());
+        assert!(b.ask(RouteIndex::Tls(0), None).is_ok());
     }
 }

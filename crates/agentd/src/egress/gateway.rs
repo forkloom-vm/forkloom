@@ -1,8 +1,8 @@
 //! One world's gateway: starting it, its control channel, and the connections it asks for.
 //!
 //! The gateway parses what the guest and the upstreams send, so nothing it says is trusted. It
-//! names a route by index and `agentd` connects to that route's own host and port; anything a
-//! well-behaved gateway never does ends it.
+//! names a route by index and `agentd` connects to that route's own host and port, or for a
+//! wildcard to a name that it stands for; anything a well-behaved gateway never does ends it.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -18,6 +18,7 @@ use aos_gw::control::{
     CONNECT_RATE, FrameBuf, FromGateway, MAX_CONNECTS, MAX_EVENTS, MAX_FROM_GATEWAY_FRAME,
     RouteIndex, ToGateway, encode, tcp_addresses, tls_ports,
 };
+use aos_gw::names::{leads_to, wildcard};
 use aos_gw::{
     BindingKey, ConnectFailure, CredentialInjection, RouteRule, SecretValue, SlotId, TokenBucket,
 };
@@ -75,6 +76,7 @@ impl Process for GatewayWorker {
 
 /// Where one route leads.
 struct Upstream {
+    /// A wildcard only in a TLS route.
     host: String,
     port: u16,
     way: Way,
@@ -85,16 +87,29 @@ struct Upstreams {
     http: Vec<Upstream>,
     tls: Vec<Upstream>,
     tcp: Vec<Upstream>,
+    /// See [`Approved::inside`].
+    inside: Arc<HashSet<String>>,
 }
 
 impl Upstreams {
-    fn get(&self, route: RouteIndex) -> Option<&Upstream> {
+    /// The upstream of `route`, and its name. `name` as in [`FromGateway::Connect`]. `None` for what
+    /// no gateway asks, whatever a guest asks of it.
+    fn get<'a>(
+        &'a self,
+        route: RouteIndex,
+        name: Option<&'a str>,
+    ) -> Option<(&'a Upstream, &'a str)> {
         let (table, i) = match route {
             RouteIndex::Http(i) => (&self.http, i),
             RouteIndex::Tls(i) => (&self.tls, i),
             RouteIndex::Tcp(i) => (&self.tcp, i),
         };
-        table.get(usize::try_from(i).ok()?)
+        let to = table.get(usize::try_from(i).ok()?)?;
+        match (wildcard(&to.host), name) {
+            (None, None) => Some((to, &to.host)),
+            (Some(_), Some(name)) if leads_to(&to.host, name) => Some((to, name)),
+            _ => None,
+        }
     }
 }
 
@@ -153,7 +168,12 @@ impl WorldEgress {
             egress: Arc::clone(egress),
             share,
             world,
-            upstreams: Arc::new(Upstreams { http, tls, tcp }),
+            upstreams: Arc::new(Upstreams {
+                http,
+                tls,
+                tcp,
+                inside: approved.inside,
+            }),
             labels: labels.into(),
             tls_ports: tls_ports(&config.tls_routes),
             tcp: tcp_addresses(&config.tcp_routes),
@@ -466,10 +486,14 @@ impl Session {
         loop {
             while let Some(msg) = frames.next(MAX_FROM_GATEWAY_FRAME)? {
                 match msg {
-                    FromGateway::Connect { req_id, route } => {
+                    FromGateway::Connect {
+                        req_id,
+                        route,
+                        name,
+                    } => {
                         while connects.try_join_next().is_some() {}
-                        if self.upstreams.get(route).is_none() {
-                            return Err(violation("it named a route it does not have"));
+                        if self.upstreams.get(route, name.as_deref()).is_none() {
+                            return Err(violation("it asked for what no route of its leads to"));
                         }
                         {
                             let mut w = self.waiting();
@@ -478,7 +502,7 @@ impl Session {
                             }
                         }
                         if bucket.take() {
-                            self.connect(req_id, route, connects);
+                            self.connect(req_id, route, name, connects);
                             continue;
                         }
                         if over_rate.0.elapsed() > OVER_RATE_WINDOW {
@@ -531,7 +555,13 @@ impl Session {
         let _ = self.out.send(Out::Failed(req_id, kind));
     }
 
-    fn connect(self: &Arc<Self>, req_id: u32, route: RouteIndex, connects: &mut JoinSet<()>) {
+    fn connect(
+        self: &Arc<Self>,
+        req_id: u32,
+        route: RouteIndex,
+        name: Option<String>,
+        connects: &mut JoinSet<()>,
+    ) {
         if self.draining.load(Ordering::Acquire) || !self.egress.has_space() {
             return self.refuse(req_id, ConnectFailure::Audit);
         }
@@ -548,7 +578,7 @@ impl Session {
         let s = Arc::clone(self);
         connects.spawn(async move {
             // The answer goes out last, because the gateway may ask again as soon as it has it.
-            let fd = match s.open(route).await {
+            let fd = match s.open(route, name.as_deref()).await {
                 Ok(fd) => held
                     .take(&fd)
                     .map(|()| fd)
@@ -567,11 +597,16 @@ impl Session {
         });
     }
 
-    async fn open(&self, route: RouteIndex) -> Result<OwnedFd, ConnectFailure> {
-        let to = self.upstreams.get(route).ok_or(ConnectFailure::Connect)?;
+    async fn open(&self, route: RouteIndex, name: Option<&str>) -> Result<OwnedFd, ConnectFailure> {
+        let to = self.upstreams.get(route, name);
+        let (to, host) = to.ok_or(ConnectFailure::Connect)?;
+        // The gateway does not know these names, so a guest can make it ask for one.
+        if name.is_some_and(|n| self.upstreams.inside.contains(n)) {
+            return Err(ConnectFailure::Ssrf);
+        }
         let until = Instant::now() + CONNECT_TIMEOUT;
         let addrs = match &to.way {
-            Way::Direct(_) => self.resolve(&to.host, to.port, until).await?,
+            Way::Direct(_) => self.resolve(host, to.port, until).await?,
             Way::Proxy(p) => match &p.at {
                 At::Name(host, port) => self.resolve(host, *port, until).await?,
                 At::Address(a) => vec![*a],
@@ -584,7 +619,7 @@ impl Session {
         let connect = async {
             let mut s = dial(&addrs, allow, route).await?;
             if let Way::Proxy(p) = &to.way {
-                p.connect(&mut s, &to.host, to.port).await?;
+                p.connect(&mut s, host, to.port).await?;
             }
             let s = s.into_std().map_err(|_| ConnectFailure::Connect)?;
             Ok(s.into())
@@ -771,8 +806,9 @@ mod tests {
             let free = Arc::new(AtomicU64::new(u64::MAX));
             // `llm.test` may be private, `a.test` may not, but for one address.
             let config = dir.path().join("gw.json");
-            let json = r#""private_upstreams": ["llm.test:443", "git.test:22"],
-                "upstream_addresses": {"a.test:443": ["127.0.0.9"]}, "credentials":
+            let json = r#""private_upstreams": ["llm.test:443", "git.test:22", "db.hub.test:8443"],
+                "upstream_addresses": {"a.test:443": ["127.0.0.9"], "at.hub.test:443": ["127.0.0.1"]},
+                "credentials":
                 {"key": {"kind": "bearer", "value": "0123456789abcdef", "host": "llm.test"}}"#;
             std::fs::write(&config, format!("{{{json}{more}}}")).unwrap();
             let mode = std::os::unix::fs::PermissionsExt::from_mode(0o600);
@@ -808,13 +844,14 @@ mod tests {
             self.gateway_with(owner, &routes, "llm.test")
         }
 
-        /// With TCP routes to `tcp.test` and `git.test`, which may be private, as well.
+        /// With TCP routes to `tcp.test` and `git.test`, which may be private, and two TLS routes with
+        /// wildcards as well.
         fn gateway_with(&self, owner: &str, routes: &[EgressRoute], tls: &str) -> Gateway {
             let world = WorldId::random();
-            let tls = [TlsRoute {
-                host: tls.into(),
+            let tls = [tls, "*.hub.test", "*.googleapis.com"].map(|host| TlsRoute {
+                host: host.into(),
                 port: 0,
-            }];
+            });
             let tcp = ["tcp.test", "git.test"].map(|host| TcpRoute {
                 host: host.into(),
                 port: 22,
@@ -899,17 +936,39 @@ mod tests {
 
         fn ask(&self, req_id: u32, route: u32) {
             let route = RouteIndex::Http(route);
-            self.say(&FromGateway::Connect { req_id, route });
+            self.say(&FromGateway::Connect {
+                req_id,
+                route,
+                name: None,
+            });
         }
 
         fn ask_tls(&self, req_id: u32, route: u32) {
             let route = RouteIndex::Tls(route);
-            self.say(&FromGateway::Connect { req_id, route });
+            self.say(&FromGateway::Connect {
+                req_id,
+                route,
+                name: None,
+            });
         }
 
         fn ask_tcp(&self, req_id: u32, route: u32) {
             let route = RouteIndex::Tcp(route);
-            self.say(&FromGateway::Connect { req_id, route });
+            self.say(&FromGateway::Connect {
+                req_id,
+                route,
+                name: None,
+            });
+        }
+
+        /// For the TLS routes with wildcards.
+        fn ask_name(&self, req_id: u32, route: u32, name: &str) {
+            let (route, name) = (RouteIndex::Tls(route), Some(name.to_owned()));
+            self.say(&FromGateway::Connect {
+                req_id,
+                route,
+                name,
+            });
         }
 
         fn report(&self, path: &str, n: usize) {
@@ -971,12 +1030,12 @@ mod tests {
         let rig = Rig::new(AuditLimits::default(), loopback());
         let mut other = rig.gateway();
         type Act = fn(&Gateway);
-        let cases: [(&str, Act); 13] = [
+        let cases: [(&str, Act); 21] = [
             ("a route it does not have", |g| g.ask(1, 2)),
-            ("a TLS route it does not have", |g| g.ask_tls(1, 1)),
+            ("a TLS route it does not have", |g| g.ask_tls(1, 3)),
             ("an event of such a route", |g| {
                 let mut ev = GatewayEvent::of(EventKind::Tls, "a.test");
-                ev.route = Some(1);
+                ev.route = Some(3);
                 g.say(&FromGateway::Audit { events: vec![ev] });
             }),
             ("a TCP route it does not have", |g| g.ask_tcp(1, 2)),
@@ -984,6 +1043,28 @@ mod tests {
                 let mut ev = GatewayEvent::of(EventKind::Tcp, "tcp.test:22");
                 ev.route = Some(2);
                 g.say(&FromGateway::Audit { events: vec![ev] });
+            }),
+            ("no name for a wildcard", |g| g.ask_tls(1, 1)),
+            ("a name for another route", |g| g.ask_name(1, 0, "llm.test")),
+            ("a name for an HTTP route", |g| {
+                g.say(&FromGateway::Connect {
+                    req_id: 1,
+                    route: RouteIndex::Http(0),
+                    name: Some("llm.test".into()),
+                });
+            }),
+            ("a name the wildcard is not for", |g| {
+                g.ask_name(1, 1, "hub.test")
+            }),
+            ("a name that is not canonical", |g| {
+                g.ask_name(1, 1, "X.hub.test")
+            }),
+            ("a wildcard as a name", |g| g.ask_name(1, 1, "*.x.hub.test")),
+            ("two names", |g| {
+                g.ask_name(1, 1, "a.test:22 HTTP/1.1\r\nX: x.hub.test")
+            }),
+            ("a name on a shared platform", |g| {
+                g.ask_name(1, 2, "storage.googleapis.com")
             }),
             ("a huge route", |g| g.ask(1, u32::MAX)),
             ("a second Ready", |g| g.say(&FromGateway::Ready)),
@@ -1238,6 +1319,37 @@ mod tests {
         gw.assert_fine();
     }
 
+    /// A guest can have the gateway ask for any name that a wildcard is for, so that is no violation.
+    #[test]
+    fn a_wildcard_leads_to_public_addresses_and_never_to_what_is_listed_as_inside() {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&asked);
+        let resolve: Resolve = Arc::new(move |host, port| {
+            seen.lock().unwrap().push(format!("{host}:{port}"));
+            match host {
+                "none.hub.test" => Err(io::Error::other("no such name")),
+                _ => Ok(vec![(Ipv4Addr::LOCALHOST, port).into()]),
+            }
+        });
+        let rig = Rig::new(AuditLimits::default(), resolve);
+        let mut gw = rig.gateway();
+        for (name, want) in [
+            ("none.hub.test", ConnectFailure::Dns),
+            ("x.y.hub.test", ConnectFailure::Ssrf),
+            // On whatever port they are listed. They are not even looked up.
+            ("db.hub.test", ConnectFailure::Ssrf),
+            ("at.hub.test", ConnectFailure::Ssrf),
+        ] {
+            gw.ask_name(1, 1, name);
+            assert_eq!(gw.refusal(), (1, want), "{name}");
+        }
+        gw.assert_fine();
+        assert_eq!(
+            *asked.lock().unwrap(),
+            ["none.hub.test:443", "x.y.hub.test:443"]
+        );
+    }
+
     /// Routes of all kinds. What is behind the proxy is not looked up.
     #[test]
     fn a_proxy_is_asked_for_everything_that_is_not_listed_as_inside() {
@@ -1283,12 +1395,17 @@ mod tests {
                 String::from_utf8(ask).unwrap()
             };
             let ok = "HTTP/1.1 200 OK\r\n\r\nfirst";
-            for (route, to) in [
-                (RouteIndex::Http(0), "x.test:443"),
-                (RouteIndex::Tls(0), "y.test:443"),
-                (RouteIndex::Tcp(0), "tcp.test:22"),
+            for (route, name, to) in [
+                (RouteIndex::Http(0), None, "x.test:443"),
+                (RouteIndex::Tls(0), None, "y.test:443"),
+                (RouteIndex::Tcp(0), None, "tcp.test:22"),
+                (RouteIndex::Tls(1), Some("a.hub.test"), "a.hub.test:443"),
             ] {
-                gw.say(&FromGateway::Connect { req_id: 1, route });
+                gw.say(&FromGateway::Connect {
+                    req_id: 1,
+                    route,
+                    name: name.map(Into::into),
+                });
                 let ask = answer(ok);
                 assert!(
                     ask.starts_with(&format!("CONNECT {to} HTTP/1.1\r\n")),
@@ -1309,6 +1426,9 @@ mod tests {
             gw.ask(1, 1);
             inside.accept().unwrap();
             gw.connection();
+            // The proxy would go there.
+            gw.ask_name(1, 1, "db.hub.test");
+            assert_eq!(gw.refusal(), (1, ConnectFailure::Ssrf));
 
             gw.ask(1, 0);
             answer("HTTP/1.1 407 Proxy Authentication Required\r\n\r\n");
@@ -1477,6 +1597,7 @@ mod tests {
             let msg = encode(&FromGateway::Connect {
                 req_id: i,
                 route: RouteIndex::Http(1),
+                name: None,
             })
             .unwrap();
             if (&gw.control).write_all(&msg).is_err() {

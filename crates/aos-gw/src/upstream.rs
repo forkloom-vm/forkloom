@@ -70,11 +70,12 @@ pub trait Connector: Send + Sync {
 
 /// Opens the TCP connection of a TLS or TCP route, which is passed through as it is.
 pub trait TunnelConnector: Send + Sync {
-    /// Connect to the upstream of this route.
-    fn connect(
-        &self,
+    /// Connect to the upstream of this route, for a TLS route with a wildcard to `name`.
+    fn connect<'a>(
+        &'a self,
         route: RouteIndex,
-    ) -> Pin<Box<dyn Future<Output = ConnectResult> + Send + '_>>;
+        name: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = ConnectResult> + Send + 'a>>;
 }
 
 /// Resolves and connects in this process, after checking every address against `ssrf`.

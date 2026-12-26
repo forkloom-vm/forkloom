@@ -237,7 +237,7 @@ impl Gateway {
 
     fn hear_connect(&mut self) -> (u32, RouteIndex) {
         match self.hear() {
-            FromGateway::Connect { req_id, route } => (req_id, route),
+            FromGateway::Connect { req_id, route, .. } => (req_id, route),
             other => panic!("expected Connect, got {other:?}"),
         }
     }
@@ -1019,6 +1019,33 @@ fn a_tcp_route_passes_through_the_real_sandbox() {
     assert_eq!(gw.worker.wait_exit(Duration::ZERO).unwrap(), None);
 }
 
+/// Only names that `agentd` expects are passed on to it.
+#[test]
+fn a_wildcard_tells_agentd_the_name() {
+    if !can_run() {
+        return;
+    }
+    let mut config = tls_only();
+    config.tls_routes[0].host = "*.googleapis.com".into();
+    let mut gw = Gateway::ready("wildcard", config);
+    for name in ["storage.googleapis.com", "googleapis.com"] {
+        let mut alert = Vec::new();
+        let mut s = gw.open(1, &hello(name));
+        s.read_to_end(&mut alert).unwrap();
+        assert_eq!(alert, [21, 3, 3, 0, 2, 2, 112]);
+        assert_eq!(gw.hear_event().outcome, AuditOutcome::Denied);
+    }
+    let _client = gw.open(1, &hello("oauth2.googleapis.com"));
+    match gw.hear() {
+        FromGateway::Connect { route, name, .. } => assert_eq!(
+            (route, name.as_deref()),
+            (RouteIndex::Tls(0), Some("oauth2.googleapis.com"))
+        ),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(gw.worker.wait_exit(Duration::ZERO).unwrap(), None);
+}
+
 /// The process ends only when every holder of the audit queue has let go of it.
 #[test]
 fn drain_ends_the_process_whatever_it_serves() {
@@ -1084,7 +1111,7 @@ fn a_flood_of_connections_stays_within_what_agentd_tolerates() {
     let (mut asked, mut kinds) = (0, [0; 2]);
     while Instant::now() < end {
         match gw.says.recv_timeout(Duration::from_millis(100)) {
-            Ok(FromGateway::Connect { req_id, route }) => {
+            Ok(FromGateway::Connect { req_id, route, .. }) => {
                 asked += 1;
                 kinds[usize::from(matches!(route, RouteIndex::Tls(_)))] += 1;
                 let most = 200.0 + start.elapsed().as_secs_f64() * 100.0;

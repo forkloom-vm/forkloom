@@ -19,6 +19,7 @@ use zeroize::Zeroizing;
 
 use crate::audit::GatewayEvent;
 use crate::error::{GwError, Result};
+use crate::names::{leads_to, name_or_wildcard};
 use crate::policy::{
     AllowedMethod, CapabilityPolicy, CredentialInjection, RouteRule, SecretValue, dns_name,
 };
@@ -68,8 +69,13 @@ pub enum ToGateway {
 pub enum FromGateway {
     /// The configuration is valid and connections are being accepted.
     Ready,
-    /// Connect to the upstream of this route.
-    Connect { req_id: u32, route: RouteIndex },
+    /// Connect to the upstream of this route: for a TLS route with a wildcard to `name`, which no
+    /// other route has.
+    Connect {
+        req_id: u32,
+        route: RouteIndex,
+        name: Option<String>,
+    },
     /// Audit events, oldest first.
     Audit { events: Vec<GatewayEvent> },
     /// Answer to a worker started with `--self-test`.
@@ -131,6 +137,16 @@ pub fn tcp_addresses(routes: &[TcpRouteConfig]) -> Vec<SocketAddrV4> {
         addresses.push(SocketAddrV4::new(ip, r.port));
     }
     addresses
+}
+
+/// Which of `routes` a TLS connection to `name` on `port` uses: the one for just this name, else the
+/// narrowest wildcard.
+#[must_use]
+pub fn tls_route(routes: &[TlsRouteConfig], name: &str, port: u16) -> Option<usize> {
+    let fits = |r: &TlsRouteConfig| r.port == port && leads_to(&r.host, name);
+    let fitting = routes.iter().enumerate().filter(|(_, r)| fits(r));
+    let best = fitting.max_by_key(|(_, r)| (r.host == name, r.host.len()));
+    best.map(|(i, _)| i)
 }
 
 /// The ports of `routes`, each once, in the order of their first appearance. There is one TLS
@@ -202,7 +218,8 @@ impl GatewayConfig {
             ));
         }
         for (i, r) in self.tls_routes.iter().enumerate() {
-            if dns_name(&r.host).as_ref() != Some(&r.host) || matches!(r.port, 0 | DNS_PORT) {
+            let host = name_or_wildcard(&r.host);
+            if host.as_ref() != Some(&r.host) || matches!(r.port, 0 | DNS_PORT) {
                 return bad(format!("TLS route {i} has a bad host or port"));
             }
             if self.tls_routes[..i].contains(r) {
@@ -391,9 +408,40 @@ mod tests {
         ] {
             assert!(with(&secret, &routes).policy().is_err(), "{routes:?}");
         }
+        with(&[], &[tls("*.a.test", 443), tls("a.test", 443)])
+            .policy()
+            .unwrap();
+        for bad in ["*.A.test", "*.test", "*.a.local", "a.*.test"] {
+            assert!(with(&[], &[tls(bad, 443)]).policy().is_err(), "{bad}");
+        }
         // The order of the listeners.
         let routes = [tls("a.test", 8443), tls("b.test", 443), tls("c.test", 8443)];
         assert_eq!(tls_ports(&routes), [8443, 443]);
+    }
+
+    #[test]
+    fn a_name_uses_its_own_tls_route_or_else_the_narrowest_wildcard_with_the_port() {
+        let routes = [
+            tls("*.a.test", 443),
+            tls("*.long.a.test", 443),
+            tls("x.a.test", 443),
+            tls("*.a.test", 8443),
+            tls("*.x.a.test", 9443),
+        ];
+        for (name, port, route) in [
+            ("x.a.test", 443, Some(2)),
+            ("y.a.test", 443, Some(0)),
+            ("y.long.a.test", 443, Some(1)),
+            ("long.a.test", 443, Some(0)),
+            ("x.a.test", 8443, Some(3)),
+            ("y.x.a.test", 443, Some(0)),
+            ("y.x.a.test", 9443, Some(4)),
+            ("a.test", 443, None),
+            ("x.a.test", 9443, None),
+            ("y.a.test", 80, None),
+        ] {
+            assert_eq!(tls_route(&routes, name, port), route, "{name}:{port}");
+        }
     }
 
     #[test]
@@ -457,6 +505,7 @@ mod tests {
             &encode(&FromGateway::Connect {
                 req_id: 7,
                 route: RouteIndex::Tls(1),
+                name: Some("a.test".into()),
             })
             .unwrap(),
         );
@@ -468,7 +517,13 @@ mod tests {
                 seen.push(format!("{m:?}"));
             }
         }
-        assert_eq!(seen, ["Ready", "Connect { req_id: 7, route: Tls(1) }"]);
+        assert_eq!(
+            seen,
+            [
+                "Ready",
+                "Connect { req_id: 7, route: Tls(1), name: Some(\"a.test\") }"
+            ]
+        );
 
         let mut buf = FrameBuf::default();
         buf.push(&(MAX_FROM_GATEWAY_FRAME as u32 + 1).to_be_bytes());

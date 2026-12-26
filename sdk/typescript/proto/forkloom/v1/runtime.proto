@@ -432,7 +432,10 @@ message CreateWorldRequest {
 }
 
 message TlsRoute {
-  // Exact DNS name; addresses, wildcards and domains of shared hosting platforms are refused.
+  // DNS name, or since api_minor 9 a wildcard: *.example.com stands for all names below
+  // example.com, at any depth, and not for example.com itself. It leads to public addresses only,
+  // and to nothing the daemon's configuration lists as private. Addresses and domains of shared
+  // hosting platforms are refused.
   string host = 1;
   // 0 means 443. Not 53.
   uint32 port = 2;

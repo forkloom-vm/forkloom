@@ -28,15 +28,19 @@ const INTERNAL_ERROR: [u8; 7] = [21, 3, 3, 0, 2, 2, 80];
 /// Connects every route to one address, or fails in the same way every time.
 struct Upstream {
     to: Result<SocketAddr, ConnectFailure>,
-    asked: Mutex<Vec<RouteIndex>>,
+    asked: Mutex<Vec<(RouteIndex, Option<String>)>>,
 }
 
 impl TunnelConnector for Upstream {
-    fn connect(
-        &self,
+    fn connect<'a>(
+        &'a self,
         route: RouteIndex,
-    ) -> Pin<Box<dyn Future<Output = ConnectResult> + Send + '_>> {
-        self.asked.lock().unwrap().push(route);
+        name: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = ConnectResult> + Send + 'a>> {
+        self.asked
+            .lock()
+            .unwrap()
+            .push((route, name.map(Into::into)));
         Box::pin(async move {
             let s = TcpStream::connect(self.to?).await.unwrap();
             // As `agentd` makes them.
@@ -58,7 +62,8 @@ struct Gw {
     events: mpsc::Receiver<GatewayEvent>,
 }
 
-/// The TLS routes `a.test:8443` and `api.test:443`, and the TCP routes, lead to `to`.
+/// The TLS routes `a.test:8443`, `api.test:443` and those with wildcards, and the TCP routes, lead
+/// to `to`.
 fn gateway(to: Result<SocketAddr, ConnectFailure>, limits: TunnelLimits, queue: usize) -> Gw {
     let route = |host: &str, port| TlsRouteConfig {
         host: host.into(),
@@ -78,11 +83,17 @@ fn gateway(to: Result<SocketAddr, ConnectFailure>, limits: TunnelLimits, queue: 
         host: host.into(),
         port,
     };
-    let tcp_routes = [("db.test", 5432), ("git.test", 22), ("db.test", 22)];
+    let tcp_routes = [("db.test", 5432), ("git.hub.test", 22), ("db.test", 22)];
     let server = TunnelServer {
         dns,
         tls: vec![(8443, other), (443, standard)],
-        tls_routes: vec![route("a.test", 8443), route("api.test", 443)],
+        tls_routes: vec![
+            route("a.test", 8443),
+            route("api.test", 443),
+            route("*.hub.test", 443),
+            route("own.hub.test", 443),
+            route("*.googleapis.com", 443),
+        ],
         address: [198, 18, 0, 1],
         tcp: tcp.into(),
         tcp_routes: tcp_routes.map(tcp_route).into(),
@@ -106,7 +117,14 @@ impl Gw {
         (e.kind, e.host, e.outcome, e.detail)
     }
 
+    /// The routes it was asked for, which had no wildcards.
     fn asked(&self) -> Vec<RouteIndex> {
+        let asked = self.asked_names();
+        assert!(asked.iter().all(|(_, name)| name.is_none()), "{asked:?}");
+        asked.into_iter().map(|(route, _)| route).collect()
+    }
+
+    fn asked_names(&self) -> Vec<(RouteIndex, Option<String>)> {
         self.upstream.asked.lock().unwrap().clone()
     }
 }
@@ -316,10 +334,52 @@ async fn is_broken_off(mut s: TcpStream) -> bool {
 }
 
 #[tokio::test]
+async fn a_wildcard_leads_to_the_name_that_was_asked_for() {
+    let mut gw = gateway(Err(ConnectFailure::Connect), TunnelLimits::default(), 64);
+    for (name, route) in [
+        ("x.hub.test", 2),
+        ("Y.x.HUB.test", 2),
+        ("own.hub.test", 3),
+        ("oauth2.googleapis.com", 4),
+    ] {
+        let s = connect(gw.tls[0], &hello(name)).await;
+        assert_eq!(rest(s).await, INTERNAL_ERROR);
+        let e = timeout(SOON, gw.events.recv()).await.unwrap().unwrap();
+        assert_eq!((e.host, e.route), (name.to_lowercase(), Some(route)));
+        let a = rest(connect(gw.dns, &dns_query(name)).await).await;
+        assert_eq!((a[5], &a[a.len() - 4..]), (0x80, &[198, 18, 0, 1][..]));
+    }
+    // A route for just one name needs none.
+    let asked = |i, name: &str| (RouteIndex::Tls(i), Some(name.to_owned()));
+    let all = [
+        asked(2, "x.hub.test"),
+        asked(2, "y.x.hub.test"),
+        (RouteIndex::Tls(3), None),
+        asked(4, "oauth2.googleapis.com"),
+    ];
+    assert_eq!(gw.asked_names(), all);
+
+    for name in ["hub.test", "xhub.test", "b.storage.googleapis.com"] {
+        let s = connect(gw.tls[0], &hello(name)).await;
+        assert_eq!(rest(s).await, UNRECOGNIZED_NAME, "{name}");
+        assert_eq!(rest(connect(gw.dns, &dns_query(name)).await).await[5], 0x83);
+        for kind in [EventKind::Tls, EventKind::Dns] {
+            let denied = (AuditOutcome::Denied, Some(EventDetail::NoRoute));
+            let want = (kind, name.to_owned(), denied.0, denied.1);
+            assert_eq!(gw.event().await, want);
+        }
+    }
+    assert_eq!(gw.asked_names(), all);
+    // On its own port only.
+    let s = connect(gw.tls[1], &hello("x.hub.test")).await;
+    assert_eq!(rest(s).await, UNRECOGNIZED_NAME);
+}
+
+#[tokio::test]
 async fn a_tcp_route_is_known_by_its_address_and_the_server_may_speak_first() {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut gw = gateway(Ok(l.local_addr().unwrap()), TunnelLimits::default(), 64);
-    for (i, host) in ["db.test:5432", "git.test:22", "db.test:22"]
+    for (i, host) in ["db.test:5432", "git.hub.test:22", "db.test:22"]
         .into_iter()
         .enumerate()
     {
@@ -717,7 +777,7 @@ async fn dns_answers_arrive_and_only_refusals_are_recorded() {
     for (name, address) in [
         ("API.test", [198, 18, 0, 1]),
         ("DB.test", [198, 18, 1, 1]),
-        ("git.test", [198, 18, 1, 2]),
+        ("git.hub.test", [198, 18, 1, 2]),
     ] {
         let a = rest(connect(gw.dns, &dns_query(name)).await).await;
         assert_eq!((a[5], &a[a.len() - 4..]), (0x80, &address[..]), "{name}");

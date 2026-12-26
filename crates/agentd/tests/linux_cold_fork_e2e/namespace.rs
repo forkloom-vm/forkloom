@@ -322,7 +322,8 @@ fn live_namespace_a_proxy_is_the_way_to_everything_not_listed_as_inside() {
     let config = |password: &str| {
         let file = rig.h.base_dir.join("gateway.json");
         let mut json = json_of(&fs::read_to_string(&file).unwrap());
-        json["private_upstreams"] = serde_json::json!([rig.up.target("api.test")]);
+        json["private_upstreams"] =
+            serde_json::json!([rig.up.target("api.test"), rig.up.target("in.hub.test")]);
         json["credentials"]["away"] = serde_json::json!({
             "kind": "bearer", "value": SECRET, "host": "other.test", "port": port,
         });
@@ -363,11 +364,28 @@ fn live_namespace_a_proxy_is_the_way_to_everything_not_listed_as_inside() {
     assert!(sent.len() > 500);
     assert!(!sent.windows(SECRET.len()).any(|s| s == SECRET.as_bytes()));
 
+    // Whatever name the world asks for, but not one that is inside.
+    let all = rig.create_with(&rig.block, &[], &[rig.up.target("*.hub.test")]);
+    let get = |host: &str| {
+        let url = rig.up.target(host);
+        let get = format!("wget --no-check-certificate -T 20 -qO- https://{url}/ok 2>&1");
+        rig.sh(&all, &get)
+    };
+    assert_eq!(get("a.b.hub.test"), "hello\n", "{}", rig.log());
+    let last = proxy.heads.lock().unwrap().last().unwrap().clone();
+    let ask = format!("CONNECT a.b.hub.test:{port} HTTP/1.1\r\n");
+    assert!(last.starts_with(&ask), "{last}");
+    for (host, why) in [("in.hub.test", "error"), ("hub.test", "bad address")] {
+        let said = get(host);
+        assert!(said.contains(why), "{said}");
+    }
+    assert_eq!((asked(), rig.state(&all)), (4, ACTIVE));
+
     config("another-password");
     let refused = rig.create(&rig.block, &routes);
     let said = rig.get(&refused, "other.test");
     assert!(said.contains(" 502 "), "{said}");
-    assert_eq!(asked(), 4);
+    assert_eq!(asked(), 5);
     assert_eq!(rig.get(&refused, "api.test"), "hello\n");
     assert_eq!(rig.get(&w, "other.test"), "hello\n");
 
@@ -379,7 +397,7 @@ fn live_namespace_a_proxy_is_the_way_to_everything_not_listed_as_inside() {
     for secret in [PROXY_PASSWORD, PROXY_LOGIN, "another-password", SECRET] {
         assert_eq!(files_with(secret, &places), Vec::<String>::new());
     }
-    for w in [&w, &refused] {
+    for w in [&w, &all, &refused] {
         rig.destroy(w);
     }
     rig.assert_nothing_left("after the last world");

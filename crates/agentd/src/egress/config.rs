@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use aos_gw::control::{CredentialConfig, MAX_ROUTES, RouteConfig, TcpRouteConfig, TlsRouteConfig};
+use aos_gw::names::{covers, name_or_wildcard, wildcard};
 use aos_gw::policy::{dns_name, path_matches_prefix};
 use aos_gw::{
     AllowedMethod, CredentialInjection, RouteRule, SecretValue, SsrfPolicy,
@@ -108,6 +109,8 @@ pub(super) struct OperatorConfig {
     credentials: BTreeMap<String, Credential>,
     private_upstreams: HashSet<Target>,
     upstream_addresses: BTreeMap<Target, Vec<IpAddr>>,
+    /// The names in both of these. No wildcard leads to them.
+    pub(super) inside: Arc<HashSet<String>>,
     owners: BTreeMap<String, Allowed>,
     proxy: Option<Arc<Proxy>>,
     pub(super) extra_ca_pem: Option<String>,
@@ -118,7 +121,7 @@ type Target = (String, u16);
 
 /// What requests through one owner's socket may use.
 struct Allowed {
-    /// For HTTP and TLS routes.
+    /// For HTTP and TLS routes. May have wildcards.
     upstreams: HashSet<Target>,
     /// For TCP routes.
     tcp_upstreams: HashSet<Target>,
@@ -178,11 +181,12 @@ impl OperatorConfig {
                 .map_err(|why| file_error(format!("credential {label:?}: {why}")))?;
             out.credentials.insert(label, c);
         }
-        let target = |what: &str, u: &str| {
+        let parse = |what: &str, u: &str, host: fn(&str) -> Option<String>| {
             u.rsplit_once(':')
-                .and_then(|(h, p)| Some((dns_name(h)?, p.parse().ok().filter(|p| *p != 0)?)))
+                .and_then(|(h, p)| Some((host(h)?, p.parse().ok().filter(|p| *p != 0)?)))
                 .ok_or_else(|| file_error(format!("{what}: {u:?} is not host:port")))
         };
+        let target = |what: &str, u: &str| parse(what, u, dns_name);
         for u in raw.private_upstreams {
             let u = target("private_upstreams", &u)?;
             out.private_upstreams.insert(u);
@@ -198,14 +202,26 @@ impl OperatorConfig {
             }
             out.upstream_addresses.entry(of).or_default().extend(ips);
         }
+        let listed = out.private_upstreams.iter();
+        let listed = listed.chain(out.upstream_addresses.keys());
+        out.inside = Arc::new(listed.map(|(host, _)| host.clone()).collect());
         for (owner, o) in raw.owners {
-            let all = |list: &[String], name: &str| -> Result<HashSet<_>, _> {
+            let all = |list: &[String], name: &str, host: fn(&str) -> Option<String>| {
                 let what = format!("owners: {owner:?}: {name}");
-                list.iter().map(|u| target(&what, u)).collect()
+                let list = list.iter().map(|u| parse(&what, u, host));
+                list.collect::<Result<HashSet<_>, _>>()
             };
+            let upstreams = all(&o.upstreams, "upstreams", name_or_wildcard)?;
+            let shared = |(u, _): &&Target| wildcard(u).is_some_and(is_shared_multi_tenant_cdn);
+            if let Some((u, _)) = upstreams.iter().find(shared) {
+                return Err(file_error(format!(
+                    "owners: {owner:?}: upstreams: {u} is for a platform many customers share, \
+                     whose names must be listed one by one"
+                )));
+            }
             let allowed = Allowed {
-                upstreams: all(&o.upstreams, "upstreams")?,
-                tcp_upstreams: all(&o.tcp_upstreams, "tcp_upstreams")?,
+                upstreams,
+                tcp_upstreams: all(&o.tcp_upstreams, "tcp_upstreams", dns_name)?,
                 credentials: o.credentials,
             };
             out.owners.insert(owner, allowed);
@@ -260,7 +276,7 @@ impl OperatorConfig {
     /// administrator's socket it can use anything.
     fn way(&self, target: &Target, bound: Option<&str>) -> Result<Way, String> {
         if let Some(owner) = bound
-            && !(self.owners.get(owner)).is_some_and(|o| o.upstreams.contains(target))
+            && !(self.owners.get(owner)).is_some_and(|o| self.lists(o, target))
         {
             return Err(format!(
                 "{}:{} is not allowed for this owner",
@@ -270,7 +286,17 @@ impl OperatorConfig {
         Ok(self.way_to(target))
     }
 
-    /// The same for a TCP route, for which the operator has a list of its own: nobody can see what
+    /// Whether `target`, a name or a wildcard, is among the upstreams of an owner. A wildcard there
+    /// is not for the names that are inside, which stand in one list for all owners, nor for those
+    /// where every customer of a platform can put something: these must be there themselves.
+    fn lists(&self, o: &Allowed, target: &Target) -> bool {
+        let (host, port) = target;
+        let by_name_only = self.inside.contains(host) || is_shared_multi_tenant_cdn(host);
+        let below = |(u, p): &Target| p == port && covers(u, host);
+        o.upstreams.contains(target) || !by_name_only && o.upstreams.iter().any(below)
+    }
+
+    /// Like [`Self::way`] for a TCP route, for which the operator has a list of its own: nobody can see what
     /// goes through one, not even that it is TLS.
     fn tcp_way(&self, target: &Target, bound: Option<&str>) -> Result<Way, String> {
         if let Some(owner) = bound
@@ -484,10 +510,14 @@ pub(super) fn tls_routes(
 ) -> Result<Vec<(TlsRouteConfig, Way)>, EgressError> {
     let check = |(i, r): (usize, &proto::TlsRoute)| {
         let bad = |why: String| EgressError::Invalid(format!("TLS route {i}: {why}"));
-        let host =
-            dns_name(&r.host).ok_or_else(|| bad(format!("host {:?} is not a DNS name", r.host)))?;
+        let host = name_or_wildcard(&r.host).ok_or_else(|| {
+            bad(format!(
+                "host {:?} is not a DNS name, nor a wildcard like *.example.com",
+                r.host
+            ))
+        })?;
         // Behind such a name the server chooses the tenant by what only it can read.
-        if is_shared_multi_tenant_cdn(&host) {
+        if is_shared_multi_tenant_cdn(wildcard(&host).unwrap_or(&host)) {
             return Err(bad(format!(
                 "{host} belongs to a platform many customers share, so its name does not say \
                  whom the world talks to; an egress route may reach it"
@@ -918,6 +948,77 @@ mod tests {
         assert!(tls_routes(&[r], &none, None).is_ok());
     }
 
+    /// What wildcards in the list of an owner are for, and what they are not for.
+    #[test]
+    fn an_owners_wildcard_is_for_what_is_below_it_and_not_for_what_must_be_listed_by_name() {
+        let json = r#"{
+            "private_upstreams": ["db.corp.test:8443", "ci.corp.test:443"],
+            "upstream_addresses": {"mirror.corp.test:443": ["169.254.0.3"]},
+            "owners": {
+                "a": {"upstreams": ["*.corp.test:443", "*.googleapis.com:443", "x.other.test:443"]},
+                "b": {"upstreams": ["*.corp.test:443", "ci.corp.test:443",
+                                    "storage.googleapis.com:443"]}
+            }}"#;
+        let cfg = OperatorConfig::parse(json.as_bytes()).unwrap();
+        let tls = |bound, host: &str, port| {
+            let host = host.into();
+            tls_routes(&[proto::TlsRoute { host, port }], &cfg, Some(bound))
+                .map(|mut r| direct(r.remove(0).1))
+        };
+        let http = |bound, host: &str, port| {
+            let r = Routes::parse(&[route(host, port, "", &["GET"], "")]).unwrap();
+            let r = r.resolve(&cfg, Some(bound));
+            r.map(|mut r| direct(r.remove(0).1))
+        };
+        // Names below it, for routes of both kinds, and narrower wildcards.
+        for host in ["git.corp.test", "a.b.corp.test", "oauth2.googleapis.com"] {
+            assert_eq!(tls("a", host, 443).unwrap(), strict(), "{host}");
+            assert_eq!(http("a", host, 443).unwrap(), strict(), "{host}");
+        }
+        for host in ["*.corp.test", "*.b.corp.test", "*.googleapis.com"] {
+            assert_eq!(tls("a", host, 443).unwrap(), strict(), "{host}");
+        }
+        for (host, port) in [
+            ("corp.test", 443),
+            ("git.corp.test", 8443),
+            ("acorp.test", 443),
+            ("y.other.test", 443),
+            // Inside, on this port or on another one.
+            ("db.corp.test", 443),
+            ("ci.corp.test", 443),
+            ("mirror.corp.test", 443),
+        ] {
+            assert!(tls("a", host, port).is_err(), "{host}:{port}");
+            assert!(http("a", host, port).is_err(), "{host}:{port}");
+        }
+        for host in ["*.other.test", "*.x.other.test"] {
+            assert!(tls("a", host, 443).is_err(), "{host}");
+        }
+        // Buckets of anyone's: not for TLS routes at all, and for HTTP routes only by name.
+        assert!(http("a", "storage.googleapis.com", 443).is_err());
+        assert!(http("a", "b.storage.googleapis.com", 443).is_err());
+        http("b", "storage.googleapis.com", 443).unwrap();
+        assert!(tls("b", "storage.googleapis.com", 443).is_err());
+        assert_eq!(tls("b", "ci.corp.test", 443).unwrap(), private());
+        assert!(tls("b", "mirror.corp.test", 443).is_err());
+
+        for bad in [
+            r#""owners": {"a": {"upstreams": ["*.test:443"]}}"#,
+            r#""owners": {"a": {"upstreams": ["*.svc.cluster.local:443"]}}"#,
+            r#""owners": {"a": {"upstreams": ["*.github.io:443"]}}"#,
+            r#""owners": {"a": {"upstreams": ["*.a.test"]}}"#,
+            r#""owners": {"a": {"tcp_upstreams": ["*.a.test:22"]}}"#,
+            r#""private_upstreams": ["*.a.test:443"]"#,
+            r#""upstream_addresses": {"*.a.test:443": ["10.0.0.1"]}"#,
+            r#""credentials": {"c": {"kind": "bearer", "value": "0123456789abcdef",
+                                     "host": "*.a.test"}}"#,
+        ] {
+            let file = OperatorConfig::parse(format!("{{{bad}}}").as_bytes());
+            assert!(matches!(file, Err(EgressError::Config(_))), "{bad}");
+        }
+        invalid(&[route("*.corp.test", 443, "", &["GET"], "")]);
+    }
+
     #[test]
     fn tls_routes_name_a_server_of_ones_own() {
         let parse = |host: &str, port| {
@@ -929,11 +1030,18 @@ mod tests {
         assert_eq!(direct(addresses), strict());
         let (_, addresses) = parse("llm.corp.internal", 8443).unwrap();
         assert_eq!(direct(addresses), private());
+        // Nothing private for a wildcard.
+        let (r, addresses) = parse("*.HF.co.", 0).unwrap();
+        assert_eq!((r.host.as_str(), r.port), ("*.hf.co", 443));
+        assert_eq!(direct(addresses), strict());
         for (host, port) in [
             ("", 0),
             ("10.0.0.1", 0),
             ("0x7f000001", 0),
-            ("*.a.test", 0),
+            ("*.test", 0),
+            ("*.corp.internal", 0),
+            ("a.*.test", 0),
+            ("*.a.github.io", 0),
             ("a.test:443", 0),
             ("a.test", 65_536),
             ("x.cloudfront.net", 0),

@@ -154,7 +154,7 @@ export interface EgressRoute {
 
 /** A host that a World may open TLS connections to by itself. */
 export interface TlsRoute {
-  /** DNS name. */
+  /** DNS name, or since apiMinor 9 `*.example.com` for all names below it. */
   host: string;
   /** Default 443. */
   port?: number;

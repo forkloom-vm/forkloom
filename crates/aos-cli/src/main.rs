@@ -243,8 +243,9 @@ enum WorldCmd {
         #[arg(long)]
         egress_file: Option<PathBuf>,
         /// Let the World connect to this TLS server directly, as `host` (port 443) or
-        /// `host:port`; may be repeated. The connection is not decrypted: whatever that server
-        /// accepts can be sent to it. For a Firecracker World agentd needs `--fc-net`.
+        /// `host:port`; may be repeated. `*.example.com` stands for all names below it. The
+        /// connection is not decrypted: whatever that server accepts can be sent to it. For a
+        /// Firecracker World agentd needs `--fc-net`.
         #[arg(long = "allow-tls", value_name = "HOST[:PORT]", value_parser = parse_tls_route)]
         allow_tls: Vec<TlsRoute>,
         /// Let the World connect to this server directly over TCP, whatever it speaks (SSH, a

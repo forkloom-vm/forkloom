@@ -23,9 +23,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::audit::{AuditOutcome, EventDetail, EventKind, GatewayEvent};
 use crate::client_hello::{ClientHello, HelloError, MAX_CLIENT_HELLO};
-use crate::control::{RouteIndex, TcpRouteConfig, TlsRouteConfig, tcp_addresses};
+use crate::control::{RouteIndex, TcpRouteConfig, TlsRouteConfig, tcp_addresses, tls_route};
 use crate::dns;
 use crate::linger::{CONFIRM_POLL, Lingering};
+use crate::names::{leads_to, wildcard};
 use crate::report::Reporter;
 use crate::upstream::{ConnectFailure, Io, TunnelConnector};
 
@@ -133,12 +134,13 @@ struct Shared {
 }
 
 impl Shared {
-    /// What `name` resolves to.
+    /// What `name` resolves to. A TCP route has its name to itself: also a wildcard of a TLS route
+    /// gives way to it.
     fn address_of(&self, name: &str) -> Option<[u8; 4]> {
         if let Some(i) = self.tcp_routes.iter().position(|r| r.host == name) {
             return Some(tcp_addresses(&self.tcp_routes)[i].ip().octets());
         }
-        let known = self.tls_routes.iter().any(|r| r.host == name);
+        let known = self.tls_routes.iter().any(|r| leads_to(&r.host, name));
         known.then_some(self.address)
     }
 }
@@ -392,14 +394,14 @@ async fn tls(mut client: TcpStream, port: u16, place: OwnedSemaphorePermit, shar
     };
 
     let mut event = GatewayEvent::of(EventKind::Tls, &on_port(&name));
-    let wanted = TlsRouteConfig { host: name, port };
-    let Some(route) = shared.tls_routes.iter().position(|r| *r == wanted) else {
+    let Some(route) = tls_route(&shared.tls_routes, &name, port) else {
         refuse(event, AuditOutcome::Denied, EventDetail::NoRoute);
         return alert(client, UNRECOGNIZED_NAME, limits).await;
     };
+    let name = wildcard(&shared.tls_routes[route].host).map(|_| &*name);
     let route = index(route);
     event.route = Some(route);
-    let to = RouteIndex::Tls(route);
+    let to = (RouteIndex::Tls(route), name);
     if let Err((client, _place)) = tunnel((client, place), first, event, to, &shared).await {
         alert(client, INTERNAL_ERROR, limits).await;
     }
@@ -412,7 +414,7 @@ async fn tcp(client: TcpStream, route: usize, place: OwnedSemaphorePermit, share
     let mut event = GatewayEvent::of(EventKind::Tcp, &format!("{host}:{port}"));
     let route = index(route);
     event.route = Some(route);
-    let to = RouteIndex::Tcp(route);
+    let to = (RouteIndex::Tcp(route), None);
     let _ = tunnel((client, place), Buffer::new(), event, to, &shared).await;
 }
 
@@ -424,13 +426,14 @@ fn index(route: usize) -> u32 {
 /// A connection and its place among all of them.
 type Client = (TcpStream, OwnedSemaphorePermit);
 
-/// Connect a client, from which `first` has been read, to the upstream of `to`, and serve it to its
-/// end. Gives it back when there is no connection to the upstream, which `event` then says.
+/// Connect a client, from which `first` has been read, to the upstream `to` (as for
+/// [`TunnelConnector::connect`]) and serve it to its end. Gives it back when there is no connection
+/// to the upstream, which `event` then says.
 async fn tunnel(
     (mut client, place): Client,
     first: Buffer,
     mut event: GatewayEvent,
-    to: RouteIndex,
+    to: (RouteIndex, Option<&str>),
     shared: &Shared,
 ) -> Result<(), Client> {
     let audit = &shared.audit;
@@ -440,7 +443,8 @@ async fn tunnel(
         audit.count(kind, EventDetail::QueueFull);
         return Err((client, place));
     };
-    let failure = match timeout(shared.limits.connect, shared.connector.connect(to)).await {
+    let connect = shared.connector.connect(to.0, to.1);
+    let failure = match timeout(shared.limits.connect, connect).await {
         Ok(Ok(upstream)) => Ok(upstream),
         Ok(Err(e)) => Err(match e {
             ConnectFailure::Busy => (None, EventDetail::Connections),

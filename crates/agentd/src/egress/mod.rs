@@ -19,7 +19,7 @@ mod held;
 mod proxy;
 mod resolver;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -185,6 +185,8 @@ pub struct Approved {
     routes: Vec<(RouteConfig, config::Way)>,
     tls_routes: Vec<(TlsRouteConfig, config::Way)>,
     tcp_routes: Vec<(TcpRouteConfig, config::Way)>,
+    /// Names that no wildcard leads to.
+    inside: Arc<HashSet<String>>,
     extra_ca_pem: Option<String>,
 }
 
@@ -236,6 +238,7 @@ impl Egress {
             routes: routes.resolve(&cfg, bound)?,
             tls_routes: config::tls_routes(tls_routes, &cfg, bound)?,
             tcp_routes: config::tcp_routes(tcp_routes, &cfg, bound)?,
+            inside: cfg.inside,
             extra_ca_pem: cfg.extra_ca_pem,
         };
         // Whatever the gateway would refuse must be found here, where it can be explained. The
