@@ -517,14 +517,16 @@ class ForkloomClient:
         lease_ttl_ms: int = 0,
         egress: Iterable[pb.EgressRoute] = (),
         tls_routes: Iterable[pb.TlsRoute] = (),
+        tcp_routes: Iterable[pb.TcpRoute] = (),
         idempotency_key: pb.IdempotencyKey | None = None,
         timeout: float | None = None,
     ) -> pb.CreateWorldResponse:
         """Create a stateful sandbox World from a Base Frame (`WorldService.CreateWorld`).
 
         ``egress`` lists the HTTPS upstreams the World may use through the gateway's
-        proxy, ``tls_routes`` the names it may open TLS connections to by itself; without
-        both the World has no network. The World can send anything to a host in ``tls_routes``.
+        proxy, ``tls_routes`` the names it may open TLS connections to by itself, and
+        ``tcp_routes`` those for any other TCP connection, each with its port; without all of
+        them the World has no network. The World can send anything to a host in the last two.
         """
         self._ensure_negotiated(timeout=timeout)
         egress = list(egress)
@@ -534,6 +536,9 @@ class ForkloomClient:
         tls_routes = list(tls_routes)
         if tls_routes and (self._server_info is None or self._server_info.api_minor < 7):
             raise ForkloomError("tls_routes requires a daemon with api_minor >= 7")
+        tcp_routes = list(tcp_routes)
+        if tcp_routes and (self._server_info is None or self._server_info.api_minor < 9):
+            raise ForkloomError("tcp_routes requires a daemon with api_minor >= 9")
         req = pb.CreateWorldRequest(
             owner=owner,
             base_frame_id=base_frame_id,
@@ -543,6 +548,7 @@ class ForkloomClient:
             idempotency_key=idempotency_key,
             egress=egress,
             tls_routes=tls_routes,
+            tcp_routes=tcp_routes,
         )
         try:
             return self._worlds.CreateWorld(req, timeout=self._effective_timeout(timeout))

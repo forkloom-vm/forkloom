@@ -1,5 +1,5 @@
 //! Answers a World's DNS queries without asking anyone (R-030 design, section 6.1): the names of
-//! its TLS routes lead to its gateway, all others do not exist.
+//! its TLS and TCP routes lead to its gateway, all others do not exist.
 
 use crate::client_hello::wire_name;
 
@@ -20,9 +20,9 @@ pub struct Answer {
     pub denied: Option<String>,
 }
 
-/// Answer `query` with `address` for the `allowed` names. `None` for anything but a standard
+/// Answer `query` with the `address` of a name, if it has one. `None` for anything but a standard
 /// query with one question of class `IN` and a name that is not compressed.
-pub fn answer(query: &[u8], address: [u8; 4], allowed: impl Fn(&str) -> bool) -> Option<Answer> {
+pub fn answer(query: &[u8], address: impl Fn(&str) -> Option<[u8; 4]>) -> Option<Answer> {
     let header = query.first_chunk::<HEADER>()?;
     // A query (not a response) with opcode 0; one question, no answers, no authorities. What the
     // additional section holds, such as EDNS options, does not matter.
@@ -35,18 +35,18 @@ pub fn answer(query: &[u8], address: [u8; 4], allowed: impl Fn(&str) -> bool) ->
     if class != CLASS_IN {
         return None;
     }
-    let ok = name.as_deref().is_ok_and(&allowed);
-    let has_address = ok && kind == TYPE_A;
+    let known = name.as_deref().ok().and_then(address);
+    let address = known.filter(|_| kind == TYPE_A);
 
     let mut m = Vec::with_capacity(HEADER + question.len() + 16);
     m.extend_from_slice(&header[..2]);
     // A response, with the query's "recursion desired". "Recursion available" matters: without
     // it resolvers take an answer that has no records for a referral and ask elsewhere.
     m.push(0x80 | (header[2] & 1));
-    m.push(0x80 | if ok { 0 } else { NXDOMAIN });
-    m.extend_from_slice(&[0, 1, 0, u8::from(has_address), 0, 0, 0, 0]);
+    m.push(0x80 | if known.is_some() { 0 } else { NXDOMAIN });
+    m.extend_from_slice(&[0, 1, 0, u8::from(address.is_some()), 0, 0, 0, 0]);
     m.extend_from_slice(question);
-    if has_address {
+    if let Some(address) = address {
         // The name is the one in the question.
         m.extend_from_slice(&[0xc0, HEADER as u8]);
         m.extend_from_slice(&TYPE_A);
@@ -55,7 +55,9 @@ pub fn answer(query: &[u8], address: [u8; 4], allowed: impl Fn(&str) -> bool) ->
         m.extend_from_slice(&[0, 4]);
         m.extend_from_slice(&address);
     }
-    let denied = (!ok).then(|| name.unwrap_or_else(|printable| printable));
+    let denied = known
+        .is_none()
+        .then(|| name.unwrap_or_else(|printable| printable));
     Some(Answer { message: m, denied })
 }
 
@@ -115,7 +117,7 @@ mod tests {
     }
 
     fn ask(q: &[u8]) -> Option<Answer> {
-        answer(q, GW, |n| n == "a.test")
+        answer(q, |n| (n == "a.test").then_some(GW))
     }
 
     #[test]

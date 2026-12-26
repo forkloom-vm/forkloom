@@ -26,7 +26,7 @@ use aos_cli::proto::{
     ExportPatchRequest, FencingToken, FrameDurability, GetFrameRequest, GetWorldRequest,
     IdempotencyKey, ImportOciHeader, ImportOciRequest, ImportTarHeader, ImportTarRequest,
     ListFramesRequest, MaterializeBlockRequest, NegotiateVersionRequest, OutputStreamKind,
-    PinFrameRequest, PinSpec, RenewPinRequest, RenewWorldLeaseRequest, TlsRoute,
+    PinFrameRequest, PinSpec, RenewPinRequest, RenewWorldLeaseRequest, TcpRoute, TlsRoute,
 };
 use aos_cli::{DEFAULT_SOCKET_PATH, SUPPORTED_API_MAJOR};
 
@@ -247,6 +247,11 @@ enum WorldCmd {
         /// accepts can be sent to it. For a Firecracker World agentd needs `--fc-net`.
         #[arg(long = "allow-tls", value_name = "HOST[:PORT]", value_parser = parse_tls_route)]
         allow_tls: Vec<TlsRoute>,
+        /// Let the World connect to this server directly over TCP, whatever it speaks (SSH, a
+        /// database); may be repeated. Only for a Namespace World. Whatever that server accepts can
+        /// be sent to it.
+        #[arg(long = "allow-tcp", value_name = "HOST:PORT", value_parser = parse_tcp_route)]
+        allow_tcp: Vec<TcpRoute>,
         #[arg(long)]
         request_id: Option<String>,
     },
@@ -413,6 +418,15 @@ fn parse_tls_route(s: &str) -> Result<TlsRoute, String> {
         host: host.to_owned(),
         port: port.into(),
     })
+}
+
+fn parse_tcp_route(s: &str) -> Result<TcpRoute, String> {
+    // Unlike for TLS, there is no usual port.
+    if !s.contains(':') {
+        return Err("it needs a port, as in host:22".into());
+    }
+    let TlsRoute { host, port } = parse_tls_route(s)?;
+    Ok(TcpRoute { host, port })
 }
 
 /// Refuse to use an option that the daemon would ignore.
@@ -960,6 +974,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     labels,
                     egress_file,
                     allow_tls,
+                    allow_tcp,
                     request_id,
                 } => {
                     let egress = match egress_file {
@@ -967,7 +982,9 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                         None => Vec::new(),
                     };
                     // Older daemons ignore the fields and would create a World without egress.
-                    if !allow_tls.is_empty() {
+                    if !allow_tcp.is_empty() {
+                        require_api_minor(channel, 9, "--allow-tcp").await?;
+                    } else if !allow_tls.is_empty() {
                         require_api_minor(channel, 7, "--allow-tls").await?;
                     } else if !egress.is_empty() {
                         require_api_minor(channel, 6, "--egress-file").await?;
@@ -982,6 +999,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                             idempotency_key: make_idem(&cli.owner, request_id),
                             egress,
                             tls_routes: allow_tls,
+                            tcp_routes: allow_tcp,
                         })
                         .await
                         .map_err(|s| anyhow!("{}", format_status(&s)))?
@@ -1381,6 +1399,15 @@ mod tests {
         assert_eq!(ok("a.test:8443"), ("a.test".into(), 8443));
         for bad in ["a.test:", "a.test:0", "a.test:65536", "a.test:https"] {
             assert!(parse_tls_route(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_tcp_route_is_a_host_and_a_port() {
+        let r = parse_tcp_route("db.test:5432").unwrap();
+        assert_eq!((r.host.as_str(), r.port), ("db.test", 5432));
+        for bad in ["db.test", "db.test:", "db.test:0", "db.test:65536"] {
+            assert!(parse_tcp_route(bad).is_err(), "{bad}");
         }
     }
 

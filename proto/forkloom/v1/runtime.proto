@@ -423,12 +423,25 @@ message CreateWorldRequest {
   // Never inherited from the base frame. Since api_minor 7; daemons before v0.3 refuse it for
   // NAMESPACE worlds.
   repeated TlsRoute tls_routes = 8;
+  // Other TCP servers a NAMESPACE world may connect to directly, by name; at most 16. A name leads
+  // to an address that is its alone and exists only in the world's network, so a name here cannot be
+  // in tls_routes too. The connections are passed through: whatever a listed server accepts can
+  // be sent to it, and the world itself holds the passwords or keys it logs in with. Empty: none.
+  // Never inherited from the base frame. Since api_minor 9; DRIVER_UNAVAILABLE for FIRECRACKER.
+  repeated TcpRoute tcp_routes = 9;
 }
 
 message TlsRoute {
   // Exact DNS name; addresses, wildcards and domains of shared hosting platforms are refused.
   string host = 1;
   // 0 means 443. Not 53.
+  uint32 port = 2;
+}
+
+message TcpRoute {
+  // Exact DNS name; addresses, wildcards and domains of shared hosting platforms are refused.
+  string host = 1;
+  // Required. Not 53.
   uint32 port = 2;
 }
 

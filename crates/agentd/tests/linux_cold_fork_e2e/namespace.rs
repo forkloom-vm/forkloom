@@ -49,6 +49,111 @@ fn live_namespace_tls_leads_to_approved_names_only_and_the_world_checks_the_cert
     tunnel::names_and_certificates(&rig, &base, &[rig.route("api.test", "key")]);
 }
 
+/// Says `hi` first, as an SSH server or a database does, then what it is told, then `bye`.
+fn echo(listener: TcpListener, hi: &'static str) {
+    std::thread::spawn(move || {
+        for sock in listener.incoming() {
+            std::thread::spawn(move || -> std::io::Result<()> {
+                let mut sock = sock?;
+                sock.write_all(hi.as_bytes())?;
+                std::io::copy(&mut sock.try_clone()?, &mut sock)?;
+                sock.write_all(b"bye\n")
+            });
+        }
+    });
+}
+
+/// Two servers with the same port, HTTP that is not encrypted, and TLS next to them.
+#[test]
+fn live_namespace_tcp_routes_lead_to_the_server_of_their_name() {
+    let Some(rig) = Rig::namespace() else { return };
+    let git = TcpListener::bind("127.0.0.2:0").unwrap();
+    let port = git.local_addr().unwrap().port();
+    let db = TcpListener::bind(("127.0.0.3", port)).unwrap();
+    echo(git, "git\n");
+    echo(db, "db\n");
+    let web = rig.raw.try_clone().unwrap();
+    let web_port = web.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for sock in web.incoming() {
+            let (mut sock, mut head) = (sock.unwrap(), Vec::new());
+            while !head.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                sock.read_exact(&mut byte).unwrap();
+                head.extend(byte);
+            }
+            let res = format!("HTTP/1.0 200 OK\r\n\r\n{}", "z".repeat(LONG));
+            sock.write_all(res.as_bytes()).unwrap();
+        }
+    });
+    // Both files are read again for each name and each world.
+    let hosts = rig.h.base_dir.join("hosts");
+    let names = fs::read_to_string(&hosts).unwrap() + "127.0.0.2 git.test.\n127.0.0.3 db.test.\n";
+    fs::write(&hosts, names).unwrap();
+    let file = rig.h.base_dir.join("gateway.json");
+    let mut json = json_of(&fs::read_to_string(&file).unwrap());
+    let inside = json["private_upstreams"].as_array_mut().unwrap();
+    inside.extend(["git", "db"].map(|n| format!("{n}.test:{port}").into()));
+    fs::write(&file, json.to_string()).unwrap();
+
+    let create = |base: &str, routes: &[(&str, String)]| {
+        let mut args = vec!["--json", "world", "create", "--base", base];
+        args.extend(routes.iter().flat_map(|(flag, to)| [*flag, to]));
+        let (ok, out, err) = rig.run(&args);
+        assert!(ok, "create: {err}\n{}", rig.log());
+        let w = json_of(&out);
+        let fence = w["fencing_token"].as_u64().unwrap().to_string();
+        (w["world_id"].as_str().unwrap().to_owned(), fence)
+    };
+    let git = ("--allow-tcp", format!("git.test:{port}"));
+    let routes = [
+        git.clone(),
+        ("--allow-tcp", format!("db.test:{port}")),
+        ("--allow-tcp", format!("raw.test:{web_port}")),
+        ("--allow-tls", rig.up.target("api.test")),
+    ];
+    let w = create(&rig.block, &routes);
+    assert_eq!(rig.state(&w), ACTIVE);
+    let nc = |w: &(String, String), to: &str| {
+        rig.sh(w, &format!("echo x | nc {to} 2>&1 || echo failed"))
+    };
+    let works = |w: &(String, String)| {
+        for name in ["git", "db"] {
+            let said = nc(w, &format!("{name}.test {port}"));
+            assert_eq!(said, format!("{name}\nx\nbye\n"), "{}", rig.log());
+        }
+    };
+    works(&w);
+    let get = format!("wget -T 20 -qO- http://raw.test:{web_port}/ | tr -cd z | wc -c");
+    assert_eq!(rig.sh(&w, &get), format!("{LONG}\n"));
+    rig.trust_ca(&w);
+    assert_eq!(rig.wget(&w, "/ok"), "hello\n");
+    // Each name has only its own port, and other names none.
+    for (to, why) in [
+        (format!("git.test {web_port}"), "failed"),
+        (format!("other.test {port}"), "bad address"),
+        (format!("127.0.0.2 {port}"), "failed"),
+    ] {
+        let said = nc(&w, &to);
+        assert!(said.contains(why) && !said.contains('x'), "{to}: {said}");
+    }
+
+    // A clone has the routes it was created with, whatever the frame's world had.
+    let frame = checkpoint_as(&rig.aos, &rig.h, &w.0, &w.1, "durable");
+    works(&w);
+    let clone = create(&frame, &[git]);
+    assert_eq!(nc(&clone, &format!("git.test {port}")), "git\nx\nbye\n");
+    let none = create(&frame, &[]);
+    for (w, name) in [(&clone, "db"), (&none, "git")] {
+        let said = nc(w, &format!("{name}.test {port}"));
+        assert!(said.contains("bad address"), "{said}");
+    }
+    for w in [&w, &clone, &none] {
+        rig.destroy(w);
+    }
+    rig.assert_nothing_left("after the last world");
+}
+
 #[test]
 fn live_namespace_http_routes_keep_the_secret_out_of_the_world() {
     let Some(rig) = Rig::namespace() else { return };
@@ -526,6 +631,18 @@ async fn live_namespace_owners_reach_what_is_listed_for_them() {
         let says = format!("{host}:{port} is not allowed for this owner");
         assert!(why.contains(&says), "{why}");
     }
+    // What is listed for these is not for any other protocol.
+    let req = CreateWorldRequest {
+        base_frame_id: a.clone(),
+        tcp_routes: vec![TcpRoute {
+            host: "api.test".into(),
+            port: port.into(),
+        }],
+        ..Default::default()
+    };
+    let (code, why) = create_as(&alice, req).await.unwrap_err();
+    assert_eq!(code, ErrorCode::InvalidArgument);
+    assert!(why.contains("over plain TCP"), "{why}");
     for _ in 0..2 {
         let (_, why) = create(&alice, &a_bad, "api.test", port).await.unwrap_err();
         assert!(why.contains("cover_etc_resolv_conf"), "{why}");

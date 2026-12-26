@@ -516,9 +516,8 @@ pub(crate) mod linux_impl {
 
         // The gateway is ready before anything of the image runs (R-040 design, D2).
         if let Some(egress) = &spec.egress {
-            let listeners =
-                world_net::set_up_loopback(child_pid, egress.serves_http(), egress.tls_ports())
-                    .map_err(|e| SandboxError::spawn("egress_listeners", e))?;
+            let listeners = world_net::set_up_loopback(child_pid, &**egress)
+                .map_err(|e| SandboxError::spawn("egress_listeners", e))?;
             running.gateway = Some(egress.launch(listeners)?);
         }
 
@@ -835,8 +834,9 @@ pub(crate) mod linux_impl {
                 .collect();
             guest_args.extend(["--exec-cgroup-fds".to_owned(), fds.join(",")]);
         }
-        // Names are only needed for TLS routes. Without any the image keeps its `resolv.conf`.
-        let resolves = (spec.egress.as_ref()).is_some_and(|e| !e.tls_ports().is_empty());
+        // HTTP routes need no names. Without others the image keeps its `resolv.conf`.
+        let resolves = (spec.egress.as_ref())
+            .is_some_and(|e| !e.tls_ports().is_empty() || !e.tcp().is_empty());
         let dns_fds = if resolves {
             // The arguments name them, so their numbers are taken before the sockets exist.
             let null = File::open("/dev/null")?;

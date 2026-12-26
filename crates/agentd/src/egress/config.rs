@@ -11,7 +11,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use aos_gw::control::{CredentialConfig, MAX_ROUTES, RouteConfig, TlsRouteConfig};
+use aos_gw::control::{CredentialConfig, MAX_ROUTES, RouteConfig, TcpRouteConfig, TlsRouteConfig};
 use aos_gw::policy::{dns_name, path_matches_prefix};
 use aos_gw::{
     AllowedMethod, CredentialInjection, RouteRule, SecretValue, SsrfPolicy,
@@ -79,6 +79,7 @@ struct RawProxy {
 #[serde(deny_unknown_fields, default)]
 struct RawOwner {
     upstreams: Vec<String>,
+    tcp_upstreams: Vec<String>,
     credentials: HashSet<String>,
 }
 
@@ -117,7 +118,10 @@ type Target = (String, u16);
 
 /// What requests through one owner's socket may use.
 struct Allowed {
+    /// For HTTP and TLS routes.
     upstreams: HashSet<Target>,
+    /// For TCP routes.
+    tcp_upstreams: HashSet<Target>,
     credentials: HashSet<String>,
 }
 
@@ -195,10 +199,13 @@ impl OperatorConfig {
             out.upstream_addresses.entry(of).or_default().extend(ips);
         }
         for (owner, o) in raw.owners {
-            let what = format!("owners: {owner:?}: upstreams");
-            let upstreams = o.upstreams.iter().map(|u| target(&what, u));
+            let all = |list: &[String], name: &str| -> Result<HashSet<_>, _> {
+                let what = format!("owners: {owner:?}: {name}");
+                list.iter().map(|u| target(&what, u)).collect()
+            };
             let allowed = Allowed {
-                upstreams: upstreams.collect::<Result<_, _>>()?,
+                upstreams: all(&o.upstreams, "upstreams")?,
+                tcp_upstreams: all(&o.tcp_upstreams, "tcp_upstreams")?,
                 credentials: o.credentials,
             };
             out.owners.insert(owner, allowed);
@@ -248,9 +255,9 @@ pub(super) fn never_listed(ip: IpAddr) -> bool {
 }
 
 impl OperatorConfig {
-    /// How a route gets to `target`, or why there can be none. A request through the socket of an
-    /// owner, `bound`, can only use what the operator listed for it; through the administrator's
-    /// socket it can use anything.
+    /// How an HTTP or TLS route gets to `target`, or why there can be none. A request through the
+    /// socket of an owner, `bound`, can only use what the operator listed for it; through the
+    /// administrator's socket it can use anything.
     fn way(&self, target: &Target, bound: Option<&str>) -> Result<Way, String> {
         if let Some(owner) = bound
             && !(self.owners.get(owner)).is_some_and(|o| o.upstreams.contains(target))
@@ -260,22 +267,40 @@ impl OperatorConfig {
                 target.0, target.1
             ));
         }
+        Ok(self.way_to(target))
+    }
+
+    /// The same for a TCP route, for which the operator has a list of its own: nobody can see what
+    /// goes through one, not even that it is TLS.
+    fn tcp_way(&self, target: &Target, bound: Option<&str>) -> Result<Way, String> {
+        if let Some(owner) = bound
+            && !(self.owners.get(owner)).is_some_and(|o| o.tcp_upstreams.contains(target))
+        {
+            return Err(format!(
+                "{}:{} is not allowed for this owner over plain TCP",
+                target.0, target.1
+            ));
+        }
+        Ok(self.way_to(target))
+    }
+
+    fn way_to(&self, target: &Target) -> Way {
         let private = self.private_upstreams.contains(target);
         let listed = self.upstream_addresses.get(target);
         if let Some(proxy) = &self.proxy
             && !private
             && listed.is_none()
         {
-            return Ok(Way::Proxy(Arc::clone(proxy)));
+            return Way::Proxy(Arc::clone(proxy));
         }
-        Ok(Way::Direct(Addresses {
+        Way::Direct(Addresses {
             policy: if private {
                 SsrfPolicy::allow_private()
             } else {
                 SsrfPolicy::strict()
             },
             listed: listed.map_or_else(Vec::new, Clone::clone),
-        }))
+        })
     }
 
     /// The credential `label`, if `bound` may use it and `route` is within its scope.
@@ -472,6 +497,36 @@ pub(super) fn tls_routes(
         let way = cfg.way(&target, bound).map_err(bad)?;
         let (host, port) = target;
         Ok((TlsRouteConfig { host, port }, way))
+    };
+    routes.iter().enumerate().map(check).collect()
+}
+
+/// The servers whose connections of any other kind are passed through, and how each is reached.
+/// What is left to others, and `bound`, as for [`tls_routes`].
+pub(super) fn tcp_routes(
+    routes: &[proto::TcpRoute],
+    cfg: &OperatorConfig,
+    bound: Option<&str>,
+) -> Result<Vec<(TcpRouteConfig, Way)>, EgressError> {
+    let check = |(i, r): (usize, &proto::TcpRoute)| {
+        let bad = |why: String| EgressError::Invalid(format!("TCP route {i}: {why}"));
+        let host =
+            dns_name(&r.host).ok_or_else(|| bad(format!("host {:?} is not a DNS name", r.host)))?;
+        if is_shared_multi_tenant_cdn(&host) {
+            return Err(bad(format!(
+                "{host} belongs to a platform many customers share, so its name does not say \
+                 whom the world talks to"
+            )));
+        }
+        // There is no usual one.
+        let port = match r.port {
+            0 => return Err(bad("it needs a port".into())),
+            p => port(p).map_err(bad)?,
+        };
+        let target = (host, port);
+        let way = cfg.tcp_way(&target, bound).map_err(bad)?;
+        let (host, port) = target;
+        Ok((TcpRouteConfig { host, port }, way))
     };
     routes.iter().enumerate().map(check).collect()
 }
@@ -776,7 +831,8 @@ mod tests {
                 "b": {{"kind": "bearer", "value": "{SECRET}", "host": "llm.test"}}}},
                "private_upstreams": ["git.test:443"],
                "owners": {{
-                "team-a": {{"upstreams": ["LLM.test:443", "git.test:443"], "credentials": ["a", "gone"]}},
+                "team-a": {{"upstreams": ["LLM.test:443", "git.test:443"], "credentials": ["a", "gone"],
+                           "tcp_upstreams": ["DB.test:5432", "git.test:443"]}},
                 "team-b": {{"upstreams": ["b.test:8443", "llm.test:443"], "credentials": ["b"]}},
                 "nothing": {{}}}}}}"#
         );
@@ -792,6 +848,14 @@ mod tests {
         let tls = |bound, host: &str, port| {
             let host = host.into();
             match tls_routes(&[proto::TlsRoute { host, port }], &cfg, bound) {
+                Ok(mut r) => Ok(direct(r.remove(0).1)),
+                Err(EgressError::Invalid(m)) => Err(m),
+                Err(e) => panic!("{e:?}"),
+            }
+        };
+        let tcp = |bound, host: &str, port| {
+            let host = host.into();
+            match tcp_routes(&[proto::TcpRoute { host, port }], &cfg, bound) {
                 Ok(mut r) => Ok(direct(r.remove(0).1)),
                 Err(EgressError::Invalid(m)) => Err(m),
                 Err(e) => panic!("{e:?}"),
@@ -819,6 +883,22 @@ mod tests {
         }
         let why = "egress route 0: b.test:443 is not allowed for this owner";
         assert_eq!(http(a, "b.test", ""), why);
+        // TCP routes have a list of their own; one says nothing about the other.
+        assert_eq!(tcp(a, "db.test.", 5432), Ok(strict()));
+        assert_eq!(tcp(a, "git.test", 443), Ok(private()));
+        assert!(tls(a, "db.test", 5432).is_err());
+        for (bound, host, port) in [
+            (a, "llm.test", 443),
+            (a, "db.test", 5433),
+            (b, "db.test", 5432),
+            (b, "llm.test", 443),
+            (Some("team-c"), "db.test", 5432),
+        ] {
+            let why =
+                format!("TCP route 0: {host}:{port} is not allowed for this owner over plain TCP");
+            assert_eq!(tcp(bound, host, port), Err(why), "{bound:?}");
+        }
+        assert_eq!(tcp(None, "x.test", 22), Ok(strict()));
         // Another owner's credential, one that is gone, and one that never was.
         for label in ["b", "gone", "nope"] {
             let why = "egress route 0: no credential L for this target";
@@ -867,6 +947,33 @@ mod tests {
     }
 
     #[test]
+    fn tcp_routes_name_a_server_of_ones_own_and_its_port() {
+        let parse = |host: &str, port| {
+            let host = host.into();
+            tcp_routes(&[proto::TcpRoute { host, port }], &file(), None).map(|mut r| r.remove(0))
+        };
+        let (r, addresses) = parse("Db.Example.com.", 5432).unwrap();
+        assert_eq!((r.host.as_str(), r.port), ("db.example.com", 5432));
+        assert_eq!(direct(addresses), strict());
+        let (_, addresses) = parse("llm.corp.internal", 8443).unwrap();
+        assert_eq!(direct(addresses), private());
+        for (host, port) in [
+            ("", 22),
+            ("10.0.0.1", 22),
+            ("*.a.test", 22),
+            ("a.test:22", 22),
+            ("a.test", 0),
+            ("a.test", 65_536),
+            ("me.github.io", 22),
+        ] {
+            assert!(
+                matches!(parse(host, port), Err(EgressError::Invalid(m)) if m.starts_with("TCP route 0: ")),
+                "{host}:{port}"
+            );
+        }
+    }
+
+    #[test]
     fn a_bad_file_is_refused_without_quoting_it() {
         let cred = |body: &str| format!(r#"{{"credentials": {{"c": {{{body}}}}}}}"#);
         let long = "x".repeat(4097);
@@ -906,6 +1013,7 @@ mod tests {
             r#"{"private_upstreams": ["a.test:0"]}"#.to_owned(),
             r#"{"upstream_addresses": {"a.test": ["10.0.0.1"]}}"#.to_owned(),
             r#"{"owners": {"a": {"upstreams": ["a.test"]}}}"#.to_owned(),
+            r#"{"owners": {"a": {"tcp_upstreams": ["a.test"]}}}"#.to_owned(),
             r#"{"owners": {"a": {"upstream": ["a.test:443"]}}}"#.to_owned(),
         ] {
             match OperatorConfig::parse(json.as_bytes()) {

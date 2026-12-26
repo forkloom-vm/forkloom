@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::time::{Duration, Instant};
 
 use agentd::egress::{Egress, EgressSettings};
-use agentd::proto::{EgressRoute, EgressState, TlsRoute};
+use agentd::proto::{EgressRoute, EgressState, TcpRoute, TlsRoute};
 use aos_gw::{AuditOutcome, AuditStore};
 use aos_sandbox::egress::{EgressGuard, EgressListeners, NetListeners};
 use aos_types::EpochId;
@@ -62,9 +62,9 @@ struct GatewayVm {
     gateways: Mutex<HashMap<WorldId, Box<dyn EgressGuard>>>,
     /// Fail once the gateway runs, as a VM that does not boot would.
     fail_boot: AtomicBool,
-    /// Worlds have a network, and where the first TLS port of each is served.
+    /// Worlds have a network, and where the first TLS port or TCP route of each is served.
     net: AtomicBool,
-    tls: Mutex<HashMap<WorldId, SocketAddr>>,
+    first: Mutex<HashMap<WorldId, SocketAddr>>,
 }
 
 impl SandboxBackend for GatewayVm {
@@ -83,13 +83,16 @@ impl SandboxBackend for GatewayVm {
                 .then(|| UnixListener::bind(self.dir.join(id.to_string())).unwrap());
             let tcp = || TcpListener::bind("127.0.0.1:0").unwrap();
             let tls: Vec<_> = egress.tls_ports().iter().map(|_| tcp()).collect();
-            let first = tls.first().map(|l| (id, l.local_addr().unwrap()));
-            self.tls.lock().unwrap().extend(first);
+            let routes: Vec<_> = egress.tcp().iter().map(|_| tcp()).collect();
+            let first = tls.iter().chain(&routes).next();
+            let first = first.map(|l| (id, l.local_addr().unwrap()));
+            self.first.lock().unwrap().extend(first);
             let listeners = EgressListeners {
                 http: http.map(Into::into),
                 net: first.map(|_| NetListeners {
                     dns: tcp().into(),
                     tls: tls.into_iter().map(Into::into).collect(),
+                    tcp: routes.into_iter().map(Into::into).collect(),
                 }),
             };
             let runtime = tokio::runtime::Handle::current();
@@ -183,6 +186,7 @@ struct Live {
     free: Arc<AtomicU64>,
     /// Requests as the upstream got them.
     seen: Arc<Mutex<Vec<String>>>,
+    tree: String,
     disk: String,
 }
 
@@ -257,6 +261,7 @@ impl Live {
             cgroup_root,
             free,
             seen,
+            tree,
             disk,
         })
     }
@@ -615,7 +620,7 @@ async fn a_tls_route_leads_to_the_upstream_itself() {
     let w = create(&live.svc, &req).await.unwrap();
     assert_eq!(w.egress_state(), EgressState::Active);
     let id: WorldId = w.world_id.parse().unwrap();
-    let gateway = live.vm.tls.lock().unwrap()[&id];
+    let gateway = live.vm.first.lock().unwrap()[&id];
 
     let ca = aos_gw::client_tls_config(Some(tls::CA)).unwrap();
     let connector = tokio_rustls::TlsConnector::from(ca);
@@ -667,6 +672,115 @@ async fn a_tls_route_leads_to_the_upstream_itself() {
     let other = with_tls(&live.disk, "k", &[("api.test", 0), ("b.test", 0)]);
     let err = create(&live.svc, &other).await.unwrap_err();
     assert_eq!(error_code(&err), ErrorCode::IdempotencyConflict as i32);
+    live.destroy(&w).await;
+    live.assert_nothing_left();
+}
+
+fn with_tcp(tree: &str, key: &str, routes: &[(&str, u32)]) -> CreateWorldRequest {
+    let route = |(host, port): &(&str, u32)| TcpRoute {
+        host: (*host).into(),
+        port: *port,
+    };
+    CreateWorldRequest {
+        driver: DriverKind::Namespace as i32,
+        tcp_routes: routes.iter().map(route).collect(),
+        ..with_egress(tree, key, vec![])
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_namespace_world_can_have_tcp_routes_and_only_good_ones() {
+    let Some(live) = Live::new("tcp-refused").await else {
+        return;
+    };
+    let unavailable = (tonic::Code::Unimplemented, ErrorCode::DriverUnavailable);
+    let one = with_tcp(&live.tree, "k", &[("api.test", 443)]);
+    let err = create(&live.svc, &one).await.unwrap_err();
+    assert_refused(&err, unavailable.0, unavailable.1, "--fc-net");
+    live.vm.net.store(true, Ordering::SeqCst);
+    let firecracker = CreateWorldRequest {
+        driver: DriverKind::Firecracker as i32,
+        ..with_tcp(&live.disk, "k", &[("api.test", 443)])
+    };
+    let err = create(&live.svc, &firecracker).await.unwrap_err();
+    assert_refused(&err, unavailable.0, unavailable.1, "NAMESPACE");
+
+    let ports: Vec<_> = (100..117).map(|p| ("a.test", p)).collect();
+    for (tls, tcp, says) in [
+        (&[][..], &[("10.0.0.1", 22)][..], "TCP route 0"),
+        (&[], &[("a.test", 22), ("a.test", 0)], "TCP route 1"),
+        (&[], &[("a.test", 65_536)], "port 65536"),
+        (&[], &[("a.test", 53)], "port"),
+        (&[], &[("a.test", 22), ("A.test.", 22)], "twice"),
+        (&[("a.test", 443)], &[("A.test", 22)], "a.test"),
+        (&[], &ports, "16"),
+    ] {
+        let req = CreateWorldRequest {
+            tls_routes: with_tls("", "", tls).tls_routes,
+            ..with_tcp(&live.tree, "k", tcp)
+        };
+        let err = create(&live.svc, &req).await.unwrap_err();
+        let invalid = (tonic::Code::InvalidArgument, ErrorCode::InvalidArgument);
+        assert_refused(&err, invalid.0, invalid.1, says);
+    }
+    live.assert_nothing_left();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tcp_route_leads_to_the_upstream_itself() {
+    let Some(live) = Live::new("tcp-live").await else {
+        return;
+    };
+    live.vm.net.store(true, Ordering::SeqCst);
+    let req = with_tcp(&live.tree, "k", &[("api.test", 443)]);
+    let w = create(&live.svc, &req).await.unwrap();
+    assert_eq!(w.egress_state(), EgressState::Active);
+    let id: WorldId = w.world_id.parse().unwrap();
+    let gateway = live.vm.first.lock().unwrap()[&id];
+
+    let ca = aos_gw::client_tls_config(Some(tls::CA)).unwrap();
+    let connector = tokio_rustls::TlsConnector::from(ca);
+    let tcp = tokio::net::TcpStream::connect(gateway).await.unwrap();
+    let name = "api.test".try_into().unwrap();
+    let mut s = connector.connect(name, tcp).await.unwrap();
+    s.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+    let mut res = String::new();
+    s.read_to_string(&mut res).await.unwrap();
+    assert!(res.ends_with("hello"), "{res}");
+    drop(s);
+    until("two records", || {
+        live.audit.read_records(id).unwrap().len() == 2
+    });
+    for (r, why) in live
+        .audit
+        .read_records(id)
+        .unwrap()
+        .iter()
+        .zip(["TunnelOpened", "TunnelClosed"])
+    {
+        assert_eq!(
+            (r.method.as_str(), r.host.as_str()),
+            ("TCP", "api.test:443")
+        );
+        assert_eq!(r.detail.as_deref(), Some(why));
+    }
+
+    // The key stands for these routes, and for their kind.
+    let more = with_tcp(&live.tree, "k", &[("api.test", 443), ("b.test", 1)]);
+    let tls = CreateWorldRequest {
+        tcp_routes: vec![],
+        tls_routes: with_tls("", "", &[("api.test", 443)]).tls_routes,
+        ..req.clone()
+    };
+    let none = CreateWorldRequest {
+        tcp_routes: vec![],
+        ..req.clone()
+    };
+    for other in [more, tls, none] {
+        let err = create(&live.svc, &other).await.unwrap_err();
+        assert_eq!(error_code(&err), ErrorCode::IdempotencyConflict as i32);
+    }
+    assert_eq!(create(&live.svc, &req).await.unwrap().world_id, w.world_id);
     live.destroy(&w).await;
     live.assert_nothing_left();
 }

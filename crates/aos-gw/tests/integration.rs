@@ -128,7 +128,7 @@ impl Gateway {
         let proxy = L1ProxyServer::spawn(listener, &key, registry, services).unwrap();
         let writer = tokio::spawn(async move {
             while let Some(ev) = rx.recv().await {
-                let rec = ev.into_record(&key, &binding.policy().routes, 0).unwrap();
+                let rec = ev.into_record(&key, &binding.policy().routes, 0, 0).unwrap();
                 if let Some(store) = &audit {
                     store.append_record(rec).unwrap();
                 }

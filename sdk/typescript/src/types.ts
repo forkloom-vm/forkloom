@@ -160,6 +160,13 @@ export interface TlsRoute {
   port?: number;
 }
 
+/** A server that a World may open any other TCP connection to by itself. */
+export interface TcpRoute {
+  /** DNS name. */
+  host: string;
+  port: number;
+}
+
 export interface BoundedOutput {
   head: Uint8Array;
   tail: Uint8Array;
@@ -337,6 +344,8 @@ export interface CreateWorldRequest {
   egress?: EgressRoute[];
   /** Hosts the World may open TLS connections to by itself, and so send anything to. */
   tlsRoutes?: TlsRoute[];
+  /** Servers the World may open other TCP connections to by itself, and so send anything to. */
+  tcpRoutes?: TcpRoute[];
   idempotencyKey?: IdempotencyKey;
 }
 

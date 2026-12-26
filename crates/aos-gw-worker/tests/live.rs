@@ -24,7 +24,8 @@ use std::time::{Duration, Instant};
 
 use aos_gw::control::{
     CredentialConfig, FrameBuf, FromGateway, GatewayConfig, MAX_CONNECTS, MAX_FROM_GATEWAY_FRAME,
-    MAX_TOTAL_SECRET_BYTES, RouteConfig, RouteIndex, TlsRouteConfig, ToGateway, encode,
+    MAX_TOTAL_SECRET_BYTES, RouteConfig, RouteIndex, TcpRouteConfig, TlsRouteConfig, ToGateway,
+    encode,
 };
 use aos_gw::{AllowedMethod, AuditOutcome, ConnectFailure, EventDetail, EventKind, GatewayEvent};
 use aos_sandbox::gateway_worker::{
@@ -131,6 +132,7 @@ fn config(credentials: &[(&str, &str)]) -> GatewayConfig {
             .collect(),
         routes_over_tcp: false,
         tls_routes: Vec::new(),
+        tcp_routes: Vec::new(),
         extra_ca_pem: Some(String::from_utf8(tls::CA.to_vec()).unwrap()),
     }
 }
@@ -143,8 +145,8 @@ struct Gateway {
     socket: PathBuf,
     /// Where the HTTP routes are served, if that is over TCP.
     http: Option<SocketAddr>,
-    /// Where DNS and the TLS routes' only port are served, if there are any.
-    net: Option<[SocketAddr; 2]>,
+    /// Where DNS, the TLS routes' only port and each TCP route are served, if there are any.
+    net: Vec<SocketAddr>,
     /// Everything the gateway says, in order; ends with the channel.
     says: mpsc::Receiver<FromGateway>,
     _scratch: Scratch,
@@ -181,11 +183,12 @@ impl Gateway {
         } else if !config.routes.is_empty() {
             fds.push(UnixListener::bind(&socket).unwrap().into());
         }
-        let net = (!config.tls_routes.is_empty()).then(|| [tcp(), tcp()]);
-        let addrs = net
-            .as_ref()
-            .map(|n| n.each_ref().map(|l| l.local_addr().unwrap()));
-        fds.extend(net.into_iter().flatten().map(OwnedFd::from));
+        let mut net = Vec::new();
+        while fds.len() < config.listeners() {
+            let l = tcp();
+            net.push(l.local_addr().unwrap());
+            fds.push(l.into());
+        }
         while fds.len() < listeners {
             fds.push(UnixStream::pair().unwrap().0.into());
         }
@@ -213,7 +216,7 @@ impl Gateway {
             control,
             socket,
             http,
-            net: addrs,
+            net,
             says,
             _scratch: scratch,
         }
@@ -807,6 +810,17 @@ fn tls_only() -> GatewayConfig {
     }
 }
 
+/// `tcp.test:22`, passed through as well.
+fn tcp_only() -> GatewayConfig {
+    GatewayConfig {
+        tcp_routes: vec![TcpRouteConfig {
+            host: "tcp.test".into(),
+            port: 22,
+        }],
+        ..config(&[])
+    }
+}
+
 fn both() -> GatewayConfig {
     GatewayConfig {
         tls_routes: tls_only().tls_routes,
@@ -826,7 +840,7 @@ fn hello(host: &str) -> Vec<u8> {
 
 impl Gateway {
     fn open(&self, i: usize, first: &[u8]) -> TcpStream {
-        let mut s = TcpStream::connect(self.net.unwrap()[i]).unwrap();
+        let mut s = TcpStream::connect(self.net[i]).unwrap();
         s.set_read_timeout(Some(SOON)).unwrap();
         s.write_all(first).unwrap();
         s
@@ -898,7 +912,11 @@ fn dns_and_tls_pass_through_the_real_sandbox() {
         return;
     }
     let up = TcpListener::bind("127.0.0.1:0").unwrap();
-    let mut gw = Gateway::ready("tunnel", tls_only());
+    let config = GatewayConfig {
+        tcp_routes: tcp_only().tcp_routes,
+        ..tls_only()
+    };
+    let mut gw = Gateway::ready("tunnel", config);
     let query = |name: &[u8]| {
         let q = [
             &[0, 26, 1, 2, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0][..],
@@ -910,11 +928,16 @@ fn dns_and_tls_pass_through_the_real_sandbox() {
         s.read_to_end(&mut answer).unwrap();
         answer
     };
-    let answer = query(b"\x03tls\x04test");
-    assert_eq!(
-        (answer[5], &answer[answer.len() - 4..]),
-        (0x80, &[198, 18, 0, 1][..])
-    );
+    for (name, address) in [
+        (b"\x03tls\x04test", [198, 18, 0, 1]),
+        (b"\x03tcp\x04test", [198, 18, 1, 1]),
+    ] {
+        let answer = query(name);
+        assert_eq!(
+            (answer[5], &answer[answer.len() - 4..]),
+            (0x80, &address[..])
+        );
+    }
     assert_eq!(query(b"\x03xyz\x04test")[5], 0x83);
     let ev = gw.hear_event();
     assert_eq!((ev.kind, ev.host.as_str()), (EventKind::Dns, "xyz.test"));
@@ -953,13 +976,56 @@ fn dns_and_tls_pass_through_the_real_sandbox() {
     assert_eq!(gw.worker.wait_exit(Duration::ZERO).unwrap(), None);
 }
 
+/// The upstream may be the first to say something, and one that cannot be reached is an end.
+#[test]
+fn a_tcp_route_passes_through_the_real_sandbox() {
+    if !can_run() {
+        return;
+    }
+    let up = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut gw = Gateway::ready("tcp", tcp_only());
+    let mut client = gw.open(1, b"");
+    let (req_id, route) = gw.hear_connect();
+    assert_eq!(route, RouteIndex::Tcp(0));
+    gw.connected(req_id, up.local_addr().unwrap());
+    let (mut upstream, _) = up.accept().unwrap();
+    upstream.write_all(b"SSH-2.0").unwrap();
+    let mut got = [0; 7];
+    client.read_exact(&mut got).unwrap();
+    assert_eq!(&got, b"SSH-2.0");
+    client.write_all(b"hello").unwrap();
+    client.shutdown(std::net::Shutdown::Write).unwrap();
+    assert_eq!(read_all(&upstream), "hello");
+    drop(upstream);
+    assert_eq!(read_all(&client), "");
+    for (why, bytes) in [
+        (EventDetail::TunnelOpened, (0, 0)),
+        (EventDetail::TunnelClosed, (5, 7)),
+    ] {
+        let ev = gw.hear_event();
+        assert_eq!((ev.kind, ev.host.as_str()), (EventKind::Tcp, "tcp.test:22"));
+        assert_eq!(
+            (ev.detail, ev.bytes_in, ev.bytes_out),
+            (Some(why), bytes.0, bytes.1)
+        );
+    }
+
+    let mut client = gw.open(1, b"");
+    let (req_id, _) = gw.hear_connect();
+    let kind = ConnectFailure::Ssrf;
+    gw.tell(&ToGateway::Failed { req_id, kind });
+    assert!(matches!(client.read(&mut got), Ok(0) | Err(_)));
+    assert_eq!(gw.hear_event().outcome, AuditOutcome::SsrfBlocked);
+    assert_eq!(gw.worker.wait_exit(Duration::ZERO).unwrap(), None);
+}
+
 /// The process ends only when every holder of the audit queue has let go of it.
 #[test]
 fn drain_ends_the_process_whatever_it_serves() {
     if !can_run() {
         return;
     }
-    for config in [config(&[("/", SECRET)]), tls_only(), both()] {
+    for config in [config(&[("/", SECRET)]), tls_only(), tcp_only(), both()] {
         let mut gw = Gateway::ready("drains", config);
         gw.tell(&ToGateway::Drain);
         gw.exits_with(0);
@@ -993,13 +1059,13 @@ fn a_flood_of_connections_stays_within_what_agentd_tolerates() {
     let mut gw = Gateway::ready("flood", both());
     let first = hello("tls.test");
     let end = Instant::now() + Duration::from_secs(4);
-    let (net, socket) = (gw.net.unwrap(), gw.socket.clone());
+    let (tls, socket) = (gw.net[1], gw.socket.clone());
     let mut floods = Vec::new();
     for _ in 0..4 {
         let first = first.clone();
         floods.push(std::thread::spawn(move || {
             while Instant::now() < end {
-                if let Ok(mut s) = TcpStream::connect(net[1]) {
+                if let Ok(mut s) = TcpStream::connect(tls) {
                     let _ = s.write_all(&first);
                 }
             }

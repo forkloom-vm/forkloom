@@ -45,7 +45,7 @@ use crate::proto::{
     ImportTarRequest, ImportTarResponse, ListFramesRequest, ListFramesResponse,
     NegotiateVersionRequest, NegotiateVersionResponse, PatchEntry, PinFrameRequest,
     PinFrameResponse, RenewPinRequest, RenewPinResponse, RenewWorldLeaseRequest,
-    RenewWorldLeaseResponse, TimelineInfo, TlsRoute, WorldInfo, WorldStateKind,
+    RenewWorldLeaseResponse, TcpRoute, TimelineInfo, TlsRoute, WorldInfo, WorldStateKind,
 };
 use crate::{API_MAJOR, API_MINOR};
 
@@ -509,9 +509,13 @@ impl AgentdService {
         driver: DriverKind,
         routes: &[EgressRoute],
         tls_routes: &[TlsRoute],
+        tcp_routes: &[TcpRoute],
     ) -> Result<Option<(Arc<Egress>, crate::egress::Approved)>, Status> {
-        if routes.is_empty() && tls_routes.is_empty() {
+        if routes.is_empty() && tls_routes.is_empty() && tcp_routes.is_empty() {
             return Ok(None);
+        }
+        if driver == DriverKind::Firecracker && !tcp_routes.is_empty() {
+            return Err(no_egress("only NAMESPACE worlds can have TCP routes"));
         }
         let egress = self.inner.egress.as_ref().map_err(|why| no_egress(why))?;
         // The HTTP routes of a FIRECRACKER world do without.
@@ -521,7 +525,8 @@ impl AgentdService {
                 .network(driver)
                 .map_err(|why| no_egress(&why))?;
         }
-        let approved = egress.approve(routes, tls_routes, self.bound()).map_err(|e| {
+        let approved = egress.approve(routes, tls_routes, tcp_routes, self.bound());
+        let approved = approved.map_err(|e| {
             let (grpc, code, msg) = match e {
                 EgressError::Invalid(m) => (Code::InvalidArgument, ErrorCode::InvalidArgument, m),
                 EgressError::Config(mut m) => {
@@ -1132,6 +1137,7 @@ fn create_world_request_digest(
     lease_ttl_ms: u64,
     egress: &[EgressRoute],
     tls_routes: &[TlsRoute],
+    tcp_routes: &[TcpRoute],
 ) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     hash_str(&mut h, "create_world");
@@ -1153,6 +1159,15 @@ fn create_world_request_digest(
     }
     // Nothing without them: a key from before there were any still stands for the same request.
     for r in tls_routes {
+        hash_str(&mut h, &r.host);
+        h.update(&r.port.to_le_bytes());
+    }
+    if !tcp_routes.is_empty() {
+        // No name of a TLS route, so that none of those can be taken for one of these.
+        hash_str(&mut h, "tcp routes");
+        h.update(&(tcp_routes.len() as u64).to_le_bytes());
+    }
+    for r in tcp_routes {
         hash_str(&mut h, &r.host);
         h.update(&r.port.to_le_bytes());
     }
@@ -1709,6 +1724,7 @@ impl WorldService for AgentdService {
             lease_ttl_ms,
             &req.egress,
             &req.tls_routes,
+            &req.tcp_routes,
         );
         self.check_idem_digest(idem.as_ref(), &req.owner, "create_world", full_digest)?;
 
@@ -1762,9 +1778,10 @@ impl WorldService for AgentdService {
         }
 
         #[cfg(target_os = "linux")]
-        let approved = self.approve_egress(driver, &req.egress, &req.tls_routes)?;
+        let approved =
+            self.approve_egress(driver, &req.egress, &req.tls_routes, &req.tcp_routes)?;
         #[cfg(not(target_os = "linux"))]
-        if !req.egress.is_empty() || !req.tls_routes.is_empty() {
+        if !(req.egress.is_empty() && req.tls_routes.is_empty() && req.tcp_routes.is_empty()) {
             return Err(no_egress("egress gateways need Linux"));
         }
 

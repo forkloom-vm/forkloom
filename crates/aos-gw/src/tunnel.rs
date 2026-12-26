@@ -1,5 +1,6 @@
-//! What a World's network leads to (R-030 design, section 6): DNS for the names of its TLS
-//! routes, and TLS connections to them, passed through without being decrypted.
+//! What a World's network leads to (R-030 design, section 6; R-042 design, section 7): DNS for the
+//! names of its TLS and TCP routes, and connections to them. Those are passed through as they are:
+//! TLS ones by the name they ask for, all others by the address they come to.
 //!
 //! The listeners discard a connection that is closed (`SO_LINGER` of zero), so that a guest
 //! cannot keep the network namespace of a destroyed World alive. Whatever is to arrive must
@@ -22,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::audit::{AuditOutcome, EventDetail, EventKind, GatewayEvent};
 use crate::client_hello::{ClientHello, HelloError, MAX_CLIENT_HELLO};
-use crate::control::TlsRouteConfig;
+use crate::control::{RouteIndex, TcpRouteConfig, TlsRouteConfig, tcp_addresses};
 use crate::dns;
 use crate::linger::{CONFIRM_POLL, Lingering};
 use crate::report::Reporter;
@@ -40,7 +41,7 @@ const INTERNAL_ERROR: u8 = 80;
 /// Limits on the connections from one World's network.
 #[derive(Debug, Clone, Copy)]
 pub struct TunnelLimits {
-    /// TLS connections at a time, on all ports together. Further ones are closed at once.
+    /// TLS and TCP connections at a time, on all ports together. Further ones are closed at once.
     pub tunnels: usize,
     /// Time for a complete ClientHello.
     pub hello: Duration,
@@ -88,9 +89,12 @@ pub struct TunnelServer {
     pub dns: TcpListener,
     /// By port.
     pub tls: Vec<(u16, TcpListener)>,
-    pub routes: Vec<TlsRouteConfig>,
-    /// What the names of the routes resolve to: where the listeners are.
+    pub tls_routes: Vec<TlsRouteConfig>,
+    /// What the names of the TLS routes resolve to: where their listeners are.
     pub address: [u8; 4],
+    /// One for each of `tcp_routes`. Their names resolve to [`tcp_addresses`].
+    pub tcp: Vec<TcpListener>,
+    pub tcp_routes: Vec<TcpRouteConfig>,
     pub connector: Arc<dyn TunnelConnector>,
     pub audit: Arc<Reporter>,
     pub limits: TunnelLimits,
@@ -116,8 +120,9 @@ impl TunnelHandle {
 }
 
 struct Shared {
-    routes: Vec<TlsRouteConfig>,
+    tls_routes: Vec<TlsRouteConfig>,
     address: [u8; 4],
+    tcp_routes: Vec<TcpRouteConfig>,
     connector: Arc<dyn TunnelConnector>,
     audit: Arc<Reporter>,
     limits: TunnelLimits,
@@ -127,6 +132,17 @@ struct Shared {
     cut: CancellationToken,
 }
 
+impl Shared {
+    /// What `name` resolves to.
+    fn address_of(&self, name: &str) -> Option<[u8; 4]> {
+        if let Some(i) = self.tcp_routes.iter().position(|r| r.host == name) {
+            return Some(tcp_addresses(&self.tcp_routes)[i].ip().octets());
+        }
+        let known = self.tls_routes.iter().any(|r| r.host == name);
+        known.then_some(self.address)
+    }
+}
+
 impl TunnelServer {
     /// Start serving, on the current runtime.
     #[must_use]
@@ -134,8 +150,9 @@ impl TunnelServer {
         let drain = CancellationToken::new();
         let limits = self.limits;
         let shared = Arc::new(Shared {
-            routes: self.routes,
+            tls_routes: self.tls_routes,
             address: self.address,
+            tcp_routes: self.tcp_routes,
             connector: self.connector,
             audit: self.audit,
             limits,
@@ -143,20 +160,47 @@ impl TunnelServer {
             drain: drain.clone(),
             cut: CancellationToken::new(),
         });
-        let join = tokio::spawn(run(shared, self.dns, self.tls));
+        let dns = (Listener::Dns, self.dns);
+        let tls = self.tls.into_iter().map(|(p, l)| (Listener::Tls(p), l));
+        let tcp = self.tcp.into_iter().enumerate();
+        let tcp = tcp.map(|(i, l)| (Listener::Tcp(i), l));
+        let all = std::iter::once(dns).chain(tls).chain(tcp).collect();
+        let join = tokio::spawn(run(shared, all));
         TunnelHandle { drain, join }
     }
 }
 
-async fn run(shared: Arc<Shared>, dns: TcpListener, tls: Vec<(u16, TcpListener)>) {
+/// What a listener is for.
+#[derive(Clone, Copy)]
+enum Listener {
+    Dns,
+    /// The TLS routes with this port.
+    Tls(u16),
+    /// The TCP route at this index.
+    Tcp(usize),
+}
+
+impl Listener {
+    const fn kind(self) -> EventKind {
+        match self {
+            Self::Dns => EventKind::Dns,
+            Self::Tls(_) => EventKind::Tls,
+            Self::Tcp(_) => EventKind::Tcp,
+        }
+    }
+}
+
+async fn run(shared: Arc<Shared>, all: Vec<(Listener, TcpListener)>) {
     let limits = shared.limits;
     let queries = Arc::new(Semaphore::new(limits.queries));
     let tunnels = Arc::new(Semaphore::new(limits.tunnels));
     let mut listeners = JoinSet::new();
-    listeners.spawn(accept(dns, None, queries, Arc::clone(&shared)));
-    for (port, l) in tls {
-        let tunnels = Arc::clone(&tunnels);
-        listeners.spawn(accept(l, Some(port), tunnels, Arc::clone(&shared)));
+    for (what, l) in all {
+        let places = match what {
+            Listener::Dns => &queries,
+            Listener::Tls(_) | Listener::Tcp(_) => &tunnels,
+        };
+        listeners.spawn(accept(l, what, Arc::clone(places), Arc::clone(&shared)));
     }
     let serve = async { while listeners.join_next().await.is_some() {} };
     let summaries = async {
@@ -179,10 +223,10 @@ async fn run(shared: Arc<Shared>, dns: TcpListener, tls: Vec<(u16, TcpListener)>
     shared.audit.send_summaries().await;
 }
 
-/// Accept until drained, then wait for the connections. `port` is `None` for DNS.
+/// Accept until drained, then wait for the connections.
 async fn accept(
     listener: TcpListener,
-    port: Option<u16>,
+    what: Listener,
     places: Arc<Semaphore>,
     shared: Arc<Shared>,
 ) {
@@ -198,19 +242,16 @@ async fn accept(
             sleep(ACCEPT_BACKOFF).await;
             continue;
         };
-        let place = Arc::clone(&places).try_acquire_owned();
-        match (place, port) {
-            (Ok(place), Some(port)) => {
-                conns.spawn(tunnel(client, port, place, Arc::clone(&shared)));
-            }
-            (Ok(place), None) => {
-                conns.spawn(query(client, place, Arc::clone(&shared)));
-            }
-            (Err(_), port) => {
-                let kind = port.map_or(EventKind::Dns, |_| EventKind::Tls);
-                shared.audit.count(kind, EventDetail::Connections);
-            }
-        }
+        let Ok(place) = Arc::clone(&places).try_acquire_owned() else {
+            shared.audit.count(what.kind(), EventDetail::Connections);
+            continue;
+        };
+        let shared = Arc::clone(&shared);
+        match what {
+            Listener::Dns => conns.spawn(query(client, place, shared)),
+            Listener::Tls(port) => conns.spawn(tls(client, port, place, shared)),
+            Listener::Tcp(route) => conns.spawn(tcp(client, route, place, shared)),
+        };
     }
     drop(listener);
     while conns.join_next().await.is_some() {}
@@ -228,8 +269,7 @@ async fn query(mut client: TcpStream, _place: OwnedSemaphorePermit, shared: Arc<
         Some(q)
     };
     let query = timeout(shared.limits.query, read).await.ok().flatten();
-    let allowed = |name: &str| shared.routes.iter().any(|r| r.host == name);
-    let Some(answer) = query.and_then(|q| dns::answer(&q, shared.address, allowed)) else {
+    let Some(answer) = query.and_then(|q| dns::answer(&q, |name| shared.address_of(name))) else {
         return shared.audit.count(EventKind::Dns, EventDetail::Malformed);
     };
     if let Some(name) = answer.denied {
@@ -316,24 +356,22 @@ const fn hello_detail(e: HelloError) -> EventDetail {
     }
 }
 
-/// Serve one TLS connection to `port`, from its ClientHello to its end.
-async fn tunnel(
-    mut client: TcpStream,
-    port: u16,
-    place: OwnedSemaphorePermit,
-    shared: Arc<Shared>,
-) {
+/// Record that something was refused.
+fn refuse(audit: &Reporter, mut event: GatewayEvent, outcome: AuditOutcome, why: EventDetail) {
+    event.outcome = outcome;
+    event.detail = Some(why);
+    audit.refused(event);
+}
+
+/// Serve one TLS connection to `port`: find out from its ClientHello whom it is for.
+async fn tls(mut client: TcpStream, port: u16, place: OwnedSemaphorePermit, shared: Arc<Shared>) {
     let limits = &shared.limits;
     let audit = &shared.audit;
     let on_port = |host: &str| match port {
         443 => host.to_owned(),
         _ => format!("{host}:{port}"),
     };
-    let refuse = |mut event: GatewayEvent, outcome, why| {
-        event.outcome = outcome;
-        event.detail = Some(why);
-        audit.refused(event);
-    };
+    let refuse = |event, outcome, why| refuse(audit, event, outcome, why);
 
     let mut first = Buffer::new();
     let nameless = || GatewayEvent::of(EventKind::Tls, &on_port(""));
@@ -355,17 +393,54 @@ async fn tunnel(
 
     let mut event = GatewayEvent::of(EventKind::Tls, &on_port(&name));
     let wanted = TlsRouteConfig { host: name, port };
-    let Some(route) = shared.routes.iter().position(|r| *r == wanted) else {
+    let Some(route) = shared.tls_routes.iter().position(|r| *r == wanted) else {
         refuse(event, AuditOutcome::Denied, EventDetail::NoRoute);
         return alert(client, UNRECOGNIZED_NAME, limits).await;
     };
-    event.route = u32::try_from(route).ok();
+    let route = index(route);
+    event.route = Some(route);
+    let to = RouteIndex::Tls(route);
+    if let Err((client, _place)) = tunnel((client, place), first, event, to, &shared).await {
+        alert(client, INTERNAL_ERROR, limits).await;
+    }
+}
+
+/// Serve one connection to the TCP route at the index `route`. Who connected sees a failure as the
+/// end of the connection, which was accepted before anything was known about the upstream.
+async fn tcp(client: TcpStream, route: usize, place: OwnedSemaphorePermit, shared: Arc<Shared>) {
+    let TcpRouteConfig { host, port } = &shared.tcp_routes[route];
+    let mut event = GatewayEvent::of(EventKind::Tcp, &format!("{host}:{port}"));
+    let route = index(route);
+    event.route = Some(route);
+    let to = RouteIndex::Tcp(route);
+    let _ = tunnel((client, place), Buffer::new(), event, to, &shared).await;
+}
+
+/// There are far fewer routes than this.
+fn index(route: usize) -> u32 {
+    u32::try_from(route).unwrap_or(u32::MAX)
+}
+
+/// A connection and its place among all of them.
+type Client = (TcpStream, OwnedSemaphorePermit);
+
+/// Connect a client, from which `first` has been read, to the upstream of `to`, and serve it to its
+/// end. Gives it back when there is no connection to the upstream, which `event` then says.
+async fn tunnel(
+    (mut client, place): Client,
+    first: Buffer,
+    mut event: GatewayEvent,
+    to: RouteIndex,
+    shared: &Shared,
+) -> Result<(), Client> {
+    let audit = &shared.audit;
+    let kind = event.kind;
     // Both events of a connection have their places before the upstream hears of it.
     let (Some(opened), Some(closed)) = (audit.reserve(), audit.reserve()) else {
-        audit.count(EventKind::Tls, EventDetail::QueueFull);
-        return alert(client, INTERNAL_ERROR, limits).await;
+        audit.count(kind, EventDetail::QueueFull);
+        return Err((client, place));
     };
-    let failure = match timeout(limits.connect, shared.connector.connect(route)).await {
+    let failure = match timeout(shared.limits.connect, shared.connector.connect(to)).await {
         Ok(Ok(upstream)) => Ok(upstream),
         Ok(Err(e)) => Err(match e {
             ConnectFailure::Busy => (None, EventDetail::Connections),
@@ -391,10 +466,10 @@ async fn tunnel(
         Err((outcome, why)) => {
             drop((opened, closed));
             match outcome {
-                Some(outcome) => refuse(event, outcome, why),
-                None => audit.count(EventKind::Tls, why),
+                Some(outcome) => refuse(audit, event, outcome, why),
+                None => audit.count(kind, why),
             }
-            return alert(client, INTERNAL_ERROR, limits).await;
+            return Err((client, place));
         }
     };
 
@@ -407,7 +482,7 @@ async fn tunnel(
         up: AtomicU64::new(0),
         down: AtomicU64::new(0),
     };
-    let how = pass_through(&mut client, upstream, first, &end, &shared).await;
+    let how = pass_through(&mut client, upstream, first, &end, shared).await;
     // The upstream connection is closed by now.
     end.finish(&how);
     if let End::Complete = how {
@@ -417,6 +492,7 @@ async fn tunnel(
             () = shared.cut.cancelled() => {}
         }
     }
+    Ok(())
 }
 
 /// The last event of a connection and its reserved place. Exactly one event comes out, also when

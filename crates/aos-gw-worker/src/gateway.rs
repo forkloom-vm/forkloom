@@ -90,7 +90,7 @@ async fn serve(stream: UnixStream) -> io::Result<()> {
     let broker = Arc::new(Broker {
         connects: connects_tx,
         http: Arc::new(Semaphore::new(MAX_CONNECTS)),
-        tls: Arc::new(Semaphore::new(MAX_CONNECTS)),
+        tunnels: Arc::new(Semaphore::new(MAX_CONNECTS)),
         asking: Arc::new(Semaphore::new(MAX_CONNECTS)),
         rate: Mutex::new(TokenBucket::new(CONNECT_RATE.0, CONNECT_RATE.1)),
         waiting: Mutex::default(),
@@ -106,7 +106,7 @@ async fn serve(stream: UnixStream) -> io::Result<()> {
     }
 }
 
-/// What the gateway serves: HTTP routes, TLS and DNS, or both.
+/// What the gateway serves: HTTP routes, TLS and TCP routes with DNS, or both.
 struct Servers {
     proxy: Option<L1ProxyHandle>,
     tunnels: Option<TunnelHandle>,
@@ -133,7 +133,7 @@ impl Servers {
                 .ok_or_else(|| protocol("a listener is missing"))
         };
         let http = (!config.routes.is_empty()).then(&mut next).transpose()?;
-        let tunnels = if config.tls_routes.is_empty() {
+        let tunnels = if config.tls_routes.is_empty() && config.tcp_routes.is_empty() {
             None
         } else {
             let mut tcp = || TcpListener::from_std(next()?.into());
@@ -143,8 +143,12 @@ impl Servers {
                     .into_iter()
                     .map(|port| Ok((port, tcp()?)))
                     .collect::<io::Result<_>>()?,
-                routes: config.tls_routes.clone(),
+                tls_routes: config.tls_routes.clone(),
                 address: HOST_ADDR.octets(),
+                tcp: (config.tcp_routes.iter())
+                    .map(|_| tcp())
+                    .collect::<io::Result<_>>()?,
+                tcp_routes: config.tcp_routes.clone(),
                 connector: Arc::clone(broker) as _,
                 audit: Arc::clone(&audit),
                 limits: TunnelLimits::default(),
@@ -300,7 +304,7 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Asks `agentd` for upstream connections, for both kinds of routes.
+/// Asks `agentd` for upstream connections, for all kinds of routes.
 ///
 /// `agentd` ends a gateway that asks for too many at once or too fast, so the guest must not be
 /// able to make this one do that. Neither limit depends on whether the client still waits.
@@ -308,9 +312,9 @@ struct Broker {
     /// Holds at most [`MAX_CONNECTS`] messages, because each needs a place in `asking`.
     connects: mpsc::UnboundedSender<FromGateway>,
     /// Places for open connections, taken before the question is sent. Separate, so that long
-    /// downloads over TLS routes do not keep HTTP requests out.
+    /// downloads over TLS and TCP routes do not keep HTTP requests out.
     http: Arc<Semaphore>,
-    tls: Arc<Semaphore>,
+    tunnels: Arc<Semaphore>,
     /// Questions without an answer.
     asking: Arc<Semaphore>,
     rate: Mutex<TokenBucket>,
@@ -335,7 +339,7 @@ impl Broker {
     fn ask(&self, route: RouteIndex) -> Result<oneshot::Receiver<ConnectResult>, ConnectFailure> {
         let places = match route {
             RouteIndex::Http(_) => &self.http,
-            RouteIndex::Tls(_) => &self.tls,
+            RouteIndex::Tls(_) | RouteIndex::Tcp(_) => &self.tunnels,
         };
         let take = |s: &Arc<Semaphore>| Arc::clone(s).try_acquire_owned();
         let place = take(places).map_err(|_| ConnectFailure::Busy)?;
@@ -409,8 +413,11 @@ impl Connector for Broker {
 }
 
 impl TunnelConnector for Broker {
-    fn connect(&self, route: usize) -> Pin<Box<dyn Future<Output = ConnectResult> + Send + '_>> {
-        Box::pin(self.connected(RouteIndex::Tls(index(route))))
+    fn connect(
+        &self,
+        route: RouteIndex,
+    ) -> Pin<Box<dyn Future<Output = ConnectResult> + Send + '_>> {
+        Box::pin(self.connected(route))
     }
 }
 
@@ -477,7 +484,7 @@ mod tests {
         let broker = Broker {
             connects,
             http: places(),
-            tls: places(),
+            tunnels: places(),
             asking: places(),
             rate: Mutex::new(TokenBucket::new(CONNECT_RATE.0, CONNECT_RATE.1)),
             waiting: Mutex::default(),
@@ -504,7 +511,7 @@ mod tests {
                 assert!(b.ask(RouteIndex::Tls(0)).is_ok());
             }
             for i in 0..1000 {
-                let route = [RouteIndex::Tls(0), RouteIndex::Http(0)][i % 2];
+                let route = [RouteIndex::Tcp(0), RouteIndex::Http(0)][i % 2];
                 assert!(matches!(b.ask(route), Err(ConnectFailure::Busy)));
             }
             let ids = drain(&mut asked);

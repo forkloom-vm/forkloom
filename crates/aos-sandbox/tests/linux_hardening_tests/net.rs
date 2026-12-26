@@ -4,7 +4,7 @@
 
 use std::fmt;
 use std::io::{self, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddrV4, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -15,12 +15,14 @@ use aos_sandbox::{DEFAULT_DEV_TMPFS_AGENT_PATH, NetnsMode};
 use super::*;
 
 const COVERED: &str = "nameserver 127.0.0.1";
+const DNS: &str = "dns";
 
 type Hook = Box<dyn Fn() -> Result<(), SandboxError> + Send + Sync>;
 
-/// Knows the name `a.test`, and says on every other port which one that is.
+/// Knows the name `a.test`, and says on every other listener which one that is.
 struct Gateway {
     ports: Vec<u16>,
+    tcp: Vec<SocketAddrV4>,
     http: bool,
     /// Runs once the listeners are served.
     hook: Hook,
@@ -64,22 +66,35 @@ impl EgressLauncher for Gateway {
         &self.ports
     }
 
+    fn tcp(&self) -> &[SocketAddrV4] {
+        &self.tcp
+    }
+
     fn launch(&self, listeners: EgressListeners) -> Result<Box<dyn EgressGuard>, SandboxError> {
         assert_eq!(listeners.http.is_some(), self.http);
-        let http = listeners.http.map(|l| (l, 19080));
-        let net = listeners.net.map(|net| {
+        let mut all = Vec::new();
+        all.extend(listeners.http.map(|l| (l, "port 19080".to_owned())));
+        if let Some(net) = listeners.net {
             assert_eq!(net.tls.len(), self.ports.len());
-            std::iter::once((net.dns, 53)).chain(net.tls.into_iter().zip(self.ports.clone()))
-        });
+            assert_eq!(net.tcp.len(), self.tcp.len());
+            all.push((net.dns, DNS.to_owned()));
+            let names = self.ports.iter().map(|p| format!("port {p}"));
+            all.extend(net.tls.into_iter().zip(names));
+            let names = self.tcp.iter().map(ToString::to_string);
+            all.extend(net.tcp.into_iter().zip(names));
+        }
         let over = Arc::new(AtomicBool::new(false));
         let mut threads = Vec::new();
-        for (l, port) in http.into_iter().chain(net.into_iter().flatten()) {
+        for (l, name) in all {
             let (l, over) = (TcpListener::from(l), Arc::clone(&over));
             l.set_nonblocking(true).unwrap();
             threads.push(thread::spawn(move || {
                 while !over.load(Ordering::SeqCst) {
                     match l.accept() {
-                        Ok((c, _)) => drop(thread::spawn(move || serve(c, port))),
+                        Ok((c, _)) => {
+                            let name = name.clone();
+                            drop(thread::spawn(move || serve(c, &name)));
+                        }
                         Err(_) => thread::sleep(Duration::from_millis(5)),
                     }
                 }
@@ -96,11 +111,11 @@ impl EgressLauncher for Gateway {
     }
 }
 
-fn serve(mut c: TcpStream, port: u16) -> io::Result<()> {
+fn serve(mut c: TcpStream, name: &str) -> io::Result<()> {
     c.set_nonblocking(false)?;
     c.set_read_timeout(Some(Duration::from_secs(10)))?;
-    if port != 53 {
-        writeln!(c, "port {port}")?;
+    if name != DNS {
+        writeln!(c, "{name}")?;
         c.shutdown(std::net::Shutdown::Write)?;
         return io::copy(&mut c, &mut io::sink()).map(drop);
     }
@@ -125,6 +140,7 @@ fn serve(mut c: TcpStream, port: u16) -> io::Result<()> {
 
 struct Rig {
     scratch: Scratch,
+    tcp: Vec<SocketAddrV4>,
     stopped: Arc<Mutex<Vec<io::Result<String>>>>,
 }
 
@@ -132,6 +148,7 @@ impl Rig {
     fn new(prefix: &str) -> Option<Self> {
         Some(Self {
             scratch: Scratch::new(prefix)?,
+            tcp: Vec::new(),
             stopped: Arc::default(),
         })
     }
@@ -149,6 +166,7 @@ impl Rig {
         };
         spec.egress = Some(Arc::new(Gateway {
             ports: ports.to_vec(),
+            tcp: self.tcp.clone(),
             http,
             hook,
             procs: spec.world_cgroup_path().join("cgroup.procs"),
@@ -314,6 +332,48 @@ fn http_routes_have_a_listener_of_their_own() {
     assert!(out(&mut w, "nslookup -type=a a.test").contains("Address: 198.18.0.1"));
     w.destroy().unwrap();
     rig.assert_stopped_first();
+}
+
+/// They need names, and nothing else of the network.
+#[test]
+fn tcp_routes_have_addresses_of_their_own() {
+    let Some(mut rig) = Rig::new("tcp") else {
+        return;
+    };
+    rig.host("echo mine > etc/resolv.conf");
+    let all = ["198.18.1.1:22", "198.18.1.2:22", "198.18.1.1:5432"];
+    rig.tcp = all.map(|a| a.parse().unwrap()).into();
+    let mut w = rig.spawn(&[]).unwrap();
+    for addr in all {
+        let ask = format!("nc {} < /dev/null", addr.replace(':', " "));
+        assert_eq!(out(&mut w, &ask), addr);
+    }
+    assert_eq!(out(&mut w, "cat /etc/resolv.conf"), COVERED);
+    assert!(out(&mut w, "nslookup -type=a a.test").contains("Address: 198.18.0.1"));
+    let addrs = out(&mut w, "ip -o -4 addr show | awk '{print $4}'");
+    assert_eq!(
+        addrs.lines().collect::<Vec<_>>(),
+        [
+            "127.0.0.1/8",
+            "198.18.0.1/32",
+            "198.18.1.1/32",
+            "198.18.1.2/32"
+        ]
+    );
+    for (target, why) in [
+        ("198.18.1.2 5432", "refused"),
+        ("198.18.0.1 22", "refused"),
+        ("198.18.1.3 22", "unreachable"),
+    ] {
+        let said = out(&mut w, &format!("nc -w 5 {target} < /dev/null"));
+        assert!(said.contains(why), "{target}: {said}");
+    }
+    for cmd in ["nc -l -s 198.18.1.1 -p 22", "nc -l -s 198.18.1.1 -p 80"] {
+        assert!(sh(&mut w, "no", cmd).exit_code != Some(0), "{cmd}");
+    }
+    w.destroy().unwrap();
+    rig.assert_stopped_first();
+    rig.assert_no_world();
 }
 
 /// What an image may have as `/etc/resolv.conf` (the table in section 3 of the design).

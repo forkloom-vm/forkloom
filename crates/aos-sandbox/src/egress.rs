@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 use std::fmt;
+use std::net::SocketAddrV4;
 use std::os::fd::OwnedFd;
 
 use crate::error::SandboxError;
@@ -24,6 +25,11 @@ pub trait EgressLauncher: Send + Sync + fmt::Debug {
     /// a network, and `launch` gets [`EgressListeners::net`].
     fn tls_ports(&self) -> &[u16];
 
+    /// Where the World finds each of its TCP routes: addresses in its own network, which it gets
+    /// for them, and none of them twice. Only for Namespace Worlds. With any, `launch` gets
+    /// [`EgressListeners::net`] as well.
+    fn tcp(&self) -> &[SocketAddrV4];
+
     /// Start the gateway on `listeners` and return once it accepts connections. Called before
     /// the VM exists, so a World never runs without the gateway it was promised.
     fn launch(&self, listeners: EgressListeners) -> Result<Box<dyn EgressGuard>, SandboxError>;
@@ -36,17 +42,20 @@ pub struct EgressListeners {
     /// `v.sock_1080`: connections through [`EGRESS_VSOCK_PORT`]. For a Namespace World TCP, on
     /// [`HTTP_ADDR`](crate::world_net::HTTP_ADDR).
     pub http: Option<OwnedFd>,
-    /// Those in the World's network namespace, if it has TLS routes.
+    /// Those in the World's network namespace, if it has TLS or TCP routes.
     pub net: Option<NetListeners>,
 }
 
-/// TCP listeners on the host's address in a World's network namespace (R-030 design, section 5).
+/// TCP listeners in a World's network namespace (R-030 design, section 5), at the host's address
+/// except for those of TCP routes.
 #[derive(Debug)]
 pub struct NetListeners {
     /// DNS over TCP.
     pub dns: OwnedFd,
     /// One for each of [`EgressLauncher::tls_ports`], in that order.
     pub tls: Vec<OwnedFd>,
+    /// One for each of [`EgressLauncher::tcp`], in that order.
+    pub tcp: Vec<OwnedFd>,
 }
 
 /// Owns a World's running gateway. Dropping it stops the gateway too.

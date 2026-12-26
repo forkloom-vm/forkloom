@@ -7,7 +7,7 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::io::{self, Read};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, SocketAddr, SocketAddrV4};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use aos_gw::control::{
     CONNECT_RATE, FrameBuf, FromGateway, MAX_CONNECTS, MAX_EVENTS, MAX_FROM_GATEWAY_FRAME,
-    RouteIndex, ToGateway, encode, tls_ports,
+    RouteIndex, ToGateway, encode, tcp_addresses, tls_ports,
 };
 use aos_gw::{
     BindingKey, ConnectFailure, CredentialInjection, RouteRule, SecretValue, SlotId, TokenBucket,
@@ -55,10 +55,10 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 1
 const MAX_OVER_RATE: u32 = 200;
 const OVER_RATE_WINDOW: Duration = Duration::from_secs(10);
 
-/// `SO_RCVBUF` and `SO_SNDBUF` of an upstream connection for a TLS route and for an HTTP route; the
-/// kernel doubles them. A guest that stops reading fills these, and they are not charged to its
-/// World: see [`GATEWAY_SOCKETS_MEMORY`]. Large downloads are for TLS routes.
-const TLS_BUFFERS: (i32, i32) = (512 * 1024, 128 * 1024);
+/// `SO_RCVBUF` and `SO_SNDBUF` of an upstream connection for a TLS or TCP route and for an HTTP
+/// route; the kernel doubles them. A guest that stops reading fills these, and they are not charged
+/// to its World: see [`GATEWAY_SOCKETS_MEMORY`]. Large downloads are for TLS and TCP routes.
+const TUNNEL_BUFFERS: (i32, i32) = (512 * 1024, 128 * 1024);
 const HTTP_BUFFERS: (i32, i32) = (128 * 1024, 64 * 1024);
 
 /// The gateway's process.
@@ -84,6 +84,7 @@ struct Upstream {
 struct Upstreams {
     http: Vec<Upstream>,
     tls: Vec<Upstream>,
+    tcp: Vec<Upstream>,
 }
 
 impl Upstreams {
@@ -91,6 +92,7 @@ impl Upstreams {
         let (table, i) = match route {
             RouteIndex::Http(i) => (&self.http, i),
             RouteIndex::Tls(i) => (&self.tls, i),
+            RouteIndex::Tcp(i) => (&self.tcp, i),
         };
         table.get(usize::try_from(i).ok()?)
     }
@@ -105,6 +107,7 @@ pub struct WorldEgress {
     /// The HTTP routes as audit records see them: labels, but no secrets.
     labels: Arc<[RouteRule]>,
     tls_ports: Vec<u16>,
+    tcp: Vec<SocketAddrV4>,
     config: Zeroizing<Vec<u8>>,
     status: Arc<EgressStatus>,
 }
@@ -141,20 +144,19 @@ impl WorldEgress {
                 way,
             });
         }
+        let upstream = |host, port, way| Upstream { host, port, way };
         let tls = approved.tls_routes.into_iter();
-        let tls = tls.map(|(r, way)| Upstream {
-            host: r.host,
-            port: r.port,
-            way,
-        });
-        let tls = tls.collect();
+        let tls = tls.map(|(r, way)| upstream(r.host, r.port, way)).collect();
+        let tcp = approved.tcp_routes.into_iter();
+        let tcp = tcp.map(|(r, way)| upstream(r.host, r.port, way)).collect();
         Ok(Self {
             egress: Arc::clone(egress),
             share,
             world,
-            upstreams: Arc::new(Upstreams { http, tls }),
+            upstreams: Arc::new(Upstreams { http, tls, tcp }),
             labels: labels.into(),
             tls_ports: tls_ports(&config.tls_routes),
+            tcp: tcp_addresses(&config.tcp_routes),
             config: encode(&ToGateway::Config(Box::new(config)))?,
             status: Arc::default(),
         })
@@ -215,6 +217,10 @@ impl EgressLauncher for WorldEgress {
         &self.tls_ports
     }
 
+    fn tcp(&self) -> &[SocketAddrV4] {
+        &self.tcp
+    }
+
     fn launch(&self, listeners: EgressListeners) -> Result<Box<dyn EgressGuard>, SandboxError> {
         let settings = &self.egress.settings;
         let mut worker = GatewayWorker::spawn(
@@ -245,7 +251,7 @@ impl EgressLauncher for WorldEgress {
             .ok_or_else(|| failed("spawn", "no control socket"))?;
         // In the order of `GatewayConfig::listeners`.
         let net = listeners.net.into_iter();
-        let net = net.flat_map(|n| std::iter::once(n.dns).chain(n.tls));
+        let net = net.flat_map(|n| std::iter::once(n.dns).chain(n.tls).chain(n.tcp));
         let all = listeners.http.into_iter().chain(net).collect();
         self.start(worker, control.into(), all)
     }
@@ -366,7 +372,7 @@ pub(super) struct Session {
     /// The world is being destroyed, so the gateway's end is no failure.
     stopping: AtomicBool,
     draining: AtomicBool,
-    /// The connections it has, for HTTP routes and for TLS routes.
+    /// The connections it has: for HTTP routes, and for all others.
     held: [Arc<Held>; 2],
     /// `Connect` requests whose answer has not been sent, [`MAX_CONNECTS`] at most.
     waiting: Mutex<HashSet<u32>>,
@@ -453,6 +459,7 @@ impl Session {
     ) -> io::Result<()> {
         let slot = SlotId::new("gateway").map_err(io::Error::other)?;
         let key = BindingKey::new(slot, self.world, self.egress.settings.epoch);
+        let (tls, tcp) = (self.upstreams.tls.len(), self.upstreams.tcp.len());
         let mut bucket = TokenBucket::new(CONNECT_RATE.0, CONNECT_RATE.1);
         let mut over_rate = (Instant::now(), 0);
         let mut chunk = vec![0; 16 * 1024];
@@ -489,7 +496,7 @@ impl Session {
                         }
                         let batch = events
                             .into_iter()
-                            .map(|e| e.into_record(&key, &self.labels, self.upstreams.tls.len()))
+                            .map(|e| e.into_record(&key, &self.labels, tls, tcp))
                             .collect::<Result<Vec<_>, _>>()
                             .map_err(|_| violation("an audit record is malformed"))?;
                         // Waits while the queue is full, and the gateway with it.
@@ -533,7 +540,7 @@ impl Session {
             .and_then(|owner| Ok([owner, place(&self.egress.connects)?]));
         let held = match route {
             RouteIndex::Http(_) => &self.held[0],
-            RouteIndex::Tls(_) => &self.held[1],
+            RouteIndex::Tls(_) | RouteIndex::Tcp(_) => &self.held[1],
         };
         let (Ok(places), Some(held)) = (places, held.place()) else {
             return self.refuse(req_id, ConnectFailure::Busy);
@@ -635,7 +642,7 @@ async fn open_socket(addr: SocketAddr, route: RouteIndex) -> io::Result<TcpStrea
     discard_on_close(s.as_raw_fd())?;
     let (receive, send) = match route {
         RouteIndex::Http(_) => HTTP_BUFFERS,
-        RouteIndex::Tls(_) => TLS_BUFFERS,
+        RouteIndex::Tls(_) | RouteIndex::Tcp(_) => TUNNEL_BUFFERS,
     };
     // Before the connection, which settles how much the other side may send at once.
     fix_socket_buffers(s.as_raw_fd(), receive, send)?;
@@ -726,7 +733,7 @@ mod tests {
 
     use super::super::{AuditLimits, EgressSettings, Resolve};
     use super::*;
-    use crate::proto::{EgressRoute, TlsRoute};
+    use crate::proto::{EgressRoute, TcpRoute, TlsRoute};
 
     const SOON: Duration = Duration::from_secs(10);
     const PASSWORD: &str = "only-the-proxy-knows";
@@ -764,7 +771,7 @@ mod tests {
             let free = Arc::new(AtomicU64::new(u64::MAX));
             // `llm.test` may be private, `a.test` may not, but for one address.
             let config = dir.path().join("gw.json");
-            let json = r#""private_upstreams": ["llm.test:443"],
+            let json = r#""private_upstreams": ["llm.test:443", "git.test:22"],
                 "upstream_addresses": {"a.test:443": ["127.0.0.9"]}, "credentials":
                 {"key": {"kind": "bearer", "value": "0123456789abcdef", "host": "llm.test"}}"#;
             std::fs::write(&config, format!("{{{json}{more}}}")).unwrap();
@@ -801,13 +808,18 @@ mod tests {
             self.gateway_with(owner, &routes, "llm.test")
         }
 
+        /// With TCP routes to `tcp.test` and `git.test`, which may be private, as well.
         fn gateway_with(&self, owner: &str, routes: &[EgressRoute], tls: &str) -> Gateway {
             let world = WorldId::random();
             let tls = [TlsRoute {
                 host: tls.into(),
                 port: 0,
             }];
-            let approved = self.egress.approve(routes, &tls, None).unwrap();
+            let tcp = ["tcp.test", "git.test"].map(|host| TcpRoute {
+                host: host.into(),
+                port: 22,
+            });
+            let approved = self.egress.approve(routes, &tls, &tcp, None).unwrap();
             let launcher = self.egress.world(world, owner, approved, false).unwrap();
             let (ours, theirs) = StdUnixStream::pair().unwrap();
             theirs.set_read_timeout(Some(SOON)).unwrap();
@@ -895,6 +907,11 @@ mod tests {
             self.say(&FromGateway::Connect { req_id, route });
         }
 
+        fn ask_tcp(&self, req_id: u32, route: u32) {
+            let route = RouteIndex::Tcp(route);
+            self.say(&FromGateway::Connect { req_id, route });
+        }
+
         fn report(&self, path: &str, n: usize) {
             let mut ev = GatewayEvent::new(None, "llm.test", path);
             ev.route = Some(0);
@@ -954,12 +971,18 @@ mod tests {
         let rig = Rig::new(AuditLimits::default(), loopback());
         let mut other = rig.gateway();
         type Act = fn(&Gateway);
-        let cases: [(&str, Act); 11] = [
+        let cases: [(&str, Act); 13] = [
             ("a route it does not have", |g| g.ask(1, 2)),
             ("a TLS route it does not have", |g| g.ask_tls(1, 1)),
             ("an event of such a route", |g| {
                 let mut ev = GatewayEvent::of(EventKind::Tls, "a.test");
                 ev.route = Some(1);
+                g.say(&FromGateway::Audit { events: vec![ev] });
+            }),
+            ("a TCP route it does not have", |g| g.ask_tcp(1, 2)),
+            ("an event of that one", |g| {
+                let mut ev = GatewayEvent::of(EventKind::Tcp, "tcp.test:22");
+                ev.route = Some(2);
                 g.say(&FromGateway::Audit { events: vec![ev] });
             }),
             ("a huge route", |g| g.ask(1, u32::MAX)),
@@ -1035,8 +1058,14 @@ mod tests {
         let mut gw = rig.gateway();
         gw.ask_tls(1, 0);
         let tls = gw.connection();
+        gw.ask_tcp(1, 1);
+        let tcp = gw.connection();
         gw.ask(1, 0);
-        for (s, receive, send) in [(tls, 1024, 256), (gw.connection(), 256, 128)] {
+        for (s, receive, send) in [
+            (tls, 1024, 256),
+            (tcp, 1024, 256),
+            (gw.connection(), 256, 128),
+        ] {
             assert!(s.nodelay().unwrap());
             let s = TcpSocket::from_std_stream(s);
             assert_eq!(s.recv_buffer_size().unwrap(), receive << 10);
@@ -1098,9 +1127,20 @@ mod tests {
             }
         }
         assert_eq!((made.len(), fds.len(), busy), (1, 1, all - 1));
-        // Those for the other kind of routes are counted on their own.
-        gw.ask_tls(1, 0);
-        let _tls = gw.connection();
+        // Those for TLS and TCP routes are counted on their own, and together.
+        let ask = |gw: &Gateway, i| match i % 2 {
+            0 => gw.ask_tls(i, 0),
+            _ => gw.ask_tcp(i, 1),
+        };
+        let mut others = Vec::new();
+        for i in 0..all {
+            ask(&gw, i);
+            others.push(gw.connection());
+        }
+        for i in 0..2 {
+            ask(&gw, i);
+            assert_eq!(gw.refusal(), (i, ConnectFailure::Busy));
+        }
         // Closing them is all it takes.
         have.truncate(10);
         for i in 0..all - 11 {
@@ -1187,6 +1227,7 @@ mod tests {
                     host: "a.test".into(),
                     port: 0
                 }],
+                &[],
                 None
             ),
             Err(super::super::EgressError::NoSpace(_))
@@ -1197,7 +1238,7 @@ mod tests {
         gw.assert_fine();
     }
 
-    /// Routes of both kinds. What is behind the proxy is not looked up.
+    /// Routes of all kinds. What is behind the proxy is not looked up.
     #[test]
     fn a_proxy_is_asked_for_everything_that_is_not_listed_as_inside() {
         for address in ["proxy.test:P", "127.0.0.1:P", "[::1]:P"] {
@@ -1242,15 +1283,15 @@ mod tests {
                 String::from_utf8(ask).unwrap()
             };
             let ok = "HTTP/1.1 200 OK\r\n\r\nfirst";
-            for (tls, host) in [(false, "x.test"), (true, "y.test")] {
-                if tls {
-                    gw.ask_tls(1, 0)
-                } else {
-                    gw.ask(1, 0)
-                }
+            for (route, to) in [
+                (RouteIndex::Http(0), "x.test:443"),
+                (RouteIndex::Tls(0), "y.test:443"),
+                (RouteIndex::Tcp(0), "tcp.test:22"),
+            ] {
+                gw.say(&FromGateway::Connect { req_id: 1, route });
                 let ask = answer(ok);
                 assert!(
-                    ask.starts_with(&format!("CONNECT {host}:443 HTTP/1.1\r\n")),
+                    ask.starts_with(&format!("CONNECT {to} HTTP/1.1\r\n")),
                     "{ask}"
                 );
                 assert!(

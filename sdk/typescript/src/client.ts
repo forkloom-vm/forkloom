@@ -725,6 +725,9 @@ export class ForkloomClient {
     if (req.tlsRoutes?.length && (this.negotiatedInfo?.apiMinor ?? 0) < 7) {
       throw new ForkloomError("tlsRoutes requires a daemon with apiMinor >= 7");
     }
+    if (req.tcpRoutes?.length && (this.negotiatedInfo?.apiMinor ?? 0) < 9) {
+      throw new ForkloomError("tcpRoutes requires a daemon with apiMinor >= 9");
+    }
     const raw = await this.unary<any>(
       this.worldClient,
       "CreateWorld",
@@ -737,6 +740,7 @@ export class ForkloomClient {
         idempotencyKey: encodeIdem(req.idempotencyKey),
         egress: req.egress ?? [],
         tlsRoutes: req.tlsRoutes ?? [],
+        tcpRoutes: req.tcpRoutes ?? [],
       },
       opts,
     );

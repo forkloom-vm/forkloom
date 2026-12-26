@@ -2495,17 +2495,20 @@ pub fn enter_netns(netns: &File) -> io::Result<()> {
     Ok(())
 }
 
-/// Bring up `lo` in the calling thread's network namespace and give it `addr` next to
+/// Bring up `lo` in the calling thread's network namespace and give it `addrs` next to
 /// `127.0.0.1`.
-pub fn add_loopback_address(addr: std::net::Ipv4Addr) -> io::Result<()> {
+pub fn add_loopback_addresses(addrs: &[std::net::Ipv4Addr]) -> io::Result<()> {
     // First, because the kernel adds `127.0.0.1` only to an interface that has no address.
     // SAFETY: it only makes system calls on data of its own.
     let rc = unsafe { child_raise_loopback() };
     if rc != 0 {
         return Err(io::Error::from_raw_os_error(rc));
     }
-    // With a label of its own; as `lo` it would replace `127.0.0.1`.
-    set_address("lo:0", addr, std::net::Ipv4Addr::BROADCAST)
+    // Each with a label of its own; as `lo` it would replace `127.0.0.1`.
+    for (i, addr) in addrs.iter().enumerate() {
+        set_address(&format!("lo:{i}"), *addr, std::net::Ipv4Addr::BROADCAST)?;
+    }
+    Ok(())
 }
 
 /// Give the interface `name` in the calling thread's network namespace an address.

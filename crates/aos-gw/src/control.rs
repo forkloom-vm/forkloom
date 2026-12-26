@@ -10,6 +10,7 @@
 
 use std::fmt;
 use std::io;
+use std::net::{Ipv4Addr, SocketAddrV4};
 
 use aos_types::{EpochId, WorldId};
 use serde::de::DeserializeOwned;
@@ -30,7 +31,7 @@ pub const MAX_FROM_GATEWAY_FRAME: usize = 64 * 1024;
 /// Most events in one `Audit` frame, and the length of the gateway's event queue.
 pub const MAX_EVENTS: usize = 256;
 /// Most `Connect` requests without an answer. Also the most open upstream connections for HTTP
-/// routes, and the most for TLS routes.
+/// routes, and the most for TLS and TCP routes together.
 pub const MAX_CONNECTS: usize = 64;
 /// `Connect` requests per second, and at once. The gateway keeps to it by itself.
 pub const CONNECT_RATE: (u32, u32) = (100, 200);
@@ -38,8 +39,13 @@ pub const CONNECT_RATE: (u32, u32) = (100, 200);
 pub const MAX_ROUTES: usize = 64;
 /// Most different ports of one World's TLS routes. Each has a listener.
 pub const MAX_TLS_PORTS: usize = 8;
-/// Where the gateway answers DNS queries, so no TLS route can have it.
+/// Most TCP routes of one World. Each has a listener.
+pub const MAX_TCP_ROUTES: usize = 16;
+/// Where the gateway answers DNS queries, so no TLS or TCP route can have it.
 pub const DNS_PORT: u16 = 53;
+/// The first of the addresses that stand for the names of TCP routes (RFC 2544, never on the
+/// internet).
+const FIRST_TCP_ADDR: Ipv4Addr = Ipv4Addr::new(198, 18, 1, 1);
 /// Most bytes of distinct secrets of one World. The reflection scanner needs many times that
 /// much memory, and the gateway has 256 MiB in total.
 pub const MAX_TOTAL_SECRET_BYTES: usize = 64 * 1024;
@@ -75,6 +81,7 @@ pub enum FromGateway {
 pub enum RouteIndex {
     Http(u32),
     Tls(u32),
+    Tcp(u32),
 }
 
 /// Everything a gateway needs to know. No `Debug`: it holds secrets.
@@ -87,6 +94,7 @@ pub struct GatewayConfig {
     /// socket.
     pub routes_over_tcp: bool,
     pub tls_routes: Vec<TlsRouteConfig>,
+    pub tcp_routes: Vec<TcpRouteConfig>,
     /// PEM certificates trusted in addition to the built-in roots.
     pub extra_ca_pem: Option<String>,
 }
@@ -97,6 +105,32 @@ pub struct TlsRouteConfig {
     /// Canonical DNS name.
     pub host: String,
     pub port: u16,
+}
+
+/// A server whose connections are passed through whatever they carry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TcpRouteConfig {
+    /// Canonical DNS name.
+    pub host: String,
+    pub port: u16,
+}
+
+/// Where a World finds each of `routes`. Nothing in such a connection says whom it is for, so every
+/// name has an address of its own. There is one TCP listener for each route, in this order.
+#[must_use]
+pub fn tcp_addresses(routes: &[TcpRouteConfig]) -> Vec<SocketAddrV4> {
+    let mut names: Vec<&String> = Vec::new();
+    let mut addresses = Vec::with_capacity(routes.len());
+    for r in routes {
+        let known = names.iter().position(|n| **n == r.host);
+        let i = known.unwrap_or_else(|| {
+            names.push(&r.host);
+            names.len() - 1
+        });
+        let ip = Ipv4Addr::from_bits(FIRST_TCP_ADDR.to_bits() + i as u32);
+        addresses.push(SocketAddrV4::new(ip, r.port));
+    }
+    addresses
 }
 
 /// The ports of `routes`, each once, in the order of their first appearance. There is one TLS
@@ -142,11 +176,11 @@ impl fmt::Debug for CredentialConfig {
 
 impl GatewayConfig {
     /// How many listeners come with this configuration: one for the reverse proxy if there are
-    /// HTTP routes; if there are TLS routes, one for DNS and one for each of [`tls_ports`]. That
-    /// is also their order.
+    /// HTTP routes; if there are TLS or TCP routes, one for DNS, one for each of [`tls_ports`] and
+    /// one for each of [`tcp_addresses`]. That is also their order.
     #[must_use]
     pub fn listeners(&self) -> usize {
-        let net = match tls_ports(&self.tls_routes).len() {
+        let net = match tls_ports(&self.tls_routes).len() + self.tcp_routes.len() {
             0 => 0,
             n => 1 + n,
         };
@@ -173,6 +207,24 @@ impl GatewayConfig {
             }
             if self.tls_routes[..i].contains(r) {
                 return bad(format!("TLS route {i} is there twice"));
+            }
+        }
+        if self.tcp_routes.len() > MAX_TCP_ROUTES {
+            return bad(format!("a world has at most {MAX_TCP_ROUTES} TCP routes"));
+        }
+        for (i, r) in self.tcp_routes.iter().enumerate() {
+            if dns_name(&r.host).as_ref() != Some(&r.host) || matches!(r.port, 0 | DNS_PORT) {
+                return bad(format!("TCP route {i} has a bad host or port"));
+            }
+            if self.tcp_routes[..i].contains(r) {
+                return bad(format!("TCP route {i} is there twice"));
+            }
+            // It would need two addresses.
+            if self.tls_routes.iter().any(|t| t.host == r.host) {
+                return bad(format!(
+                    "{} is in a TLS route and in a TCP route; one kind must have all its ports",
+                    r.host
+                ));
             }
         }
         let mut secrets: Vec<&str> = self
@@ -297,6 +349,7 @@ mod tests {
                 .collect(),
             routes_over_tcp: false,
             tls_routes: Vec::new(),
+            tcp_routes: Vec::new(),
             extra_ca_pem: None,
         }
     }
@@ -341,6 +394,60 @@ mod tests {
         // The order of the listeners.
         let routes = [tls("a.test", 8443), tls("b.test", 443), tls("c.test", 8443)];
         assert_eq!(tls_ports(&routes), [8443, 443]);
+    }
+
+    #[test]
+    fn tcp_routes_have_an_address_for_each_name_and_share_none_with_tls_routes() {
+        let tcp = |host: &str, port| TcpRouteConfig {
+            host: host.into(),
+            port,
+        };
+        let with = |http: &[&str], tls_routes: &[TlsRouteConfig], tcp_routes: &[TcpRouteConfig]| {
+            GatewayConfig {
+                tls_routes: tls_routes.to_vec(),
+                tcp_routes: tcp_routes.to_vec(),
+                ..config(http)
+            }
+        };
+        let routes = [
+            tcp("db.test", 5432),
+            tcp("git.test", 22),
+            tcp("db.test", 22),
+            tcp("x.test", 443),
+        ];
+        let addresses = tcp_addresses(&routes);
+        let shown = addresses.iter().map(ToString::to_string);
+        assert_eq!(
+            shown.collect::<Vec<_>>(),
+            [
+                "198.18.1.1:5432",
+                "198.18.1.2:22",
+                "198.18.1.1:22",
+                "198.18.1.3:443"
+            ]
+        );
+        for (http, tls_routes, listeners) in [
+            (&[][..], vec![], 5),
+            (&["0123456789abcdef"], vec![tls("a.test", 443)], 7),
+        ] {
+            let c = with(http, &tls_routes, &routes);
+            c.policy().unwrap();
+            assert_eq!(c.listeners(), listeners);
+        }
+        let many = |n: u16| (1..=n).map(|p| tcp("a.test", p)).collect::<Vec<_>>();
+        with(&[], &[], &many(16)).policy().unwrap();
+        for routes in [
+            many(17),
+            vec![tcp("a.test", 0)],
+            vec![tcp("a.test", 53)],
+            vec![tcp("A.test", 22)],
+            vec![tcp("10.0.0.1", 22)],
+            vec![tcp("a.test", 22), tcp("a.test", 22)],
+            vec![tcp("b.test", 22)],
+        ] {
+            let c = with(&[], &[tls("b.test", 443)], &routes);
+            assert!(c.policy().is_err(), "{routes:?}");
+        }
     }
 
     #[test]

@@ -79,6 +79,7 @@ export {
   type DestroyWorldRequest,
   type DestroyWorldResponse,
   type EgressRoute,
+  type TcpRoute,
   type TlsRoute,
   type ExecEvent,
   type ExecOutputChunk,

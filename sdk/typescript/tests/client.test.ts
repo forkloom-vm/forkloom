@@ -798,6 +798,12 @@ describe("@forkloom-vm/sdk", () => {
       await client.negotiateVersion();
       await client.createWorld(tls);
       assert.deepEqual({ ...state.lastCreateWorld.tlsRoutes[0] }, tls.tlsRoutes[0]);
+      const tcp = { ...req, egress: [], tcpRoutes: [{ host: "db.test", port: 5432 }] };
+      await assert.rejects(() => client.createWorld(tcp), /apiMinor/);
+      state.apiMinor = 9;
+      await client.negotiateVersion();
+      await client.createWorld(tcp);
+      assert.deepEqual({ ...state.lastCreateWorld.tcpRoutes[0] }, tcp.tcpRoutes[0]);
     } finally {
       state.apiMinor = 0;
       client.close();

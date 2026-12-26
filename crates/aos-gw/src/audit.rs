@@ -103,6 +103,8 @@ pub enum EventKind {
     Http,
     /// A TLS connection passed through.
     Tls,
+    /// Any other connection passed through.
+    Tcp,
     /// A DNS query.
     Dns,
 }
@@ -243,12 +245,13 @@ impl GatewayEvent {
 
     /// Check the limits a well-behaved gateway keeps, and turn the event into a record of the
     /// world that owns the gateway. `routes` is the table of HTTP routes the gateway was given,
-    /// `tls_routes` the number of its TLS routes.
+    /// `tls_routes` and `tcp_routes` are the numbers of its other routes.
     pub fn into_record(
         self,
         key: &BindingKey,
         routes: &[RouteRule],
         tls_routes: usize,
+        tcp_routes: usize,
     ) -> Result<AuditRecord> {
         let bad = |m: &str| GwError::InvalidPolicy(format!("gateway event: {m}"));
         if self.host.len() > MAX_EVENT_HOST || self.path.len() > MAX_EVENT_PATH {
@@ -264,7 +267,8 @@ impl GatewayEvent {
                 .as_ref()
                 .map(|c| c.label.as_str()),
             (EventKind::Tls, Some(i)) if i < tls_routes => None,
-            (EventKind::Tls | EventKind::Dns, Some(_)) => return Err(bad("no such route")),
+            (EventKind::Tcp, Some(i)) if i < tcp_routes => None,
+            (_, Some(_)) => return Err(bad("no such route")),
         };
         let detail = match (self.detail, label) {
             (None, None) => None,
@@ -280,6 +284,7 @@ impl GatewayEvent {
             method: match self.kind {
                 EventKind::Http => self.method.map_or("OTHER", AllowedMethod::as_str),
                 EventKind::Tls => "TLS",
+                EventKind::Tcp => "TCP",
                 EventKind::Dns => "DNS",
             }
             .to_owned(),
@@ -318,8 +323,8 @@ pub struct AuditRecord {
     pub epoch: EpochId,
     /// Network slot identifier.
     pub slot_id: String,
-    /// HTTP method (e.g. `"GET"`, `"POST"`), `"TLS"` for a connection passed through, or
-    /// `"DNS"` for a query.
+    /// HTTP method (e.g. `"GET"`, `"POST"`), `"TLS"` or `"TCP"` for a connection passed through,
+    /// or `"DNS"` for a query.
     pub method: String,
     /// Target canonical host.
     pub host: String,
@@ -1311,7 +1316,7 @@ mod tests {
         assert!(ev.path_truncated && ev.path.len() <= MAX_EVENT_PATH && ev.path.ends_with('é'));
         ev.route = Some(0);
         ev.detail = Some(EventDetail::ConnectFailed);
-        let rec = ev.clone().into_record(&key, &routes, 2).unwrap();
+        let rec = ev.clone().into_record(&key, &routes, 2, 1).unwrap();
         assert_eq!(rec.world_id, key.world_id);
         assert_eq!(
             rec.detail.as_deref(),
@@ -1322,30 +1327,36 @@ mod tests {
             route: Some(1),
             ..ev.clone()
         };
-        assert!(bad_route.into_record(&key, &routes, 2).is_err());
+        assert!(bad_route.into_record(&key, &routes, 2, 1).is_err());
         let long_path = GatewayEvent {
             path: "x".repeat(MAX_EVENT_PATH + 1),
             ..ev.clone()
         };
-        assert!(long_path.into_record(&key, &routes, 2).is_err());
+        assert!(long_path.into_record(&key, &routes, 2, 1).is_err());
         let long_host = GatewayEvent {
             host: "x".repeat(MAX_EVENT_HOST + 1),
             ..ev
         };
-        assert!(long_host.into_record(&key, &routes, 2).is_err());
+        assert!(long_host.into_record(&key, &routes, 2, 1).is_err());
 
         // A TLS route's index means nothing among the HTTP routes.
         let mut tls = GatewayEvent::of(EventKind::Tls, "a.test");
         tls.route = Some(1);
-        let rec = tls.clone().into_record(&key, &routes, 2).unwrap();
+        let rec = tls.clone().into_record(&key, &routes, 2, 1).unwrap();
         assert_eq!((rec.method.as_str(), rec.detail), ("TLS", None));
         tls.route = Some(2);
-        assert!(tls.into_record(&key, &routes, 2).is_err());
+        assert!(tls.into_record(&key, &routes, 2, 1).is_err());
+        let mut tcp = GatewayEvent::of(EventKind::Tcp, "a.test:22");
+        tcp.route = Some(0);
+        let rec = tcp.clone().into_record(&key, &routes, 2, 1).unwrap();
+        assert_eq!((rec.method.as_str(), rec.detail), ("TCP", None));
+        tcp.route = Some(1);
+        assert!(tcp.into_record(&key, &routes, 2, 1).is_err());
         let mut dns = GatewayEvent::of(EventKind::Dns, "a.test");
-        let rec = dns.clone().into_record(&key, &routes, 2).unwrap();
+        let rec = dns.clone().into_record(&key, &routes, 2, 1).unwrap();
         assert_eq!(rec.method, "DNS");
         dns.route = Some(0);
-        assert!(dns.into_record(&key, &routes, 2).is_err());
+        assert!(dns.into_record(&key, &routes, 2, 1).is_err());
     }
 
     #[test]

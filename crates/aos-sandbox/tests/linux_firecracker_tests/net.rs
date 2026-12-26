@@ -2,7 +2,7 @@
 //! this process that hold the listeners the driver made. Also needs `nft`, `ip` and `nsenter`.
 
 use std::io::{Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddrV4, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 use std::sync::Mutex;
@@ -89,6 +89,10 @@ impl EgressLauncher for Gateway {
 
     fn tls_ports(&self) -> &[u16] {
         &[443, 8443]
+    }
+
+    fn tcp(&self) -> &[SocketAddrV4] {
+        &[]
     }
 
     fn launch(&self, listeners: EgressListeners) -> Result<Box<dyn EgressGuard>, SandboxError> {

@@ -1,5 +1,5 @@
 //! Egress of worlds: `agentd`'s side of the per-world gateway (R-023 design, sections 3 to 6;
-//! R-030 design, section 6; R-040 design, section 4).
+//! R-030 design, section 6; R-040 design, section 4; R-042 design, section 7).
 //!
 //! | module | purpose |
 //! | --- | --- |
@@ -28,8 +28,8 @@ use std::time::{Duration, Instant};
 
 use aos_gw::AuditStore;
 use aos_gw::control::{
-    GatewayConfig, MAX_CONNECTS, MAX_TO_GATEWAY_FRAME, RouteConfig, TlsRouteConfig, ToGateway,
-    encode,
+    GatewayConfig, MAX_CONNECTS, MAX_TO_GATEWAY_FRAME, RouteConfig, TcpRouteConfig, TlsRouteConfig,
+    ToGateway, encode,
 };
 use aos_sandbox::gateway_worker::{DEFAULT_GATEWAY_MEMORY_MAX, gateway_worker_unavailable};
 use aos_types::{EpochId, WorldId};
@@ -184,6 +184,7 @@ impl Share {
 pub struct Approved {
     routes: Vec<(RouteConfig, config::Way)>,
     tls_routes: Vec<(TlsRouteConfig, config::Way)>,
+    tcp_routes: Vec<(TcpRouteConfig, config::Way)>,
     extra_ca_pem: Option<String>,
 }
 
@@ -223,6 +224,7 @@ impl Egress {
         &self,
         routes: &[proto::EgressRoute],
         tls_routes: &[proto::TlsRoute],
+        tcp_routes: &[proto::TcpRoute],
         bound: Option<&str>,
     ) -> Result<Approved, EgressError> {
         let routes = config::Routes::parse(routes)?;
@@ -233,6 +235,7 @@ impl Egress {
         let approved = Approved {
             routes: routes.resolve(&cfg, bound)?,
             tls_routes: config::tls_routes(tls_routes, &cfg, bound)?,
+            tcp_routes: config::tcp_routes(tcp_routes, &cfg, bound)?,
             extra_ca_pem: cfg.extra_ca_pem,
         };
         // Whatever the gateway would refuse must be found here, where it can be explained. The
@@ -311,6 +314,7 @@ impl Approved {
             routes: self.routes.iter().map(|(r, _)| r.clone()).collect(),
             routes_over_tcp: http_over_tcp,
             tls_routes: self.tls_routes.iter().map(|(r, _)| r.clone()).collect(),
+            tcp_routes: self.tcp_routes.iter().map(|(r, _)| r.clone()).collect(),
             extra_ca_pem: self.extra_ca_pem.clone(),
         }
     }

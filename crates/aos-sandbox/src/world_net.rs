@@ -3,7 +3,7 @@
 //! nftables table. The guest's packets end there; the host neither forwards them nor changes its
 //! own firewall. For a Namespace World (R-040 design, section 3) the address is on `lo`, the only
 //! interface there is, and no packet leaves it. There its HTTP routes have a listener too, while a
-//! Firecracker World reaches them through vsock.
+//! Firecracker World reaches them through vsock, and its TCP routes have addresses of their own.
 //!
 //! The only way out of the namespace are the listening sockets made here, which the driver
 //! hands to the World's gateway.
@@ -19,7 +19,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::egress::{EgressListeners, NetListeners};
+use crate::egress::{EgressLauncher, EgressListeners, NetListeners};
 use crate::linux_sys;
 
 /// The tap Firecracker opens. A snapshot names it, so it never changes.
@@ -106,29 +106,35 @@ pub(crate) fn set_up(
         if tls_ports.is_empty() {
             return Ok(None);
         }
-        listen_all(tls_ports).map(Some)
+        listen_all(tls_ports, &[]).map(Some)
     })
 }
 
-/// Listen in the network namespace of the child `pid`: on [`HTTP_ADDR`] if it `serves_http`, and
-/// with `tls_ports` on [`DNS_PORT`] and on each of them, at [`HOST_ADDR`] on its `lo`. The child
-/// must be waiting to be let go: later it can no longer be looked into, and until then nobody can
-/// connect or take a port.
+/// Listen in the network namespace of the child `pid` for `egress`, on its `lo`: on [`HTTP_ADDR`]
+/// for HTTP routes; for others on [`DNS_PORT`] and the ports of the TLS routes at [`HOST_ADDR`],
+/// and at the address of each TCP route. The child must be waiting to be let go: later it can no
+/// longer be looked into, and until then nobody can connect or take a port.
 pub(crate) fn set_up_loopback(
     pid: i32,
-    serves_http: bool,
-    tls_ports: &[u16],
+    egress: &dyn EgressLauncher,
 ) -> io::Result<EgressListeners> {
+    let (tls_ports, tcp) = (egress.tls_ports(), egress.tcp());
+    let mut addrs = vec![HOST_ADDR];
+    for a in tcp {
+        if !addrs.contains(a.ip()) {
+            addrs.push(*a.ip());
+        }
+    }
     on_own_thread(|| {
         File::open(format!("/proc/{pid}/ns/net"))
             .and_then(|ns| linux_sys::enter_netns(&ns))
             .map_err(|e| at("namespace", e))?;
-        linux_sys::add_loopback_address(HOST_ADDR).map_err(|e| at("lo", e))?;
+        linux_sys::add_loopback_addresses(&addrs).map_err(|e| at("lo", e))?;
+        let http = egress.serves_http().then(|| listen(HTTP_ADDR));
+        let net = !tls_ports.is_empty() || !tcp.is_empty();
         Ok(EgressListeners {
-            http: serves_http.then(|| listen(HTTP_ADDR)).transpose()?,
-            net: (!tls_ports.is_empty())
-                .then(|| listen_all(tls_ports))
-                .transpose()?,
+            http: http.transpose()?,
+            net: net.then(|| listen_all(tls_ports, tcp)).transpose()?,
         })
     })
 }
@@ -148,13 +154,14 @@ fn at(what: &str, e: io::Error) -> io::Error {
     io::Error::new(e.kind(), format!("{what}: {e}"))
 }
 
-fn listen_all(tls_ports: &[u16]) -> io::Result<NetListeners> {
+fn listen_all(tls_ports: &[u16], tcp: &[SocketAddrV4]) -> io::Result<NetListeners> {
     Ok(NetListeners {
         dns: listen(SocketAddrV4::new(HOST_ADDR, DNS_PORT))?,
         tls: tls_ports
             .iter()
             .map(|p| listen(SocketAddrV4::new(HOST_ADDR, *p)))
             .collect::<io::Result<_>>()?,
+        tcp: tcp.iter().map(|a| listen(*a)).collect::<io::Result<_>>()?,
     })
 }
 
@@ -174,7 +181,7 @@ fn listen(addr: SocketAddrV4) -> io::Result<OwnedFd> {
         linux_sys::set_backlog(l.as_raw_fd(), BACKLOG)?;
         Ok(l.into())
     };
-    open().map_err(|e| at(&format!("port {}", addr.port()), e))
+    open().map_err(|e| at(&addr.to_string(), e))
 }
 
 /// Run `nft -f -` in this thread's namespace. It is in no World's cgroup, so it is killed here

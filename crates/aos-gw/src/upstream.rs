@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 
+use crate::control::RouteIndex;
 use crate::error::{GwError, Result};
 use crate::policy::{RouteRule, SsrfPolicy};
 
@@ -67,10 +68,13 @@ pub trait Connector: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = ConnectResult> + Send + 'a>>;
 }
 
-/// Opens the TCP connection of a TLS route, which is passed through as it is.
+/// Opens the TCP connection of a TLS or TCP route, which is passed through as it is.
 pub trait TunnelConnector: Send + Sync {
-    /// Connect to the upstream of the TLS route at this index.
-    fn connect(&self, route: usize) -> Pin<Box<dyn Future<Output = ConnectResult> + Send + '_>>;
+    /// Connect to the upstream of this route.
+    fn connect(
+        &self,
+        route: RouteIndex,
+    ) -> Pin<Box<dyn Future<Output = ConnectResult> + Send + '_>>;
 }
 
 /// Resolves and connects in this process, after checking every address against `ssrf`.

@@ -19,7 +19,12 @@ const SUMMED_UP: [EventDetail; 6] = [
     EventDetail::Malformed,
     EventDetail::Draining,
 ];
-const KINDS: [EventKind; 3] = [EventKind::Http, EventKind::Tls, EventKind::Dns];
+const KINDS: [EventKind; 4] = [
+    EventKind::Http,
+    EventKind::Tls,
+    EventKind::Tcp,
+    EventKind::Dns,
+];
 
 /// Where the servers of one gateway report. The queue ends when the last of them has ended, so
 /// nothing else may keep one of these.
