@@ -84,38 +84,40 @@ A world ends when its lease does: ten minutes after it was made, or `lease_ttl_m
 
 ## Let worlds use the network
 
-A world has a network only if the request that makes it names servers. There are two kinds of routes, and a world can have both:
+A world has a network only if the request that makes it names servers. There are three kinds of routes, and a world can have all of them:
 
-| | TLS routes | HTTP routes |
-| :--- | :--- | :--- |
-| For | Programs that make their own TLS connections: `pip`, `npm`, `git` | APIs that want a key which the world must not see, such as those of language models |
-| `aos world create` | `--allow-tls pypi.org` | `--egress-file routes.json` |
-| SDKs | `tls_routes` | `egress` |
-| What you can limit | The name | The name, methods and path |
-| The gateway, a process of `agentd`'s for each world, sees | The name | The whole request and answer |
+| | TLS routes | HTTP routes | TCP routes |
+| :--- | :--- | :--- | :--- |
+| For | Programs that make their own TLS connections: `pip`, `npm`, `git` | APIs that want a key which the world must not see, such as those of language models | All else that uses TCP: `ssh`, `git` over SSH, databases, HTTP without TLS |
+| `aos world create` | `--allow-tls pypi.org` | `--egress-file routes.json` | `--allow-tcp db.corp.example:5432` |
+| SDKs | `tls_routes` | `egress` | `tcp_routes` |
+| What you can limit | The name | The name, methods and path | The name |
+| The gateway, a process of `agentd`'s for each world, looks at | The name | The whole request and answer | Nothing |
 
-An owner can only name what `egress.yaml` lists for it. For example, for `pip`, a Git server of your own and a model:
+An owner can only name what `egress.yaml` lists for it. For example, for `pip`, downloads from a model hub, a Git server and a database of your own, and a model:
 
 ```json
 {
   "owners": {
     "team-a": {
-      "upstreams": ["pypi.org:443", "files.pythonhosted.org:443", "git.corp.example:443", "api.openai.com:443"],
+      "upstreams": ["pypi.org:443", "files.pythonhosted.org:443", "huggingface.co:443", "*.hf.co:443",
+                    "git.corp.example:443", "api.openai.com:443"],
+      "tcp_upstreams": ["db.corp.example:5432"],
       "credentials": ["openai"]
     }
   },
-  "private_upstreams": ["git.corp.example:443"],
+  "private_upstreams": ["git.corp.example:443", "db.corp.example:5432"],
   "credentials": {
     "openai": {"kind": "bearer", "value": "sk-...", "host": "api.openai.com", "path_prefix": "/v1", "methods": ["GET", "POST"]}
   }
 }
 ```
 
-- `owners`: exact names with their ports, no wildcards, for routes of both kinds. A name that a server redirects to needs its own entry. `credentials` are labels of keys below.
-- `private_upstreams`: those of them that have private addresses (RFC 1918 or ULA). Without this, a name that leads to one is refused. **List only names that no owner can point elsewhere.** A Service in an owner's own namespace is not such a name: the owner can turn it into an `ExternalName` or give it endpoints of its own, and its worlds then reach, through `agentd`, any TLS server in the cluster or in your network. Listing the address of such a Service in `upstream_addresses` does not help: the owner still decides which endpoints are behind it.
+- `owners`: `upstreams` are names with their ports, for TLS and HTTP routes, and may have [wildcards](#wildcards). A name that a server redirects to needs its own entry, unless a wildcard covers it. `tcp_upstreams` are those for TCP routes, without wildcards: a server in one list is not allowed for the other's kinds. `credentials` are labels of keys below.
+- `private_upstreams`: those of them that have private addresses (RFC 1918 or ULA). Without this, a name that leads to one is refused. **List only names that no owner can point elsewhere.** A Service in an owner's own namespace is not such a name: the owner can turn it into an `ExternalName` or give it endpoints of its own, and its worlds then reach, through `agentd`, any server in the cluster or in your network that uses this port. Listing the address of such a Service in `upstream_addresses` does not help: the owner still decides which endpoints are behind it.
 - `upstream_addresses`: single addresses for a name whose addresses are refused even then, such as a cloud's own package mirror at a link-local address: `{"mirrors.cloud.example:443": ["169.254.0.3"]}`. Never list the address of a cloud's metadata service, which gives credentials to whoever asks: the best known ones are refused, but not every cloud's.
 - `credentials`: a key and where it may go: `host`, and if you like `port` (443), `path_prefix` (`/`) and `methods` (all). `"kind": "bearer"` sends it as `Authorization: Bearer`, `"kind": "header"` in the `header` you name, such as `x-api-key`. 16 to 4096 characters.
-- `extra_ca_file`: CA certificates that the gateway accepts for HTTP routes in addition to the public ones. Put them into the Secret as `ca.pem`, and here `/etc/forkloom-egress/..data/ca.pem`.
+- `extra_ca_file`: CA certificates that the gateway accepts in addition to the public ones, for the HTTP routes of all owners: whoever has such a CA can pose as any server there and gets the keys that are sent to it. Put them into the Secret as `ca.pem`, and here `/etc/forkloom-egress/..data/ca.pem`.
 
 `kubectl apply -f egress.yaml` is all it takes; `agentd` need not restart. (With keys in it, keep the file out of Git, or have your secret manager make the Secret.) **A change is for new worlds only: to take a server or a key away from a world that runs, destroy the world.**
 
@@ -123,7 +125,7 @@ Before you allow something:
 
 - **A server that is allowed can be sent anything.** Over a TLS route the connection is encrypted between the world and the server, and `agentd` sees only the name: whoever may use `github.com` may also upload to it. Any owner that may use a server through an HTTP route can choose a TLS route instead, without the key.
 - **The connections come from `agentd`'s Pod.** The NetworkPolicies of an owner's namespace do not apply to its worlds. For one more limit put a NetworkPolicy on `forkloom-system`; it has to let `agentd` ask the cluster's DNS.
-- All connections to servers use TLS, over TCP and to names: no plain HTTP, no SSH, no QUIC or other UDP, no bare addresses. In a world with TLS routes a program finds those servers by their names as usual; any other name does not exist.
+- All connections use TCP and go to names: no QUIC or other UDP, no bare addresses. In a world with TLS or TCP routes a program finds those servers by their names as usual; any other name does not exist.
 - Over a TLS route the world checks the server's certificate itself. If it comes from a private CA, the image must trust that CA.
 - `agentd` looks names up exactly as they are listed: search domains and names from `/etc/hosts` do not apply. A Service of the cluster is `NAME.NAMESPACE.svc.cluster.local`, and must be in `private_upstreams` too, with the caution given there.
 - The worlds of one owner can have 64 connections being opened at the same time; more fail.
@@ -144,6 +146,23 @@ export OPENAI_BASE_URL=http://127.0.0.1:19080/api.openai.com/v1 OPENAI_API_KEY=u
 - Worlds here share the node's kernel. Whoever breaks out through a bug in it has the node, and with it the keys of all owners. A `FIRECRACKER` world, outside Kubernetes, puts a virtual machine in between.
 - It is not an `HTTP_PROXY`: clients need the address above. The gateway does not follow redirects. Requests may have 4 MiB and answers 16 MiB, so downloads are for TLS routes.
 
+### TCP routes
+
+In the world, the name of such a server leads to an address that only this name has, so programs need no settings: `ssh git@git.corp.example`, `psql -h db.corp.example`. A world can have 16 of these routes, each for one name and one port. A name cannot have both TLS and TCP routes: if it needs both, make them all TCP routes.
+
+- **What the world logs in with is in the world.** Forkloom cannot keep a database password or an SSH key from it as it does with keys for HTTP routes. Use accounts that may do no more than the job needs.
+- The world itself has to check that it talks to the right server: by the SSH host key, or the certificate of the database. Without TLS nobody does, and whoever is on the way can read and change everything.
+- A server can be the way to others: whoever may log in to a jump host reaches all that it reaches. List such a server only for an owner that may use all of that.
+
+### Wildcards
+
+`*.hf.co:443` in `upstreams` stands for all names below `hf.co`, at any depth, but not for `hf.co` itself. A world can then use exact names, or a TLS route with the same wildcard or a narrower one: `--allow-tls '*.hf.co'`.
+
+- **A wildcard trusts everyone who can get a name there.** Never use one for the domain of an object store or a hosting platform, where that is every customer: the best known are refused, but not those of every cloud.
+- It is for public addresses only. What `private_upstreams` or `upstream_addresses` lists must be named exactly, in `upstreams` and in the world's route.
+- **Behind a proxy `agentd` does not see addresses**, so there a wildcard also leads to servers inside your network, if they have names it covers and the proxy goes there. Use none for domains that have names inside.
+- There are none below `local`, `internal`, `localhost` and `arpa`, and none in HTTP routes, credentials, TCP routes and `tcp_upstreams`.
+
 ### Behind a company proxy
 
 If nodes reach the outside only through an HTTP proxy, name it in the same file:
@@ -154,8 +173,9 @@ If nodes reach the outside only through an HTTP proxy, name it in the same file:
 }
 ```
 
-- `agentd` asks it for every connection, of both kinds of routes, with `CONNECT`. Many proxies allow that only to port 443. `address` is a full name or an address, `[fd00::1]:3128` for IPv6; leave out `username` and `password` if it wants none: they go to the proxy unencrypted, as is usual. Environment variables such as `HTTPS_PROXY` have no effect.
+- `agentd` asks it for every connection, of all kinds of routes, with `CONNECT`. Many proxies allow that only to port 443, which rules out most TCP routes. `address` is a full name or an address, `[fd00::1]:3128` for IPv6; leave out `username` and `password` if it wants none: they go to the proxy unencrypted, as is usual. Environment variables such as `HTTPS_PROXY` have no effect.
 - **What `private_upstreams` or `upstream_addresses` lists is always connected to directly.** Everything else goes through the proxy, and there `agentd` neither looks up names nor checks addresses: **the proxy itself must refuse to connect to addresses inside your network**, and to cloud metadata services.
+- If the proxy is a Service of the cluster, it must be in a namespace that only cluster administrators control. Whoever can change the Service or what is behind it gets the proxy's password, and sees and redirects every connection.
 - A proxy that decrypts connections works if its CA is trusted: in the image for TLS routes, in `extra_ca_file` for HTTP routes. It then sees the keys, too.
 
 ## Update
@@ -187,9 +207,10 @@ kubectl -n forkloom-system delete pod -l app.kubernetes.io/name=forkloom-agentd 
 | Client Pod waits, `FailedMount ... /run/forkloom/owners/...` | The namespace is not in `owners.yaml`, or `agentd` does not run on this node |
 | `OWNER_MISMATCH` | The request names another owner; for `aos` set `FORKLOOM_OWNER` |
 | `no memory for another world or import` | All memory is given out |
-| `... is not allowed for this owner` | `egress.yaml` does not list this name with this port for the owner |
+| `... is not allowed for this owner` | `egress.yaml` does not list this name with this port in the owner's `upstreams`; a wildcard there is not for names in `private_upstreams` or `upstream_addresses`, nor for those of shared platforms |
+| `... is not allowed for this owner over plain TCP` | The same for `tcp_upstreams` |
 | `the administrator's egress configuration is not valid` | There is no Secret `forkloom-egress`, or a mistake in it; `agentd`'s log says which |
-| In a world, a name that is allowed does not connect | Its address is private and not in `private_upstreams`, or `agentd`'s Pod cannot reach it, or the proxy refuses |
+| In a world, a name that is allowed does not connect, or the connection ends at once | Its address is private and not in `private_upstreams`, or only a wildcard allows it, or `agentd`'s Pod cannot reach it, or the proxy refuses |
 | In a world, `502` with `the proxy did not connect to the upstream` | The proxy refuses the server, its port, or the `username` and `password` |
 | `no credential "..." for this target` | There is no such label, it is not in the owner's `credentials`, or the route allows more than the credential |
 | In a world, `certificate verify failed` | The image does not trust the CA of the server |

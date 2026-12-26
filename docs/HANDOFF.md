@@ -1,6 +1,6 @@
 # 跨设备研发交接与进度基线（Handoff & Progress State）
 
-> **最新同步状态**：当前版本 **`v0.2.0`**（Rust crate `0.2.0-alpha.0`，Python `forkloom-vm` `0.2.0a0`，TypeScript `@forkloom-vm/sdk` `0.2.0-alpha.0`；接口版本 `api_minor = 6`）。`v0.2.0` 首次发布 Firecracker World，包含 Phase 2 的 S1–S5：块镜像物化与冷启动（第二节第 9 项）、Durable 快照与恢复（第 10 项）、Volatile 快照与恢复（第 11 项）、Inspector VM 与盘帧的 `ExportPatch`（第 12 项）、经 `vsock` 的 L1 出网网关（第 13 项）。**它不是 `v0.5` 里程碑**：tap 网卡、`nftables` 与白名单 DNS（L3）、预取器与裸金属校准尚未完成。**从 `v0.1.2` 升级的注意事项**：生产后端每台主机只能运行一个 `agentd`（`--host-lock`）；上次运行留下的 cgroup 在 `--stale-kill-timeout-secs` 内清不空时，`agentd` 拒绝启动；生产后端不再创建 `--tmpfs-dir`，由运维挂载，未通过校验时只禁用 Volatile 快照；树帧的 `ExportPatch` 要求两帧属于同一属主，并对条目数、路径字节与符号链接展开设了上限（第 12 项末尾）；Firecracker World 另需固定摘要的客体内核、initramfs、`mke2fs` 与 Firecracker/jailer v1.18.0（第 9 项）。**请勿再使用 `v0.1.0`**，它有已知的隔离与控制面问题，包括 P0，`v0.1.1` 起已修复（第二节第 7 项）。各批代码经外部评审通过后合入，并在 WSL2（`wsl -d Forkloom-Dev`，Ubuntu 24.04，Linux `6.18.58.1-WSL2`）完成实机验证。`main` 上在 `v0.2.0` 之后增加了五项，均未发布：L3 网络（`--fc-net` 与按域名放行 TLS，第二节第 14 项）、每个属主一个套接字（第 15 项，`api_minor = 8`，**元数据升为版本 2，不能降级**）、在 Kubernetes 上部署（第 16 项，只支持 Namespace World）、Namespace World 的 TLS 路由（第 17 项）、它的 HTTP 路由与出网代理（第 18 项）；里程碑仍是 **Phase 2 — Firecracker Live Hot-Fork Engine（`v0.5`）**，设计取舍见 `ARCHITECTURE_V2.md` 第九节。
+> **最新同步状态**：当前版本 **`v0.2.0`**（Rust crate `0.2.0-alpha.0`，Python `forkloom-vm` `0.2.0a0`，TypeScript `@forkloom-vm/sdk` `0.2.0-alpha.0`；接口版本 `api_minor = 6`）。`v0.2.0` 首次发布 Firecracker World，包含 Phase 2 的 S1–S5：块镜像物化与冷启动（第二节第 9 项）、Durable 快照与恢复（第 10 项）、Volatile 快照与恢复（第 11 项）、Inspector VM 与盘帧的 `ExportPatch`（第 12 项）、经 `vsock` 的 L1 出网网关（第 13 项）。**它不是 `v0.5` 里程碑**：tap 网卡、`nftables` 与白名单 DNS（L3）、预取器与裸金属校准尚未完成。**从 `v0.1.2` 升级的注意事项**：生产后端每台主机只能运行一个 `agentd`（`--host-lock`）；上次运行留下的 cgroup 在 `--stale-kill-timeout-secs` 内清不空时，`agentd` 拒绝启动；生产后端不再创建 `--tmpfs-dir`，由运维挂载，未通过校验时只禁用 Volatile 快照；树帧的 `ExportPatch` 要求两帧属于同一属主，并对条目数、路径字节与符号链接展开设了上限（第 12 项末尾）；Firecracker World 另需固定摘要的客体内核、initramfs、`mke2fs` 与 Firecracker/jailer v1.18.0（第 9 项）。**请勿再使用 `v0.1.0`**，它有已知的隔离与控制面问题，包括 P0，`v0.1.1` 起已修复（第二节第 7 项）。各批代码经外部评审通过后合入，并在 WSL2（`wsl -d Forkloom-Dev`，Ubuntu 24.04，Linux `6.18.58.1-WSL2`）完成实机验证。`main` 上在 `v0.2.0` 之后增加了六项，均未发布：L3 网络（`--fc-net` 与按域名放行 TLS，第二节第 14 项）、每个属主一个套接字（第 15 项，`api_minor = 8`，**元数据升为版本 2，不能降级**）、在 Kubernetes 上部署（第 16 项，只支持 Namespace World）、Namespace World 的 TLS 路由（第 17 项）、它的 HTTP 路由与出网代理（第 18 项）、裸 TCP 与通配域名（第 19 项，`api_minor = 9`）；里程碑仍是 **Phase 2 — Firecracker Live Hot-Fork Engine（`v0.5`）**，设计取舍见 `ARCHITECTURE_V2.md` 第九节。
 
 ---
 
@@ -384,7 +384,7 @@ python3 -m venv ~/work/forkloom-vm/venv
    - **放行一个域名，等于允许沙箱里的代码向它发送任何数据。** 例如放行 `github.com`，不可信代码就能把数据推到别人的仓库。网关不解密，不能限制路径或方法；需要这类控制，或需要注入凭证时，用第 13 项的 `egress`。
    - **用途**：`pip`、`npm`、经 HTTPS 的 `git` 等自己建立 TLS 连接的程序，无需改配置或安装 CA。
    - **接口**（`api_minor = 7`）：
-     - `CreateWorldRequest.tls_routes`：至多 64 条，每条含 `host`（精确 DNS 名，不接受 IP 与通配符）与 `port`（省略即 443，不能是 53，不同端口至多 8 个）。CLI 为 `aos world create --allow-tls pypi.org --allow-tls files.pythonhosted.org`（可写 `host:port`），SDK 为 `tls_routes=[TlsRoute(host="pypi.org")]` / `tlsRoutes: [{ host: "pypi.org" }]`。可与 `egress` 同时使用；`agentd` 低于 7 时拒绝发送；
+     - `CreateWorldRequest.tls_routes`：至多 64 条，每条含 `host`（DNS 名，不接受 IP；通配见第 19 项）与 `port`（省略即 443，不能是 53，不同端口至多 8 个）。CLI 为 `aos world create --allow-tls pypi.org --allow-tls files.pythonhosted.org`（可写 `host:port`），SDK 为 `tls_routes=[TlsRoute(host="pypi.org")]` / `tlsRoutes: [{ host: "pypi.org" }]`。可与 `egress` 同时使用；`agentd` 低于 7 时拒绝发送；
      - 共享平台分配给任何人的域名（`*.github.io`、`*.cloudfront.net` 等）、重复或格式有误的条目返回 `INVALID_ARGUMENT`；Firecracker World 而本机未启用网卡时返回 `UNIMPLEMENTED` + `DRIVER_UNAVAILABLE`；其余错误与 `egress_state` 同第 13 项。
    - **新参数 `--fc-net`**（默认关闭）：
      - 开启后每个 Firecracker World 都有网卡，没有路由的 World 什么也连不上；
@@ -394,7 +394,7 @@ python3 -m venv ~/work/forkloom-vm/venv
    - **沙箱内的行为与限制**：
      - 放行的名字解析为 `198.18.0.1`，其余 `NXDOMAIN`；`/etc/resolv.conf` 只在内存里被遮盖，不进入磁盘与补丁；镜像里的程序不能再监听 `127.0.0.1:53`；
      - 不支持明文 HTTP（`apt` 的默认源须改为 HTTPS）、直接连接 IP、SSH 形式的 `git`、QUIC 与其他 UDP；带 ECH 扩展的连接被拒绝；
-     - 重定向到的域名也要逐一放行；
+     - 重定向到的域名也要放行，逐一写出或用通配（第 19 项）；
      - **宿主的 DNS 必须返回真实地址**：代理软件的 fake-IP 模式把所有域名都解析到 `198.18.0.0/15`，`agentd` 把它们当作禁止地址拒绝（审计里是 `SsrfBlocked`），放行的公网域名都连不上，第 13 项的 `egress` 也一样。须关闭该模式，或让 `agentd` 所在的主机使用不经它的 DNS；
      - `--gateway-config` 的 `private_upstreams` 对 `tls_routes` 同样有效：为 L1 列出的内网 `host:port`，写进 `tls_routes` 后沙箱可以在 TLS 里对它做任何事。`extra_ca_file` 只用于 L1；证书由客体自己验证，私有 CA 要装进镜像；
      - 没有放行的名字、ECH 等收到 TLS `unrecognized_name` 警报，连不上上游收到 `internal_error`，具体原因记在审计里；
@@ -450,7 +450,7 @@ python3 -m venv ~/work/forkloom-vm/venv
    - **`agentd` 按原样查找域名**：不套用 `/etc/resolv.conf` 的搜索域，`/etc/hosts` 里的普通条目也不再起作用。这同样适用于 Firecracker World；以前靠 hosts 条目指路的部署，要改用真正的 DNS。
    - **份额**：一个属主的全部 World 合计至多 64 个正在建立的连接、2 个解析线程（全部属主合计 256 与 8）。
    - **内存**：只有 TLS 路由的 World 另计 256 MiB：网关进程至多 128 MiB，其余 128 MiB 是它的上游套接字（由 `agentd` 创建，内核记在 `agentd` 名下）；有 HTTP 路由的见第 18 项。连接中断时，上游还没有收下的数据立即丢弃，不再占用内存；两端都正常结束的连接先等上游确认收齐，至多 10 秒，仍未收齐则丢弃，审计记为 `UpstreamError`。使用 `--container-cgroup` 时计入容器的总额。
-   - **限制**：与第 14 项相同（只有到域名的 TLS；放行一个域名等于允许向它发送任何数据；私有 CA 要装进镜像）。连接从 `agentd` 所在的网络发出，在 Kubernetes 里业务命名空间的 NetworkPolicy 管不到它。镜像里的 `/etc/resolv.conf` 若不是普通文件或不存在的文件（例如目录，或指向别的挂载点的链接），带路由的 World 不能启动。
+   - **限制**：与第 14 项相同（`tls_routes` 只有到域名的 TLS，其他 TCP 见第 19 项；放行一个域名等于允许向它发送任何数据；私有 CA 要装进镜像）。连接从 `agentd` 所在的网络发出，在 Kubernetes 里业务命名空间的 NetworkPolicy 管不到它。镜像里的 `/etc/resolv.conf` 若不是普通文件或不存在的文件（例如目录，或指向别的挂载点的链接），带路由的 World 不能启动。
    - **验证**：`linux_cold_fork_e2e` 的 `live_namespace_*`（真实网关与本地 HTTPS 上游，glibc 与 musl 镜像各一），`linux_hardening_tests` 的 `net` 模块，`control_plane` 的 `egress` 模块，`agentd` 单元测试的 `egress::config` 与 `egress::gateway`。另在两套单节点 K3s 上手工实测（2026-12-25，环境同第 16 项）：没有 Secret、空名单、更新名单后生效、别的属主不受影响、集群里同名的 Service 不能冒充公网域名、内存计数。真实的公网只在 1.30.8 的云主机上试过：`pip install`、`npm install`、`git clone`（glibc 镜像），`apk add` 与 `git clone`（musl 镜像），以及经 `upstream_addresses` 访问云厂商链路本地地址上的镜像站；没有放行的域名、明文 HTTP、直接连接 IP、元数据地址、SSH，以及在放行的连接上改用别的 SNI，都被拒绝。未测：多节点、IPv6 单栈的上游。
 
 18. **Namespace World 的 HTTP 路由，以及经公司代理出网（R-042 设计，R-044 实现）**：
@@ -473,6 +473,20 @@ python3 -m venv ~/work/forkloom-vm/venv
    - **修正**：连接正常结束后，网关至多再等 10 秒，让读得慢的客户端收完。此前 HTTP 路由不等；TLS 路由虽然等，但同时有很多短连接结束时，慢的客户端会被挤掉而收不全。
    - **验证**：`linux_cold_fork_e2e` 的 `live_namespace_*`，其中有一个真实的 `CONNECT` 代理；`aos-gw-worker` 的 `live` 测试；`agentd` 单元测试的 `egress::proxy`、`egress::held` 与 `egress::gateway`。另在两套单节点 K3s 上手工实测（2026-12-25，环境同第 16 项）：经属主套接字使用凭证，别的属主用不到；`extra_ca_file`；内网目标直连，其余经带认证的代理；两种路由；内存计数；密钥与密码不在日志、帧与元数据里。在 1.30.8 的云主机上用假密钥访问过两家公网的模型 API，直连与经代理都得到对方的 `401`。未测：真密钥与流式应答，商用的代理与会解密的代理。
 
+19. **其他 TCP 与通配域名（R-042 设计，R-045 实现，`api_minor = 9`）**：
+   - **裸 TCP，只有 Namespace World 可用**：`CreateWorldRequest.tcp_routes`，至多 16 条，每条含精确的 `host` 与必填的 `port`（不能是 53）。CLI 为 `aos world create --allow-tcp db.corp.example:5432`，SDK 为 `tcp_routes=[TcpRoute(host=…, port=…)]` / `tcpRoutes`。用于 SSH、数据库与不加密的 HTTP。Firecracker World 返回 `UNIMPLEMENTED` + `DRIVER_UNAVAILABLE`。
+     - 沙箱内每个这样的名字解析到它独有的地址（`198.18.1.1` 起），程序照常按名字连接。同一个名字的全部端口必须都在 `tls_routes` 或都在 `tcp_routes` 里，两种都需要时全部写成 `tcp_routes`；
+     - 属主名单另有一项 `owners.<属主>.tcp_upstreams`：列在 `upstreams` 里的目标不能用作裸 TCP，反之亦然。内网目标同样要列进 `private_upstreams`；
+     - 网关不看内容，也不能代为保管密码：**数据库密码与 SSH 私钥在沙箱里**，应使用权限最小的账号；服务器的身份由沙箱里的程序验证；
+     - 与 TLS 路由共用 64 条连接的名额与 256 MiB 内存，空闲时限与收尾规则也相同。连不上上游时连接直接断开，原因记在审计里（`method` 为 `TCP`）。经代理时同样用 `CONNECT`，不少代理只允许 443 端口。
+   - **通配，两种 World 都可用**：`tls_routes` 与 `owners.<属主>.upstreams` 接受 `*.hf.co`，代表它下面任意层的名字，不含 `hf.co` 本身；`*` 后面至少两段，`local`、`internal`、`localhost`、`arpa` 之下无效。多条路由都符合时，先用精确的，再用范围最窄的。
+     - **只通向公网地址**：列在 `private_upstreams` 或 `upstream_addresses` 里的名字不能靠通配到达，属主名单里的通配也不覆盖它们，以及共享平台的名字；这些都要逐个写出；
+     - **等于信任所有能在该域名下取得名字的人**，不要用于对象存储与托管平台的域名。内置的名单不完整，没有列出国内各家云的域名；
+     - **经代理时 `agentd` 看不到地址**：代理能到哪里，通配就能到哪里，因此不要放行覆盖内网名字的通配。
+   - **`agentd` 不再留下内存转储**：它启动时把 `RLIMIT_CORE` 的软限制设为 1，崩溃时内核不写核心文件，也不把内存交给转储程序，凭证因此不会落盘。
+   - **修正**：代理应答的行必须以 CRLF 结尾；只用 LF 的应答视为不合格。
+   - **验证**：`aos-gw` 的 `names`、`control` 与 `tunnel` 测试；`aos-gw-worker` 的 `live` 测试；`aos-sandbox` 的 `linux_hardening_tests` 的 `net` 模块；`agentd` 单元测试的 `egress::config` 与 `egress::gateway`；`control_plane` 的 `egress` 模块；`linux_cold_fork_e2e` 的 `live_namespace_*`。另在单节点 K3s 1.37.4 上手工实测（2026-12-26，环境同第 16 项）：服务器先说话的协议、两个名字用同一端口、内网的明文 HTTP；只列在 `upstreams` 里的目标不能用作裸 TCP；经带认证的代理使用通配与裸 TCP，列为内网的名字不会经通配到达代理；`agentd` 真的崩溃时没有留下内存转储。
+
 ## 三、下一阶段任务清单（Next：Phase 2 — Firecracker Live Hot-Fork Engine `v0.5`）
 
 1. **`crates/aos-store` `BlockStore` 与 `Inspector VM` 块级补丁提取（`Forge` 负责）**：
@@ -491,7 +505,7 @@ python3 -m venv ~/work/forkloom-vm/venv
    - `sdk/typescript`：`live_e2e.test.ts` 在外部传入 `FORKLOOM_LIVE_SOCKET` 模式下使用独立临时目录初始化 `baseDir` 并显式关闭临时文件描述符；`sync-proto` 在仓库之外跳过同步，使 `sdk/typescript` 可单独打包。
    - `aos-sandbox`：启用 `CLONE_NEWCGROUP`；`aos-guest` 与工作负载分属不同 cgroup（`w-<id>/agent` 与 `workload`）。
    - `agentd`：`CreateWorld` 的克隆与启动、`DestroyWorld` 的拆除（R-013-N3）以及 `Checkpoint`（R-014 D6）已移到阻塞线程；`ExportPatch` 的扫描与比较也已移出（R-027）；`CreateWorld` 中其余的同步 I/O 仍在 tokio 工作线程上，待移出。
-   - `agentd`：`API_MINOR` 随各刀提升，当前为 8，`control_plane.rs` 断言握手返回 `(1, 8)`（R-011-C1 已关闭）。
+   - `agentd`：`API_MINOR` 随各刀提升，当前为 9，`control_plane.rs` 断言握手返回 `(1, 9)`（R-011-C1 已关闭）。
    - Inspector：各上限默认值、256 MiB 客体内存与 600 s 时限在真实大镜像上的余量待裸金属实测。
    - `aos-meta` / `aos-store`：隔离宽限期跨重启保持单调计时；清理文件名非 UTF-8 或含 `\` 的隔离对象。
    - `aos-store` 测试：R6 满池实机测试的前半段没有真正走到"池满时释放压舱文件再重试"的分支，需要另行构造元数据空间耗尽的场景（R-006-N1）。

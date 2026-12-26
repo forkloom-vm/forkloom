@@ -161,9 +161,17 @@ client.create_world(
 )
 ```
 
-There is no plain HTTP, SSH, QUIC or other UDP, no connection to a bare IP address, and no
-Encrypted Client Hello. Each name that a download is redirected to needs its own route. Domains
-that shared platforms hand out to anybody (`*.github.io`, `*.cloudfront.net`, ...) are refused.
+Each name that a download is redirected to needs a route. With `api_minor` 9 or later one route can
+be for all names below another: `TlsRoute(host="*.hf.co")`, which leads to public addresses only.
+Domains that shared platforms hand out to anybody (`*.github.io`, `*.cloudfront.net`, ...) are
+refused.
+
+For SSH, databases and HTTP without TLS a namespace world can have up to 16 `tcp_routes`, which
+need `api_minor` 9: `TcpRoute(host="db.corp.example", port=5432)`. What the world logs in with is in
+the world, so use accounts that may do no more than the job needs. A name is either in `tls_routes`
+or in `tcp_routes`.
+
+There is no QUIC or other UDP, no connection to a bare IP address, and no Encrypted Client Hello.
 Firecracker worlds need an agentd that was started with `--fc-net` (otherwise `UNIMPLEMENTED` and
 `DRIVER_UNAVAILABLE`), namespace worlds one of v0.3 or later. Through an owner's own socket only
 names that agentd's operator listed for the owner are accepted.
