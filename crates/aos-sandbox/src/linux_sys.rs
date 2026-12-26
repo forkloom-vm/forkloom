@@ -1891,7 +1891,8 @@ pub fn set_nonblocking(fd: RawFd) -> io::Result<()> {
 /// Have the kernel drop this process's memory when it crashes. A core limit of 1 is the only one that
 /// does so whether dumps go to a file or, as with `systemd-coredump`, to a program, which gets them
 /// even at 0. (`PR_SET_DUMPABLE` would also bar this process from its children's namespaces, unless
-/// it has `CAP_SYS_PTRACE`.) Only the soft limit: whoever inherits it can raise it again.
+/// it has `CAP_SYS_PTRACE`.) Whoever inherits the limit can raise it again, up to the hard one; that
+/// changes only if it is 0, which takes `CAP_SYS_RESOURCE`.
 pub fn refuse_core_dumps() -> io::Result<()> {
     let mut limit = libc::rlimit {
         rlim_cur: 0,
@@ -1902,7 +1903,8 @@ pub fn refuse_core_dumps() -> io::Result<()> {
         if libc::getrlimit(libc::RLIMIT_CORE, &mut limit) != 0 {
             return Err(io::Error::last_os_error());
         }
-        limit.rlim_cur = limit.rlim_max.min(1);
+        limit.rlim_cur = 1;
+        limit.rlim_max = limit.rlim_max.max(1);
         if libc::setrlimit(libc::RLIMIT_CORE, &limit) != 0 {
             return Err(io::Error::last_os_error());
         }
@@ -2721,6 +2723,51 @@ mod tests {
     use std::os::unix::fs::{FileExt, MetadataExt};
 
     use super::*;
+
+    #[test]
+    fn a_core_limit_of_zero_is_raised_to_the_one_that_refuses_dumps() {
+        if current_euid_egid().0 != 0 {
+            eprintln!("skipped: needs root to raise a hard limit");
+            return;
+        }
+        // The soft and the hard limit of a program that began with `hard`.
+        let limits_after = |hard: libc::rlim_t, may_raise: bool| {
+            let mut cat = std::process::Command::new("cat");
+            cat.arg("/proc/self/limits");
+            // SAFETY: async-signal-safe calls only.
+            unsafe {
+                std::os::unix::process::CommandExt::pre_exec(&mut cat, move || {
+                    let limit = libc::rlimit {
+                        rlim_cur: 0,
+                        rlim_max: hard,
+                    };
+                    if libc::setrlimit(libc::RLIMIT_CORE, &limit) != 0
+                        || (!may_raise && libc::setresuid(65534, 65534, 65534) != 0)
+                    {
+                        return Err(io::Error::last_os_error());
+                    }
+                    match refuse_core_dumps() {
+                        Ok(()) if may_raise => Ok(()),
+                        Err(e) if !may_raise && e.raw_os_error() == Some(libc::EPERM) => Ok(()),
+                        _ => Err(io::Error::from_raw_os_error(libc::EPROTO)),
+                    }
+                });
+            }
+            let out = String::from_utf8(cat.output().unwrap().stdout).unwrap();
+            let line = out.lines().find(|l| l.starts_with("Max core file size"));
+            let of = |n| line.unwrap().split_whitespace().nth(n).unwrap().to_owned();
+            (of(4), of(5))
+        };
+        let is = |soft: &str, hard: &str| (soft.to_owned(), hard.to_owned());
+        assert_eq!(limits_after(0, true), is("1", "1"));
+        assert_eq!(limits_after(4096, true), is("1", "4096"));
+        assert_eq!(
+            limits_after(libc::RLIM_INFINITY, true),
+            is("1", "unlimited")
+        );
+        // Said, not hidden: with 0 a program that takes dumps gets this one, too.
+        assert_eq!(limits_after(0, false), is("0", "0"));
+    }
 
     /// This process's own cgroup v2 directory, or `None` (with a note) where a test cannot
     /// `clone3(CLONE_INTO_CGROUP)` into it: not root or no cgroup v2.

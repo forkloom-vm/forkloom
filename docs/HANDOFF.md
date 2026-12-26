@@ -55,7 +55,7 @@ cp target/x86_64-unknown-linux-musl/release/aos-guest $R/sbin/init
 # 否则用 --unpack-worker-bin 指定；cargo 构建产物在 target/x86_64-unknown-linux-musl/release/，
 # 不在 agentd 旁边，测试经 FORKLOOM_UNPACK_WORKER 或该默认路径找到它。
 cargo build -p aos-unpack --locked --release --target x86_64-unknown-linux-musl --features fake-worker
-# 出网网关 worker（S5；带 egress 或 tls_routes 的 World 必需）。agentd 默认在自身可执行文件同目录找
+# 出网网关 worker（S5；带 egress、tls_routes 或 tcp_routes 的 World 必需）。agentd 默认在自身可执行文件同目录找
 # aos-gw-worker，否则用 --gateway-worker-bin 指定；测试经 FORKLOOM_GATEWAY_WORKER 或上面的构建目录找到它
 cargo build -p aos-gw-worker --locked --release --target x86_64-unknown-linux-musl
 # OCI 导入的实机测试用两个真实镜像（仓库之外；未设置下面的环境变量时打印 skipping）
@@ -349,7 +349,7 @@ python3 -m venv ~/work/forkloom-vm/venv
      | 参数 | 默认 | 说明 |
      |---|---|---|
      | `--gateway-worker-bin` | 与 `agentd` 同目录的 `aos-gw-worker` | 静态网关程序；不可用时 `agentd` 告警后照常启动，只是拒绝带 `egress` 的请求 |
-     | `--gateway-config` | 无 | 凭证、`private_upstreams`、`upstream_addresses`、`owners`（后两项见第 17 项）、`proxy`（第 18 项）与 `extra_ca_file`；须为 root 所有且组和其他用户无任何权限。每次 `CreateWorld` 重新读取，已运行的 World 继续用旧值 |
+     | `--gateway-config` | 无 | 凭证、`private_upstreams`、`upstream_addresses`、`owners`（后两项见第 17、19 项）、`proxy`（第 18 项）与 `extra_ca_file`；须为 root 所有且组和其他用户无任何权限。每次 `CreateWorld` 重新读取，已运行的 World 继续用旧值 |
      | `--audit-dir` | `<meta-dir>/audit` | 加密的出网审计，宜放在单独的盘上 |
 
      ```json
@@ -483,7 +483,7 @@ python3 -m venv ~/work/forkloom-vm/venv
      - **只通向公网地址**：列在 `private_upstreams` 或 `upstream_addresses` 里的名字不能靠通配到达，属主名单里的通配也不覆盖它们，以及共享平台的名字；这些都要逐个写出；
      - **等于信任所有能在该域名下取得名字的人**，不要用于对象存储与托管平台的域名。内置的名单不完整，没有列出国内各家云的域名；
      - **经代理时 `agentd` 看不到地址**：代理能到哪里，通配就能到哪里，因此不要放行覆盖内网名字的通配。
-   - **`agentd` 不再留下内存转储**：它启动时把 `RLIMIT_CORE` 的软限制设为 1，崩溃时内核不写核心文件，也不把内存交给转储程序，凭证因此不会落盘。
+   - **`agentd` 不再留下内存转储**：它启动时把 `RLIMIT_CORE` 的软限制设为 1，崩溃时内核不写核心文件，也不把内存交给转储程序，凭证因此不会落盘。只有一种情况做不到：硬限制被外面设成 0，而 `agentd` 又没有 `CAP_SYS_RESOURCE`（例如在 Kubernetes 上），这时启动日志里有告警；限制为 0 时内核仍会把内存交给转储程序。
    - **修正**：代理应答的行必须以 CRLF 结尾；只用 LF 的应答视为不合格。
    - **验证**：`aos-gw` 的 `names`、`control` 与 `tunnel` 测试；`aos-gw-worker` 的 `live` 测试；`aos-sandbox` 的 `linux_hardening_tests` 的 `net` 模块；`agentd` 单元测试的 `egress::config` 与 `egress::gateway`；`control_plane` 的 `egress` 模块；`linux_cold_fork_e2e` 的 `live_namespace_*`。另在单节点 K3s 1.37.4 上手工实测（2026-12-26，环境同第 16 项）：服务器先说话的协议、两个名字用同一端口、内网的明文 HTTP；只列在 `upstreams` 里的目标不能用作裸 TCP；经带认证的代理使用通配与裸 TCP，列为内网的名字不会经通配到达代理；`agentd` 真的崩溃时没有留下内存转储。
 

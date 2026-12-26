@@ -293,7 +293,11 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     // Its memory has the proxy's password and, for a time, the credentials of new worlds.
     #[cfg(target_os = "linux")]
-    aos_sandbox::linux_sys::refuse_core_dumps()?;
+    if let Err(e) = aos_sandbox::linux_sys::refuse_core_dumps() {
+        eprintln!(
+            "agentd: warning: if agentd crashes, a core dump may have credentials in it: RLIMIT_CORE cannot be 1: {e}"
+        );
+    }
     let runtime = tokio::runtime::Runtime::new()?;
     let served = runtime.block_on(run(cli));
     // A command that runs for an hour holds a thread for as long. Recovery takes care of its world.
