@@ -427,6 +427,9 @@ mod tests {
             tls("x.a.test", 443),
             tls("*.a.test", 8443),
             tls("*.x.a.test", 9443),
+            // As long as the wildcard after it.
+            tls("x.b.test", 443),
+            tls("*.b.test", 443),
         ];
         for (name, port, route) in [
             ("x.a.test", 443, Some(2)),
@@ -436,6 +439,8 @@ mod tests {
             ("x.a.test", 8443, Some(3)),
             ("y.x.a.test", 443, Some(0)),
             ("y.x.a.test", 9443, Some(4)),
+            ("x.b.test", 443, Some(5)),
+            ("y.b.test", 443, Some(6)),
             ("a.test", 443, None),
             ("x.a.test", 9443, None),
             ("y.a.test", 80, None),

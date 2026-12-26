@@ -104,6 +104,7 @@ mod tests {
             ("*.a.test", "a.test"),
             ("*.a.test", ".a.test"),
             ("*.a.test", "xa.test"),
+            ("*.a.test", "x.evil-a.test"),
             ("*.a.test", "x.a.test.b"),
             ("*.y.a.test", "*.a.test"),
             ("*.y.a.test", "x.a.test"),
