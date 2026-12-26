@@ -1888,6 +1888,28 @@ pub fn set_nonblocking(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
+/// Have the kernel drop this process's memory when it crashes. A core limit of 1 is the only one that
+/// does so whether dumps go to a file or, as with `systemd-coredump`, to a program, which gets them
+/// even at 0. (`PR_SET_DUMPABLE` would also bar this process from its children's namespaces, unless
+/// it has `CAP_SYS_PTRACE`.) Only the soft limit: whoever inherits it can raise it again.
+pub fn refuse_core_dumps() -> io::Result<()> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a valid `rlimit` for both calls.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_CORE, &mut limit) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        limit.rlim_cur = limit.rlim_max.min(1);
+        if libc::setrlimit(libc::RLIMIT_CORE, &limit) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 /// `pidfd_open(pid)`: readable once `pid` has exited. Call it only for an unreaped child.
 pub fn pidfd_open(pid: i32) -> io::Result<OwnedFd> {
     // SAFETY: plain syscall; a non-negative return is a fresh `O_CLOEXEC` fd.

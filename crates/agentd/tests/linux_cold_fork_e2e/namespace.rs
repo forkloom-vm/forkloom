@@ -96,6 +96,14 @@ fn live_namespace_http_routes_keep_the_secret_out_of_the_world() {
         rig.h.base_dir.join("agentd.log"),
     ];
     assert_eq!(files_with(SECRET, &places), Vec::<String>::new());
+    // Nor will it be there after a crash: 1 is what makes the kernel drop the memory.
+    let limits = fs::read_to_string(format!(
+        "/proc/{}/limits",
+        rig.h.daemon.as_ref().unwrap().id()
+    ))
+    .unwrap();
+    let core = limits.lines().find(|l| l.starts_with("Max core file size"));
+    assert_eq!(core.unwrap().split_whitespace().nth(4), Some("1"));
 
     // Clones have the egress they were created with, or none.
     let none = rig.create(&frame, &[]);
