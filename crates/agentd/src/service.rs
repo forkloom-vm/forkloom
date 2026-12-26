@@ -1129,6 +1129,7 @@ fn no_egress(why: &str) -> Status {
     simple_status(Code::Unimplemented, ErrorCode::DriverUnavailable, why, "")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_world_request_digest(
     owner: &str,
     base_frame: FrameId,

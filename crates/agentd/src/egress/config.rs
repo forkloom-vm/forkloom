@@ -296,8 +296,8 @@ impl OperatorConfig {
         o.upstreams.contains(target) || !by_name_only && o.upstreams.iter().any(below)
     }
 
-    /// Like [`Self::way`] for a TCP route, for which the operator has a list of its own: nobody can see what
-    /// goes through one, not even that it is TLS.
+    /// Like [`Self::way`] for a TCP route, for which the operator has a list of its own: nobody can
+    /// see what goes through one, not even that it is TLS.
     fn tcp_way(&self, target: &Target, bound: Option<&str>) -> Result<Way, String> {
         if let Some(owner) = bound
             && !(self.owners.get(owner)).is_some_and(|o| o.tcp_upstreams.contains(target))
