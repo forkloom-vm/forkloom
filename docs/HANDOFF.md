@@ -485,7 +485,7 @@ python3 -m venv ~/work/forkloom-vm/venv
      - **经代理时 `agentd` 看不到地址**：代理能到哪里，通配就能到哪里，因此不要放行覆盖内网名字的通配。
    - **`agentd` 不再留下内存转储**：它启动时把 `RLIMIT_CORE` 的软限制设为 1，崩溃时内核不写核心文件，也不把内存交给转储程序，凭证因此不会落盘。只有一种情况做不到：硬限制被外面设成 0，而 `agentd` 又没有 `CAP_SYS_RESOURCE`（例如在 Kubernetes 上），这时启动日志里有告警；限制为 0 时内核仍会把内存交给转储程序。
    - **修正**：代理应答的行必须以 CRLF 结尾；只用 LF 的应答视为不合格。
-   - **验证**：`aos-gw` 的 `names`、`control` 与 `tunnel` 测试；`aos-gw-worker` 的 `live` 测试；`aos-sandbox` 的 `linux_hardening_tests` 的 `net` 模块；`agentd` 单元测试的 `egress::config` 与 `egress::gateway`；`control_plane` 的 `egress` 模块；`linux_cold_fork_e2e` 的 `live_namespace_*`。另在单节点 K3s 1.37.4 上手工实测（2026-12-26，环境同第 16 项）：服务器先说话的协议、两个名字用同一端口、内网的明文 HTTP；只列在 `upstreams` 里的目标不能用作裸 TCP；经带认证的代理使用通配与裸 TCP，列为内网的名字不会经通配到达代理；`agentd` 真的崩溃时没有留下内存转储。
+   - **验证**：`aos-gw` 的 `names`、`control` 与 `tunnel` 测试；`aos-gw-worker` 的 `live` 测试；`aos-sandbox` 的 `linux_hardening_tests` 的 `net` 模块；`agentd` 单元测试的 `egress::config` 与 `egress::gateway`；`control_plane` 的 `egress` 模块；`linux_cold_fork_e2e` 的 `live_namespace_*`。另在两套单节点 K3s 上手工实测（2026-12-26，环境同第 16 项）：服务器先说话的协议、两个名字用同一端口、内网的明文 HTTP；只列在 `upstreams` 里的目标不能用作裸 TCP；通配范围内的名字若解析到内网或元数据地址，连接被拒绝，网关继续工作；经带认证的代理使用通配与裸 TCP，列为内网的名字不会经通配到达代理。`agentd` 真的崩溃时没有留下内存转储，只在 1.37.4 上试过。真实的客户端与公网只在 1.30.8 的云主机上试过：`ssh`、经 SSH 的 `git clone` 与 `git push`、`psql`（TLS，以及一次 5 MB 的查询）、`redis-cli`、`mariadb`，以及用 `*.pythonhosted.org` 与 `*.npmjs.org` 放行的 `pip install` 与 `npm install`。未测：数据库连接池与长时间空闲的连接、经真实的公司代理使用裸 TCP。
 
 ## 三、下一阶段任务清单（Next：Phase 2 — Firecracker Live Hot-Fork Engine `v0.5`）
 
