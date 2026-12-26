@@ -116,10 +116,12 @@ async fn head(s: &mut TcpStream) -> std::io::Result<Option<Vec<u8>>> {
     }
 }
 
-/// `HTTP/1.0` or `HTTP/1.1` and a status of 2xx.
+/// `HTTP/1.0` or `HTTP/1.1` and a status of 2xx. No line may end in a mere `\n`: with a proxy that
+/// ends them so, `head` would go on into what the upstream sent.
 fn is_success(head: &[u8]) -> bool {
     let version = head.starts_with(b"HTTP/1.0 ") || head.starts_with(b"HTTP/1.1 ");
     version
+        && !head.windows(2).any(|w| w[1] == b'\n' && w[0] != b'\r')
         && matches!(&head[9..], [b'2', a, b, rest @ ..]
             if a.is_ascii_digit() && b.is_ascii_digit()
                 && (rest.starts_with(b" ") || rest.starts_with(b"\r\n")))
@@ -232,6 +234,9 @@ mod tests {
             "\r\n\r\n",
             "SSH-2.0-OpenSSH_9.6\r\n\r\n",
             "HTTP/1.1 200 OK\n\n",
+            // The end of these heads is the upstream's.
+            "HTTP/1.1 200 OK\n\nready\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nVia: x\n\nready\r\n\r\n",
             "HTTP/1.1 200 OK\r\n",
             "",
             &long,
