@@ -661,7 +661,11 @@ fn live_a_world_whose_network_fails_leaves_nothing() {
     assert_eq!(live.driver.net_error(), None);
     let files = live.world_disk("w.disk.img");
     let gw = Gateway::new("one");
-    for (step, want) in [("nft", "broken"), ("tap", "tap"), ("listen", "port 8443")] {
+    for (step, want) in [
+        ("nft", "broken"),
+        ("tap", "tap"),
+        ("listen", "198.18.0.1:8443"),
+    ] {
         fs::write(&mode, step).unwrap();
         let id = WorldId::random();
         let err = live.driver.spawn(id, &files, Some(&gw)).err();
