@@ -357,6 +357,20 @@ async fn run(mut cli: Cli) -> Result<()> {
         ));
     }
     #[cfg(target_os = "linux")]
+    let layers = cli.backend == BackendMode::Production
+        && !cli.allow_non_btrfs
+        && aos_store::layered::is_for(&cli.pool_dir)
+            .map_err(|e| anyhow!("file system of {}: {e}", cli.pool_dir.display()))?;
+    #[cfg(target_os = "linux")]
+    if layers && (cli.no_userns || cli.guest_kernel.is_some() || cli.fc_inspector_initrd.is_some())
+    {
+        return Err(anyhow!(
+            "{} is on XFS or ext4: --no-userns, --guest-kernel and --fc-inspector-initrd need a pool \
+             on Btrfs",
+            cli.pool_dir.display()
+        ));
+    }
+    #[cfg(target_os = "linux")]
     let owners = cli.owners_file.as_deref().map(OwnersFile::load).transpose()?;
     #[cfg(target_os = "linux")]
     let in_container = cli.container_cgroup;
@@ -371,7 +385,7 @@ async fn run(mut cli: Cli) -> Result<()> {
     #[cfg(target_os = "linux")]
     if in_container {
         let (container, root) =
-            enter_container(&mut cli).map_err(|e| anyhow!("--container-cgroup: {e:#}"))?;
+            enter_container(&mut cli, layers).map_err(|e| anyhow!("--container-cgroup: {e:#}"))?;
         layer_workers = root;
         if !cli.allow_memory_overcommit {
             memory_total = Some(container.worlds_memory());
@@ -791,7 +805,7 @@ async fn run(mut cli: Cli) -> Result<()> {
 /// What `--container-cgroup` asks for, and the cgroup root of the workers for layers if there are to
 /// be any. Nothing is changed if it returns an error of its checks.
 #[cfg(target_os = "linux")]
-fn enter_container(cli: &mut Cli) -> Result<(Container, Option<PathBuf>)> {
+fn enter_container(cli: &mut Cli, layers: bool) -> Result<(Container, Option<PathBuf>)> {
     if cli.backend != BackendMode::Production {
         return Err(anyhow!("needs --backend production"));
     }
@@ -803,8 +817,6 @@ fn enter_container(cli: &mut Cli) -> Result<(Container, Option<PathBuf>)> {
         .world_memory_max_mib
         .max(cli.unpack_memory_max_mib)
         .max(cli.materialize_memory_max_mib);
-    // The pool is opened after the host lock, which comes after this.
-    let layers = !cli.allow_non_btrfs && aos_store::layered::is_for(&cli.pool_dir)?;
     let layer_workers = match layers {
         true => cli.max_concurrent_copies as u64 * COPY_WORKER_MEMORY + DELETE_WORKER_MEMORY,
         false => 0,

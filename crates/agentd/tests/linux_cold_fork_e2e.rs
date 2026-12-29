@@ -113,8 +113,13 @@ impl E2eHarness {
         f.set_len(2048 * 1024 * 1024).unwrap();
         drop(f);
 
+        // ext4 has places for a fixed number of files; one test makes many small ones.
+        let options: &[&str] = match pool_fs {
+            "ext4" => &["-F", "-q", "-i", "4096"],
+            _ => &["-f", "-q"],
+        };
         let mkfs = Command::new(format!("mkfs.{pool_fs}"))
-            .args([if pool_fs == "ext4" { "-F" } else { "-f" }, "-q"])
+            .args(options)
             .arg(&img_path)
             .status()
             .expect("mkfs");
@@ -189,21 +194,12 @@ impl E2eHarness {
         self.start_agentd_with(agentd_bin, &[]);
     }
 
-    fn start_agentd_with(&mut self, agentd_bin: &Path, extra_args: &[&str]) {
-        self.stop_agentd();
-        let log_path = self.base_dir.join("agentd.log");
-        let log_file = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log_path)
-            .unwrap();
-        let err_file = log_file.try_clone().unwrap();
-
+    /// `agentd` as [`Self::start_agentd_with`] starts it.
+    fn production_command(&self, agentd_bin: &Path, extra_args: &[&str]) -> Command {
         // Notice: we do NOT pass `--allow-same-fs` or `--allow-non-btrfs` because `meta_dir` is on
         // ext4 and `pool_dir` is a mounted file system of its own!
-        let child = self
-            .agentd_command(agentd_bin)
-            .arg("--backend")
+        let mut cmd = self.agentd_command(agentd_bin);
+        cmd.arg("--backend")
             .arg("production")
             .arg("--socket")
             .arg(&self.sock_path)
@@ -228,7 +224,22 @@ impl E2eHarness {
             .arg("--world-pids-max")
             .arg("256")
             .args((self.pool_fs != "btrfs").then_some("--allow-unlimited-disk"))
-            .args(extra_args)
+            .args(extra_args);
+        cmd
+    }
+
+    fn start_agentd_with(&mut self, agentd_bin: &Path, extra_args: &[&str]) {
+        self.stop_agentd();
+        let log_path = self.base_dir.join("agentd.log");
+        let log_file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .unwrap();
+        let err_file = log_file.try_clone().unwrap();
+
+        let child = self
+            .production_command(agentd_bin, extra_args)
             .stdout(Stdio::from(log_file))
             .stderr(Stdio::from(err_file))
             .spawn()

@@ -131,7 +131,7 @@ struct LayerCapture<'a> {
     target_name: &'a str,
     owner: &'a str,
     cancel: &'a AtomicBool,
-    /// What the copy needs; the worker goes before the turn does.
+    /// What the copy needs; the worker goes before the turn does, and both before `staged`.
     ready: Option<(LayerWorker<'a>, Turn)>,
     staged: Option<StagedTree>,
 }
@@ -154,7 +154,7 @@ impl TreeCapture for LayerCapture<'_> {
     }
 
     fn copy(&mut self) -> Result<(), BackendError> {
-        let (Some((mut worker, turn)), Some(staged)) = (self.ready.take(), &self.staged) else {
+        let (Some((worker, _)), Some(staged)) = (&mut self.ready, &self.staged) else {
             return Err(BackendError::Internal("the copy was not prepared".into()));
         };
         let within = self.copies.settings.timeout;
@@ -164,10 +164,8 @@ impl TreeCapture for LayerCapture<'_> {
             staged.path(),
             within,
         );
-        let done = worker.done();
-        drop(worker);
-        drop(turn);
         if let Err(BackendError::DeadlineExceeded(_)) = copied {
+            let done = worker.done();
             return Err(BackendError::DeadlineExceeded(format!(
                 "copying what this world changed took longer than {} s, for which it was frozen; it \
                  runs on. {} files and {} MiB were copied. What helps: a pool on XFS, where files \
@@ -178,7 +176,10 @@ impl TreeCapture for LayerCapture<'_> {
                 done.bytes >> 20
             )));
         }
+        // Nobody waits here for a worker that failed, as the world does not thaw before this
+        // returns: one that waits for the disk does not end when it is killed.
         copied?;
+        self.ready = None;
         // `DestroyWorld` sets this before it kills and thaws the world.
         if self.cancel.load(Ordering::Relaxed) {
             return Err(map_store_error(StoreError::Cancelled));

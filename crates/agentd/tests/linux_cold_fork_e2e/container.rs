@@ -149,9 +149,6 @@ async fn live_a_container_shares_its_memory_out() {
     no_memory(&create(&alice, &of_a).await.unwrap_err());
     no_memory(&try_import(&alice, &tar).await.unwrap_err());
 
-    // Saving a world needs no room, or has its own.
-    checkpoint(&alice, &a).await;
-
     // One world takes all it can get. The other one does not notice.
     let hold = "echo $$ > /pid; /bin/busybox head -c 50000000 /dev/zero > /dev/shm/held; exec /bin/busybox sleep 600";
     let hold = ExecRequest {
@@ -183,6 +180,15 @@ async fn live_a_container_shares_its_memory_out() {
     assert_eq!(oom("memory.events.local"), 0);
     assert_eq!(oom("forkloom/memory.events.local"), 0);
 
+    // Worlds use all there is for them. To save one and to delete another there is still enough.
+    let stat = pod.read("forkloom/memory.stat");
+    let of = |name: &str| {
+        let line = stat.lines().find_map(|l| l.strip_prefix(name)).unwrap();
+        line.trim().parse::<u64>().unwrap()
+    };
+    let held = of("anon ") + of("shmem ") + of("kernel ") + MIB;
+    fs::write(pod.0.join("forkloom/memory.max"), held.to_string()).unwrap();
+    checkpoint(&bob, &b).await;
     WorldServiceClient::new(alice.clone())
         .destroy_world(DestroyWorldRequest {
             world_id: a.world_id,
@@ -191,6 +197,10 @@ async fn live_a_container_shares_its_memory_out() {
         })
         .await
         .unwrap();
+    wait_until("the world's files deleted", 20, || {
+        dir_entries(&h.pool_dir.join("trash")).is_empty()
+    });
+    fs::write(pod.0.join("forkloom/memory.max"), total).unwrap();
     try_import(&alice, &tar).await.unwrap();
     create(&alice, &of_a).await.unwrap();
     no_memory(&create(&bob, &of_b).await.unwrap_err());
@@ -218,8 +228,10 @@ fn live_agentd_changes_nothing_where_it_is_in_no_container() {
         let pod = Pod::new(memory_max);
         let mut wrapper = pod.wrapper(namespace);
         let compare = r#"
-            a=$(cat /proc/self/mountinfo); "$@"; r=$?
-            [ "$a" = "$(cat /proc/self/mountinfo)" ] || echo "mounts changed" >&2
+            # Without the pools of other tests.
+            mounts() { grep -v /phase1-e2e-test/ /proc/self/mountinfo; }
+            a=$(mounts); "$@"; r=$?
+            [ "$a" = "$(mounts)" ] || echo "mounts changed" >&2
             exit $r"#;
         wrapper.extend(["sh", "-c", compare, "sh", agentd].map(str::to_owned));
         let out = Command::new(&wrapper[0])

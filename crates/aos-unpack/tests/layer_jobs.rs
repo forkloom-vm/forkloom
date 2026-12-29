@@ -366,6 +366,11 @@ fn a_copy_is_the_same_down_to_the_last_attribute() {
 
     let before = entries(&src);
     assert_eq!(before.len(), 25);
+    // On a node with SELinux everything has a label, which the worker may not set.
+    let label = b"system_u:object_r:container_file_t:s0\0";
+    for path in ["a", "a/text", "a/link", "pipe", ""] {
+        set_xattr(&at(path), "security.selinux", label).unwrap();
+    }
     assert_eq!(s.copy(&src, &dst), FromWorker::Done);
     let copied = entries(&dst);
     for (path, entry) in &before {
@@ -373,7 +378,11 @@ fn a_copy_is_the_same_down_to_the_last_attribute() {
         assert!(copy == Some(entry), "{}", path.display());
     }
     assert_eq!(copied.len(), before.len());
-    assert!(entries(&src) == before);
+    let mut after = entries(&src);
+    for entry in after.values_mut() {
+        entry.xattrs.remove(&b"security.selinux\0"[..]);
+    }
+    assert!(after == before);
     for path in ["sparse", "hole"] {
         let used = |d: &Path| fs::metadata(d.join(path)).unwrap().blocks() * 512;
         assert!(used(&dst) <= used(&src) + MIB, "{path}: {}", used(&dst));

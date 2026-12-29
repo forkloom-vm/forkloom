@@ -157,6 +157,16 @@ fn large_world(aos: &Path, h: &E2eHarness, base: &str, ttl_ms: &str) -> (String,
     w
 }
 
+/// Tell `agentd` to end; how long that took.
+fn terminate(h: &mut E2eHarness) -> Duration {
+    let daemon = h.daemon.as_mut().unwrap();
+    let start = std::time::Instant::now();
+    let term = Command::new("kill").arg(daemon.id().to_string()).status();
+    assert!(term.unwrap().success());
+    daemon.wait().unwrap();
+    start.elapsed()
+}
+
 fn refused(cp: Child) -> String {
     let out = cp.wait_with_output().unwrap();
     assert!(!out.status.success(), "a frame was made");
@@ -357,13 +367,8 @@ fn a_checkpoint_that_fails_leaves_nothing(pool_fs: &str) {
 
     let mut cp = spawn_checkpoint(&aos, &h, &w.0, &w.1, "durable");
     let (thaw, _) = cgroups.hold(&w.0, &mut cp);
-    let daemon = h.daemon.as_mut().unwrap();
-    let start = std::time::Instant::now();
-    let term = Command::new("kill").arg(daemon.id().to_string()).status();
-    assert!(term.unwrap().success());
-    daemon.wait().unwrap();
     assert!(
-        start.elapsed() < Duration::from_secs(4),
+        terminate(&mut h) < Duration::from_secs(4),
         "waited for the copy"
     );
     refused(cp);
@@ -474,6 +479,28 @@ fn live_checkpoints_of_layers_wait_in_line() {
         assert!(child.wait_with_output().unwrap().status.success());
     }
 
+    // More than there are turns, all at once.
+    let all = [("a", &a), ("b", &b), ("c", &c)];
+    for (owner, w) in all {
+        let args = [
+            "world", "exec", &w.0, "--fence", &w.1, "--", "/bin/sh", "-c", MANY_FILES,
+        ];
+        as_owner(&h, owner, &args);
+    }
+    let checkpoint = |(o, w): (&str, &(String, String))| {
+        spawn_as(&h, o, &["world", "checkpoint", &w.0, "--fence", &w.1])
+    };
+    let mut running = all.map(checkpoint);
+    let mut most = 0;
+    while running.iter_mut().any(|c| c.try_wait().unwrap().is_none()) {
+        most = most.max(Cgroups::below(&cgroups.workers, "u-").len());
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(most, 2);
+    for child in running {
+        assert!(child.wait_with_output().unwrap().status.success());
+    }
+
     // One at a time.
     h.start_agentd_with(&agentd, &["--max-concurrent-copies", "1"]);
     let (a, b, c) = (world_of(&h, "a"), world_of(&h, "b"), world_of(&h, "c"));
@@ -506,6 +533,18 @@ fn live_checkpoints_of_layers_wait_in_line() {
     for child in [first, third] {
         assert!(child.wait_with_output().unwrap().status.success());
     }
+
+    // An agentd that is to end ends those that wait, too.
+    let mut first = spawn_as(&h, "a", &["world", "checkpoint", &a.0, "--fence", &a.1]);
+    let _held = cgroups.hold(&a.0, &mut first);
+    let second = spawn_as(&h, "c", &["world", "checkpoint", &c.0, "--fence", &c.1]);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        terminate(&mut h) < Duration::from_secs(4),
+        "waited for its turn"
+    );
+    refused(first);
+    refused(second);
 }
 
 /// A checkpoint is as good as the lease it was begun with, but keeps nobody's world alive.
@@ -534,7 +573,8 @@ fn live_a_world_has_a_limited_number_of_layers() {
     let Some(mut h) = E2eHarness::with_pool("xfs") else {
         return;
     };
-    let (aos, mut frame) = start_with_base_frame(&mut h);
+    let (aos, base) = start_with_base_frame(&mut h);
+    let mut frame = base.clone();
     for n in 2..=64 {
         let w = create_world(&aos, &h, &frame, "600000");
         exec(&aos, &h, &w, &format!("echo {n} >> /workspace/app.txt"));
@@ -546,6 +586,11 @@ fn live_a_world_has_a_limited_number_of_layers() {
     assert_eq!(lines, "64");
     let err = refused(spawn_checkpoint(&aos, &h, &w.0, &w.1, "durable"));
     assert!(err.contains("64 levels deep"), "{err}");
+    let all = &patch(&aos, &h, &frame, &base).unwrap()["entries"];
+    assert_eq!(
+        (all[0]["path"].as_str(), all.as_array().unwrap().len()),
+        (Some("workspace/app.txt"), 1)
+    );
     exec(&aos, &h, &w, ":");
     assert_only(&h, 64, 1, "refused");
 }
@@ -661,6 +706,11 @@ fn live_nobody_sees_the_mounts_of_a_patch() {
     let Some(mut h) = E2eHarness::with_pool("xfs") else {
         return;
     };
+    // What is mounted in its namespace would show up in one made from it, and the other way
+    // round.
+    h.agentd_wrapper = ["unshare", "--mount", "--propagation", "shared"]
+        .map(str::to_owned)
+        .into();
     let (aos, base) = start_with_base_frame(&mut h);
     let w = large_world(&aos, &h, &base, "600000");
     let one = checkpoint_as(&aos, &h, &w.0, &w.1, "durable");
@@ -673,13 +723,17 @@ fn live_nobody_sees_the_mounts_of_a_patch() {
     // Other tests come and go; this one's paths are its own.
     let dir = h.base_dir.to_str().unwrap().to_owned();
     let ours = |all: String| {
-        let mine = |l: &&str| l.contains(&dir) || l.contains(" - overlay ");
+        let mine = |l: &&str| {
+            let at = l.split(' ').nth(4).unwrap();
+            at.starts_with("/tmp") || l.contains(&dir) || l.contains(" - overlay ")
+        };
         all.lines()
             .filter(mine)
             .map(str::to_owned)
             .collect::<Vec<_>>()
     };
-    let before = ours(mounts(&proc));
+    let host = Path::new("/proc/self");
+    let (before, on_host) = (ours(mounts(&proc)), ours(mounts(host)));
     let trees = || {
         let tasks = fs::read_dir(proc.join("task"))
             .unwrap()
@@ -735,9 +789,222 @@ fn live_nobody_sees_the_mounts_of_a_patch() {
     for p in running {
         patch_result(p).unwrap_err();
     }
-    assert_eq!(ours(mounts(Path::new("/proc/self"))), before);
+    assert_eq!(ours(mounts(host)), on_host);
     // Nothing holds the pool either.
     let umount = Command::new("umount").arg(&h.pool_dir).status().unwrap();
     assert!(umount.success());
     h.mounted = false;
+}
+
+/// Lets a file system be written to again when dropped.
+struct Unfreeze(PathBuf);
+
+impl Drop for Unfreeze {
+    fn drop(&mut self) {
+        let _ = Command::new("fsfreeze").arg("-u").arg(&self.0).status();
+    }
+}
+
+/// The limit holds even if the worker is stuck in the kernel and cannot be killed.
+#[test]
+fn live_a_world_thaws_in_time_though_the_disk_does_not_answer() {
+    let Some(mut h) = E2eHarness::with_pool("xfs") else {
+        return;
+    };
+    let agentd = PathBuf::from(env!("CARGO_BIN_EXE_agentd"));
+    let (aos, base) = start_with_base_frame(&mut h);
+    h.start_agentd_with(&agentd, &["--checkpoint-freeze-max-seconds", "5"]);
+    let cgroups = Cgroups::of(&h);
+    let w = large_world(&aos, &h, &base, "600000");
+    let mut cp = spawn_checkpoint(&aos, &h, &w.0, &w.1, "durable");
+    let (thaw, worker) = cgroups.hold(&w.0, &mut cp);
+    let stuck = Unfreeze(h.pool_dir.clone());
+    let freeze = Command::new("fsfreeze").arg("-f").arg(&stuck.0).status();
+    assert!(freeze.unwrap().success());
+    drop(thaw);
+    let world = cgroups.world(&w.0);
+    wait_until("the world thawed", 8, || !is_frozen(&world));
+    assert!(!pids(&worker).is_empty(), "the worker was not stuck");
+    drop(stuck);
+    let err = refused(cp);
+    assert!(err.contains("longer than 5 s"), "{err}");
+    exec(&aos, &h, &w, "echo x > /workspace/again");
+    assert_only(&h, 1, 1, "in the end");
+}
+
+/// Everything in the pool. Its own directory may have had a trial in it.
+fn listing(pool: &Path) -> std::collections::BTreeMap<PathBuf, (u64, u32, u64, i64, i64)> {
+    use std::os::unix::fs::MetadataExt;
+    let mut all = std::collections::BTreeMap::new();
+    let mut dirs = vec![pool.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for e in fs::read_dir(dir).unwrap() {
+            let path = e.unwrap().path();
+            let m = path.symlink_metadata().unwrap();
+            let time = (m.mtime(), m.mtime_nsec());
+            all.insert(path.clone(), (m.ino(), m.mode(), m.size(), time.0, time.1));
+            if m.is_dir() {
+                dirs.push(path);
+            }
+        }
+    }
+    all
+}
+
+/// Until `agentd` is sure that this is its pool, it leaves everything as it is.
+#[test]
+fn live_a_refused_start_changes_nothing_in_the_pool() {
+    let Some(mut h) = E2eHarness::with_pool("xfs") else {
+        return;
+    };
+    let agentd = PathBuf::from(env!("CARGO_BIN_EXE_agentd"));
+    // Options for what there is only on Btrfs, on a new pool.
+    for option in [
+        "--no-userns",
+        "--guest-kernel=/x",
+        "--fc-inspector-initrd=/x",
+    ] {
+        let out = h.production_command(&agentd, &[option]).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        let name = option.split('=').next().unwrap();
+        assert!(
+            !out.status.success() && err.contains("on XFS or ext4"),
+            "{err}"
+        );
+        assert!(err.contains(name), "{err}");
+        assert!(listing(&h.pool_dir).is_empty());
+    }
+
+    let (aos, base) = start_with_base_frame(&mut h);
+    let w = create_world(&aos, &h, &base, "600000");
+    exec(&aos, &h, &w, "echo x > /workspace/x");
+    let frame = checkpoint_as(&aos, &h, &w.0, &w.1, "durable");
+    let twice_refused = |h: &E2eHarness, lock: &str, why: &str| {
+        let lock = h.base_dir.join(lock);
+        let before = listing(&h.pool_dir);
+        for _ in 0..2 {
+            let args = ["--host-lock", lock.to_str().unwrap()];
+            let mut cmd = Command::new("timeout");
+            cmd.arg("20").arg(&agentd);
+            let full = h.production_command(&agentd, &[]);
+            let mut skip = false;
+            for a in full.get_args() {
+                if a == "--host-lock" {
+                    skip = true;
+                } else if !std::mem::take(&mut skip) {
+                    cmd.arg(a);
+                }
+            }
+            let out = cmd.args(args).output().unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success() && err.contains(why), "{why}: {err}");
+            assert!(listing(&h.pool_dir) == before, "{why}");
+        }
+    };
+    twice_refused(&h, "another.lock", "pool is locked");
+
+    // Killed in the middle of everything.
+    h.stop_agentd();
+    let unused = format!("layers/l-{}/t", "0".repeat(26));
+    for dir in ["staging/half/t", "trash/w-old/up", &unused] {
+        let dir = h.pool_dir.join(dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("file"), "x").unwrap();
+    }
+    let (meta, aside) = (h.meta_dir.clone(), h.base_dir.join("aside"));
+    fs::rename(&meta, &aside).unwrap();
+    twice_refused(&h, "run/host.lock", "is missing");
+    let _ = fs::remove_dir_all(&meta);
+    fs::rename(&aside, &meta).unwrap();
+
+    let id = h.pool_dir.join("POOL_UUID");
+    let right = fs::read_to_string(&id).unwrap();
+    let other = if right.starts_with('0') { "1" } else { "0" };
+    fs::write(&id, format!("{other}{}", &right[1..])).unwrap();
+    twice_refused(&h, "run/host.lock", "POOL_UUID mismatch");
+    fs::write(&id, right).unwrap();
+
+    let strange = |n| h.pool_dir.join(format!("objects/f-{n:026}-subvol"));
+    for n in 0..20 {
+        fs::create_dir(strange(n)).unwrap();
+        fs::write(strange(n).join("layers"), "x").unwrap();
+    }
+    twice_refused(&h, "run/host.lock", "orphan");
+    for n in 0..20 {
+        fs::remove_dir_all(strange(n)).unwrap();
+    }
+
+    // And when it is sure, it tidies up.
+    h.start_agentd(&agentd);
+    assert_only(&h, 2, 0, "after the right start");
+    assert_eq!(names(&h, "layers").len(), 2);
+    let w = create_world(&aos, &h, &frame, "600000");
+    assert_eq!(exec(&aos, &h, &w, "cat /workspace/x"), "x");
+}
+
+/// Kill `agentd` again and again while it saves worlds, each time a little later.
+fn killed_at_any_moment(pool_fs: &str) {
+    let Some(mut h) = E2eHarness::with_pool(pool_fs) else {
+        return;
+    };
+    let agentd = PathBuf::from(env!("CARGO_BIN_EXE_agentd"));
+    let (aos, mut frame) = start_with_base_frame(&mut h);
+    let (mut depth, mut lost) = (1, 0);
+    let mut whole = Duration::ZERO;
+    for round in 0..16 {
+        let w = create_world(&aos, &h, &frame, "600000");
+        let write = format!(
+            "mkdir /workspace/r{round}; cd /workspace/r{round}; i=0; \
+             while [ $i -lt 2000 ]; do echo {round} > $i; i=$((i+1)); done; echo {depth} > /workspace/depth"
+        );
+        exec(&aos, &h, &w, &write);
+        let start = std::time::Instant::now();
+        let mut cp = spawn_checkpoint(&aos, &h, &w.0, &w.1, "durable");
+        if round == 0 {
+            assert!(cp.wait().unwrap().success());
+            whole = start.elapsed();
+        }
+        std::thread::sleep(whole * round / 12);
+        h.stop_agentd();
+        let _ = cp.wait_with_output();
+        h.start_agentd(&agentd);
+        let (ok, out, err) = run_aos(&aos, &h.sock_path, &["--json", "frame", "list"]);
+        assert!(ok, "{err}");
+        let all = json_of(&out);
+        let all = all["frames"].as_array().or(all.as_array()).unwrap().clone();
+        let id = |f: &serde_json::Value| f["frame_id"].as_str().unwrap().to_owned();
+        let known = names(&h, "objects");
+        assert_eq!(all.len(), known.len(), "round {round}: {known:?}");
+        assert_only(&h, all.len(), 0, "after a kill");
+        assert_eq!(names(&h, "layers").len(), all.len(), "round {round}");
+        if all.len() == depth {
+            lost += 1;
+            continue;
+        }
+        // The new frame is whole.
+        let new: Vec<_> = all.iter().map(id).collect();
+        for f in new {
+            let w = create_world(&aos, &h, &f, "600000");
+            let check = "cat /workspace/depth 2> /dev/null; for d in /workspace/r*; do \
+                         [ -d $d ] || continue; [ $(ls $d | /bin/busybox wc -l) = 2000 ] || exit 1; \
+                         [ $(cat $d/1999) = ${d#/workspace/r} ] || exit 2; done";
+            if exec(&aos, &h, &w, check) == depth.to_string() {
+                frame = f;
+            }
+            destroy(&aos, &h, &w);
+        }
+        depth += 1;
+    }
+    eprintln!("{pool_fs}: {lost} of 16 checkpoints were lost");
+    assert!((1..16).contains(&lost), "{lost}: never in the middle");
+}
+
+#[test]
+fn live_killed_at_any_moment_frames_on_xfs_are_whole() {
+    killed_at_any_moment("xfs");
+}
+
+#[test]
+fn live_killed_at_any_moment_frames_on_ext4_are_whole() {
+    killed_at_any_moment("ext4");
 }
