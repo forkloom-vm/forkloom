@@ -453,8 +453,14 @@ async fn run(mut cli: Cli) -> Result<()> {
             store_cfg.allow_unlimited_disk = cli.allow_unlimited_disk;
             let store = TreeStore::open(store_cfg)
                 .map_err(|e| anyhow!("TreeStore::open failed: {e}"))?;
+            // A pool made of layers has none.
+            let wanted = if store.layered().is_some() {
+                0
+            } else {
+                cli.ballast_mib
+            };
             let ballast = store.ballast_status().map_or(0, |b| b.actual_bytes);
-            if ballast < cli.ballast_mib.saturating_mul(1024 * 1024) {
+            if ballast < wanted.saturating_mul(1024 * 1024) {
                 eprintln!(
                     "agentd: warning: pool is too full for its {} MiB ballast; running with {} MiB until the next start",
                     cli.ballast_mib,

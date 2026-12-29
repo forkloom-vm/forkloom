@@ -28,6 +28,8 @@ fn worlds_share_a_layer_and_leave_nothing(pool_fs: &str) {
     };
     let (aos, base) = start_with_base_frame(&mut h);
     assert_eq!(names(&h, "layers").len(), 1);
+    let log = fs::read_to_string(h.base_dir.join("agentd.log")).unwrap();
+    assert!(!log.contains("ballast"), "{log}");
     let (one, two) = (
         create_world(&aos, &h, &base, "600000"),
         create_world(&aos, &h, &base, "600000"),
