@@ -7,6 +7,10 @@
 //!
 //! Message order: parent `Start`; for OCI, worker `Planned`; parent `Write` (carrying the
 //! target mount fd as `SCM_RIGHTS`) or closes the socket; worker `Done` or `Failed`.
+//!
+//! For the jobs on layers there is no `Start`: the worker sends `Ready`; the parent, `Write` with
+//! the source and the target, or for a delete the target alone; the worker, any number of
+//! `Progress`, then `Done` or `Failed`.
 
 use std::io::{self, Read, Write};
 
@@ -35,7 +39,7 @@ pub fn max_from_worker_frame(max_json_bytes: u64) -> usize {
 pub enum ToWorker {
     /// First message: what to do with the input fd.
     Start(Job),
-    /// Write into the target mount passed alongside as `SCM_RIGHTS`.
+    /// Write into the target mount passed alongside as `SCM_RIGHTS`, behind the source of a copy.
     Write,
 }
 
@@ -58,6 +62,15 @@ pub enum Job {
 pub enum FromWorker {
     /// OCI pass 1 finished.
     Planned(OciPlanSummary),
+    /// A job on a layer can start at once.
+    Ready,
+    /// How far a copy is.
+    Progress {
+        /// Files, directories and others.
+        entries: u64,
+        /// Of file contents.
+        bytes: u64,
+    },
     /// The job finished.
     Done,
     /// The job failed.

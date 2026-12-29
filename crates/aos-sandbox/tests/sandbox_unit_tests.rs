@@ -109,6 +109,73 @@ fn unpack_worker_allowlist_allows_only_its_calls_and_checks_arguments() {
     assert_eq!(eval(0x4000_0000, [0; 6]), SECCOMP_RET_KILL_PROCESS);
 }
 
+/// R-046 design, D4: what is not listed kills the workers for layers, and data has one way only.
+#[test]
+fn layer_worker_filters_kill_whatever_is_not_listed() {
+    use aos_sandbox::seccomp::{
+        COPY_WORKER_ALLOWED, DELETE_WORKER_ALLOWED, UNPACK_WORKER_ALLOWED,
+        build_x86_64_copy_worker_filter, build_x86_64_delete_worker_filter, worker_nr as w,
+    };
+    let kill = SECCOMP_RET_KILL_PROCESS;
+    let checked = [w::FCNTL, w::MMAP, w::MPROTECT];
+    for (f, allowed, mut extra) in [
+        (
+            build_x86_64_copy_worker_filter(3),
+            COPY_WORKER_ALLOWED,
+            vec![w::LINKAT],
+        ),
+        (
+            build_x86_64_delete_worker_filter(3),
+            DELETE_WORKER_ALLOWED,
+            vec![w::OPENAT],
+        ),
+    ] {
+        let eval = |nr: u32, args| eval_filter(&f, &SeccompData::x86_64(nr, args)).unwrap();
+        extra.extend(checked);
+        extra.push(w::WRITE);
+        for nr in 0..600 {
+            // With arguments that suit every check: the socket, and `F_GETFL`.
+            let args = if nr == w::FCNTL {
+                [0, 3, 0, 0, 0, 0]
+            } else {
+                [3, 0, 0, 0, 0, 0]
+            };
+            let listed = allowed.contains(&nr) || extra.contains(&nr);
+            let expected = if listed { SECCOMP_RET_ALLOW } else { kill };
+            assert_eq!(eval(nr, args), expected, "nr {nr}");
+        }
+        for fd in [0, 1, 4, 5, (1 << 32) | 3] {
+            assert_eq!(eval(w::WRITE, [fd, 0, 0, 0, 0, 0]), kill, "write to {fd}");
+        }
+        for nr in [w::MMAP, w::MPROTECT] {
+            assert_eq!(eval(nr, [0, 4096, 5, 0, 0, 0]), kill);
+        }
+        assert_eq!(eval(w::FCNTL, [0; 6]), kill);
+        assert_eq!(eval(w::LINKAT, [0, 0, 0, 0, 0x1000, 0]), kill);
+        assert_eq!(eval(0x4000_0000, [0; 6]), kill);
+    }
+    let delete = build_x86_64_delete_worker_filter(3);
+    for flags in [1u64, 2, 0x40, 0x200, 0x41_0002, 1 << 32] {
+        let open = SeccompData::x86_64(w::OPENAT, [0, 0, flags, 0, 0, 0]);
+        assert_eq!(
+            eval_filter(&delete, &open).unwrap(),
+            kill,
+            "openat {flags:#x}"
+        );
+    }
+    // An import gets none of what these add.
+    for nr in [
+        w::GETDENTS64,
+        w::FSETXATTR,
+        w::MKNODAT,
+        w::UNLINKAT,
+        w::RENAMEAT,
+        w::COPY_FILE_RANGE,
+    ] {
+        assert!(!UNPACK_WORKER_ALLOWED.contains(&nr), "nr {nr}");
+    }
+}
+
 #[test]
 fn materialize_filter_allows_only_the_measured_set_and_checks_arguments() {
     use aos_sandbox::seccomp::{

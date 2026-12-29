@@ -243,6 +243,8 @@ enum Label {
     ProtCheck,
     ArchPrctlCheck,
     SendtoCheck,
+    WriteCheck,
+    OpenatCheck,
     Deny,
     Enotty,
 }
@@ -417,6 +419,24 @@ pub mod worker_nr {
     pub const GETRANDOM: u32 = 318;
     pub const STATX: u32 = 332;
     pub const OPENAT2: u32 = 437;
+    // Of the jobs on layers only.
+    pub const FTRUNCATE: u32 = 77;
+    pub const FCHDIR: u32 = 81;
+    pub const LSETXATTR: u32 = 189;
+    pub const FSETXATTR: u32 = 190;
+    pub const LGETXATTR: u32 = 192;
+    pub const FGETXATTR: u32 = 193;
+    pub const LLISTXATTR: u32 = 195;
+    pub const FLISTXATTR: u32 = 196;
+    pub const GETDENTS64: u32 = 217;
+    pub const MKNODAT: u32 = 259;
+    pub const UNLINKAT: u32 = 263;
+    pub const RENAMEAT: u32 = 264;
+    pub const READLINKAT: u32 = 267;
+    pub const FCHMODAT: u32 = 268;
+    pub const UTIMENSAT: u32 = 280;
+    pub const SYNCFS: u32 = 306;
+    pub const COPY_FILE_RANGE: u32 = 326;
 }
 
 /// Syscalls the unpack worker may make with any arguments (R-009 design-final §四).
@@ -457,6 +477,74 @@ pub const UNPACK_WORKER_ALLOWED: &[u32] = &[
     worker_nr::GETEGID,
 ];
 
+/// What `aos-unpack` may call with any arguments while it copies a layer (R-046 design, D4).
+/// `write` is checked: file contents go through `copy_file_range`.
+pub const COPY_WORKER_ALLOWED: &[u32] = &[
+    worker_nr::READ,
+    worker_nr::LSEEK,
+    worker_nr::CLOSE,
+    worker_nr::OPENAT,
+    worker_nr::MKDIRAT,
+    worker_nr::MKNODAT,
+    worker_nr::SYMLINKAT,
+    worker_nr::READLINKAT,
+    worker_nr::GETDENTS64,
+    worker_nr::FCHDIR,
+    worker_nr::FTRUNCATE,
+    worker_nr::COPY_FILE_RANGE,
+    worker_nr::SYNCFS,
+    worker_nr::FCHOWN,
+    worker_nr::FCHOWNAT,
+    worker_nr::FCHMOD,
+    worker_nr::FCHMODAT,
+    worker_nr::UTIMENSAT,
+    worker_nr::FLISTXATTR,
+    worker_nr::FGETXATTR,
+    worker_nr::FSETXATTR,
+    worker_nr::LLISTXATTR,
+    worker_nr::LGETXATTR,
+    worker_nr::LSETXATTR,
+    worker_nr::NEWFSTATAT,
+    worker_nr::FSTAT,
+    worker_nr::RECVMSG,
+    worker_nr::BRK,
+    worker_nr::MUNMAP,
+    worker_nr::MREMAP,
+    worker_nr::MADVISE,
+    worker_nr::FUTEX,
+    worker_nr::GETRANDOM,
+    worker_nr::RT_SIGRETURN,
+    worker_nr::RT_SIGPROCMASK,
+    worker_nr::SIGALTSTACK,
+    worker_nr::EXIT,
+    worker_nr::EXIT_GROUP,
+];
+
+/// The same while it deletes a tree. `openat` is checked as well: it only reads.
+pub const DELETE_WORKER_ALLOWED: &[u32] = &[
+    worker_nr::READ,
+    worker_nr::LSEEK,
+    worker_nr::CLOSE,
+    worker_nr::GETDENTS64,
+    worker_nr::UNLINKAT,
+    worker_nr::RENAMEAT,
+    worker_nr::FSTAT,
+    worker_nr::RECVMSG,
+    worker_nr::BRK,
+    worker_nr::MUNMAP,
+    worker_nr::MREMAP,
+    worker_nr::MADVISE,
+    worker_nr::FUTEX,
+    worker_nr::RT_SIGRETURN,
+    worker_nr::RT_SIGPROCMASK,
+    worker_nr::SIGALTSTACK,
+    worker_nr::EXIT,
+    worker_nr::EXIT_GROUP,
+];
+
+/// `openat` flags with which a file could be changed: `O_WRONLY`, `O_RDWR`, `O_CREAT`, `O_TRUNC`.
+pub const OPEN_TO_CHANGE: u32 = 0x3 | 0x40 | 0x200;
+
 /// `fcntl` commands the worker may use (`F_GETFD`, `F_SETFD`, `F_GETFL`, `F_SETFL`).
 pub const UNPACK_WORKER_FCNTL_CMDS: &[u32] = &[1, 2, 3, 4];
 /// `PROT_EXEC`.
@@ -472,6 +560,51 @@ pub const PROT_EXEC: u32 = 0x4;
 ///
 /// Each argument check also requires the high 32 bits to be zero.
 pub fn build_x86_64_unpack_worker_filter() -> Vec<SockFilter> {
+    unpack_worker_filter(&WorkerRules {
+        allowed: UNPACK_WORKER_ALLOWED,
+        linkat: true,
+        write_to: None,
+        openat_reads: false,
+        unlisted: ret_errno(EPERM),
+    })
+}
+
+/// [`COPY_WORKER_ALLOWED`], and `linkat`, `fcntl` and `mmap` like
+/// [`build_x86_64_unpack_worker_filter`]. `write` only to `ipc`. Anything else kills the worker.
+pub fn build_x86_64_copy_worker_filter(ipc: u32) -> Vec<SockFilter> {
+    unpack_worker_filter(&WorkerRules {
+        allowed: COPY_WORKER_ALLOWED,
+        linkat: true,
+        write_to: Some(ipc),
+        openat_reads: false,
+        unlisted: SECCOMP_RET_KILL_PROCESS,
+    })
+}
+
+/// [`DELETE_WORKER_ALLOWED`], `write` only to `ipc`, and `openat` without [`OPEN_TO_CHANGE`].
+/// Anything else kills the worker.
+pub fn build_x86_64_delete_worker_filter(ipc: u32) -> Vec<SockFilter> {
+    unpack_worker_filter(&WorkerRules {
+        allowed: DELETE_WORKER_ALLOWED,
+        linkat: false,
+        write_to: Some(ipc),
+        openat_reads: true,
+        unlisted: SECCOMP_RET_KILL_PROCESS,
+    })
+}
+
+struct WorkerRules {
+    /// With any arguments.
+    allowed: &'static [u32],
+    linkat: bool,
+    /// The one descriptor for `write`, if that is not in `allowed`.
+    write_to: Option<u32>,
+    /// `openat`, not in `allowed` then, only without [`OPEN_TO_CHANGE`].
+    openat_reads: bool,
+    unlisted: u32,
+}
+
+fn unpack_worker_filter(rules: &WorkerRules) -> Vec<SockFilter> {
     use Label::*;
     const JEQ: u16 = BPF_JMP | BPF_JEQ | BPF_K;
     const LD: u16 = BPF_LD | BPF_W | BPF_ABS;
@@ -484,42 +617,80 @@ pub fn build_x86_64_unpack_worker_filter() -> Vec<SockFilter> {
     a.stmt(LD, OFF_NR);
     a.jump(BPF_JMP | BPF_JGE | BPF_K, X32_SYSCALL_BIT, Some(Kill), None);
 
-    for &sys_nr in UNPACK_WORKER_ALLOWED {
+    for &sys_nr in rules.allowed {
         a.jump(JEQ, sys_nr, Some(Allow), None);
     }
-    a.jump(JEQ, worker_nr::LINKAT, Some(LinkatCheck), None);
+    if rules.linkat {
+        a.jump(JEQ, worker_nr::LINKAT, Some(LinkatCheck), None);
+    }
+    if rules.write_to.is_some() {
+        a.jump(JEQ, worker_nr::WRITE, Some(WriteCheck), None);
+    }
+    if rules.openat_reads {
+        a.jump(JEQ, worker_nr::OPENAT, Some(OpenatCheck), None);
+    }
     a.jump(JEQ, worker_nr::FCNTL, Some(FcntlCheck), None);
     a.jump(JEQ, worker_nr::MMAP, Some(ProtCheck), None);
     a.jump(JEQ, worker_nr::MPROTECT, Some(ProtCheck), None);
-    a.stmt(BPF_RET | BPF_K, ret_errno(EPERM));
+    a.stmt(BPF_RET | BPF_K, rules.unlisted);
 
     // linkat(olddirfd, oldpath, newdirfd, newpath, flags): flags == 0.
-    a.label(LinkatCheck);
-    a.stmt(LD, hi(4));
-    a.jump(JEQ, 0, None, Some(Eperm));
-    a.stmt(LD, lo(4));
-    a.jump(JEQ, 0, Some(Allow), Some(Eperm));
+    if rules.linkat {
+        a.label(LinkatCheck);
+        a.stmt(LD, hi(4));
+        a.jump(JEQ, 0, None, Some(Deny));
+        a.stmt(LD, lo(4));
+        a.jump(JEQ, 0, Some(Allow), Some(Deny));
+    }
+
+    // write(fd, ...).
+    if let Some(fd) = rules.write_to {
+        a.label(WriteCheck);
+        a.stmt(LD, hi(0));
+        a.jump(JEQ, 0, None, Some(Deny));
+        a.stmt(LD, lo(0));
+        a.jump(JEQ, fd, Some(Allow), Some(Deny));
+    }
+
+    // openat(dirfd, path, flags, ...).
+    if rules.openat_reads {
+        a.label(OpenatCheck);
+        a.stmt(LD, hi(2));
+        a.jump(JEQ, 0, None, Some(Deny));
+        a.stmt(LD, lo(2));
+        a.jump(
+            BPF_JMP | BPF_JSET | BPF_K,
+            OPEN_TO_CHANGE,
+            Some(Deny),
+            Some(Allow),
+        );
+    }
 
     // fcntl(fd, cmd, ...): cmd in the allowed set.
     a.label(FcntlCheck);
     a.stmt(LD, hi(1));
-    a.jump(JEQ, 0, None, Some(Eperm));
+    a.jump(JEQ, 0, None, Some(Deny));
     a.stmt(LD, lo(1));
     for &cmd in UNPACK_WORKER_FCNTL_CMDS {
         a.jump(JEQ, cmd, Some(Allow), None);
     }
-    a.stmt(BPF_RET | BPF_K, ret_errno(EPERM));
+    a.stmt(BPF_RET | BPF_K, rules.unlisted);
 
     // mmap(addr, len, prot, ...) / mprotect(addr, len, prot): no PROT_EXEC.
     a.label(ProtCheck);
     a.stmt(LD, hi(2));
-    a.jump(JEQ, 0, None, Some(Eperm));
+    a.jump(JEQ, 0, None, Some(Deny));
     a.stmt(LD, lo(2));
-    a.jump(BPF_JMP | BPF_JSET | BPF_K, PROT_EXEC, Some(Eperm), Some(Allow));
+    a.jump(
+        BPF_JMP | BPF_JSET | BPF_K,
+        PROT_EXEC,
+        Some(Deny),
+        Some(Allow),
+    );
 
     for (label, ret) in [
         (Allow, SECCOMP_RET_ALLOW),
-        (Eperm, ret_errno(EPERM)),
+        (Deny, rules.unlisted),
         (Kill, SECCOMP_RET_KILL_PROCESS),
     ] {
         a.label(label);

@@ -8,6 +8,7 @@
 //! | [`safe_tar`] | Untrusted tar stream unpacking (symlink/hardlink/special-node/traversal/`.git`/limit guards) |
 //! | [`oci`] | OCI image import: layout and digest checks, layer merge, create-only unpack |
 //! | [`patch`] | Zero-trust `export_patch` (`Untrusted<RawPatchBundle>` -> `PatchPathValidator` -> `PatchBundle`) |
+//! | `layer_jobs` | What `aos-unpack` does for them: copy and delete the tree of a layer |
 //! | [`layered`] | Pools on XFS and ext4: frames made of layers for OverlayFS, and who uses which layer |
 //! | [`tree_store`] | `TreeStore`: Btrfs pool guardrails, ballast management, cold-fork snapshots, subvolume destroy |
 //!
@@ -22,6 +23,8 @@ pub mod block_store;
 pub mod btrfs;
 pub mod error;
 pub mod kind;
+#[cfg(target_os = "linux")]
+pub mod layer_jobs;
 pub mod layered;
 pub mod oci;
 pub mod openat2;

@@ -3,8 +3,8 @@
 //! [`UnpackWorker::spawn`] starts the worker in its own user, mount, pid, network, ipc and uts
 //! namespaces, inside a fresh `<cgroup_root>/epoch-<e>/u-<n>` cgroup, with a host id range
 //! claimed from the pool worlds use. The worker is exec'd only after `pivot_root` into a
-//! read-only tmpfs, a capability set of `CAP_CHOWN | CAP_FOWNER`, `no_new_privs` and the
-//! baseline seccomp filter; it then installs its own allowlist before reading anything.
+//! read-only tmpfs, the capabilities of its [`WorkerJob`], `no_new_privs` and the baseline
+//! seccomp filter; it then installs its own allowlist before reading anything.
 //!
 //! The value owns the process and everything claimed for it. Dropping it kills and reaps the
 //! worker, removes its cgroup and hands the id range back (or keeps the range reserved when
@@ -34,6 +34,51 @@ pub struct UnpackWorkerConfig {
     pub memory_total: Option<u64>,
     /// How long the child may take to reach `execve`.
     pub spawn_timeout: Duration,
+}
+
+/// What a worker is for. Decides its capabilities, and, as `aos-unpack` learns it from its command
+/// line, which system calls it may make.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerJob {
+    /// Unpack an image. The worker owns whatever it writes, and gives it away at last.
+    Import,
+    /// Copy a layer, from what belongs to anyone in a world.
+    Copy,
+    /// Delete such a tree.
+    Delete,
+}
+
+impl WorkerJob {
+    /// The arguments for `aos-unpack`.
+    #[must_use]
+    pub fn args(self) -> &'static [&'static str] {
+        match self {
+            Self::Import => &[],
+            Self::Copy => &["copy"],
+            Self::Delete => &["delete"],
+        }
+    }
+
+    /// The job for which [`Self::args`] gives `args`.
+    pub fn from_args(args: impl Iterator<Item = String>) -> Option<Self> {
+        let args: Vec<_> = args.collect();
+        let jobs = [Self::Import, Self::Copy, Self::Delete];
+        jobs.into_iter().find(|j| j.args() == args)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn caps(self) -> Vec<u32> {
+        const CHOWN: u32 = 0;
+        const DAC_OVERRIDE: u32 = 1;
+        const FOWNER: u32 = 3;
+        // Without it `fchmod` drops the set-group-ID bit of a file whose group is not 0.
+        const FSETID: u32 = 4;
+        match self {
+            Self::Import => vec![CHOWN, FOWNER],
+            Self::Copy => vec![CHOWN, DAC_OVERRIDE, FOWNER, FSETID],
+            Self::Delete => vec![DAC_OVERRIDE, FOWNER],
+        }
+    }
 }
 
 /// Why a worker cannot run here; `None` when it can. Cheap enough to call per request.
@@ -85,7 +130,7 @@ pub(crate) mod linux {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, Instant};
 
-    use super::UnpackWorkerConfig;
+    use super::{UnpackWorkerConfig, WorkerJob};
     use crate::config::{DEFAULT_USERNS_ID_COUNT, IdMapRange, ResourceLimits};
     use crate::error::SandboxError;
     use crate::linux_sys::{self, ChildExit, ChildStage, WorkerLaunchPlan};
@@ -93,9 +138,6 @@ pub(crate) mod linux {
         HostIdRange, configure_userns_maps, create_cgroup, enable_cgroup_controllers, leave_behind,
     };
     use crate::seccomp::build_x86_64_baseline_filter;
-
-    const CAP_CHOWN: u32 = 0;
-    const CAP_FOWNER: u32 = 3;
 
     static NEXT_WORKER: AtomicU64 = AtomicU64::new(0);
 
@@ -195,11 +237,11 @@ pub(crate) mod linux {
     }
 
     impl UnpackWorker {
-        /// Start a worker with `args`, handing it `input` (read-only) as fd 4.
+        /// Start a worker for `job`, handing it `input` (read-only) as fd 4.
         pub fn spawn(
             cfg: &UnpackWorkerConfig,
             input: Option<&File>,
-            args: &[&str],
+            job: WorkerJob,
         ) -> Result<Self, SandboxError> {
             let host_ids = HostIdRange::claim()?;
             let epoch_dir = cfg.cgroup_root.join(format!("epoch-{}", cfg.epoch));
@@ -216,11 +258,11 @@ pub(crate) mod linux {
             let launch = WorkerLaunch {
                 program: "aos-unpack",
                 worker_bin: &cfg.worker_bin,
-                keep_caps: vec![CAP_CHOWN, CAP_FOWNER],
+                keep_caps: job.caps(),
                 die_with_parent_thread: true,
                 spawn_timeout: cfg.spawn_timeout,
             };
-            let res = launch.spawn_into(input, args, &cgroup, &host_ids);
+            let res = launch.spawn_into(input, job.args(), &cgroup, &host_ids);
             match res {
                 Ok((pid, ipc, userns)) => Ok(Self {
                     pid,
@@ -264,7 +306,16 @@ pub(crate) mod linux {
         /// Detached mount of `subvol`, idmapped with the worker's user namespace and set
         /// `nosuid,nodev,noexec`, ready to be passed to the worker.
         pub fn target_mount(&self, subvol: &Path) -> Result<OwnedFd, SandboxError> {
-            let mnt = linux_sys::clone_detached_mount(subvol, false)
+            self.mount(subvol, false)
+        }
+
+        /// [`Self::target_mount`] of a tree the worker only reads.
+        pub fn source_mount(&self, tree: &Path) -> Result<OwnedFd, SandboxError> {
+            self.mount(tree, true)
+        }
+
+        fn mount(&self, tree: &Path, read_only: bool) -> Result<OwnedFd, SandboxError> {
+            let mnt = linux_sys::clone_detached_mount(tree, read_only)
                 .map_err(|e| SandboxError::spawn("clone_target_mount", e))?;
             linux_sys::idmap_mount_locked_down(mnt.as_raw_fd(), self.userns.as_raw_fd())
                 .map_err(|e| SandboxError::spawn("idmap_target_mount", e))?;

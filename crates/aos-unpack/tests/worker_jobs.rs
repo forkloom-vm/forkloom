@@ -18,7 +18,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use aos_sandbox::linux_sys;
-use aos_sandbox::unpack_worker::{ChildExit, UnpackWorker, UnpackWorkerConfig, unpack_worker_unavailable};
+use aos_sandbox::unpack_worker::{
+    ChildExit, UnpackWorker, UnpackWorkerConfig, WorkerJob, unpack_worker_unavailable,
+};
 use aos_sandbox::DEFAULT_CGROUP_SLICE_ROOT;
 use aos_store::unpack_ipc::{FromWorker, Job, ToWorker, encode, max_from_worker_frame, read_frame};
 use aos_store::{OciImportOptions, OciPlatform, TarImportOptions};
@@ -124,7 +126,7 @@ fn a_tar_job_unpacks_every_entry_kind_and_leaves_owners_at_zero() {
     let Some(s) = Scratch::new("tar") else { return };
     let target = s.target();
     let input = spool(&mixed_tar());
-    let w = UnpackWorker::spawn(&s.cfg, Some(&input), &[]).unwrap();
+    let w = UnpackWorker::spawn(&s.cfg, Some(&input), WorkerJob::Import).unwrap();
     let mut ipc = w.ipc_file().unwrap();
     send(&mut ipc, &ToWorker::Start(Job::Tar((&TarImportOptions::default()).into())));
     send_write(&w, &target);
@@ -150,7 +152,7 @@ fn an_unsafe_tar_entry_is_reported_as_a_failure() {
     let mut t = RawTar::default();
     t.file("../escape", b"x");
     let input = spool(&t.finish());
-    let w = UnpackWorker::spawn(&s.cfg, Some(&input), &[]).unwrap();
+    let w = UnpackWorker::spawn(&s.cfg, Some(&input), WorkerJob::Import).unwrap();
     let mut ipc = w.ipc_file().unwrap();
     send(&mut ipc, &ToWorker::Start(Job::Tar((&TarImportOptions::default()).into())));
     send_write(&w, &target);
@@ -188,7 +190,7 @@ fn an_oci_job_plans_then_writes_with_image_owners() {
     let input = spool(&built.archive);
     let opts = OciImportOptions::default();
 
-    let w = UnpackWorker::spawn(&s.cfg, Some(&input), &[]).unwrap();
+    let w = UnpackWorker::spawn(&s.cfg, Some(&input), WorkerJob::Import).unwrap();
     let mut ipc = w.ipc_file().unwrap();
     send(
         &mut ipc,
@@ -231,7 +233,7 @@ fn closing_the_socket_after_planned_ends_the_worker_cleanly() {
     .build();
     let input = spool(&built.archive);
     let opts = OciImportOptions::default();
-    let w = UnpackWorker::spawn(&s.cfg, Some(&input), &[]).unwrap();
+    let w = UnpackWorker::spawn(&s.cfg, Some(&input), WorkerJob::Import).unwrap();
     let mut ipc = w.ipc_file().unwrap();
     send(
         &mut ipc,
@@ -256,7 +258,7 @@ fn measure_oci_peak(s: &Scratch, archive: &File, what: &str) {
     let mib: u64 = std::env::var("GATE6_MEMORY_MIB").ok().and_then(|v| v.parse().ok()).unwrap_or(1024);
     cfg.memory_max = mib * 1024 * 1024;
     let opts = OciImportOptions::default();
-    let w = UnpackWorker::spawn(&cfg, Some(archive), &[]).unwrap();
+    let w = UnpackWorker::spawn(&cfg, Some(archive), WorkerJob::Import).unwrap();
     let mut ipc = w.ipc_file().unwrap();
     send(
         &mut ipc,

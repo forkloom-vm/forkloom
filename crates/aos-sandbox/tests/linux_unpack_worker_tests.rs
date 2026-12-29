@@ -14,7 +14,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use aos_sandbox::linux_sys;
-use aos_sandbox::unpack_worker::{ChildExit, UnpackWorker, UnpackWorkerConfig, unpack_worker_unavailable};
+use aos_sandbox::unpack_worker::{
+    ChildExit, UnpackWorker, UnpackWorkerConfig, WorkerJob, unpack_worker_unavailable,
+};
 use aos_sandbox::{DEFAULT_CGROUP_SLICE_ROOT, DEFAULT_USERNS_HOST_BASE};
 
 pub fn worker_bin() -> PathBuf {
@@ -92,7 +94,7 @@ fn host_uid(pid: i32) -> u32 {
 fn the_worker_sandbox_refuses_what_a_compromised_worker_would_try() {
     let Some(s) = Scratch::new("probe") else { return };
     let target = s.target("t");
-    let mut w = UnpackWorker::spawn(&s.cfg, None, &[]).unwrap();
+    let mut w = UnpackWorker::spawn(&s.cfg, None, WorkerJob::Import).unwrap();
     let pid = w.pid();
     let uid = host_uid(pid);
     assert!(uid >= DEFAULT_USERNS_HOST_BASE && uid.is_multiple_of(65536), "worker runs as host uid {uid}");
@@ -159,7 +161,7 @@ fn the_worker_sandbox_refuses_what_a_compromised_worker_would_try() {
 #[test]
 fn a_killed_worker_is_reaped_and_its_cgroup_removed() {
     let Some(s) = Scratch::new("kill") else { return };
-    let mut w = UnpackWorker::spawn(&s.cfg, None, &[]).unwrap();
+    let mut w = UnpackWorker::spawn(&s.cfg, None, WorkerJob::Import).unwrap();
     let cg = w.cgroup().to_path_buf();
     assert_eq!(w.wait(true).unwrap(), None, "worker waits for Start");
     w.kill();

@@ -57,7 +57,7 @@ mod linux {
 
     use aos_sandbox::SandboxError;
     use aos_sandbox::linux_sys::{poll_readable, send_with_fd};
-    use aos_sandbox::unpack_worker::{ChildExit, UnpackWorker};
+    use aos_sandbox::unpack_worker::{ChildExit, UnpackWorker, WorkerJob};
     use aos_store::unpack_ipc::{
         FailKind, FromWorker, Job, MAX_FAILURE_MESSAGE, ToWorker, decode, encode, max_from_worker_frame,
     };
@@ -80,6 +80,8 @@ mod linux {
     fn unexpected(msg: &FromWorker) -> BackendError {
         let what = match msg {
             FromWorker::Planned(_) => "Planned",
+            FromWorker::Ready => "Ready",
+            FromWorker::Progress { .. } => "Progress",
             FromWorker::Done => "Done",
             FromWorker::Failed { .. } => "Failed",
             FromWorker::Probes(_) => "Probes",
@@ -127,8 +129,8 @@ mod linux {
             // A new open file description: offset 0, read-only, nothing shared with ours.
             let reopened = File::open(format!("/proc/self/fd/{}", input.as_raw_fd()))
                 .map_err(|e| internal(format!("reopening the unpack input: {e}")))?;
-            let worker = UnpackWorker::spawn(&settings.worker, Some(&reopened), &[]).map_err(
-                |e| match e {
+            let worker = UnpackWorker::spawn(&settings.worker, Some(&reopened), WorkerJob::Import)
+                .map_err(|e| match e {
                     SandboxError::ResourceExhausted(why) => BackendError::ResourceExhausted(why),
                     e => {
                         BackendError::FailedPrecondition(format!("starting the unpack worker: {e}"))
