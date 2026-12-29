@@ -944,6 +944,39 @@ fn live_a_refused_start_changes_nothing_in_the_pool() {
     assert_eq!(exec(&aos, &h, &w, "cat /workspace/x"), "x");
 }
 
+/// Everything that `MaterializeBlock` takes on Btrfs is there, and a pool of layers has none of it.
+#[test]
+fn live_a_pool_of_layers_makes_no_disk_images() {
+    use sha2::{Digest, Sha256};
+
+    let Some(mkfs) = std::env::var_os("FORKLOOM_MKE2FS") else {
+        eprintln!("skipping: FORKLOOM_MKE2FS is not set");
+        return;
+    };
+    let Some(mut h) = E2eHarness::with_pool("xfs") else {
+        return;
+    };
+    let (aos, base) = start_with_base_frame(&mut h);
+    let sum = Sha256::digest(fs::read(&mkfs).unwrap());
+    let sum: String = sum.iter().map(|b| format!("{b:02x}")).collect();
+    let (bin, sum) = (
+        format!("--mkfs-ext4-bin={}", mkfs.to_str().unwrap()),
+        format!("--mkfs-ext4-sha256={sum}"),
+    );
+    for args in [&[][..], &[bin.as_str(), sum.as_str()]] {
+        fs::remove_file(h.base_dir.join("agentd.log")).unwrap();
+        h.start_agentd_with(&PathBuf::from(env!("CARGO_BIN_EXE_agentd")), args);
+        let log = fs::read_to_string(h.base_dir.join("agentd.log")).unwrap();
+        let why = "MaterializeBlock needs a pool on Btrfs";
+        assert!(log.contains(why) && !log.contains("mke2fs"), "{log}");
+        let make = ["frame", "materialize-block", &base, "--disk-size-mib", "64"];
+        let (ok, _, err) = run_aos(&aos, &h.sock_path, &make);
+        assert!(!ok && err.contains(why), "{err}");
+    }
+    let w = create_world(&aos, &h, &base, "600000");
+    exec(&aos, &h, &w, "cat /workspace/app.txt");
+}
+
 /// Kill `agentd` again and again while it saves worlds, each time a little later.
 fn killed_at_any_moment(pool_fs: &str) {
     let Some(mut h) = E2eHarness::with_pool(pool_fs) else {

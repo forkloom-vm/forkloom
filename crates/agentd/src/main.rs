@@ -361,6 +361,8 @@ async fn run(mut cli: Cli) -> Result<()> {
         && !cli.allow_non_btrfs
         && aos_store::layered::is_for(&cli.pool_dir)
             .map_err(|e| anyhow!("file system of {}: {e}", cli.pool_dir.display()))?;
+    #[cfg(not(target_os = "linux"))]
+    let layers = false;
     #[cfg(target_os = "linux")]
     if layers && (cli.no_userns || cli.guest_kernel.is_some() || cli.fc_inspector_initrd.is_some())
     {
@@ -579,7 +581,9 @@ async fn run(mut cli: Cli) -> Result<()> {
                 mkfs_sha256: cli.mkfs_ext4_sha256,
                 timeout: Duration::from_secs(cli.materialize_timeout_secs),
             };
-            if let Err(e) = materialize.precheck() {
+            if layers {
+                eprintln!("agentd: warning: MaterializeBlock needs a pool on Btrfs");
+            } else if let Err(e) = materialize.precheck() {
                 eprintln!("agentd: warning: MaterializeBlock is unavailable: {e}");
             }
 
