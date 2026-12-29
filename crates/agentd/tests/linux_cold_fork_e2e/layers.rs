@@ -127,7 +127,10 @@ impl Cgroups {
     fn hold(&self, wid: &str, cp: &mut Child) -> (Thaw, PathBuf) {
         let world = self.world(wid);
         wait_until("the world frozen", 60, || {
-            assert!(cp.try_wait().unwrap().is_none(), "over before it was seen");
+            if let Some(status) = cp.try_wait().unwrap() {
+                let err = std::io::read_to_string(cp.stderr.take().unwrap());
+                panic!("over before it was seen, {status}: {err:?}");
+            }
             is_frozen(&world)
         });
         let worker = Self::below(&self.workers, "u-").remove(0);
@@ -629,7 +632,19 @@ fn live_a_lease_that_ends_during_a_copy_ends_the_world_after_it() {
     };
     let (aos, base) = start_with_base_frame(&mut h);
     let cgroups = Cgroups::of(&h);
-    let w = large_world(&aos, &h, &base, "3000");
+    let w = create_world(&aos, &h, &base, "3000");
+    let renew = || {
+        let args = ["world", "renew-lease", &w.0, "--fence", &w.1];
+        let (ok, _, err) = run_aos(&aos, &h.sock_path, &args);
+        assert!(ok, "{err}");
+    };
+    let mut files = spawn_exec(&aos, &h, &w.0, &w.1, MANY_FILES);
+    while files.try_wait().unwrap().is_none() {
+        renew();
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    assert!(files.wait().unwrap().success());
+    renew();
     let mut cp = spawn_checkpoint(&aos, &h, &w.0, &w.1, "durable");
     let (thaw, _) = cgroups.hold(&w.0, &mut cp);
     std::thread::sleep(Duration::from_secs(5));

@@ -255,6 +255,16 @@ pub(crate) mod linux {
             fs::create_dir_all(&epoch_dir).map_err(|e| SandboxError::cgroup(&epoch_dir, e))?;
             enable_cgroup_controllers(&epoch_dir, &limits)?;
             create_cgroup(&cgroup, &limits, cfg.memory_total)?;
+            if job != WorkerJob::Import {
+                // Almost all of its memory is the kernel's, for files. The kernel can get that back,
+                // but not before it is on disk: above this limit it lets the worker wait, at the
+                // other one it soon kills it.
+                let high = (cfg.memory_max / 4 * 3).to_string();
+                fs::write(cgroup.join("memory.high"), high).map_err(|e| {
+                    remove_cgroup(&cgroup);
+                    SandboxError::cgroup(&cgroup, e)
+                })?;
+            }
             let launch = WorkerLaunch {
                 program: "aos-unpack",
                 worker_bin: &cfg.worker_bin,

@@ -14,8 +14,10 @@ use crate::error::{Result, StoreError};
 
 /// Longest path from the root of a tree that is copied. The kernel takes no longer one.
 const MAX_PATH: usize = libc::PATH_MAX as usize - 1;
-/// Most bytes in one `copy_file_range`, after which a copy can report how far it is.
-const CHUNK: u64 = 64 << 20;
+/// Most bytes in one `copy_file_range`, after which a copy can report how far it is. Some kernels
+/// hold the worker to its `memory.high` only after a system call, so this has to fit in between that
+/// and `memory.max`.
+const CHUNK: u64 = 16 << 20;
 /// Entries between two reports.
 const REPORT_ENTRIES: u64 = 1000;
 /// Entries after which a copy waits until they are on disk. Until then the kernel keeps what it

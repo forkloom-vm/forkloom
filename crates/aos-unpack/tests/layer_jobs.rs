@@ -483,6 +483,87 @@ fn a_delete_leaves_nothing_whatever_the_tree_is_like() {
     assert!(s.dir.join("trash").exists());
 }
 
+/// A pool on a disk that can stand still. On ext4 a copy shares nothing with what it is of.
+struct StallingPool {
+    name: String,
+    disk: String,
+    dir: PathBuf,
+}
+
+fn run(cmd: &mut Command) -> String {
+    let out = cmd.output().unwrap();
+    assert!(out.status.success(), "{cmd:?}: {out:?}");
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+impl StallingPool {
+    /// `None` without `dmsetup`.
+    fn new(s: &Scratch) -> Option<Self> {
+        let dmsetup = Command::new("dmsetup").arg("version").output();
+        if !dmsetup.is_ok_and(|o| o.status.success()) {
+            eprintln!("skipping test of a disk that stands still: needs dmsetup");
+            return None;
+        }
+        let (img, dir) = (s.dir.join("img"), s.dir("stalling"));
+        File::create(&img).unwrap().set_len(1024 * MIB).unwrap();
+        run(Command::new("mkfs.ext4").arg("-q").arg(&img));
+        let disk = run(Command::new("losetup").args(["-f", "--show"]).arg(&img));
+        let name = s.dir.file_name().unwrap().to_str().unwrap().to_owned();
+        let pool = Self { name, disk, dir };
+        let table = format!("0 {} linear {} 0", 1024 * MIB / 512, pool.disk);
+        run(Command::new("dmsetup").args(["create", &pool.name, "--table", &table]));
+        let device = Path::new("/dev/mapper").join(&pool.name);
+        run(Command::new("mount").arg(device).arg(&pool.dir));
+        Some(pool)
+    }
+}
+
+impl Drop for StallingPool {
+    fn drop(&mut self) {
+        let _ = Command::new("umount").arg(&self.dir).status();
+        let remove = ["remove", &self.name];
+        let _ = Command::new("dmsetup").args(remove).status();
+        let _ = Command::new("losetup").args(["-d", &self.disk]).status();
+    }
+}
+
+/// What is on its way to the disk cannot be thrown out of memory, and counts as the worker's.
+fn a_copy_waits_for_the_disk(tag: &str, files: u32, kib: usize) {
+    let Some(s) = Scratch::new(tag, 128) else {
+        return;
+    };
+    let Some(pool) = StallingPool::new(&s) else {
+        return;
+    };
+    let (src, dst) = (pool.dir.join("src"), pool.dir.join("dst"));
+    fs::create_dir(&src).unwrap();
+    fs::create_dir(&dst).unwrap();
+    for i in 0..files {
+        fs::write(src.join(i.to_string()), vec![1; kib << 10]).unwrap();
+    }
+    run(Command::new("sync").arg("-f").arg(&pool.dir));
+    let stall = ["suspend", "--nolockfs", "--noflush", &pool.name];
+    run(Command::new("dmsetup").args(stall));
+    std::thread::scope(|t| {
+        t.spawn(|| {
+            std::thread::sleep(Duration::from_secs(10));
+            run(Command::new("dmsetup").args(["resume", &pool.name]));
+        });
+        assert_eq!(s.copy(&src, &dst), FromWorker::Done);
+    });
+    assert_eq!(fs::read_dir(&dst).unwrap().count(), files as usize);
+}
+
+#[test]
+fn a_copy_of_a_large_file_waits_for_the_disk() {
+    a_copy_waits_for_the_disk("large", 1, 300 << 10);
+}
+
+#[test]
+fn a_copy_of_small_files_waits_for_the_disk() {
+    a_copy_waits_for_the_disk("small", 5000, 60);
+}
+
 /// A filesystem of its own that can be filled up.
 struct SmallPool(PathBuf);
 
@@ -490,7 +571,6 @@ impl SmallPool {
     fn new(s: &Scratch, pool_fs: &str) -> Self {
         let (img, dir) = (s.dir.join(format!("{pool_fs}.img")), s.dir(pool_fs));
         File::create(&img).unwrap().set_len(400 * MIB).unwrap();
-        let run = |cmd: &mut Command| assert!(cmd.status().unwrap().success(), "{cmd:?}");
         let options: &[&str] = match pool_fs {
             "ext4" => &["-q", "-b", "4096", "-i", "4096"],
             _ => &["-q"],
