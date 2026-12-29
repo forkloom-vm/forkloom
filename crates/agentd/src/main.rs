@@ -29,7 +29,7 @@ use agentd::container::Container;
 use agentd::egress::{Egress, EgressSettings};
 use agentd::host_lock::{acquire_host_lock, DEFAULT_HOST_LOCK_PATH};
 #[cfg(target_os = "linux")]
-use agentd::layers::delete_in_background;
+use agentd::layers::{Copies, delete_in_background};
 #[cfg(target_os = "linux")]
 use agentd::owners::{self, OwnersFile, RELOAD_INTERVAL};
 use agentd::materialize::{
@@ -62,6 +62,9 @@ const GC_INTERVAL: Duration = Duration::from_secs(30);
 const UNPACK_SPAWN_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a materialize worker may take from `clone3` to `execve`.
 const MATERIALIZE_SPAWN_TIMEOUT: Duration = Duration::from_secs(10);
+/// `memory.max` of a worker that copies the layer of a world.
+#[cfg(target_os = "linux")]
+const COPY_WORKER_MEMORY: u64 = 128 << 20;
 /// `memory.max` of the worker that deletes trees of layers, and how long it may take for one.
 #[cfg(target_os = "linux")]
 const DELETE_WORKER_MEMORY: u64 = 64 << 20;
@@ -122,6 +125,14 @@ struct Cli {
     /// owner fills. One of them can then keep all others from writing anything.
     #[arg(long, default_value_t = false)]
     allow_unlimited_disk: bool,
+    /// On a pool on XFS or ext4: how long, in seconds, a checkpoint may keep a world frozen to copy
+    /// what it changed. One that takes longer fails, and the world runs on.
+    #[arg(long, default_value_t = 60)]
+    checkpoint_freeze_max_seconds: u64,
+    /// On a pool on XFS or ext4: how many worlds may be copied for checkpoints at once, one of each
+    /// owner. The others wait. Each takes 128 MiB of memory.
+    #[arg(long, default_value_t = 2)]
+    max_concurrent_copies: usize,
     /// Emergency Btrfs ballast file size in MiB for `production` mode (`0` disables pre-allocation).
     #[arg(long, default_value_t = 64)]
     ballast_mib: u64,
@@ -340,6 +351,11 @@ async fn run(mut cli: Cli) -> Result<()> {
     if cli.max_concurrent_inspections == 0 {
         return Err(anyhow!("--max-concurrent-inspections must be at least 1"));
     }
+    if cli.max_concurrent_copies == 0 || cli.checkpoint_freeze_max_seconds == 0 {
+        return Err(anyhow!(
+            "--max-concurrent-copies and --checkpoint-freeze-max-seconds must be at least 1"
+        ));
+    }
     #[cfg(target_os = "linux")]
     let owners = cli.owners_file.as_deref().map(OwnersFile::load).transpose()?;
     #[cfg(target_os = "linux")]
@@ -349,9 +365,14 @@ async fn run(mut cli: Cli) -> Result<()> {
     // Most that all worlds and workers may be promised.
     #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut memory_total = None;
+    // Where the workers that copy and delete layers get their cgroups, if not in the same place.
+    #[cfg(target_os = "linux")]
+    let mut layer_workers = None;
     #[cfg(target_os = "linux")]
     if in_container {
-        let container = enter_container(&mut cli).map_err(|e| anyhow!("--container-cgroup: {e:#}"))?;
+        let (container, root) =
+            enter_container(&mut cli).map_err(|e| anyhow!("--container-cgroup: {e:#}"))?;
+        layer_workers = root;
         if !cli.allow_memory_overcommit {
             memory_total = Some(container.worlds_memory());
         }
@@ -443,6 +464,7 @@ async fn run(mut cli: Cli) -> Result<()> {
                 .with_fc_jail_root(&cli.fc_jail_root);
             #[cfg(target_os = "linux")]
             let hooks = {
+                let hooks = hooks.with_layer_workers(layer_workers.clone());
                 volatile = if in_container {
                     Err("--container-cgroup is set".into())
                 } else {
@@ -498,13 +520,26 @@ async fn run(mut cli: Cli) -> Result<()> {
                 eprintln!("agentd: warning: ImportTar and ImportOci are unavailable: {e}");
             }
             #[cfg(target_os = "linux")]
-            if let Some(layered) = store.layered() {
-                let mut settings = unpack.clone();
-                settings.worker.memory_max = DELETE_WORKER_MEMORY;
-                settings.worker.memory_total = None;
-                settings.timeout = DELETE_TIMEOUT;
-                delete_in_background(layered.clone(), settings)?;
-            }
+            let copies = {
+                let settings = |memory_max, timeout| {
+                    let mut worker = unpack.worker.clone();
+                    if let Some(root) = &layer_workers {
+                        worker.cgroup_root = root.clone();
+                    }
+                    worker.memory_max = memory_max;
+                    worker.memory_total = None;
+                    UnpackSettings { worker, timeout }
+                };
+                if let Some(layered) = store.layered() {
+                    let settings = settings(DELETE_WORKER_MEMORY, DELETE_TIMEOUT);
+                    delete_in_background(layered.clone(), settings)?;
+                }
+                let freeze_max = Duration::from_secs(cli.checkpoint_freeze_max_seconds);
+                Copies::new(
+                    settings(COPY_WORKER_MEMORY, freeze_max),
+                    cli.max_concurrent_copies,
+                )
+            };
             let mkfs_bin = match cli.mkfs_ext4_bin {
                 Some(p) => p,
                 None => default_mkfs_bin()
@@ -606,6 +641,10 @@ async fn run(mut cli: Cli) -> Result<()> {
                 .with_materialize_worker(materialize);
             if in_container {
                 tree = tree.with_imports_on_disk();
+            }
+            #[cfg(target_os = "linux")]
+            {
+                tree = tree.with_copies(copies);
             }
             let tree: Arc<dyn TreeBackend> = Arc::new(tree);
             let sandbox = NamespaceSandboxBackend::new(sbx_cfg);
@@ -720,9 +759,11 @@ async fn run(mut cli: Cli) -> Result<()> {
     );
     let grace = Duration::from_secs(cli.shutdown_grace_secs);
     let (stopping, stopped) = tokio::sync::oneshot::channel();
-    let shutdown = async {
+    let stopper = service.clone();
+    let shutdown = async move {
         stop_signal().await;
         eprintln!("agentd: stopping");
+        stopper.stop_copies();
         let _ = stopping.send(());
     };
     let serving = async {
@@ -747,9 +788,10 @@ async fn run(mut cli: Cli) -> Result<()> {
     served
 }
 
-/// What `--container-cgroup` asks for. Nothing is changed if it returns an error of its checks.
+/// What `--container-cgroup` asks for, and the cgroup root of the workers for layers if there are to
+/// be any. Nothing is changed if it returns an error of its checks.
 #[cfg(target_os = "linux")]
-fn enter_container(cli: &mut Cli) -> Result<Container> {
+fn enter_container(cli: &mut Cli) -> Result<(Container, Option<PathBuf>)> {
     if cli.backend != BackendMode::Production {
         return Err(anyhow!("needs --backend production"));
     }
@@ -761,9 +803,20 @@ fn enter_container(cli: &mut Cli) -> Result<Container> {
         .world_memory_max_mib
         .max(cli.unpack_memory_max_mib)
         .max(cli.materialize_memory_max_mib);
-    let container = Container::check(mib(cli.agentd_memory_reserve_mib), mib(largest))?;
-    cli.cgroup_root = container.enter()?;
-    Ok(container)
+    // The pool is opened after the host lock, which comes after this.
+    let layers = !cli.allow_non_btrfs && aos_store::layered::is_for(&cli.pool_dir)?;
+    let layer_workers = match layers {
+        true => cli.max_concurrent_copies as u64 * COPY_WORKER_MEMORY + DELETE_WORKER_MEMORY,
+        false => 0,
+    };
+    let container = Container::check(
+        mib(cli.agentd_memory_reserve_mib),
+        layer_workers,
+        mib(largest),
+    )?;
+    let roots = container.enter()?;
+    cli.cgroup_root = roots.worlds;
+    Ok((container, roots.layer_workers))
 }
 
 /// The `Volatile` checks of R-016 design §六: `--tmpfs-dir` (checks 1–8, `VolatileStore::open`),

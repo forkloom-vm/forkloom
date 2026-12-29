@@ -95,6 +95,8 @@ struct LiveWorldMeta {
     vmem: bool,
     /// One `Checkpoint` of the world at a time (R-016 design §四, D14).
     checkpoint_lock: Arc<AsyncMutex<()>>,
+    /// Set once nobody needs a checkpoint of the world any more.
+    cancel: Arc<AtomicBool>,
     /// Its place among the worlds of its owner, if it was made through the owner's socket.
     _slot: Option<Arc<Slot>>,
     /// Present when the world was created with egress routes.
@@ -166,6 +168,8 @@ struct AgentdInner {
     /// Held while a world is torn down, so a second teardown waits instead of skipping ahead.
     teardowns: Mutex<HashMap<WorldId, Arc<Mutex<()>>>>,
     exec_seq: AtomicU64,
+    /// `agentd` ends soon, see [`AgentdService::stop_copies`].
+    stopping: AtomicBool,
     /// Egress gateways of Firecracker worlds, or why there are none.
     #[cfg(target_os = "linux")]
     egress: Result<Arc<Egress>, String>,
@@ -214,6 +218,17 @@ impl Drop for WorldOp {
             if *n == 0 {
                 busy.remove(&self.world);
             }
+        }
+    }
+}
+
+/// A world whose lease was marked with `begin_checkpoint`. Never dropped under the `meta` lock.
+struct LeaseMark(Arc<AgentdInner>, WorldId);
+
+impl Drop for LeaseMark {
+    fn drop(&mut self) {
+        if let Ok(mut meta) = self.0.meta.lock() {
+            meta.end_checkpoint(self.1);
         }
     }
 }
@@ -281,6 +296,7 @@ impl AgentdService {
                 ),
                 teardowns: Mutex::new(HashMap::new()),
                 exec_seq: AtomicU64::new(1),
+                stopping: AtomicBool::new(false),
                 #[cfg(target_os = "linux")]
                 egress: Err("egress gateways are not set up".into()),
                 #[cfg(target_os = "linux")]
@@ -572,6 +588,15 @@ impl AgentdService {
         EgressState::None
     }
 
+    /// `agentd` was told to end: give up the checkpoints that are waiting for their turn or being
+    /// copied, now and from now on.
+    pub fn stop_copies(&self) {
+        self.inner.stopping.store(true, Ordering::SeqCst);
+        for live in self.inner.live_worlds.lock().unwrap().values() {
+            live.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
     fn teardown_world(&self, wid: WorldId) {
         let lock = self
             .inner
@@ -582,6 +607,10 @@ impl AgentdService {
             .or_default()
             .clone();
         let _serialized = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        // Before its processes are killed and thawed: a copy of the world is whole, or is dropped.
+        if let Some(live) = self.inner.live_worlds.lock().unwrap().get(&wid) {
+            live.cancel.store(true, Ordering::Relaxed);
+        }
         if let Err(e) = self.inner.sandbox.destroy_world(wid) {
             eprintln!("agentd: destroying sandbox of world {wid} failed: {e}");
         }
@@ -1937,6 +1966,7 @@ impl WorldService for AgentdService {
                     lease_ttl_ms,
                     vmem,
                     checkpoint_lock: Arc::default(),
+                    cancel: Arc::default(),
                     _slot: slot,
                     #[cfg(target_os = "linux")]
                     egress: egress_status,
@@ -2325,7 +2355,7 @@ impl AgentdService {
             .then(|| self.inner.sandbox.vm_world_status(wid))
             .flatten();
 
-        let (prepared, target_path, live_rootfs, newly_created, is_vm, _op) = {
+        let (prepared, target_path, live_rootfs, cancel, newly_created, is_vm, _op, _mark) = {
             let mut meta = self.inner.meta.lock().unwrap();
             Self::check_not_lost(&meta, wid, false)?;
             let world_rec = meta
@@ -2341,14 +2371,14 @@ impl AgentdService {
             // Check live_worlds BEFORE calling meta.prepare_frame so a missing live session
             // never leaks a Preparing frame or PreparingParent hold! The world counts as live
             // only under the Checkpoint lock this call holds (R-017 P2 C1).
-            let (live_rootfs, live_vmem) = self
+            let (live_rootfs, live_vmem, cancel) = self
                 .inner
                 .live_worlds
                 .lock()
                 .unwrap()
                 .get(&wid)
                 .filter(|w| held.is_some_and(|l| Arc::ptr_eq(l, &w.checkpoint_lock)))
-                .map(|w| (w.rootfs_path.clone(), w.vmem))
+                .map(|w| (w.rootfs_path.clone(), w.vmem, w.cancel.clone()))
                 .ok_or_else(|| {
                     simple_status(
                         Code::FailedPrecondition,
@@ -2359,6 +2389,9 @@ impl AgentdService {
                 })?;
             if is_vm && durability == MetaDurability::Volatile {
                 self.volatile_precheck(wid, live_vmem, vm_status)?;
+            }
+            if !is_vm {
+                self.inner.tree.capture_precheck(&live_rootfs)?;
             }
             let before_ids = self.frames_before(
                 &meta,
@@ -2395,13 +2428,22 @@ impl AgentdService {
             let obj = prep.expected_objects[0];
             let path = meta.config().objects_dir().join(obj.name());
             let is_new = !before_ids.contains(&prep.frame_id);
+            if is_new && let Err(e) = meta.begin_checkpoint(wid, &req.owner, token) {
+                let _ = meta.delete_frame(prep.frame_id, &req.owner, None);
+                self.clear_idem_digest(idem.as_ref());
+                return Err(map_meta_error(e));
+            }
+            // Last in this block: it takes the `meta` lock when it goes.
+            let mark = is_new.then(|| LeaseMark(self.inner.clone(), wid));
             (
                 prep,
                 path,
                 live_rootfs,
+                cancel,
                 is_new,
                 is_vm,
                 WorldOp::begin(&self.inner, wid),
+                mark,
             )
         };
 
@@ -2473,7 +2515,9 @@ impl AgentdService {
                 &live_rootfs,
                 &target_path,
                 &prepared,
+                &req.owner,
                 req.perform_syncfs,
+                &cancel,
             )
             .map(|c| (c, None))
         };
@@ -2526,20 +2570,40 @@ impl AgentdService {
         }))
     }
 
-    /// Namespace capture, in strict order: FreezeAndSync -> SnapshotReadonly +
-    /// fsync_subvolume -> Unfreeze. Returns `disk_clean` and the proof for T2.
+    /// Namespace capture: freeze, snapshot or copy, thaw; then what is left to do for the frame to
+    /// be on disk. Returns `disk_clean` and the proof for T2.
+    #[allow(clippy::too_many_arguments)]
     fn capture_tree(
         &self,
         wid: WorldId,
         live_rootfs: &Path,
         target_path: &Path,
         prepared: &PreparedFrame,
+        owner: &str,
         perform_syncfs: bool,
+        cancel: &AtomicBool,
     ) -> Result<(bool, CommitProofBundle), Status> {
-        let disk_clean = self.inner.sandbox.freeze_and_sync(wid, perform_syncfs)?;
-        let snap_res = self.inner.tree.snapshot_readonly(live_rootfs, target_path);
-        let _ = self.inner.sandbox.unfreeze(wid);
-        let proof = snap_res?;
+        // Either `stop_copies` finds the world, or this finds what it stored before.
+        if self.inner.stopping.load(Ordering::SeqCst) {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        let tree = &self.inner.tree;
+        let captured = tree
+            .capture(live_rootfs, target_path, owner, cancel)
+            .and_then(|mut c| {
+                let sandbox = &self.inner.sandbox;
+                let disk_clean = sandbox.checkpoint_tree(wid, perform_syncfs, &mut *c)?;
+                Ok((disk_clean, c.finish()?))
+            });
+        let (disk_clean, proof) = captured.map_err(|e| {
+            if !cancel.load(Ordering::Relaxed) {
+                e
+            } else if self.inner.stopping.load(Ordering::SeqCst) {
+                BackendError::Internal("agentd is stopping".into())
+            } else {
+                BackendError::WorldNotRunning(wid)
+            }
+        })?;
         let obj = prepared.expected_objects[0];
         Ok((
             disk_clean,

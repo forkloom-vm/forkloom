@@ -24,7 +24,7 @@ use aos_sandbox::{
     SpawnWorldSpec as DriverSpawnSpec, WorldHandle, DEFAULT_CGROUP_SLICE_ROOT,
     DEFAULT_HANDSHAKE_TIMEOUT,
 };
-use aos_store::layered::WorldLayers;
+use aos_store::layered::{MAX_LAYERS, WorldLayers};
 use aos_store::{
     ExportPatchOptions, OciImportOptions, OciPlanSummary, OciPlatform, PatchFileChange, StoreError,
     TarImportOptions, TreeStore, TreeStoreRecoveryHooks,
@@ -141,6 +141,58 @@ pub trait OciImportSession {
     fn write(self: Box<Self>, target_path: &Path) -> Result<PersistProof, BackendError>;
 }
 
+/// The tree of a running world on its way to a sealed frame, see
+/// [`SandboxBackend::checkpoint_tree`]. Dropped before [`Self::finish`], it leaves nothing.
+pub trait TreeCapture {
+    /// While the world runs, but starts no command: everything that need not wait for the freeze.
+    fn prepare(&mut self) -> Result<(), BackendError> {
+        Ok(())
+    }
+
+    /// Whether what the world wrote has to be on disk before [`Self::copy`].
+    fn needs_sync(&self) -> bool;
+
+    /// While the world is frozen.
+    fn copy(&mut self) -> Result<(), BackendError>;
+
+    /// The world runs again. Returns the [`PersistProof`] of the frame's tree
+    /// (`ProofKind::Subvolume`).
+    fn finish(self: Box<Self>) -> Result<PersistProof, BackendError>;
+}
+
+/// [`TreeBackend::snapshot_readonly`] does it all at once.
+struct Snapshot<F> {
+    take: F,
+    proof: Option<PersistProof>,
+}
+
+impl<F: Fn() -> Result<PersistProof, BackendError>> TreeCapture for Snapshot<F> {
+    fn needs_sync(&self) -> bool {
+        true
+    }
+
+    fn copy(&mut self) -> Result<(), BackendError> {
+        self.proof = Some((self.take)()?);
+        Ok(())
+    }
+
+    fn finish(self: Box<Self>) -> Result<PersistProof, BackendError> {
+        self.proof
+            .ok_or_else(|| BackendError::Internal("the snapshot was not taken".into()))
+    }
+}
+
+fn snapshot<'a, T: TreeBackend + ?Sized>(
+    of: &'a T,
+    live_path: &'a Path,
+    target_path: &'a Path,
+) -> Box<dyn TreeCapture + 'a> {
+    Box::new(Snapshot {
+        take: move || of.snapshot_readonly(live_path, target_path),
+        proof: None,
+    })
+}
+
 /// Storage backend interface for `TreeStore` (Phase 1 cold fork).
 pub trait TreeBackend: Send + Sync {
     /// The block store of the pool, for Firecracker snapshots; `None` if images are not kept.
@@ -190,6 +242,25 @@ pub trait TreeBackend: Send + Sync {
         live_path: &Path,
         target_path: &Path,
     ) -> Result<PersistProof, BackendError>;
+
+    /// Whether the world at `live_path` can be checkpointed at all; looked up before T1.
+    fn capture_precheck(&self, live_path: &Path) -> Result<(), BackendError> {
+        let _ = live_path;
+        Ok(())
+    }
+
+    /// Make a sealed tree at `target_path` of what `owner`'s world at `live_path` contains.
+    /// A copy that takes long ends early once `cancel` is set.
+    fn capture<'a>(
+        &'a self,
+        live_path: &'a Path,
+        target_path: &'a Path,
+        owner: &'a str,
+        cancel: &'a AtomicBool,
+    ) -> Result<Box<dyn TreeCapture + 'a>, BackendError> {
+        let _ = (owner, cancel);
+        Ok(snapshot(self, live_path, target_path))
+    }
 
     /// Destroy a subvolume or writable world root (idempotent on `NotFound`).
     fn destroy_subvolume(&self, path: &Path) -> Result<(), BackendError>;
@@ -431,6 +502,24 @@ pub trait SandboxBackend: Send + Sync {
 
     /// Unfreeze workload cgroup after snapshot capture completes (or fails).
     fn unfreeze(&self, world_id: WorldId) -> Result<(), BackendError>;
+
+    /// Freeze `world_id`, have `capture` copy its tree, and thaw it, whatever happened to the
+    /// copy. A world that does not thaw is unusable from then on; the copy is still good.
+    /// Returns `disk_clean` as [`Self::freeze_and_sync`] does.
+    fn checkpoint_tree(
+        &self,
+        world_id: WorldId,
+        perform_syncfs: bool,
+        capture: &mut dyn TreeCapture,
+    ) -> Result<bool, BackendError> {
+        capture.prepare()?;
+        let disk_clean = self.freeze_and_sync(world_id, perform_syncfs)?;
+        let copied = capture.copy();
+        if let Err(e) = self.unfreeze(world_id) {
+            eprintln!("agentd: world {world_id} does not thaw: {e}");
+        }
+        copied.map(|()| disk_clean)
+    }
 
     /// Deterministically destroy the sandbox (`cgroup.kill` + `netns` teardown; idempotent).
     fn destroy_world(&self, world_id: WorldId) -> Result<(), BackendError>;
@@ -1235,6 +1324,8 @@ pub struct TreeStoreBackend {
     unpack: Option<UnpackSettings>,
     materialize: Option<MaterializeSettings>,
     imports_on_disk: bool,
+    #[cfg(target_os = "linux")]
+    copies: Option<Arc<crate::layers::Copies>>,
 }
 
 impl TreeStoreBackend {
@@ -1247,6 +1338,8 @@ impl TreeStoreBackend {
             unpack: None,
             materialize: None,
             imports_on_disk: false,
+            #[cfg(target_os = "linux")]
+            copies: None,
         }
     }
 
@@ -1263,6 +1356,8 @@ impl TreeStoreBackend {
             unpack: None,
             materialize: None,
             imports_on_disk: false,
+            #[cfg(target_os = "linux")]
+            copies: None,
         }
     }
 
@@ -1278,6 +1373,14 @@ impl TreeStoreBackend {
     #[must_use]
     pub fn with_imports_on_disk(mut self) -> Self {
         self.imports_on_disk = true;
+        self
+    }
+
+    /// Copy the layers of worlds for checkpoints as `copies` says. Only a pool of layers needs it.
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub fn with_copies(mut self, copies: crate::layers::Copies) -> Self {
+        self.copies = Some(Arc::new(copies));
         self
     }
 
@@ -1464,6 +1567,41 @@ impl TreeBackend for TreeStoreBackend {
             .snapshot_readonly(&live, target_name)
             .map_err(map_store_error)?;
         Ok(persisted.into_parts().1)
+    }
+
+    fn capture_precheck(&self, live_path: &Path) -> Result<(), BackendError> {
+        let layers = self.world_layers(live_path)?;
+        if layers.is_some_and(|l| l.lower.len() >= MAX_LAYERS) {
+            return Err(BackendError::FailedPrecondition(format!(
+                "the frame of this world is a checkpoint of a checkpoint, {MAX_LAYERS} levels deep, \
+                 and this version of agentd can add no more"
+            )));
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn capture<'a>(
+        &'a self,
+        live_path: &'a Path,
+        target_path: &'a Path,
+        owner: &'a str,
+        cancel: &'a AtomicBool,
+    ) -> Result<Box<dyn TreeCapture + 'a>, BackendError> {
+        if self.store.layered().is_none() {
+            return Ok(snapshot(self, live_path, target_path));
+        }
+        let copies = self.copies.as_ref().ok_or_else(|| {
+            BackendError::FailedPrecondition("no worker is configured to copy layers".into())
+        })?;
+        let name = target_name(target_path)?;
+        Ok(Box::new(copies.capture(
+            &self.store,
+            live_path,
+            name,
+            owner,
+            cancel,
+        )))
     }
 
     fn destroy_subvolume(&self, path: &Path) -> Result<(), BackendError> {
@@ -1654,6 +1792,8 @@ pub struct ProductionRecoveryHooks {
     store: TreeStore,
     tree_hooks: TreeStoreRecoveryHooks,
     cgroup_root: PathBuf,
+    /// Where the workers for layers have theirs, if not there.
+    layer_workers: Option<PathBuf>,
     stale_kill_timeout: Duration,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     fc_jail_root: Option<PathBuf>,
@@ -1674,6 +1814,7 @@ impl ProductionRecoveryHooks {
             store,
             tree_hooks,
             cgroup_root: cgroup_root.into(),
+            layer_workers: None,
             stale_kill_timeout: DEFAULT_STALE_KILL_TIMEOUT,
             fc_jail_root: None,
             #[cfg(target_os = "linux")]
@@ -1688,6 +1829,13 @@ impl ProductionRecoveryHooks {
     pub fn with_volatile(mut self, volatile: aos_store::VolatileStore) -> Self {
         self.tree_hooks = self.tree_hooks.with_volatile(volatile.clone());
         self.volatile = Some(volatile);
+        self
+    }
+
+    /// Have R2 kill what an earlier run left in `cgroup_root` too.
+    #[must_use]
+    pub fn with_layer_workers(mut self, cgroup_root: Option<PathBuf>) -> Self {
+        self.layer_workers = cgroup_root;
         self
     }
 
@@ -1721,12 +1869,15 @@ impl RecoveryHooks for ProductionRecoveryHooks {
         // 1. R2: kill every `<cgroup_root>/epoch-<n>` with `n < current`, wait until it reports
         //    `populated 0`, then remove its cgroups deepest first. Any failure stops recovery:
         //    agentd must not start while processes of an old epoch may still run.
-        let entries = match fs::read_dir(&self.cgroup_root) {
-            Ok(entries) => Some(entries),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e),
-        };
-        for entry in entries.into_iter().flatten() {
+        let mut entries = Vec::new();
+        for root in std::iter::once(&self.cgroup_root).chain(&self.layer_workers) {
+            match fs::read_dir(root) {
+                Ok(list) => entries.extend(list),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        for entry in entries {
             let path = entry?.path();
             let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
                 continue;
@@ -1885,6 +2036,9 @@ impl NamespaceSandboxConfig {
     }
 }
 
+/// How long the processes of a world may take to run again.
+const THAW_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Production [`SandboxBackend`] wrapping [`aos_sandbox::NamespaceDriver`] and, when enabled,
 /// [`aos_sandbox::firecracker::FirecrackerDriver`]; each world goes to the driver it asked for.
 pub struct NamespaceSandboxBackend {
@@ -1893,6 +2047,20 @@ pub struct NamespaceSandboxBackend {
     #[cfg(target_os = "linux")]
     firecracker: Option<aos_sandbox::firecracker::FirecrackerDriver>,
     worlds: Mutex<HashMap<WorldId, NamespaceWorld>>,
+}
+
+/// Thaws the world when it goes away.
+struct Frozen<'a>(&'a mut WorldHandle, WorldId);
+
+impl Drop for Frozen<'_> {
+    fn drop(&mut self) {
+        if let Err(e) = self.0.unfreeze(THAW_TIMEOUT) {
+            eprintln!(
+                "agentd: world {} does not thaw and is unusable: {e}",
+                self.1
+            );
+        }
+    }
 }
 
 struct NamespaceWorld {
@@ -2199,8 +2367,33 @@ impl SandboxBackend for NamespaceSandboxBackend {
         let world_arc = self.get_world(world_id)?;
         let mut handle = world_arc.lock().unwrap();
         handle
-            .unfreeze(Duration::from_secs(5))
+            .unfreeze(THAW_TIMEOUT)
             .map_err(|e| map_sandbox_error(world_id, e))
+    }
+
+    /// Holds the world's handle lock from before the preparations until it is thawed: an `Exec`
+    /// that comes in the meantime waits, and one that runs is over before anybody waits for this.
+    fn checkpoint_tree(
+        &self,
+        world_id: WorldId,
+        perform_syncfs: bool,
+        capture: &mut dyn TreeCapture,
+    ) -> Result<bool, BackendError> {
+        let world_arc = self.get_world(world_id)?;
+        let mut handle = world_arc.lock().unwrap();
+        capture.prepare()?;
+        let opts = if perform_syncfs && capture.needs_sync() {
+            FreezeOptions::disk_clean()
+        } else {
+            FreezeOptions::default()
+        };
+        handle
+            .freeze_and_sync(opts)
+            .map_err(|e| map_sandbox_error(world_id, e))?;
+        let _frozen = Frozen(&mut handle, world_id);
+        capture.copy()?;
+        // What needs no sync now is on disk before the frame is.
+        Ok(perform_syncfs)
     }
 
     fn destroy_world(&self, world_id: WorldId) -> Result<(), BackendError> {

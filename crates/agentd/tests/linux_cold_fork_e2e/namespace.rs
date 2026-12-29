@@ -702,7 +702,7 @@ async fn live_namespace_gateways_count_as_memory_of_the_container() {
     let Some(mut h) = E2eHarness::new() else {
         return;
     };
-    let pod = Pod::new(&(768u64 << 20).to_string());
+    let pod = Pod::new(&((768 + h.layer_workers_mib()) << 20).to_string());
     h.agentd_wrapper = pod.wrapper(true);
     h.in_container = true;
     h.world_memory_max_mib = "256";

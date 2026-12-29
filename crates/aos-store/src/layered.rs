@@ -55,6 +55,14 @@ pub(crate) fn supports(fs_magic: u64) -> bool {
     [0x5846_5342, 0xef53].contains(&fs_magic)
 }
 
+/// Whether a pool at `pool`, of which not even the directory need exist, would be made of layers.
+#[cfg(target_os = "linux")]
+pub fn is_for(pool: &Path) -> io::Result<bool> {
+    let there = pool.ancestors().find(|p| p.exists());
+    let st = nix::sys::statfs::statfs(there.unwrap_or(Path::new("/")))?;
+    Ok(supports(st.filesystem_type().0 as u64))
+}
+
 /// The file that lists the layers of a frame.
 const LIST_FILE: &str = "layers";
 const LIST_HEADER: &str = "forkloom-layers 1";

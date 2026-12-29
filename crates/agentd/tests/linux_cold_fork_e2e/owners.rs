@@ -126,7 +126,7 @@ pub(super) async fn world(c: &Channel, base: &str) -> ExecRequest {
     }
 }
 
-async fn checkpoint(c: &Channel, w: &ExecRequest) -> String {
+pub(super) async fn checkpoint(c: &Channel, w: &ExecRequest) -> String {
     WorldServiceClient::new(c.clone())
         .checkpoint(CheckpointRequest {
             world_id: w.world_id.clone(),

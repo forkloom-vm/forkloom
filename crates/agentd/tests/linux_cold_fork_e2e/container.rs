@@ -10,7 +10,7 @@ use agentd::proto::world_service_client::WorldServiceClient;
 use agentd::proto::*;
 use tonic::transport::Channel;
 
-use super::owners::{connect, done, import, sh, socket_of, tar_msgs, world};
+use super::owners::{checkpoint, connect, done, import, sh, socket_of, tar_msgs, world};
 use super::*;
 
 const MIB: u64 = 1 << 20;
@@ -105,7 +105,7 @@ async fn live_a_container_shares_its_memory_out() {
     let Some(mut h) = E2eHarness::new() else {
         return;
     };
-    let pod = Pod::new(&(768 * MIB).to_string());
+    let pod = Pod::new(&((768 + h.layer_workers_mib()) * MIB).to_string());
     h.agentd_wrapper = pod.wrapper(true);
     h.in_container = true;
     h.world_memory_max_mib = "256";
@@ -148,6 +148,9 @@ async fn live_a_container_shares_its_memory_out() {
     let b = world(&bob, &of_b).await;
     no_memory(&create(&alice, &of_a).await.unwrap_err());
     no_memory(&try_import(&alice, &tar).await.unwrap_err());
+
+    // Saving a world needs no room, or has its own.
+    checkpoint(&alice, &a).await;
 
     // One world takes all it can get. The other one does not notice.
     let hold = "echo $$ > /pid; /bin/busybox head -c 50000000 /dev/zero > /dev/shm/held; exec /bin/busybox sleep 600";
@@ -210,6 +213,7 @@ fn live_agentd_changes_nothing_where_it_is_in_no_container() {
         return;
     };
     let agentd = env!("CARGO_BIN_EXE_agentd");
+    let empty = dir_entries(&h.pool_dir);
     let refused = |memory_max: &str, namespace: bool, args: &[&str], why: &str| {
         let pod = Pod::new(memory_max);
         let mut wrapper = pod.wrapper(namespace);
@@ -237,18 +241,26 @@ fn live_agentd_changes_nothing_where_it_is_in_no_container() {
         assert!(stderr.contains(why), "expected {why:?}: {stderr}");
         assert!(!stderr.contains("mounts changed"), "{stderr}");
         assert!(!pod.0.join("init").exists() && !pod.0.join("forkloom").exists());
-        assert_eq!(fs::read_dir(&h.pool_dir).unwrap().count(), 0);
+        assert_eq!(dir_entries(&h.pool_dir), empty);
         assert!(!h.host_lock().exists());
     };
     let plenty = (8192 * MIB).to_string();
     refused(&plenty, false, &[], "not at the root of a cgroup namespace");
     refused("max", true, &[], "no memory limit");
+    let workers = h.layer_workers_mib();
+    let kept = match workers {
+        0 => String::new(),
+        n => format!(", {n} MiB for copying and deleting layers"),
+    };
     refused(
-        &(3071 * MIB).to_string(),
+        &((3071 + workers) * MIB).to_string(),
         true,
         &[],
-        "3071 MiB of memory are too little: 1024 MiB are kept for agentd, and one world or worker \
-         may use 2048 MiB",
+        &format!(
+            "{} MiB of memory are too little: 1024 MiB are kept for agentd{kept}, and one world \
+             or worker may use 2048 MiB",
+            3071 + workers
+        ),
     );
     let unlimited = ["--world-memory-max-mib", "0"];
     refused(&plenty, true, &unlimited, "needs a memory limit for worlds");

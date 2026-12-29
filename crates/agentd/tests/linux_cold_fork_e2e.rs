@@ -146,6 +146,11 @@ impl E2eHarness {
         })
     }
 
+    /// What a container needs besides for `agentd` and worlds, in MiB.
+    fn layer_workers_mib(&self) -> u64 {
+        if self.pool_fs == "btrfs" { 0 } else { 320 }
+    }
+
     /// Mount a sized tmpfs at `--tmpfs-dir` as the operator does (R-016 design §六), which turns
     /// Volatile checkpoints on. Without it `--tmpfs-dir` is a plain directory: Volatile is off and
     /// agentd runs on.

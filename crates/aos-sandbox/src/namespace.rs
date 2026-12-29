@@ -186,8 +186,7 @@ pub(crate) mod linux_impl {
             }
             if self.poisoned {
                 return Err(SandboxError::ProtocolViolation(
-                    "sandbox control transport was poisoned after an I/O or timeout error"
-                        .to_owned(),
+                    "the world is unusable after an I/O or timeout error; destroy it".to_owned(),
                 ));
             }
             Ok(())
@@ -321,7 +320,7 @@ pub(crate) mod linux_impl {
             let frozen_elapsed = match ctrl.set_freeze_and_wait(true, timeout) {
                 Ok(d) => d,
                 Err(e) => {
-                    let _ = ctrl.set_freeze_and_wait(false, timeout);
+                    self.poisoned |= ctrl.set_freeze_and_wait(false, timeout).is_err();
                     return Err(SandboxError::GuestError {
                         code: ErrorCode::FreezeTimeout,
                         message: e.to_string(),
@@ -333,7 +332,7 @@ pub(crate) mod linux_impl {
             let (syncfs_elapsed, synced_paths) = if opts.perform_syncfs {
                 let t_sync = Instant::now();
                 if let Err(e) = linux_sys::syncfs_dir_nofollow(&self.rootfs_dir) {
-                    let _ = ctrl.set_freeze_and_wait(false, timeout);
+                    self.poisoned |= ctrl.set_freeze_and_wait(false, timeout).is_err();
                     return Err(SandboxError::GuestError {
                         code: ErrorCode::SyncFailed,
                         message: format!("syncfs({:?}) failed: {e}", self.rootfs_dir),
@@ -375,6 +374,7 @@ pub(crate) mod linux_impl {
             })?;
             let ctrl = CgroupV2Controller::new(cg);
             ctrl.set_freeze_and_wait(false, timeout).map_err(|e| {
+                self.poisoned = true;
                 SandboxError::GuestError {
                     code: ErrorCode::UnfreezeFailed,
                     message: e.to_string(),

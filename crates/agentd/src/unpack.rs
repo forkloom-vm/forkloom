@@ -51,7 +51,7 @@ mod linux {
     use std::fs::File;
     use std::io::{self, Read, Write};
     use std::os::fd::{AsRawFd, OwnedFd, RawFd};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
@@ -61,8 +61,12 @@ mod linux {
     use aos_store::unpack_ipc::{
         FailKind, FromWorker, Job, MAX_FAILURE_MESSAGE, ToWorker, decode, encode, max_from_worker_frame,
     };
-    use aos_store::{OciImportOptions, OciPlanSummary, OciPlatform, StoreError, TarImportOptions, TreeStore};
+    use aos_store::layer_jobs::Copied;
+    use aos_store::{
+        OciImportOptions, OciPlanSummary, OciPlatform, StoreError, TarImportOptions, TreeStore,
+    };
     use aos_types::PersistProof;
+    use nix::sys::statvfs::statvfs;
 
     use super::UnpackSettings;
     use crate::backend::{OciImportSession, map_store_error};
@@ -115,6 +119,38 @@ mod linux {
         memory_max: u64,
         cancel: &'a AtomicBool,
         max_frame: usize,
+        space: Option<PoolSpace>,
+    }
+
+    /// On a pool of layers every byte of a tree takes up space, and workers are not limited by it.
+    struct PoolSpace {
+        pool: PathBuf,
+        /// Kept for what `agentd` and the running worlds have to write.
+        keep: u64,
+    }
+
+    impl PoolSpace {
+        fn of(store: &TreeStore) -> io::Result<Option<Self>> {
+            if store.layered().is_none() {
+                return Ok(None);
+            }
+            let pool = store.pool_root().to_path_buf();
+            let st = statvfs(&pool)?;
+            let keep = (st.blocks() * st.fragment_size() / 20).min(256 << 20);
+            Ok(Some(Self { pool, keep }))
+        }
+
+        fn check(&self) -> Result<(), BackendError> {
+            let st =
+                statvfs(&self.pool).map_err(|e| internal(format!("statvfs of the pool: {e}")))?;
+            if st.blocks_available() * st.fragment_size() < self.keep {
+                return Err(BackendError::ResourceExhausted(format!(
+                    "the pool is full: less than {} MiB are left",
+                    self.keep >> 20
+                )));
+            }
+            Ok(())
+        }
     }
 
     impl<'a> Session<'a> {
@@ -144,7 +180,15 @@ mod linux {
                 memory_max: settings.worker.memory_max,
                 cancel,
                 max_frame,
+                space: None,
             })
+        }
+
+        /// From here on, end the worker when it fills the pool.
+        fn watch_space(&mut self, store: &TreeStore) -> Result<(), BackendError> {
+            self.space =
+                PoolSpace::of(store).map_err(|e| internal(format!("statvfs of the pool: {e}")))?;
+            Ok(())
         }
 
         /// Spawn a worker on a fresh read-only open of `input` and send it `job`.
@@ -227,6 +271,10 @@ mod linux {
                         self.timeout.as_secs()
                     )));
                 }
+                if let Some(Err(e)) = self.space.as_ref().map(PoolSpace::check) {
+                    self.worker.kill();
+                    return Err(e);
+                }
                 match poll_readable(self.ipc.as_raw_fd(), (self.deadline - now).min(POLL_SLICE)) {
                     Ok(true) => {}
                     Ok(false) => continue,
@@ -239,6 +287,10 @@ mod linux {
                 // A plain `read`: no control buffer, so any fd the worker attaches is dropped.
                 match self.ipc.read(&mut buf[got..]) {
                     Ok(0) => return Err(self.ended()),
+                    // It ended before it read what we sent.
+                    Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {
+                        return Err(self.ended());
+                    }
                     Ok(n) => got += n,
                     Err(e) if matches!(e.kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock) => {}
                     Err(e) => {
@@ -320,6 +372,7 @@ mod linux {
     fn write_target(store: &TreeStore, target_name: &str, mut session: Session<'_>) -> Result<PersistProof, BackendError> {
         let staged = store.stage_tree(target_name).map_err(map_store_error)?;
         let res = (|| {
+            session.watch_space(store)?;
             session.send_write(vec![session.target(staged.path())?])?;
             match session.recv()? {
                 FromWorker::Done => session.finish(),
@@ -348,7 +401,11 @@ mod linux {
     }
 
     /// A worker that is to copy or delete the tree of a layer. It has started, and waits for it.
-    pub(crate) struct LayerWorker<'a>(Session<'a>);
+    pub(crate) struct LayerWorker<'a> {
+        session: Session<'a>,
+        /// What it reported last.
+        done: Copied,
+    }
 
     impl<'a> LayerWorker<'a> {
         pub(crate) fn start(
@@ -358,27 +415,57 @@ mod linux {
         ) -> Result<Self, BackendError> {
             let mut s = Session::spawn(settings, None, job, max_from_worker_frame(0), cancel)?;
             match s.recv()? {
-                FromWorker::Ready => Ok(Self(s)),
+                FromWorker::Ready => Ok(Self {
+                    session: s,
+                    done: Copied::default(),
+                }),
                 FromWorker::Failed { kind, message } => Err(failed(kind, &message)),
                 other => Err(unexpected(&other)),
             }
         }
 
-        pub(crate) fn target(&self, tree: &Path) -> Result<OwnedFd, BackendError> {
-            self.0.target(tree)
+        /// Delete what is in the directory `tree`, before the time runs out that it was given.
+        pub(crate) fn delete(&mut self, tree: &Path) -> Result<(), BackendError> {
+            let tree = self.session.target(tree)?;
+            self.run(vec![tree])
         }
 
-        /// Let it do its job. It is gone when this returns.
-        pub(crate) fn run(mut self, trees: Vec<OwnedFd>) -> Result<(), BackendError> {
-            self.0.send_write(trees)?;
+        /// Copy the tree `from` into the empty tree `to`, in no more than `within`, and not if it
+        /// fills the pool.
+        pub(crate) fn copy(
+            &mut self,
+            store: &TreeStore,
+            from: &Path,
+            to: &Path,
+            within: Duration,
+        ) -> Result<(), BackendError> {
+            let s = &mut self.session;
+            (s.deadline, s.timeout) = (Instant::now() + within, within);
+            s.watch_space(store)?;
+            let from = (s.worker.source_mount(from)).map_err(|e| {
+                BackendError::FailedPrecondition(format!("idmapped source mount: {e}"))
+            })?;
+            let to = s.target(to)?;
+            self.run(vec![from, to])
+        }
+
+        fn run(&mut self, trees: Vec<OwnedFd>) -> Result<(), BackendError> {
+            self.session.send_write(trees)?;
             loop {
-                match self.0.recv()? {
-                    FromWorker::Progress { .. } => {}
-                    FromWorker::Done => return self.0.finish(),
+                match self.session.recv()? {
+                    FromWorker::Progress { entries, bytes } => {
+                        self.done = Copied { entries, bytes }
+                    }
+                    FromWorker::Done => return self.session.finish(),
                     FromWorker::Failed { kind, message } => return Err(failed(kind, &message)),
                     other => return Err(unexpected(&other)),
                 }
             }
+        }
+
+        /// How far it had come when it last said so.
+        pub(crate) fn done(&self) -> Copied {
+            self.done
         }
     }
 

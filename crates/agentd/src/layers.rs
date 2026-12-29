@@ -3,18 +3,196 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use aos_sandbox::linux_sys::syncfs_dir_nofollow;
 use aos_sandbox::unpack_worker::WorkerJob;
-use aos_store::layered::Layered;
+use aos_store::layered::{Layered, UPPER_DIR};
+use aos_store::{StagedTree, StoreError, TreeStore};
+use aos_types::PersistProof;
 
-use crate::backend::map_store_error;
+use crate::backend::{TreeCapture, map_store_error};
 use crate::error::BackendError;
 use crate::unpack::{LayerWorker, UnpackSettings};
+
+/// How often who waits for their turn looks whether it is still wanted.
+const POLL: Duration = Duration::from_millis(100);
+
+/// Copying the layers of worlds, which are frozen meanwhile: a few at a time, and one of each
+/// owner. The others wait in line.
+#[derive(Debug)]
+pub struct Copies {
+    settings: UnpackSettings,
+    max: usize,
+    line: Mutex<Line>,
+    moved: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct Line {
+    next: u64,
+    /// Who waits for whom, first come first.
+    waiting: VecDeque<(u64, String)>,
+    /// The owners whose worlds are being copied.
+    copying: Vec<String>,
+}
+
+/// The right to make one copy.
+#[derive(Debug)]
+struct Turn {
+    of: Arc<Copies>,
+    owner: String,
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let mut line = self.of.lock();
+        if let Some(i) = line.copying.iter().position(|o| *o == self.owner) {
+            line.copying.swap_remove(i);
+        }
+        self.of.moved.notify_all();
+    }
+}
+
+impl Copies {
+    /// `max` at a time, each by a worker as `settings` say. Their `timeout` is how long a world may
+    /// be frozen.
+    #[must_use]
+    pub fn new(settings: UnpackSettings, max: usize) -> Self {
+        Self {
+            settings,
+            max,
+            line: Mutex::default(),
+            moved: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Line> {
+        self.line.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Wait for a turn. Owners whose world is being copied let others pass.
+    fn turn(self: &Arc<Self>, owner: &str, cancel: &AtomicBool) -> Result<Turn, BackendError> {
+        let mut line = self.lock();
+        let me = line.next;
+        line.next += 1;
+        line.waiting.push_back((me, owner.to_owned()));
+        loop {
+            let cancelled = cancel.load(Ordering::Relaxed);
+            let first = (line.waiting.iter()).find(|(_, o)| !line.copying.contains(o));
+            let mine = line.copying.len() < self.max && first.is_some_and(|(n, _)| *n == me);
+            if cancelled || mine {
+                line.waiting.retain(|(n, _)| *n != me);
+                self.moved.notify_all();
+            }
+            if cancelled {
+                return Err(map_store_error(StoreError::Cancelled));
+            }
+            if mine {
+                line.copying.push(owner.to_owned());
+                let (of, owner) = (self.clone(), owner.to_owned());
+                return Ok(Turn { of, owner });
+            }
+            let waited = self.moved.wait_timeout(line, POLL);
+            line = waited.unwrap_or_else(PoisonError::into_inner).0;
+        }
+    }
+
+    /// Make the frame object `target_name` of `owner`'s world at `world`.
+    pub(crate) fn capture<'a>(
+        self: &'a Arc<Self>,
+        store: &'a TreeStore,
+        world: &'a Path,
+        target_name: &'a str,
+        owner: &'a str,
+        cancel: &'a AtomicBool,
+    ) -> impl TreeCapture + 'a {
+        LayerCapture {
+            copies: self,
+            store,
+            world,
+            target_name,
+            owner,
+            cancel,
+            ready: None,
+            staged: None,
+        }
+    }
+}
+
+struct LayerCapture<'a> {
+    copies: &'a Arc<Copies>,
+    store: &'a TreeStore,
+    world: &'a Path,
+    target_name: &'a str,
+    owner: &'a str,
+    cancel: &'a AtomicBool,
+    /// What the copy needs; the worker goes before the turn does.
+    ready: Option<(LayerWorker<'a>, Turn)>,
+    staged: Option<StagedTree>,
+}
+
+impl TreeCapture for LayerCapture<'_> {
+    fn prepare(&mut self) -> Result<(), BackendError> {
+        let turn = self.copies.turn(self.owner, self.cancel)?;
+        let worker = LayerWorker::start(&self.copies.settings, WorkerJob::Copy, self.cancel)?;
+        self.ready = Some((worker, turn));
+        let staged = self.store.stage_checkpoint(self.world, self.target_name);
+        self.staged = Some(staged.map_err(map_store_error)?);
+        // The less there is to write back, the shorter the freeze.
+        syncfs_dir_nofollow(self.store.pool_root())
+            .map_err(|e| BackendError::Internal(format!("syncfs of the pool: {e}")))
+    }
+
+    /// The worker reads what the world wrote whether it is on disk or not.
+    fn needs_sync(&self) -> bool {
+        false
+    }
+
+    fn copy(&mut self) -> Result<(), BackendError> {
+        let (Some((mut worker, turn)), Some(staged)) = (self.ready.take(), &self.staged) else {
+            return Err(BackendError::Internal("the copy was not prepared".into()));
+        };
+        let within = self.copies.settings.timeout;
+        let copied = worker.copy(
+            self.store,
+            &self.world.join(UPPER_DIR),
+            staged.path(),
+            within,
+        );
+        let done = worker.done();
+        drop(worker);
+        drop(turn);
+        if let Err(BackendError::DeadlineExceeded(_)) = copied {
+            return Err(BackendError::DeadlineExceeded(format!(
+                "copying what this world changed took longer than {} s, for which it was frozen; it \
+                 runs on. {} files and {} MiB were copied. What helps: a pool on XFS, where files \
+                 are shared instead of copied; a longer --checkpoint-freeze-max-seconds of agentd; \
+                 fewer changes, for example `pip --no-cache-dir`",
+                within.as_secs(),
+                done.entries,
+                done.bytes >> 20
+            )));
+        }
+        copied?;
+        // `DestroyWorld` sets this before it kills and thaws the world.
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(map_store_error(StoreError::Cancelled));
+        }
+        Ok(())
+    }
+
+    fn finish(self: Box<Self>) -> Result<PersistProof, BackendError> {
+        let staged = (self.staged)
+            .ok_or_else(|| BackendError::Internal("the copy was not prepared".into()))?;
+        let sealed = staged.seal().map_err(map_store_error)?;
+        Ok(sealed.into_parts().1)
+    }
+}
 
 /// How long until what could not be deleted is tried again.
 const TRASH_RETRY: Duration = Duration::from_secs(60);
@@ -70,13 +248,86 @@ fn delete(layered: &Layered, settings: &UnpackSettings, path: &Path) -> Result<(
     }
     // The end of this process ends the worker too.
     let never = AtomicBool::new(false);
-    let worker = LayerWorker::start(settings, WorkerJob::Delete, &never)?;
-    let tree = worker.target(path)?;
-    worker.run(vec![tree])?;
+    let mut worker = LayerWorker::start(settings, WorkerJob::Delete, &never)?;
+    worker.delete(path)?;
+    drop(worker);
     match layered.delete_empty(path).map_err(map_store_error)? {
         true => Ok(()),
         false => Err(BackendError::Internal(
             "the worker left something behind".to_owned(),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use aos_sandbox::unpack_worker::UnpackWorkerConfig;
+
+    use super::*;
+
+    fn copies(max: usize) -> Arc<Copies> {
+        let worker = UnpackWorkerConfig {
+            worker_bin: PathBuf::new(),
+            cgroup_root: PathBuf::new(),
+            epoch: 1,
+            memory_max: 0,
+            memory_total: None,
+            spawn_timeout: Duration::ZERO,
+        };
+        let timeout = Duration::ZERO;
+        Arc::new(Copies::new(UnpackSettings { worker, timeout }, max))
+    }
+
+    /// Waits for a turn as `owner`, and is in line already.
+    fn wait(
+        of: &Arc<Copies>,
+        owner: &str,
+        name: &'static str,
+        out: &mpsc::Sender<(&'static str, Result<Turn, BackendError>)>,
+    ) -> Arc<AtomicBool> {
+        let before = of.lock().next;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (of2, owner, out, cancel2) =
+            (of.clone(), owner.to_owned(), out.clone(), cancel.clone());
+        std::thread::spawn(move || out.send((name, of2.turn(&owner, &cancel2))));
+        while of.lock().next == before {
+            std::thread::yield_now();
+        }
+        cancel
+    }
+
+    #[test]
+    fn turns_go_round_by_order_and_owner() {
+        let of = copies(2);
+        let go = AtomicBool::new(false);
+        let a1 = of.turn("a", &go).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let next = || rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let nobody = || rx.recv_timeout(Duration::from_millis(300)).unwrap_err();
+        wait(&of, "a", "a2", &tx);
+        nobody();
+        // Passes the one who may not have the free place.
+        wait(&of, "b", "b1", &tx);
+        let (name, b1) = next();
+        assert_eq!(name, "b1");
+        let given_up = wait(&of, "c", "c1", &tx);
+        wait(&of, "d", "d1", &tx);
+        nobody();
+        given_up.store(true, Ordering::Relaxed);
+        let (name, c1) = next();
+        assert!(name == "c1" && c1.is_err());
+        // First come, first served.
+        drop(a1);
+        let (name, a2) = next();
+        assert!(name == "a2" && a2.is_ok());
+        nobody();
+        drop(b1);
+        let (name, d1) = next();
+        assert!(name == "d1" && d1.is_ok());
+        drop((a2, d1));
+        let line = of.lock();
+        assert!(line.waiting.is_empty() && line.copying.is_empty());
     }
 }

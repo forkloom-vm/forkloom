@@ -13,7 +13,12 @@ fn exec(aos: &Path, h: &E2eHarness, (wid, fence): &(String, String), script: &st
         .wait_with_output()
         .unwrap();
     let text = |b: &[u8]| String::from_utf8_lossy(b).trim().to_owned();
-    assert!(out.status.success(), "{script}: {}", text(&out.stderr));
+    let status = out.status;
+    assert!(
+        status.success(),
+        "{status}: {script}: {}",
+        text(&out.stderr)
+    );
     text(&out.stdout)
 }
 
@@ -90,4 +95,504 @@ fn live_worlds_on_xfs_share_a_layer_and_leave_nothing() {
 #[test]
 fn live_worlds_on_ext4_share_a_layer_and_leave_nothing() {
     worlds_share_a_layer_and_leave_nothing("ext4");
+}
+
+/// Where the cgroups of worlds and of the workers that copy them are.
+struct Cgroups {
+    worlds: PathBuf,
+    workers: PathBuf,
+}
+
+impl Cgroups {
+    fn of(h: &E2eHarness) -> Self {
+        let (worlds, workers) = (h.cgroup_root.clone(), h.cgroup_root.clone());
+        Self { worlds, workers }
+    }
+
+    fn below(root: &Path, prefix: &str) -> Vec<PathBuf> {
+        let epochs = fs::read_dir(root).into_iter().flatten().flatten();
+        let all = epochs.flat_map(|e| fs::read_dir(e.path()).into_iter().flatten().flatten());
+        all.map(|e| e.path())
+            .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with(prefix))
+            .collect()
+    }
+
+    fn world(&self, wid: &str) -> PathBuf {
+        Self::below(&self.worlds, &format!("w-{wid}")).remove(0)
+    }
+
+    /// Stop the worker that copies the frozen world `wid` for the checkpoint `cp`.
+    fn hold(&self, wid: &str, cp: &mut Child) -> (Thaw, PathBuf) {
+        let world = self.world(wid);
+        wait_until("the world frozen", 60, || {
+            assert!(cp.try_wait().unwrap().is_none(), "over before it was seen");
+            is_frozen(&world)
+        });
+        let worker = Self::below(&self.workers, "u-").remove(0);
+        let thaw = Thaw(worker.join("cgroup.freeze"));
+        fs::write(&thaw.0, "1").unwrap();
+        wait_until("the worker frozen", 5, || is_frozen(&worker));
+        assert!(!pids(&worker).is_empty() && is_frozen(&world), "too late");
+        (thaw, worker)
+    }
+}
+
+fn is_frozen(cgroup: &Path) -> bool {
+    let events = fs::read_to_string(cgroup.join("cgroup.events"));
+    events.is_ok_and(|e| e.contains("frozen 1"))
+}
+
+fn pids(cgroup: &Path) -> Vec<String> {
+    let procs = fs::read_to_string(cgroup.join("cgroup.procs")).unwrap();
+    procs.lines().map(str::to_owned).collect()
+}
+
+/// So many files that the copy can be stopped in the middle.
+const MANY_FILES: &str = "i=0; while [ $i -lt 30 ]; do mkdir -p /workspace/many/$i; j=0; \
+    while [ $j -lt 1000 ]; do : > /workspace/many/$i/$j; j=$((j+1)); done; i=$((i+1)); done";
+
+fn large_world(aos: &Path, h: &E2eHarness, base: &str, ttl_ms: &str) -> (String, String) {
+    let w = create_world(aos, h, base, ttl_ms);
+    exec(aos, h, &w, MANY_FILES);
+    w
+}
+
+fn refused(cp: Child) -> String {
+    let out = cp.wait_with_output().unwrap();
+    assert!(!out.status.success(), "a frame was made");
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+fn destroy(aos: &Path, h: &E2eHarness, (wid, fence): &(String, String)) {
+    let args = ["world", "destroy", wid, "--fence", fence];
+    let (ok, _, err) = run_aos(aos, &h.sock_path, &args);
+    assert!(ok, "{err}");
+}
+
+/// Nothing but these frames, and what they and `worlds` worlds are made of.
+fn assert_only(h: &E2eHarness, frames: usize, worlds: usize, what: &str) {
+    assert_eq!(names(h, "objects").len(), frames, "{what}");
+    assert_eq!(names(h, "worlds").len(), worlds, "{what}");
+    wait_until(what, 60, || {
+        names(h, "staging").is_empty() && names(h, "trash").is_empty()
+    });
+}
+
+/// The frame is what was there at one moment. Commands wait for that, processes just stand still.
+fn a_checkpoint_is_one_moment_of_the_world(pool_fs: &str) {
+    use std::os::unix::fs::MetadataExt;
+    let Some(mut h) = E2eHarness::with_pool(pool_fs) else {
+        return;
+    };
+    let aos = build_aos();
+    let tar = prepare_clean_rootfs_tar(&h.base_dir);
+    let more = h.base_dir.join("more");
+    fs::create_dir_all(more.join("theirs")).unwrap();
+    fs::write(more.join("theirs/f"), "before").unwrap();
+    fs::write(more.join("theirs/gone"), "").unwrap();
+    fs::write(more.join("theirs/s"), "").unwrap();
+    let mut append = Command::new("tar");
+    append
+        .args(["--mode=a+rwx", "--format=ustar", "-rf"])
+        .arg(&tar);
+    append.arg("-C").arg(&more).arg("theirs");
+    assert!(append.status().unwrap().success());
+    h.start_agentd(&PathBuf::from(env!("CARGO_BIN_EXE_agentd")));
+    let import = ["--json", "frame", "import", tar.to_str().unwrap()];
+    let (ok, out, err) = run_aos(&aos, &h.sock_path, &import);
+    assert!(ok, "{err}");
+    let base = json_of(&out)["frame_id"].as_str().unwrap().to_owned();
+    // Files of someone else, to be changed in a world. `ImportTar` makes them all root's.
+    let layer = h
+        .pool_dir
+        .join("layers")
+        .join(&names(&h, "layers")[0])
+        .join("t/theirs");
+    for path in [layer.join("f"), layer] {
+        std::os::unix::fs::chown(path, Some(1000), Some(1001)).unwrap();
+    }
+
+    let w = large_world(&aos, &h, &base, "600000");
+    let change = "set -e; B=/bin/busybox; echo -n after > /theirs/f; rm /theirs/gone /bin/hostname
+        $B truncate -s 1000000000 /workspace/sparse; echo end >> /workspace/sparse
+        $B ln /theirs/f /theirs/link; mkdir /workspace/closed; echo x > /workspace/closed/f
+        $B chmod 0 /workspace/closed/f /workspace/closed; $B chmod 4711 /workspace/app.txt; $B chmod 555 /";
+    exec(&aos, &h, &w, change);
+    let count = "n=0; while :; do n=$((n+1)); echo $n > /workspace/count.new; \
+                 /bin/busybox mv /workspace/count.new /workspace/count; done";
+    let args = [
+        "world", "exec", &w.0, "--fence", &w.1, "--detach", "--", "/bin/sh", "-c", count,
+    ];
+    let (ok, _, err) = run_aos(&aos, &h.sock_path, &args);
+    assert!(ok, "{err}");
+    let live = h
+        .pool_dir
+        .join(format!("worlds/w-{}/up/workspace/count", w.0));
+    wait_until("the process counts", 10, || live.exists());
+
+    let mut cp = spawn_checkpoint(&aos, &h, &w.0, &w.1, "durable");
+    let (thaw, _) = Cgroups::of(&h).hold(&w.0, &mut cp);
+    let then = fs::read_to_string(&live).unwrap();
+    let mut late = spawn_exec(&aos, &h, &w.0, &w.1, "echo late > /workspace/late");
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(fs::read_to_string(&live).unwrap(), then);
+    assert!(late.try_wait().unwrap().is_none() && cp.try_wait().unwrap().is_none());
+    drop(thaw);
+    let frame = checkpoint_frame(cp);
+    assert!(late.wait().unwrap().success());
+    wait_until("the process counts on", 10, || {
+        fs::read_to_string(&live).is_ok_and(|n| n != then)
+    });
+    assert_only(&h, 2, 1, "after the checkpoint");
+
+    let fork = create_world(&aos, &h, &frame, "600000");
+    assert_eq!(exec(&aos, &h, &fork, "cat /workspace/count"), then.trim());
+    let same = "B=/bin/busybox; $B test ! -e /workspace/late || exit 1
+        [ $($B find /workspace/many -type f | $B wc -l) = 30000 ] || exit 2
+        [ $(cat /theirs/f) = after ] && [ $(cat /theirs/link) = after ] || exit 3
+        $B test ! -e /theirs/gone -a ! -e /bin/hostname || exit 4
+        [ $($B stat -c %u:%g:%a:%h /theirs/f) = 1000:1001:777:2 ] || exit 5
+        [ $($B stat -c %u:%g:%a /theirs) = 1000:1001:777 ] || exit 6
+        [ $($B stat -c %s:%b /workspace/sparse) != 1000000004:0 ] || exit 7
+        [ $($B stat -c %b /workspace/sparse) -lt 1000 ] || exit 8
+        [ $($B stat -c %s /workspace/sparse) = 1000000004 ] || exit 9
+        [ $($B stat -c %a /workspace/closed /workspace/app.txt / | $B tr '\\n' ' ' | $B tr -d ' ') = 04711555 ] || exit 10";
+    exec(&aos, &h, &fork, same);
+    // Two frames share the first layer; what was copied is a second one.
+    assert_eq!(names(&h, "layers").len(), 2);
+    assert_eq!(
+        fs::metadata(h.pool_dir.join("layers")).unwrap().mode() & 0o77,
+        0
+    );
+    destroy(&aos, &h, &fork);
+    destroy(&aos, &h, &w);
+    for f in [&base, &frame] {
+        let (ok, _, err) = run_aos(&aos, &h.sock_path, &["frame", "delete", f]);
+        assert!(ok, "{err}");
+    }
+    wait_until("the frames deleted", 60, || names(&h, "layers").is_empty());
+    assert_only(&h, 0, 0, "in the end");
+}
+
+#[test]
+fn live_a_checkpoint_on_xfs_is_one_moment_of_the_world() {
+    a_checkpoint_is_one_moment_of_the_world("xfs");
+}
+
+#[test]
+fn live_a_checkpoint_on_ext4_is_one_moment_of_the_world() {
+    a_checkpoint_is_one_moment_of_the_world("ext4");
+}
+
+/// Whatever ends a copy: the world runs on, and there is nothing of the frame.
+fn a_checkpoint_that_fails_leaves_nothing(pool_fs: &str) {
+    let Some(mut h) = E2eHarness::with_pool(pool_fs) else {
+        return;
+    };
+    let agentd = PathBuf::from(env!("CARGO_BIN_EXE_agentd"));
+    let (aos, base) = start_with_base_frame(&mut h);
+    h.start_agentd_with(&agentd, &["--checkpoint-freeze-max-seconds", "5"]);
+    let cgroups = Cgroups::of(&h);
+    let w = large_world(&aos, &h, &base, "600000");
+    let check = |h: &E2eHarness, what: &str| {
+        assert!(!is_frozen(&cgroups.world(&w.0)), "{what}");
+        exec(&aos, h, &w, "echo x > /workspace/again");
+        assert_only(h, 1, 1, what);
+        assert_eq!(names(h, "layers").len(), 1, "{what}");
+    };
+
+    let mut cp = spawn_checkpoint(&aos, &h, &w.0, &w.1, "durable");
+    let (thaw, worker) = cgroups.hold(&w.0, &mut cp);
+    fs::write(worker.join("cgroup.kill"), "1").unwrap();
+    let err = refused(cp);
+    assert!(err.contains("worker ended without a reply"), "{err}");
+    drop(thaw);
+    check(&h, "worker killed");
+
+    let mut cp = spawn_checkpoint(&aos, &h, &w.0, &w.1, "durable");
+    let (thaw, _) = cgroups.hold(&w.0, &mut cp);
+    let err = refused(cp);
+    for part in [
+        "longer than 5 s",
+        "it runs on",
+        "files and",
+        "--checkpoint-freeze-max-seconds",
+    ] {
+        assert!(err.contains(part), "{part}: {err}");
+    }
+    drop(thaw);
+    check(&h, "too slow");
+
+    let mut cp = spawn_checkpoint(&aos, &h, &w.0, &w.1, "durable");
+    let (thaw, _) = cgroups.hold(&w.0, &mut cp);
+    let st = nix::sys::statvfs::statvfs(&h.pool_dir).unwrap();
+    let left = st.blocks_available() * st.fragment_size() - (50 << 20);
+    let filler = h.pool_dir.join("staging/filler");
+    let fill = Command::new("fallocate")
+        .arg("-l")
+        .arg(left.to_string())
+        .arg(&filler)
+        .status();
+    assert!(fill.unwrap().success());
+    let err = refused(cp);
+    assert!(err.contains("the pool is full"), "{err}");
+    drop(thaw);
+    fs::remove_file(filler).unwrap();
+    check(&h, "pool full");
+
+    // Nobody waits for a copy of a world that is to go, or for an agentd that is to end.
+    let gone = large_world(&aos, &h, &base, "600000");
+    let mut cp = spawn_checkpoint(&aos, &h, &gone.0, &gone.1, "durable");
+    let (thaw, _) = cgroups.hold(&gone.0, &mut cp);
+    let start = std::time::Instant::now();
+    destroy(&aos, &h, &gone);
+    assert!(
+        start.elapsed() < Duration::from_secs(4),
+        "waited for the copy"
+    );
+    let err = refused(cp);
+    assert!(err.contains("not running"), "{err}");
+    drop(thaw);
+    check(&h, "world destroyed");
+
+    let mut cp = spawn_checkpoint(&aos, &h, &w.0, &w.1, "durable");
+    let (thaw, _) = cgroups.hold(&w.0, &mut cp);
+    let daemon = h.daemon.as_mut().unwrap();
+    let start = std::time::Instant::now();
+    let term = Command::new("kill").arg(daemon.id().to_string()).status();
+    assert!(term.unwrap().success());
+    daemon.wait().unwrap();
+    assert!(
+        start.elapsed() < Duration::from_secs(4),
+        "waited for the copy"
+    );
+    refused(cp);
+    drop(thaw);
+    assert!(names(&h, "staging").is_empty(), "not cleaned up");
+    h.start_agentd(&agentd);
+    assert_only(&h, 1, 0, "told to end");
+
+    let w = large_world(&aos, &h, &base, "600000");
+    let mut cp = spawn_checkpoint(&aos, &h, &w.0, &w.1, "durable");
+    let (_thaw, worker) = cgroups.hold(&w.0, &mut cp);
+    let pid = pids(&worker).remove(0);
+    h.stop_agentd();
+    refused(cp);
+    h.start_agentd(&agentd);
+    assert_only(&h, 1, 0, "killed");
+    assert!(!worker.exists() && !Path::new("/proc").join(pid).exists());
+    assert_eq!(names(&h, "layers").len(), 1);
+}
+
+#[test]
+fn live_a_checkpoint_on_xfs_that_fails_leaves_nothing() {
+    a_checkpoint_that_fails_leaves_nothing("xfs");
+}
+
+#[test]
+fn live_a_checkpoint_on_ext4_that_fails_leaves_nothing() {
+    a_checkpoint_that_fails_leaves_nothing("ext4");
+}
+
+/// Owners that keep their worlds or the copying busy do not keep others from it.
+#[test]
+fn live_checkpoints_of_layers_wait_in_line() {
+    let Some(mut h) = E2eHarness::with_pool("xfs") else {
+        return;
+    };
+    let agentd = PathBuf::from(env!("CARGO_BIN_EXE_agentd"));
+    let (aos, base) = start_with_base_frame(&mut h);
+    let cgroups = Cgroups::of(&h);
+    let as_owner = |h: &E2eHarness, owner: &str, args: &[&str]| {
+        let mut all = vec!["--json"];
+        all.extend_from_slice(args);
+        let (ok, out, err) = run_aos_as(owner, &aos, &h.sock_path, &all);
+        assert!(ok, "{owner} {args:?}: {err}");
+        out
+    };
+    let spawn_as = |h: &E2eHarness, owner: &str, args: &[&str]| {
+        let mut cmd = Command::new(&aos);
+        cmd.arg("--socket")
+            .arg(&h.sock_path)
+            .args(["--owner", owner])
+            .args(args);
+        cmd.stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let tar = h.base_dir.join("rootfs.tar");
+    let world_of = |h: &E2eHarness, owner: &str| {
+        let out = as_owner(h, owner, &["frame", "import", tar.to_str().unwrap()]);
+        let frame = json_of(&out)["frame_id"].as_str().unwrap().to_owned();
+        let args = [
+            "world",
+            "create",
+            "--base",
+            &frame,
+            "--lease-ttl-ms",
+            "600000",
+        ];
+        let w = json_of(&as_owner(h, owner, &args));
+        let id = w["world_id"].as_str().unwrap().to_owned();
+        (id, w["fencing_token"].as_u64().unwrap().to_string())
+    };
+    drop(base);
+
+    // Both could copy at a time, but wait for a command of their own world.
+    let (a, b, c) = (world_of(&h, "a"), world_of(&h, "b"), world_of(&h, "c"));
+    let mut busy = Vec::new();
+    for (owner, w) in [("a", &a), ("b", &b)] {
+        let sleep = [
+            "world",
+            "exec",
+            &w.0,
+            "--fence",
+            &w.1,
+            "--",
+            "/bin/busybox",
+            "sleep",
+            "8",
+        ];
+        busy.push(spawn_as(&h, owner, &sleep));
+        let exec = cgroups.world(&w.0).join("exec");
+        wait_until("a command runs", 10, || {
+            exec.exists() && !pids(&exec).is_empty()
+        });
+        busy.push(spawn_as(
+            &h,
+            owner,
+            &["world", "checkpoint", &w.0, "--fence", &w.1],
+        ));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    as_owner(&h, "c", &["world", "checkpoint", &c.0, "--fence", &c.1]);
+    for child in &mut busy {
+        assert!(child.try_wait().unwrap().is_none(), "it was not busy");
+    }
+    for child in busy {
+        assert!(child.wait_with_output().unwrap().status.success());
+    }
+
+    // One at a time.
+    h.start_agentd_with(&agentd, &["--max-concurrent-copies", "1"]);
+    let (a, b, c) = (world_of(&h, "a"), world_of(&h, "b"), world_of(&h, "c"));
+    for w in [&a, &c] {
+        let owner = if w == &a { "a" } else { "c" };
+        let args = [
+            "world", "exec", &w.0, "--fence", &w.1, "--", "/bin/sh", "-c", MANY_FILES,
+        ];
+        as_owner(&h, owner, &args);
+    }
+    let mut first = spawn_as(&h, "a", &["world", "checkpoint", &a.0, "--fence", &a.1]);
+    let (thaw, _) = cgroups.hold(&a.0, &mut first);
+    let second = spawn_as(&h, "b", &["world", "checkpoint", &b.0, "--fence", &b.1]);
+    std::thread::sleep(Duration::from_millis(500));
+    let mut third = spawn_as(&h, "c", &["world", "checkpoint", &c.0, "--fence", &c.1]);
+    std::thread::sleep(Duration::from_millis(500));
+    // It waits, but is not frozen for that.
+    assert!(!is_frozen(&cgroups.world(&b.0)) && !is_frozen(&cgroups.world(&c.0)));
+    assert_eq!(Cgroups::below(&cgroups.workers, "u-").len(), 1);
+    let start = std::time::Instant::now();
+    as_owner(&h, "b", &["world", "destroy", &b.0, "--fence", &b.1]);
+    assert!(
+        start.elapsed() < Duration::from_secs(4),
+        "waited for its turn"
+    );
+    let err = refused(second);
+    assert!(err.contains("not running"), "{err}");
+    assert!(third.try_wait().unwrap().is_none());
+    drop(thaw);
+    for child in [first, third] {
+        assert!(child.wait_with_output().unwrap().status.success());
+    }
+}
+
+/// A checkpoint is as good as the lease it was begun with, but keeps nobody's world alive.
+#[test]
+fn live_a_lease_that_ends_during_a_copy_ends_the_world_after_it() {
+    let Some(mut h) = E2eHarness::with_pool("xfs") else {
+        return;
+    };
+    let (aos, base) = start_with_base_frame(&mut h);
+    let cgroups = Cgroups::of(&h);
+    let w = large_world(&aos, &h, &base, "3000");
+    let mut cp = spawn_checkpoint(&aos, &h, &w.0, &w.1, "durable");
+    let (thaw, _) = cgroups.hold(&w.0, &mut cp);
+    std::thread::sleep(Duration::from_secs(5));
+    assert!(cp.try_wait().unwrap().is_none());
+    drop(thaw);
+    let frame = checkpoint_frame(cp);
+    wait_until("the world reaped", 20, || names(&h, "worlds").is_empty());
+    let fork = create_world(&aos, &h, &frame, "600000");
+    exec(&aos, &h, &fork, "ls /workspace/many/29/999");
+}
+
+/// Each checkpoint adds a layer, until the kernel could not mount them.
+#[test]
+fn live_a_world_has_a_limited_number_of_layers() {
+    let Some(mut h) = E2eHarness::with_pool("xfs") else {
+        return;
+    };
+    let (aos, mut frame) = start_with_base_frame(&mut h);
+    for n in 2..=64 {
+        let w = create_world(&aos, &h, &frame, "600000");
+        exec(&aos, &h, &w, &format!("echo {n} >> /workspace/app.txt"));
+        frame = checkpoint_as(&aos, &h, &w.0, &w.1, "durable");
+        destroy(&aos, &h, &w);
+    }
+    let w = create_world(&aos, &h, &frame, "600000");
+    let lines = exec(&aos, &h, &w, "/bin/busybox wc -l < /workspace/app.txt");
+    assert_eq!(lines, "64");
+    let err = refused(spawn_checkpoint(&aos, &h, &w.0, &w.1, "durable"));
+    assert!(err.contains("64 levels deep"), "{err}");
+    exec(&aos, &h, &w, ":");
+    assert_only(&h, 64, 1, "refused");
+}
+
+/// The frame is whole when the world cannot go on.
+#[test]
+fn live_a_world_that_does_not_thaw_is_unusable_but_its_frame_is_not() {
+    let Some(mut h) = E2eHarness::with_pool("xfs") else {
+        return;
+    };
+    let pod = container::Pod::new(&(4096u64 << 20).to_string());
+    h.agentd_wrapper = pod.wrapper(true);
+    h.in_container = true;
+    let aos = build_aos();
+    let tar = prepare_clean_rootfs_tar(&h.base_dir);
+    #[rustfmt::skip]
+    let flags = [
+        "--container-cgroup", "--agentd-memory-reserve-mib", "512",
+        "--unpack-memory-max-mib", "512", "--materialize-memory-max-mib", "512",
+    ];
+    h.start_agentd_with(&PathBuf::from(env!("CARGO_BIN_EXE_agentd")), &flags);
+    let import = ["--json", "frame", "import", tar.to_str().unwrap()];
+    let (ok, out, err) = run_aos(&aos, &h.sock_path, &import);
+    assert!(ok, "{err}");
+    let base = json_of(&out)["frame_id"].as_str().unwrap().to_owned();
+    let cgroups = Cgroups {
+        worlds: pod.0.join("forkloom"),
+        workers: pod.0.join("workers"),
+    };
+    let w = large_world(&aos, &h, &base, "600000");
+    let mut cp = spawn_checkpoint(&aos, &h, &w.0, &w.1, "durable");
+    let (thaw, _) = cgroups.hold(&w.0, &mut cp);
+    // With the parent frozen, thawing the world does nothing.
+    let all = Thaw(cgroups.worlds.join("cgroup.freeze"));
+    fs::write(&all.0, "1").unwrap();
+    drop(thaw);
+    let frame = checkpoint_frame(cp);
+    drop(all);
+    let out = spawn_exec(&aos, &h, &w.0, &w.1, ":")
+        .wait_with_output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && err.contains("destroy it"), "{err}");
+    let err = refused(spawn_checkpoint(&aos, &h, &w.0, &w.1, "durable"));
+    assert!(err.contains("destroy it"), "{err}");
+    destroy(&aos, &h, &w);
+    let fork = create_world(&aos, &h, &frame, "600000");
+    exec(&aos, &h, &fork, "ls /workspace/many/29/999");
+    assert_only(&h, 2, 1, "in the end");
 }
