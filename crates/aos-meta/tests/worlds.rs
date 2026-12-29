@@ -19,6 +19,88 @@ fn world_req(base: FrameId, pairs: &[(&str, &str)]) -> CreateWorldRequest {
     }
 }
 
+fn frame_of(e: &mut MetaEngine, base: FrameId, w: WorldFence) -> aos_meta::PreparedFrame {
+    let req = PrepareFrameRequest {
+        owner: "alice".into(),
+        durability: FrameDurability::Durable,
+        parent: Some(base),
+        object_kinds: vec![ObjectKind::DiskImage],
+        labels: labels(&[]),
+        source_world: Some(w),
+    };
+    e.prepare_frame(&req, None).unwrap()
+}
+
+/// A checkpoint that takes longer than the lease is committed; everything else still finds the
+/// lease expired, and so does a commit once the checkpoint is over.
+#[test]
+fn a_checkpoint_in_progress_outlives_the_lease_for_its_commit_only() {
+    let (h, mut e, base) = setup("checkpoint-lease");
+    let w = e.create_world(&world_req(base, &[]), None).unwrap();
+    let (id, token) = (w.world_id, w.fencing_token);
+    let fence = || WorldFence {
+        world_id: id,
+        token,
+    };
+    let expired = |r: Result<(), MetaError>| {
+        assert!(matches!(r, Err(MetaError::WorldNotRunning(w)) if w == id));
+    };
+    let frames = [0; 2].map(|_| {
+        let p = frame_of(&mut e, base, fence());
+        let bundle = h.produce(&p, boot_a());
+        let mut req = Harness::commit_req(p.frame_id, "alice");
+        req.fence = Some(token);
+        (req, bundle)
+    });
+    e.begin_checkpoint(id, "alice", token).unwrap();
+    h.clock.advance(1_000);
+
+    expired(e.check_world_mutation(id, "alice", token));
+    expired(e.renew_world_lease(id, "alice", token).map(drop));
+    expired(e.acquire_world_fence(id, "alice").map(drop));
+    expired(e.begin_checkpoint(id, "alice", token));
+    let [(first, bundle), (second, late)] = frames;
+    e.commit_frame(&first, bundle, None).unwrap();
+    e.end_checkpoint(id);
+    expired(e.commit_frame(&second, late, None).map(drop));
+    assert_eq!(e.expire_idle_world_leases(|_| false).unwrap(), [id]);
+    e.end_checkpoint(id);
+}
+
+/// A world taken over, or ended, while it was copied: its frame is refused.
+#[test]
+fn a_checkpoint_in_progress_does_not_survive_a_takeover_or_the_end_of_the_world() {
+    let (h, mut e, base) = setup("checkpoint-takeover");
+    for taken_over in [true, false] {
+        let w = e.create_world(&world_req(base, &[]), None).unwrap();
+        let (id, token) = (w.world_id, w.fencing_token);
+        let p = frame_of(
+            &mut e,
+            base,
+            WorldFence {
+                world_id: id,
+                token,
+            },
+        );
+        let bundle = h.produce(&p, boot_a());
+        e.begin_checkpoint(id, "alice", token).unwrap();
+        if taken_over {
+            e.acquire_world_fence(id, "alice").unwrap();
+        } else {
+            e.destroy_world(id, "alice", token, None).unwrap();
+        }
+        let mut req = Harness::commit_req(p.frame_id, "alice");
+        req.fence = Some(token);
+        let refused = e.commit_frame(&req, bundle, None).unwrap_err();
+        let as_expected = if taken_over {
+            matches!(refused, MetaError::FencedOut { .. })
+        } else {
+            matches!(refused, MetaError::WorldNotRunning(_))
+        };
+        assert!(as_expected, "{refused}");
+    }
+}
+
 fn setup(tag: &str) -> (Harness, MetaEngine, FrameId) {
     let h = Harness::new(tag);
     let (mut e, _) = h.open(boot_a());

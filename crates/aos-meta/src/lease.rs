@@ -29,6 +29,8 @@ pub(crate) struct WorldLease {
     token: FencingToken,
     ttl: Duration,
     expires_at: Instant,
+    /// See [`MetaEngine::begin_checkpoint`].
+    checkpointing: bool,
 }
 
 /// In-memory view of a pin lease.
@@ -217,6 +219,7 @@ impl MetaEngine {
                 token: rec.fencing_token,
                 ttl,
                 expires_at: self.clock.now_instant() + ttl,
+                checkpointing: false,
             },
         );
         Ok(rec)
@@ -284,10 +287,34 @@ impl MetaEngine {
         owner: &str,
         token: FencingToken,
     ) -> Result<&WorldLease> {
+        self.lease(world, owner, token, |l| {
+            l.expires_at > self.clock.now_instant()
+        })
+    }
+
+    /// Like [`Self::live_lease`], but a checkpoint in progress keeps the lease alive.
+    pub(crate) fn lease_for_commit(
+        &self,
+        world: WorldId,
+        owner: &str,
+        token: FencingToken,
+    ) -> Result<&WorldLease> {
+        self.lease(world, owner, token, |l| {
+            l.checkpointing || l.expires_at > self.clock.now_instant()
+        })
+    }
+
+    fn lease(
+        &self,
+        world: WorldId,
+        owner: &str,
+        token: FencingToken,
+        alive: impl Fn(&&WorldLease) -> bool,
+    ) -> Result<&WorldLease> {
         let lease = self
             .world_leases
             .get(&world)
-            .filter(|l| l.expires_at > self.clock.now_instant())
+            .filter(alive)
             .ok_or(MetaError::WorldNotRunning(world))?;
         check_owner(|| format!("world {world}"), &lease.owner, owner)?;
         if token != lease.token {
@@ -298,6 +325,29 @@ impl MetaEngine {
             });
         }
         Ok(lease)
+    }
+
+    /// Until [`Self::end_checkpoint`], [`Self::commit_frame`] accepts a frame of this world even
+    /// if the lease has run out since: copying the world may take longer than the lease. Owner,
+    /// token and state are still checked, and nothing else about the lease changes. Pure memory.
+    pub fn begin_checkpoint(
+        &mut self,
+        world: WorldId,
+        owner: &str,
+        token: FencingToken,
+    ) -> Result<()> {
+        self.live_lease(world, owner, token)?;
+        if let Some(l) = self.world_leases.get_mut(&world) {
+            l.checkpointing = true;
+        }
+        Ok(())
+    }
+
+    /// Undo [`Self::begin_checkpoint`]; does nothing if the world is gone.
+    pub fn end_checkpoint(&mut self, world: WorldId) {
+        if let Some(l) = self.world_leases.get_mut(&world) {
+            l.checkpointing = false;
+        }
     }
 
     /// Check that `(owner, token)` may mutate a running world. Pure memory.

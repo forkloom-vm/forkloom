@@ -813,7 +813,7 @@ impl MetaEngine {
                 if !wr.state.is_running() {
                     return Err(MetaError::WorldNotRunning(w));
                 }
-                self.live_lease(w, &req.owner, token)?;
+                self.lease_for_commit(w, &req.owner, token)?;
             }
             if durability == FrameDurability::Volatile && boot_id != self.boot {
                 return Err(MetaError::StaleBoot {
