@@ -346,6 +346,11 @@ impl TreeStore {
         self.layered().map(|l| l.world(path)).transpose()
     }
 
+    /// The layers of `frame` in a pool of layers. They stay as long as this is held.
+    pub fn frame_layers(&self, frame: &SubvolHandle) -> Result<HeldLayers> {
+        self.layers()?.hold(frame.path())
+    }
+
     /// Canonical path for a `ManagedObject` under `pool_root/objects/`.
     #[must_use]
     pub fn object_path(&self, obj: &ManagedObject) -> PathBuf {

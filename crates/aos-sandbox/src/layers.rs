@@ -9,11 +9,11 @@ use std::fs::{self, File, Permissions};
 use std::io::{self, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use aos_store::layered::{
-    LAYERS_DIR, MOUNT_DIR, PROBE_PREFIX, TREE_DIR, UPPER_DIR, WORK_DIR, WorldLayers,
+    HeldLayers, LAYERS_DIR, MOUNT_DIR, PROBE_PREFIX, TREE_DIR, UPPER_DIR, WORK_DIR, WorldLayers,
 };
 use aos_types::WorldId;
 
@@ -21,6 +21,7 @@ use crate::config::{DEFAULT_USERNS_ID_COUNT, IdMapRange};
 use crate::error::SandboxError;
 use crate::linux_sys::{self, ChildLaunchPlan, ChildStage, LayersPlan, XATTR_BUFFER};
 use crate::namespace::linux_impl::{HostIdRange, configure_userns_maps, idmap_detached_mounts};
+use crate::world_net::on_own_thread;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -144,6 +145,36 @@ fn probe_in(dir: &Path) -> Result<(), SandboxError> {
         return Err(SandboxError::spawn("probe_layers", what));
     }
     Ok(())
+}
+
+/// Run `f` with the trees of two frames of one pool. It runs on a thread with mounts of its own:
+/// this process and the host see none of them, and they are gone with it, however it ends.
+pub fn with_trees<T: Send>(
+    frames: [&HeldLayers; 2],
+    f: impl FnOnce(&Path, &Path) -> T + Send,
+) -> io::Result<T> {
+    on_own_thread("frame-trees", || {
+        linux_sys::move_to_new_mount_namespace()?;
+        // Not before: the kernel mounts no layers from another namespace.
+        let dir = File::open(frames[0].dir())?;
+        let tree = |l: &String| format!("/proc/self/fd/{}/{l}/{TREE_DIR}", dir.as_raw_fd());
+        // In a container nothing but this may be writable.
+        let tmp = Path::new("/tmp");
+        linux_sys::mount_private_tmpfs(tmp, 1)?;
+        let mount = |name: &str, frame: &HeldLayers| {
+            if let [only] = frame.names() {
+                return Ok(PathBuf::from(tree(only)));
+            }
+            let at = tmp.join(name);
+            fs::create_dir(&at)?;
+            let lower: Vec<_> = frame.names().iter().map(tree).collect();
+            let options = format!("lowerdir={},userxattr", lower.join(":"));
+            linux_sys::mount_overlay_readonly(&at, &options)?;
+            Ok::<_, io::Error>(at)
+        };
+        let (a, b) = (mount("a", frames[0])?, mount("b", frames[1])?);
+        Ok(f(&a, &b))
+    })
 }
 
 /// What a child reported before it could start its program, if anything.

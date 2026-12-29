@@ -98,7 +98,7 @@ pub(crate) fn set_up(
     // A thread of its own, because it stays in the namespace until it ends. It makes the namespace
     // itself instead of opening `netns`: children that other threads start meanwhile would have
     // a copy of that fd until their `exec`, and the file could not be unmounted for so long.
-    on_own_thread(|| {
+    on_own_thread("world-net", || {
         linux_sys::move_to_new_netns(netns).map_err(|e| at("namespace", e))?;
         load_rules(nft).map_err(|e| at("nft", e))?;
         linux_sys::create_tap(TAP, owner, HOST_MAC, HOST_ADDR, NETMASK)
@@ -125,7 +125,7 @@ pub(crate) fn set_up_loopback(
             addrs.push(*a.ip());
         }
     }
-    on_own_thread(|| {
+    on_own_thread("world-net", || {
         File::open(format!("/proc/{pid}/ns/net"))
             .and_then(|ns| linux_sys::enter_netns(&ns))
             .map_err(|e| at("namespace", e))?;
@@ -139,11 +139,14 @@ pub(crate) fn set_up_loopback(
     })
 }
 
-/// Run `f`, which moves its thread to another network namespace, on a thread that then ends.
-fn on_own_thread<T: Send>(f: impl FnOnce() -> io::Result<T> + Send) -> io::Result<T> {
+/// Run `f`, which moves its thread to another namespace, on a thread that then ends.
+pub(crate) fn on_own_thread<T: Send>(
+    name: &str,
+    f: impl FnOnce() -> io::Result<T> + Send,
+) -> io::Result<T> {
     thread::scope(|s| {
         thread::Builder::new()
-            .name("world-net".to_owned())
+            .name(name.to_owned())
             .spawn_scoped(s, f)?
             .join()
             .unwrap_or_else(|_| Err(io::Error::other("the thread panicked")))

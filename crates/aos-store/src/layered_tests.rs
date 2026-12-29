@@ -104,8 +104,9 @@ fn a_checkpoint_puts_a_layer_on_top_and_takes_none_away() {
         ["root", "up", "wk"].map(String::from).into()
     );
     let hold = |h: &SubvolHandle| p.store.layered().unwrap().hold(h.path()).unwrap();
-    assert!(hold(&base).single_tree().unwrap().join("f").is_file());
-    assert!(hold(&first).single_tree().is_none());
+    let (one, two) = (hold(&base), hold(&first));
+    assert!(one.dir().join(&one.names()[0]).join("t/f").is_file());
+    assert_eq!(two.names()[1..], *one.names());
     // Neither a second object of this name, nor a snapshot of what only a worker can read.
     let name = first.name();
     assert!(matches!(

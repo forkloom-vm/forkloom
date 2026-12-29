@@ -1666,6 +1666,18 @@ impl TreeBackend for TreeStoreBackend {
             .store
             .open_subvolume(target_path)
             .map_err(map_store_error)?;
+        #[cfg(target_os = "linux")]
+        if self.store.layered().is_some() {
+            let hold = |f| self.store.frame_layers(f).map_err(map_store_error);
+            let (base, target) = (hold(&base)?, hold(&target)?);
+            let compare = |base: &Path, target: &Path| {
+                aos_store::export_patch_cancellable(base, target, &limits.options, cancel)
+            };
+            let bundle = aos_sandbox::layers::with_trees([&base, &target], compare)
+                .map_err(|e| BackendError::Internal(format!("mounting the frames: {e}")))?
+                .map_err(map_store_error)?;
+            return render_patch(bundle, limits.max_diff_bytes);
+        }
         let bundle = self
             .store
             .export_patch_cancellable(&base, &target, &limits.options, cancel)

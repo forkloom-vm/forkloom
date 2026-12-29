@@ -106,11 +106,10 @@ impl HeldLayers {
         &self.layers
     }
 
-    /// The tree of the only layer, if there is one only.
+    /// The directory they are in.
     #[must_use]
-    pub fn single_tree(&self) -> Option<PathBuf> {
-        let [only] = &*self.layers else { return None };
-        Some(self.of.pool_root.join(LAYERS_DIR).join(only).join(TREE_DIR))
+    pub fn dir(&self) -> PathBuf {
+        self.of.dir(LAYERS_DIR)
     }
 }
 

@@ -2673,6 +2673,49 @@ pub fn move_to_new_netns(target: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Move the calling thread, and only it, into a new mount namespace for good. Nobody else sees what
+/// it mounts there, and that goes when the thread ends.
+pub fn move_to_new_mount_namespace() -> io::Result<()> {
+    // SAFETY: `unshare` takes no pointers, and which namespace a thread is in is no matter of
+    // memory safety; `mount` gets a NUL-terminated string that outlives the call.
+    let rc = unsafe {
+        match libc::unshare(libc::CLONE_NEWNS) {
+            0 => libc::mount(
+                ptr::null(),
+                c"/".as_ptr(),
+                ptr::null(),
+                libc::MS_REC | libc::MS_PRIVATE,
+                ptr::null(),
+            ),
+            rc => rc,
+        }
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Mount an overlay without an upper layer at `path`.
+pub fn mount_overlay_readonly(path: &Path, options: &str) -> io::Result<()> {
+    let path = path_cstr(path)?;
+    let options = CString::new(options)?;
+    // SAFETY: every pointer is a NUL-terminated string that outlives the call.
+    let rc = unsafe {
+        libc::mount(
+            c"overlay".as_ptr(),
+            path.as_ptr(),
+            c"overlay".as_ptr(),
+            libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+            options.as_ptr().cast::<libc::c_void>(),
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Move the calling thread, and only it, into the network namespace `netns` for good.
 pub fn enter_netns(netns: &File) -> io::Result<()> {
     // SAFETY: `netns` is open, and which namespace a thread is in is no matter of memory safety.

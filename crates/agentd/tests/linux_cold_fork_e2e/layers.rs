@@ -596,3 +596,148 @@ fn live_a_world_that_does_not_thaw_is_unusable_but_its_frame_is_not() {
     exec(&aos, &h, &fork, "ls /workspace/many/29/999");
     assert_only(&h, 2, 1, "in the end");
 }
+
+/// A patch between frames is one between what they show, whatever layers they have in common.
+fn patches_between_frames(pool_fs: &str) {
+    let Some(mut h) = E2eHarness::with_pool(pool_fs) else {
+        return;
+    };
+    let (aos, base) = start_with_base_frame(&mut h);
+    let step = |from: &str, script: &str| {
+        let w = create_world(&aos, &h, from, "600000");
+        exec(&aos, &h, &w, script);
+        let frame = checkpoint_as(&aos, &h, &w.0, &w.1, "durable");
+        destroy(&aos, &h, &w);
+        frame
+    };
+    let one = step(
+        &base,
+        "mkdir -p /workspace/d/e; echo 1 > /workspace/d/a; echo 1 > /workspace/d/e/b; \
+         echo 1 > /workspace/x; rm /workspace/app.txt",
+    );
+    // `d` is another directory now, which hides the one below it.
+    let two = step(
+        &one,
+        "rm -r /workspace/d; mkdir /workspace/d; echo 2 > /workspace/d/c; \
+         echo back > /workspace/app.txt; rm /bin/hostname",
+    );
+    let paths = |target: &str, base: &str| {
+        let p = patch(&aos, &h, target, base).unwrap();
+        let of = |e: &serde_json::Value| {
+            let text = |k: &str| e[k].as_str().unwrap().to_owned();
+            format!("{} {}", text("kind"), text("path"))
+        };
+        let mut all: Vec<_> = p["entries"].as_array().unwrap().iter().map(of).collect();
+        all.sort();
+        all
+    };
+    #[rustfmt::skip]
+    let expected: [(&str, &str, &[&str]); 6] = [
+        (&base, &base, &[]),
+        (&two, &two, &[]),
+        (&one, &base, &["add workspace/d/a", "add workspace/d/e/b", "add workspace/x", "delete workspace/app.txt"]),
+        (&two, &one, &["add workspace/app.txt", "add workspace/d/c", "delete bin/hostname", "delete workspace/d/a", "delete workspace/d/e/b"]),
+        (&two, &base, &["add workspace/d/c", "add workspace/x", "delete bin/hostname", "modify workspace/app.txt"]),
+        (&base, &two, &["add bin/hostname", "delete workspace/d/c", "delete workspace/x", "modify workspace/app.txt"]),
+    ];
+    for (target, base, all) in expected {
+        assert_eq!(paths(target, base), all, "{target} {base}");
+    }
+}
+
+#[test]
+fn live_patches_between_frames_on_xfs() {
+    patches_between_frames("xfs");
+}
+
+#[test]
+fn live_patches_between_frames_on_ext4() {
+    patches_between_frames("ext4");
+}
+
+/// Frames are mounted for a patch where nobody sees it, and even `kill -9` leaves nothing.
+#[test]
+fn live_nobody_sees_the_mounts_of_a_patch() {
+    let Some(mut h) = E2eHarness::with_pool("xfs") else {
+        return;
+    };
+    let (aos, base) = start_with_base_frame(&mut h);
+    let w = large_world(&aos, &h, &base, "600000");
+    let one = checkpoint_as(&aos, &h, &w.0, &w.1, "durable");
+    exec(&aos, &h, &w, "echo x > /workspace/many/0/0");
+    let two = checkpoint_as(&aos, &h, &w.0, &w.1, "durable");
+    destroy(&aos, &h, &w);
+
+    let proc = PathBuf::from(format!("/proc/{}", h.daemon.as_ref().unwrap().id()));
+    let mounts = |of: &Path| fs::read_to_string(of.join("mountinfo")).unwrap_or_default();
+    // Other tests come and go; this one's paths are its own.
+    let dir = h.base_dir.to_str().unwrap().to_owned();
+    let ours = |all: String| {
+        let mine = |l: &&str| l.contains(&dir) || l.contains(" - overlay ");
+        all.lines()
+            .filter(mine)
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let before = ours(mounts(&proc));
+    let trees = || {
+        let tasks = fs::read_dir(proc.join("task"))
+            .unwrap()
+            .flatten()
+            .map(|t| t.path());
+        let ours = |t: &PathBuf| {
+            fs::read_to_string(t.join("comm")).is_ok_and(|c| c.trim() == "frame-trees")
+                && mounts(t).contains(" /tmp/b ro,")
+        };
+        tasks.filter(ours).count()
+    };
+    let start = || {
+        let mut all: Vec<_> = (0..4).map(|_| spawn_patch(&aos, &h, &two, &one)).collect();
+        wait_until("frames mounted", 20, || {
+            assert!(
+                all.iter_mut().all(|p| p.try_wait().unwrap().is_none()),
+                "too late"
+            );
+            trees() == 4
+        });
+        assert_eq!(ours(mounts(&proc)), before);
+        all
+    };
+    for p in start() {
+        let entries = patch_result(p).unwrap()["entries"]
+            .as_array()
+            .unwrap()
+            .len();
+        assert_eq!(entries, 1);
+    }
+    assert_eq!(trees(), 0);
+    // `DeleteFrame` does not wait, and what is being read stays until then.
+    let running = start();
+    for f in [&one, &two] {
+        let (ok, _, err) = run_aos(&aos, &h.sock_path, &["frame", "delete", f]);
+        assert!(ok, "{err}");
+    }
+    assert_eq!((names(&h, "layers").len(), trees()), (3, 4), "too late");
+    for p in running {
+        let err = patch_result(p).unwrap_err();
+        assert!(err.contains("not found"), "{err}");
+    }
+    wait_until("the frames deleted", 60, || names(&h, "layers").len() == 1);
+
+    let w = large_world(&aos, &h, &base, "600000");
+    let one = checkpoint_as(&aos, &h, &w.0, &w.1, "durable");
+    exec(&aos, &h, &w, "echo x > /workspace/many/0/0");
+    let two = checkpoint_as(&aos, &h, &w.0, &w.1, "durable");
+    destroy(&aos, &h, &w);
+    let running: Vec<_> = (0..4).map(|_| spawn_patch(&aos, &h, &two, &one)).collect();
+    wait_until("frames mounted", 20, || trees() >= 2);
+    h.stop_agentd();
+    for p in running {
+        patch_result(p).unwrap_err();
+    }
+    assert_eq!(ours(mounts(Path::new("/proc/self"))), before);
+    // Nothing holds the pool either.
+    let umount = Command::new("umount").arg(&h.pool_dir).status().unwrap();
+    assert!(umount.success());
+    h.mounted = false;
+}

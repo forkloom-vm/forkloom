@@ -216,7 +216,7 @@ pub fn export_patch_between_roots(
 
 /// [`export_patch_between_roots`], which gives up with [`StoreError::Cancelled`] once `cancel`
 /// is set.
-pub(crate) fn export_patch_cancellable(
+pub fn export_patch_cancellable(
     base_root: &Path,
     target_root: &Path,
     opts: &ExportPatchOptions,

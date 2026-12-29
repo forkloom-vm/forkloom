@@ -70,8 +70,8 @@ pub use oci::write_plan_into;
 pub use safe_tar::unpack_tar_into;
 pub use patch::{
     DEFAULT_MAX_PATCH_BYTES, DEFAULT_MAX_PATCH_ENTRIES, ExportPatchOptions, PatchBundle,
-    PatchBundleValidator, PatchFileChange, RawPatchBundle, patch_path_validator,
-    validate_raw_bundle,
+    PatchBundleValidator, PatchFileChange, RawPatchBundle, export_patch_cancellable,
+    patch_path_validator, validate_raw_bundle,
 };
 pub use safe_tar::{
     DEFAULT_MAX_IMPORT_BYTES, DEFAULT_MAX_IMPORT_ENTRIES, DEFAULT_MAX_IMPORT_FILE_BYTES,
