@@ -72,9 +72,8 @@ pub(crate) mod linux_impl {
     use crate::egress::EgressGuard;
     use crate::error::SandboxError;
     use crate::gateway_worker::{GATEWAY_CGROUP_PREFIX, GATEWAY_SOCKETS_MEMORY};
-    use crate::linux_sys::{
-        self, AgentBindSource, ChildLaunchPlan, ChildStage, GUEST_CONTROL_FD,
-    };
+    use crate::layers::{child_error, layers_plan};
+    use crate::linux_sys::{self, AgentBindSource, ChildLaunchPlan, GUEST_CONTROL_FD};
     use crate::seccomp::build_x86_64_baseline_filter;
     use crate::world_net;
 
@@ -396,6 +395,12 @@ pub(crate) mod linux_impl {
         spec.validate()?;
 
         let remap_root = remaps_root_ids(&spec);
+        if spec.layers.is_some() && !remap_root {
+            return Err(SandboxError::InvalidConfig(
+                "a root made of layers needs a user namespace and an agentd that is root"
+                    .to_owned(),
+            ));
+        }
         let host_ids = if remap_root && (spec.uid_map.is_empty() || spec.gid_map.is_empty()) {
             Some(HostIdRange::claim()?)
         } else {
@@ -530,21 +535,7 @@ pub(crate) mod linux_impl {
         //    child stuck before `execve` must not block the caller forever.
         let err_buf = linux_sys::read_to_end_within(err_rd, spec.handshake_timeout)
             .map_err(|e| SandboxError::spawn("err_pipe_read", e))?;
-        if !err_buf.is_empty() {
-            if err_buf.len() >= 8 {
-                let stage_num = u32::from_ne_bytes([err_buf[0], err_buf[1], err_buf[2], err_buf[3]]);
-                let errno = i32::from_ne_bytes([err_buf[4], err_buf[5], err_buf[6], err_buf[7]]);
-                let os_err = io::Error::from_raw_os_error(errno);
-                return Err(SandboxError::SpawnFailed {
-                    stage: ChildStage::from_u32(stage_num),
-                    message: format!("{os_err} (errno={errno})"),
-                });
-            }
-            return Err(SandboxError::spawn(
-                "child_setup",
-                format!("unexpected {} bytes on child error pipe", err_buf.len()),
-            ));
-        }
+        child_error(&err_buf)?;
 
         // 8. Perform initial framed v1 `Ping -> Pong` handshake with bounded timeout.
         linux_sys::set_socket_timeout(host_sock.as_raw_fd(), Some(spec.handshake_timeout))
@@ -790,7 +781,10 @@ pub(crate) mod linux_impl {
         Ok((uid_map, gid_map))
     }
 
-    fn idmap_detached_mounts(child_pid: i32, mounts: &[OwnedFd]) -> Result<(), SandboxError> {
+    pub(crate) fn idmap_detached_mounts(
+        child_pid: i32,
+        mounts: &[OwnedFd],
+    ) -> Result<(), SandboxError> {
         if mounts.is_empty() {
             return Ok(());
         }
@@ -851,16 +845,14 @@ pub(crate) mod linux_impl {
         };
         let inherit_fds = inherited.iter().map(AsRawFd::as_raw_fd).collect();
 
-        // Verify no symlinks at mount targets inside untrusted rootfs (P0-2). Everything below
-        // `dev` lives in the fresh tmpfs the child mounts there, so only `dev` itself matters.
-        for rel in ["proc", "tmp", "dev"] {
-            reject_symlinks_along(&spec.rootfs_dir, Path::new(rel))?;
-        }
-
         let rootfs = ChildLaunchPlan::path_to_cstr(&spec.rootfs_dir)?;
 
         let mut idmapped_mounts = Vec::new();
-        let rootfs_mount_fd = if remaps_root_ids(spec) {
+        let layers = match &spec.layers {
+            Some(l) => Some(layers_plan(l, &spec.rootfs_dir, &mut idmapped_mounts)?),
+            None => None,
+        };
+        let rootfs_mount_fd = if layers.is_none() && remaps_root_ids(spec) {
             let mnt = linux_sys::clone_detached_mount(&spec.rootfs_dir, false)
                 .map_err(|e| SandboxError::spawn("clone_rootfs_mount", e))?;
             let fd = mnt.as_raw_fd();
@@ -912,7 +904,7 @@ pub(crate) mod linux_impl {
                     }
                 }
                 let dst_c = ChildLaunchPlan::path_to_cstr(rel)?;
-                let src = if rootfs_mount_fd.is_some() {
+                let src = if remaps_root_ids(spec) {
                     let mnt = linux_sys::clone_detached_mount(host_path, true)
                         .map_err(|e| SandboxError::spawn("clone_agent_mount", e))?;
                     let fd = mnt.as_raw_fd();
@@ -962,6 +954,8 @@ pub(crate) mod linux_impl {
         };
 
         let plan = ChildLaunchPlan {
+            layers,
+            probe: false,
             enable_userns: spec.enable_userns,
             drop_groups: remaps_root_ids(spec),
             rootfs_mount_fd,

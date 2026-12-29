@@ -3,8 +3,10 @@
 //! Must run as root on Linux with `/var/lib/forkloom/guest-image/rootfs-stage` present.
 
 #![cfg(target_os = "linux")]
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
+#[path = "linux_hardening_tests/layers.rs"]
+mod layers;
 #[path = "linux_hardening_tests/net.rs"]
 mod net;
 
@@ -31,6 +33,10 @@ struct Scratch {
 
 impl Scratch {
     fn new(prefix: &str) -> Option<Self> {
+        Self::new_in(prefix, &std::env::temp_dir())
+    }
+
+    fn new_in(prefix: &str, dir: &Path) -> Option<Self> {
         if !Path::new(ROOTFS_STAGE).is_dir()
             || !Path::new("/sys/fs/cgroup/cgroup.controllers").exists()
         {
@@ -42,7 +48,7 @@ impl Scratch {
             .unwrap()
             .as_nanos();
         let name = format!("aos-sandbox-{prefix}-{}-{nanos}", std::process::id());
-        let base = std::env::temp_dir().join(&name);
+        let base = dir.join(&name);
         let cgroup_root = Path::new(DEFAULT_CGROUP_SLICE_ROOT).join(&name);
         fs::create_dir_all(&base).unwrap();
         fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();

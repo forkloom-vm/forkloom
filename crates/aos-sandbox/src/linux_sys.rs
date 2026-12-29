@@ -11,7 +11,8 @@
 #![cfg(target_os = "linux")]
 #![allow(unsafe_code)]
 
-use std::ffi::CString;
+use std::cell::Cell;
+use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io;
 use std::mem;
@@ -137,6 +138,11 @@ pub enum ChildStage {
     WorkerRecvMounts = 28,
     ListenDns = 29,
     CoverResolvConf = 30,
+    LayersRoot = 31,
+    CopyRootAttributes = 32,
+    MountLayers = 33,
+    SymlinkInRoot = 34,
+    ProbeLayers = 35,
 }
 
 impl ChildStage {
@@ -172,6 +178,11 @@ impl ChildStage {
             28 => "worker_recv_mounts",
             29 => "listen_dns",
             30 => "cover_etc_resolv_conf",
+            31 => "layers_root",
+            32 => "copy_root_attributes",
+            33 => "mount_layers",
+            34 => "symlink_in_root",
+            35 => "probe_layers",
             _ => "unknown_child_stage",
         }
     }
@@ -185,8 +196,30 @@ pub enum AgentBindSource {
     DetachedMount(RawFd),
 }
 
+/// Size of each of [`LayersPlan::buffers`]: what the names or one value of a file's extended
+/// attributes take at most.
+pub const XATTR_BUFFER: usize = 64 << 10;
+
+/// The root is an overlay that the child mounts in its own user namespace.
+pub struct LayersPlan {
+    /// Detached idmapped mounts: the directory of all layers, read-only, and the world's own.
+    pub layers_fd: RawFd,
+    pub world_fd: RawFd,
+    /// An empty directory on the host that the child covers with a small tmpfs to mount all in.
+    pub mount_dir: CString,
+    /// The tree of the topmost layer, below `r/`. The world's root begins with its attributes.
+    pub top: CString,
+    pub options: CString,
+    pub buffers: [Box<[Cell<u8>]>; 2],
+}
+
 /// Pre-allocated, async-signal-safe launch plan built in the parent BEFORE `clone3`.
+#[derive(Default)]
 pub struct ChildLaunchPlan {
+    /// Instead of `rootfs`.
+    pub layers: Option<LayersPlan>,
+    /// Try out [`Self::layers`] and exit.
+    pub probe: bool,
     pub enable_userns: bool,
     /// Drop inherited host supplementary groups (requires `setgroups` to be allowed).
     pub drop_groups: bool,
@@ -728,6 +761,125 @@ unsafe fn child_move_mount(mnt_fd: RawFd, target: *const libc::c_char) -> libc::
     }
 }
 
+/// The last error of this process if `failed`, with the stage it belongs to.
+fn stage_check(stage: ChildStage, failed: bool) -> Result<(), (ChildStage, i32)> {
+    // SAFETY: reads `errno`.
+    if failed {
+        Err((stage, unsafe { raw_errno() }))
+    } else {
+        Ok(())
+    }
+}
+
+/// Mount the overlay and make it the working directory. The caller is root of its own user
+/// namespace, and its working directory is the empty tmpfs.
+///
+/// Runs between `clone3` and `execve`: system calls only, and no memory is allocated.
+unsafe fn child_mount_layers(plan: &LayersPlan) -> Result<(), (ChildStage, i32)> {
+    let root = |failed| stage_check(ChildStage::LayersRoot, failed);
+    let mount = |failed| stage_check(ChildStage::MountLayers, failed);
+    // SAFETY: raw system calls on static strings and on data of `plan`.
+    unsafe {
+        for dir in [c"r", c"w", c"m"] {
+            root(libc::mkdir(dir.as_ptr(), 0o755) != 0)?;
+        }
+        for (fd, dir) in [(plan.layers_fd, c"r"), (plan.world_fd, c"w")] {
+            root(child_move_mount(fd, dir.as_ptr()) != 0)?;
+            libc::close(fd);
+        }
+        // Layers are named relative to their directory: 64 names have to fit into one page.
+        root(libc::chdir(c"r".as_ptr()) != 0)?;
+        child_copy_attributes(plan.top.as_ptr(), c"../w/up".as_ptr(), &plan.buffers)
+            .map_err(|errno| (ChildStage::CopyRootAttributes, errno))?;
+        mount(
+            libc::mount(
+                c"overlay".as_ptr(),
+                c"../m".as_ptr(),
+                c"overlay".as_ptr(),
+                0,
+                plan.options.as_ptr().cast(),
+            ) != 0,
+        )?;
+        mount(libc::chdir(c"../m".as_ptr()) != 0)
+    }
+}
+
+/// Give the directory `to` the owner, ACLs, `user.*` attributes and mode of the directory `from`,
+/// except what an overlay keeps for itself.
+unsafe fn child_copy_attributes(
+    from: *const libc::c_char,
+    to: *const libc::c_char,
+    [names, value]: &[Box<[Cell<u8>]>; 2],
+) -> Result<(), i32> {
+    let check = |failed| stage_check(ChildStage::CopyRootAttributes, failed).map_err(|e| e.1);
+    let buffer = |b: &[Cell<u8>]| b.as_ptr().cast_mut().cast::<libc::c_void>();
+    // SAFETY: both paths end with NUL. The kernel gets each buffer with its size, and writes to
+    // memory that is made of cells; it ends every name with NUL.
+    unsafe {
+        let mut st: libc::stat = mem::zeroed();
+        check(libc::lstat(from, &mut st) != 0)?;
+        check(libc::lchown(to, st.st_uid, st.st_gid) != 0)?;
+        let listed = libc::llistxattr(from, buffer(names).cast(), names.len());
+        check(listed < 0)?;
+        let mut at = 0;
+        while at < listed as usize {
+            let name = CStr::from_ptr(buffer(&names[at..]).cast());
+            at += name.count_bytes() + 1;
+            let n = name.to_bytes();
+            let kept = n.starts_with(b"system.posix_acl_")
+                || n.starts_with(b"user.overlay.overlay.")
+                || (n.starts_with(b"user.") && !n.starts_with(b"user.overlay."));
+            if !kept {
+                continue;
+            }
+            let size = libc::lgetxattr(from, name.as_ptr(), buffer(value), value.len());
+            check(size < 0)?;
+            let rc = libc::lsetxattr(to, name.as_ptr(), buffer(value), size as usize, 0);
+            check(rc != 0)?;
+        }
+        // Last: a new owner and an ACL change it.
+        check(libc::chmod(to, st.st_mode & 0o7777) != 0)
+    }
+}
+
+/// What a world does with a tree made of layers, as [`crate::layers::probe_layers`] prepared it:
+/// hide a file, replace a directory, which needs extended attributes, and write a new file.
+unsafe fn child_probe() -> Result<(), (ChildStage, i32)> {
+    let check = |failed| stage_check(ChildStage::ProbeLayers, failed);
+    // SAFETY: raw system calls on static strings and `st`.
+    unsafe {
+        check(libc::unlink(c"file".as_ptr()) != 0)?;
+        check(libc::rmdir(c"dir".as_ptr()) != 0)?;
+        check(libc::mkdir(c"dir".as_ptr(), 0o755) != 0)?;
+        let flags = libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY | libc::O_CLOEXEC;
+        let fd = libc::open(c"new".as_ptr(), flags, 0o600);
+        check(fd < 0)?;
+        check(libc::write(fd, c"x".as_ptr().cast(), 1) != 1)?;
+        let mut st: libc::stat = mem::zeroed();
+        check(libc::fstat(fd, &mut st) != 0)?;
+        if (st.st_uid, st.st_gid) != (0, 0) {
+            return Err((ChildStage::ProbeLayers, libc::EOVERFLOW));
+        }
+    }
+    Ok(())
+}
+
+/// Whether `proc`, `tmp` or `dev` is a link: a mount there would end up somewhere else. What is
+/// below `dev` is in the World's own tmpfs.
+unsafe fn child_check_mount_points() -> Result<(), i32> {
+    for name in [c"proc", c"tmp", c"dev"] {
+        // SAFETY: `name` is static, and `lstat` fills in `st`, for which all zeroes is valid.
+        let (rc, st) = unsafe {
+            let mut st: libc::stat = mem::zeroed();
+            (libc::lstat(name.as_ptr(), &mut st), st)
+        };
+        if rc == 0 && st.st_mode & libc::S_IFMT == libc::S_IFLNK {
+            return Err(libc::ELOOP);
+        }
+    }
+    Ok(())
+}
+
 unsafe fn child_raise_loopback() -> i32 {
     // SAFETY: All calls (`socket`, `ioctl`, `close`) are async-signal-safe raw syscalls.
     unsafe {
@@ -834,7 +986,23 @@ unsafe fn run_child_setup(
         // Attach the idmapped rootfs while still holding the parent's uid: after `setresuid` the
         // host-side ancestors of `rootfs` may no longer be traversable.
         let slash = c"/";
-        if let Some(root_fd) = plan.rootfs_mount_fd {
+        if let Some(layers) = &plan.layers {
+            child_make_root_private(err_wr_fd);
+            let dir = layers.mount_dir.as_ptr();
+            if libc::mount(
+                c"tmpfs".as_ptr(),
+                dir,
+                c"tmpfs".as_ptr(),
+                libc::MS_NOSUID | libc::MS_NODEV,
+                c"uid=0,gid=0,mode=0755,size=64k,nr_inodes=16"
+                    .as_ptr()
+                    .cast(),
+            ) != 0
+                || libc::chdir(dir) != 0
+            {
+                fail_child(err_wr_fd, ChildStage::LayersRoot, raw_errno());
+            }
+        } else if let Some(root_fd) = plan.rootfs_mount_fd {
             child_make_root_private(err_wr_fd);
             if child_move_mount(root_fd, plan.rootfs.as_ptr()) != 0 {
                 fail_child(err_wr_fd, ChildStage::BindRootfs, raw_errno());
@@ -884,7 +1052,17 @@ unsafe fn run_child_setup(
         // 5-6. Without an idmapped rootfs: make mount propagation private so sandbox mounts never
         //      propagate to host, then bind-mount rootfs_dir onto itself so it is a mountpoint
         //      for pivot_root. Either way, continue with cwd = new root and relative paths.
-        if let Some(root_fd) = plan.rootfs_mount_fd {
+        if let Some(layers) = &plan.layers {
+            if let Err((stage, errno)) = child_mount_layers(layers) {
+                fail_child(err_wr_fd, stage, errno);
+            }
+            if plan.probe {
+                if let Err((stage, errno)) = child_probe() {
+                    fail_child(err_wr_fd, stage, errno);
+                }
+                libc::_exit(0);
+            }
+        } else if let Some(root_fd) = plan.rootfs_mount_fd {
             if libc::fchdir(root_fd) != 0 {
                 fail_child(err_wr_fd, ChildStage::ChdirRootfs, raw_errno());
             }
@@ -905,9 +1083,13 @@ unsafe fn run_child_setup(
             }
         }
 
+        // The image is not trusted (P0-2).
+        if let Err(errno) = child_check_mount_points() {
+            fail_child(err_wr_fd, ChildStage::SymlinkInRoot, errno);
+        }
+
         // 7. Mount fresh minimal `/dev` tmpfs and bind-mount standard safe device nodes
-        //    (must happen before pivot_root while host `/dev/*` is accessible; host already
-        //    verified `<rootfs>/dev` is not a symlink).
+        //    (must happen before pivot_root while host `/dev/*` is accessible).
         let fstype_tmpfs = c"tmpfs";
         let rel_dev = c"dev";
         let _ = libc::mkdir(rel_dev.as_ptr(), 0o755);
@@ -1205,6 +1387,9 @@ pub fn spawn_isolated_child(
     };
     let mut kept = vec![guest_sock_fd, sync_rd_fd, err_wr_fd];
     kept.extend(plan.rootfs_mount_fd);
+    if let Some(layers) = &plan.layers {
+        kept.extend([layers.layers_fd, layers.world_fd]);
+    }
     if let Some((AgentBindSource::DetachedMount(fd), _)) = &plan.agent_bind {
         kept.push(*fd);
     }

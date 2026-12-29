@@ -32,6 +32,8 @@ pub mod egress;
 #[cfg(target_os = "linux")]
 pub mod jail_mounts;
 #[cfg(target_os = "linux")]
+pub mod layers;
+#[cfg(target_os = "linux")]
 pub mod linux_sys;
 #[cfg(target_os = "linux")]
 pub mod world_net;

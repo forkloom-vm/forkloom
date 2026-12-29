@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use aos_guest::{AgentState, BoundedOutput, OutputStream};
+use aos_store::layered::WorldLayers;
 use aos_types::{EpochId, WorldId};
 use serde::{Deserialize, Serialize};
 
@@ -128,6 +129,8 @@ pub struct SpawnWorldSpec {
     pub epoch: EpochId,
     /// Writable root filesystem directory (e.g., Btrfs subvolume from `TreeStore`).
     pub rootfs_dir: PathBuf,
+    /// The world's root is made of these. `rootfs_dir` is then the directory of what is its own.
+    pub layers: Option<WorldLayers>,
     /// Static `aos-guest` binary location.
     pub guest_agent: GuestAgentSource,
     /// Host cgroup v2 slice root (world cgroup is `<cgroup_root>/epoch-<epoch>/w-<world_id>`).
@@ -175,6 +178,7 @@ impl SpawnWorldSpec {
             world_id,
             epoch,
             rootfs_dir: rootfs_dir.into(),
+            layers: None,
             guest_agent,
             cgroup_root: PathBuf::from(DEFAULT_CGROUP_SLICE_ROOT),
             enable_cgroup: true,
@@ -231,7 +235,12 @@ impl SpawnWorldSpec {
                     ));
                 }
                 validate_guest_abs_path(guest_mount_path, "BindMountHostBinary guest_mount_path")?;
-                dev_tmpfs_agent_name(guest_mount_path)?;
+                if dev_tmpfs_agent_name(guest_mount_path)?.is_none() && self.layers.is_some() {
+                    return Err(SandboxError::InvalidConfig(format!(
+                        "on a pool without Btrfs the guest agent has to be mounted below /dev, \
+                         not at {guest_mount_path:?}"
+                    )));
+                }
             }
         }
         for r in self.uid_map.iter().chain(self.gid_map.iter()) {
