@@ -232,7 +232,7 @@ kubectl -n forkloom-system delete pod -l app.kubernetes.io/name=forkloom-agentd 
 | `agentd` ends with `worlds cannot run on the file system of ...` | The kernel is too old for a pool without Btrfs |
 | `agentd` ends with `... use an empty directory` | The pool was made on another kind of file system |
 | `copying what this world changed took longer than` | A checkpoint on XFS or ext4: [see above](#a-pool-without-btrfs) |
-| `agentd` ends with `... are on the same filesystem` | `/var/lib/forkloom/meta` is on Btrfs |
+| `agentd` ends with `... are on the same filesystem` | `/var/lib/forkloom/meta` is on Btrfs, or the pool is not mounted |
 | Client Pod waits, `FailedMount ... /run/forkloom/owners/...` | The namespace is not in `owners.yaml`, or `agentd` does not run on this node |
 | `OWNER_MISMATCH` | The request names another owner; for `aos` set `FORKLOOM_OWNER` |
 | `no memory for another world or import` | All memory is given out |
