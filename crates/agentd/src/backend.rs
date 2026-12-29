@@ -1176,6 +1176,8 @@ pub fn map_store_error(err: StoreError) -> BackendError {
         StoreError::Cancelled => BackendError::Internal(err.to_string()),
         StoreError::ForbiddenPoolRoot { .. }
         | StoreError::NotBtrfs { .. }
+        | StoreError::NoDiskLimits { .. }
+        | StoreError::OtherLayout { .. }
         | StoreError::QgroupsEnabled { .. }
         | StoreError::QgroupsCheckFailed { .. }
         | StoreError::AutodefragEnabled { .. }

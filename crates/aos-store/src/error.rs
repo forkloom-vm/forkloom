@@ -21,13 +21,32 @@ pub enum StoreError {
         reason: String,
     },
 
-    /// Pool root is not on a Btrfs filesystem (Linux guardrail).
-    #[error("pool root {path} is not Btrfs (f_type=0x{fs_magic:x})")]
+    /// Pool root is not on a Btrfs filesystem, nor on another one that will do (Linux guardrail).
+    #[error("pool root {path} has to be on Btrfs, XFS or ext4 (f_type=0x{fs_magic:x})")]
     NotBtrfs {
         /// Pool path.
         path: PathBuf,
         /// Observed `statfs::f_type`.
         fs_magic: u64,
+    },
+
+    /// Worlds in a pool of layers can use all of its space.
+    #[error(
+        "pool root {path}: on XFS and ext4 nothing limits the space of a world yet, so that a \
+         single one can fill the pool; --allow-unlimited-disk accepts this for a trial"
+    )]
+    NoDiskLimits {
+        /// Pool path.
+        path: PathBuf,
+    },
+
+    /// The pool holds data that was written on another kind of filesystem.
+    #[error("pool root {path} {reason}: use an empty directory")]
+    OtherLayout {
+        /// Pool path.
+        path: PathBuf,
+        /// What it holds.
+        reason: &'static str,
     },
 
     /// Btrfs qgroups are enabled on the pool (forbidden by ARCHITECTURE_V2 §3.1).

@@ -1,0 +1,411 @@
+//! Frames made of layers, and who keeps which layer (R-046 design, D1, D2, D6 and section 6). What
+//! needs a kernel that mounts them is tested with `agentd`.
+
+use std::cell::Cell;
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use aos_meta::{ManagedObject, ObjectKind, RecoveryHooks};
+use aos_types::{FrameId, WorldId};
+
+use super::*;
+use crate::kind::SubvolHandle;
+use crate::test_fault;
+use crate::tree_store::{TreeStore, TreeStoreConfig, TreeStoreRecoveryHooks, copy_tree_nofollow};
+
+struct Pool {
+    dir: tempfile::TempDir,
+    store: TreeStore,
+}
+
+fn open(pool: &Path) -> Result<TreeStore> {
+    let mut cfg = TreeStoreConfig::new(pool);
+    cfg.ballast_bytes = 4096;
+    TreeStore::open_layered_for_testing(cfg)
+}
+
+fn started(pool: &Path) -> TreeStore {
+    let store = open(pool).unwrap();
+    store.start_layers().unwrap();
+    store
+}
+
+fn pool() -> Pool {
+    let dir = tempfile::Builder::new()
+        .prefix("aos-store-layers-")
+        .tempdir()
+        .unwrap();
+    let store = started(&dir.path().join("pool"));
+    Pool { dir, store }
+}
+
+fn object() -> String {
+    ManagedObject::new(FrameId::random(), ObjectKind::TreeSubvol).name()
+}
+
+fn import(store: &TreeStore, text: &str) -> SubvolHandle {
+    let staged = store.stage_tree(&object()).unwrap();
+    fs::write(staged.path().join("f"), text).unwrap();
+    staged.seal().unwrap().into_parts().0
+}
+
+fn world(store: &TreeStore, base: &SubvolHandle) -> SubvolHandle {
+    let name = format!("w-{}", WorldId::random());
+    store.create_writable_clone(base, &name).unwrap()
+}
+
+fn checkpoint(store: &TreeStore, world: &SubvolHandle, text: &str) -> SubvolHandle {
+    let staged = store.stage_checkpoint(world.path(), &object()).unwrap();
+    fs::write(staged.path().join("f"), text).unwrap();
+    staged.seal().unwrap().into_parts().0
+}
+
+/// The contents of `f` in every layer of the world or frame, top first.
+fn contents(store: &TreeStore, path: &Path) -> Vec<String> {
+    let l = store.world_layers(path).unwrap().unwrap();
+    let read = |t: &String| fs::read_to_string(l.dir.join(t).join("f")).unwrap();
+    l.lower.iter().map(read).collect()
+}
+
+fn names(dir: PathBuf) -> BTreeSet<String> {
+    let all = entries(&dir).unwrap();
+    all.iter().map(|p| file_name(p).unwrap().into()).collect()
+}
+
+fn count(store: &TreeStore, dir: &str) -> usize {
+    names(store.pool_root().join(dir)).len()
+}
+
+#[test]
+fn a_checkpoint_puts_a_layer_on_top_and_takes_none_away() {
+    let p = pool();
+    let base = import(&p.store, "base");
+    let w = world(&p.store, &base);
+    let first = checkpoint(&p.store, &w, "first");
+    let second = checkpoint(&p.store, &w, "second");
+    let child = world(&p.store, &second);
+    let third = checkpoint(&p.store, &child, "third");
+
+    assert_eq!(contents(&p.store, first.path()), ["first", "base"]);
+    assert_eq!(contents(&p.store, second.path()), ["second", "base"]);
+    assert_eq!(contents(&p.store, child.path()), ["second", "base"]);
+    assert_eq!(
+        contents(&p.store, third.path()),
+        ["third", "second", "base"]
+    );
+    assert_eq!(count(&p.store, LAYERS_DIR), 4);
+    assert_eq!(count(&p.store, STAGING_DIR), 0);
+    assert_eq!(
+        names(w.path().into()),
+        ["root", "up", "wk"].map(String::from).into()
+    );
+    let hold = |h: &SubvolHandle| p.store.layered().unwrap().hold(h.path()).unwrap();
+    assert!(hold(&base).single_tree().unwrap().join("f").is_file());
+    assert!(hold(&first).single_tree().is_none());
+    // Neither a second object of this name, nor a snapshot of what only a worker can read.
+    let name = first.name();
+    assert!(matches!(
+        p.store.stage_tree(name),
+        Err(StoreError::AlreadyExists { .. })
+    ));
+    p.store.snapshot_readonly(&w, &object()).unwrap_err();
+}
+
+/// D2: a layer goes when the last frame, world or operation that uses it does.
+#[test]
+fn a_layer_goes_with_its_last_user() {
+    let p = pool();
+    let destroy = |h: &SubvolHandle| p.store.destroy_subvolume(h.path()).unwrap();
+    let base = import(&p.store, "base");
+    let w = world(&p.store, &base);
+    let child = checkpoint(&p.store, &w, "child");
+    destroy(&base);
+    destroy(&base);
+    destroy(&w);
+    assert_eq!(contents(&p.store, child.path()), ["child", "base"]);
+    assert_eq!(count(&p.store, LAYERS_DIR), 2);
+
+    let held = p.store.layered().unwrap().hold(child.path()).unwrap();
+    destroy(&child);
+    let gone = p.store.create_writable_clone(&child, "w-x").unwrap_err();
+    assert!(matches!(gone, StoreError::NotFound { .. }), "{gone}");
+    assert_eq!(count(&p.store, LAYERS_DIR), 2);
+    drop(held);
+    assert_eq!(count(&p.store, LAYERS_DIR), 0);
+    // The frames, the world and the layers.
+    assert_eq!(count(&p.store, TRASH_DIR), 5);
+}
+
+#[test]
+fn a_tree_that_is_not_finished_leaves_nothing_but_trash() {
+    let p = pool();
+    let w = world(&p.store, &import(&p.store, "base"));
+    let name = object();
+    let staged = p.store.stage_checkpoint(w.path(), &name).unwrap();
+    fs::write(staged.path().join("f"), "half").unwrap();
+    // The world may go meanwhile.
+    p.store.destroy_subvolume(w.path()).unwrap();
+    drop(staged);
+    assert_eq!(count(&p.store, STAGING_DIR), 0);
+    assert_eq!(count(&p.store, TRASH_DIR), 2);
+    assert_eq!(count(&p.store, LAYERS_DIR), 1);
+    // Its name is free again.
+    drop(p.store.stage_tree(&name).unwrap());
+}
+
+/// Section 6: nothing is swept before `start_layers`; afterwards only what is in use is left, to
+/// which frames in quarantine belong.
+#[test]
+fn the_next_start_sweeps_what_nobody_uses() {
+    let p = pool();
+    let root = p.store.pool_root().to_path_buf();
+    let base = import(&p.store, "base");
+    let w = world(&p.store, &base);
+    let kept = checkpoint(&p.store, &w, "kept");
+    let orphan = checkpoint(&p.store, &w, "orphan");
+    let epoch = root.join(QUARANTINE_DIR).join("epoch-1");
+    fs::create_dir(&epoch).unwrap();
+    let quarantined = epoch.join(orphan.name());
+    TreeStoreRecoveryHooks::new(p.store.clone())
+        .quarantine_object(orphan.path(), &quarantined)
+        .unwrap();
+    drop(p.store.layered().unwrap().hold(&quarantined).unwrap());
+    // As a kill leaves them.
+    std::mem::forget(p.store.stage_tree(&object()).unwrap());
+    fs::create_dir_all(root.join(LAYERS_DIR).join("l-unused").join(TREE_DIR)).unwrap();
+    fs::create_dir(root.join(format!("{PROBE_PREFIX}1"))).unwrap();
+
+    let store = open(&root).unwrap();
+    assert_eq!(count(&store, STAGING_DIR), 1);
+    assert_eq!(count(&store, LAYERS_DIR), 4);
+    assert_eq!(count(&store, TRASH_DIR), 0);
+    // Recovery does this for worlds of the run before.
+    store.destroy_subvolume(w.path()).unwrap();
+    store.start_layers().unwrap();
+    assert_eq!(count(&store, STAGING_DIR), 0);
+    assert_eq!(count(&store, LAYERS_DIR), 3);
+    assert_eq!(count(&store, TRASH_DIR), 4);
+    assert!(!names(root).iter().any(|n| n.starts_with(PROBE_PREFIX)));
+
+    store.destroy_subvolume(base.path()).unwrap();
+    assert_eq!(contents(&store, kept.path()), ["kept", "base"]);
+    TreeStoreRecoveryHooks::new(store.clone())
+        .purge_quarantined(&quarantined)
+        .unwrap();
+    assert_eq!(count(&store, LAYERS_DIR), 2);
+}
+
+/// I3: with a list that cannot be read, nobody knows which layers are unused.
+#[test]
+fn a_damaged_frame_keeps_every_layer_until_it_is_deleted() {
+    type Damage = fn(&Path);
+    let damages: [Damage; 4] = [
+        |f| fs::remove_file(f.join(LIST_FILE)).unwrap(),
+        |f| fs::write(f.join(LIST_FILE), "").unwrap(),
+        |f| {
+            let text = fs::read_to_string(f.join(LIST_FILE)).unwrap();
+            let mut lines: Vec<_> = text.lines().collect();
+            lines.remove(1);
+            fs::write(f.join(LIST_FILE), lines.join("\n") + "\n").unwrap();
+        },
+        |f| {
+            let text = fs::read_to_string(f.join(LIST_FILE)).unwrap();
+            let layers = f.parent().unwrap().with_file_name(LAYERS_DIR);
+            fs::remove_dir_all(layers.join(text.lines().nth(1).unwrap())).unwrap();
+        },
+    ];
+    for (i, damage) in damages.into_iter().enumerate() {
+        let p = pool();
+        let good = import(&p.store, "good");
+        let bad = checkpoint(&p.store, &world(&p.store, &good), "bad");
+        damage(bad.path());
+
+        let layers = names(p.store.pool_root().join(LAYERS_DIR));
+        let store = started(p.store.pool_root());
+        let refused = store.create_writable_clone(&bad, "w-bad").unwrap_err();
+        assert!(refused.to_string().contains("damaged"), "{i}: {refused}");
+        let w = world(&store, &good);
+        let next = checkpoint(&store, &w, "next");
+        for h in [&w, &next, &good] {
+            store.destroy_subvolume(h.path()).unwrap();
+        }
+        let left = names(store.pool_root().join(LAYERS_DIR));
+        assert!(left.is_superset(&layers), "{i}: {left:?}");
+        assert_eq!(left.len(), layers.len() + 1, "{i}");
+        store.destroy_subvolume(bad.path()).unwrap();
+
+        let store = started(store.pool_root());
+        assert_eq!(count(&store, LAYERS_DIR), 0, "{i}");
+    }
+}
+
+/// I1 and I4: whatever moment `agentd` is killed at, a frame is there with all of its layers or not
+/// at all, and the next start leaves no layer that nobody uses.
+#[test]
+fn killed_at_any_step_a_frame_is_whole_or_absent() {
+    let p = pool();
+    let root = p.store.pool_root().to_path_buf();
+    let steps = Rc::new(Cell::new(0));
+    let (n, from, to) = (steps.clone(), root.clone(), p.dir.path().to_path_buf());
+    test_fault::on_step(Some(Box::new(move || {
+        copy_tree_nofollow(&from, &to.join(format!("at-{}", n.get()))).unwrap();
+        n.set(n.get() + 1);
+    })));
+    let base = import(&p.store, "base");
+    let w = world(&p.store, &base);
+    let child = checkpoint(&p.store, &w, "child");
+    p.store.destroy_subvolume(w.path()).unwrap();
+    p.store.destroy_subvolume(base.path()).unwrap();
+    p.store.destroy_subvolume(child.path()).unwrap();
+    test_fault::on_step(None);
+
+    let mut seen = BTreeSet::new();
+    assert!(steps.get() > 15, "{}", steps.get());
+    for i in 0..steps.get() {
+        let store = open(&p.dir.path().join(format!("at-{i}"))).unwrap();
+        for w in entries(&store.worlds_dir()).unwrap() {
+            store.destroy_subvolume(&w).unwrap();
+        }
+        store.start_layers().unwrap();
+        let mut used = BTreeSet::new();
+        let mut frames = Vec::new();
+        for (h, expected) in [(&base, &["base"][..]), (&child, &["child", "base"])] {
+            let path = store.objects_dir().join(h.name());
+            if path.exists() {
+                assert_eq!(contents(&store, &path), expected, "step {i}");
+                let held = store.layered().unwrap().hold(&path).unwrap();
+                used.extend(held.names().iter().cloned());
+                frames.push(expected.len());
+            }
+        }
+        assert_eq!(names(store.pool_root().join(LAYERS_DIR)), used, "step {i}");
+        assert_eq!(count(&store, STAGING_DIR), 0, "step {i}");
+        seen.insert(frames);
+    }
+    let all: [&[usize]; 4] = [&[], &[1], &[1, 2], &[2]];
+    assert_eq!(seen, all.map(<[usize]>::to_vec).into());
+}
+
+/// I2 and I5: nobody finds a frame whose layers are gone already.
+#[test]
+fn worlds_and_reads_race_with_deletes() {
+    let p = pool();
+    let store = &p.store;
+    let done = &AtomicBool::new(false);
+    std::thread::scope(|s| {
+        for _ in 0..3 {
+            s.spawn(move || {
+                while !done.load(Ordering::Relaxed) {
+                    for frame in entries(&store.objects_dir()).unwrap() {
+                        let Ok(held) = store.layered().unwrap().hold(&frame) else {
+                            continue;
+                        };
+                        let name = format!("w-{}", WorldId::random());
+                        let base = SubvolHandle::new(frame, String::new(), None, true);
+                        let made = store.create_writable_clone(&base, &name);
+                        for l in held.names() {
+                            let f = store
+                                .pool_root()
+                                .join(LAYERS_DIR)
+                                .join(tree_of(l))
+                                .join("f");
+                            assert!(f.is_file(), "{l}");
+                        }
+                        if let Ok(w) = made {
+                            drop(held);
+                            let text = contents(store, w.path());
+                            assert_eq!(text.last().unwrap(), "base");
+                            store.destroy_subvolume(w.path()).unwrap();
+                        }
+                    }
+                }
+            });
+        }
+        for _ in 0..40 {
+            let base = import(store, "base");
+            let w = world(store, &base);
+            let child = checkpoint(store, &w, "child");
+            for h in [&base, &w, &child] {
+                store.destroy_subvolume(h.path()).unwrap();
+            }
+        }
+        done.store(true, Ordering::Relaxed);
+    });
+    assert_eq!(count(store, LAYERS_DIR), 0);
+    assert_eq!(store.layered().unwrap().lock().users.len(), 0);
+}
+
+#[test]
+fn trash_waits_for_somebody_who_may_delete_it() {
+    let p = pool();
+    let l = p.store.layered().unwrap();
+    let seen = l.wait_for_trash(0, Duration::ZERO);
+    let base = import(&p.store, "base");
+    let w = world(&p.store, &base);
+    p.store.destroy_subvolume(w.path()).unwrap();
+    let seen = l.wait_for_trash(seen, Duration::from_secs(60));
+    p.store.destroy_subvolume(base.path()).unwrap();
+    // The frame, which held nothing but its list, and not the world and the layer.
+    let left = l.trashed().unwrap();
+    assert_eq!(left.len(), 3);
+    let deleted = left.iter().filter(|t| l.delete_empty(t).unwrap());
+    assert_eq!(deleted.count(), 1);
+    assert_eq!(l.trashed().unwrap().len(), 2);
+    assert!(l.wait_for_trash(seen, Duration::from_secs(60)) > seen);
+}
+
+#[test]
+fn a_frame_has_64_layers_at_most() {
+    let p = pool();
+    let mut top = import(&p.store, "0");
+    for n in 2..=MAX_LAYERS {
+        let w = world(&p.store, &top);
+        top = checkpoint(&p.store, &w, "");
+        assert_eq!(
+            p.store
+                .world_layers(top.path())
+                .unwrap()
+                .unwrap()
+                .lower
+                .len(),
+            n
+        );
+    }
+    let w = world(&p.store, &top);
+    let staged = p.store.stage_checkpoint(w.path(), &object()).unwrap();
+    staged.seal().unwrap_err();
+    assert_eq!(count(&p.store, LAYERS_DIR), MAX_LAYERS);
+    assert_eq!(count(&p.store, STAGING_DIR), 0);
+    started(p.store.pool_root());
+    assert_eq!(count(&p.store, LAYERS_DIR), MAX_LAYERS);
+}
+
+/// D7: each kind of pool leaves the other's alone.
+#[test]
+fn a_pool_of_the_other_kind_is_refused_untouched() {
+    let p = pool();
+    let layers = p.store.pool_root();
+    let plain = p.dir.path().join("plain");
+    let other = TreeStore::open(TreeStoreConfig::for_testing(&plain)).unwrap();
+    // Without anything in it a pool has no kind.
+    drop(open(&plain).unwrap());
+    fs::remove_dir(plain.join(LAYERS_DIR)).unwrap();
+    drop(other.stage_tree(&object()).unwrap().seal().unwrap());
+    let before = names(plain.clone());
+    let refused = open(&plain).unwrap_err();
+    assert!(
+        matches!(refused, StoreError::OtherLayout { .. }),
+        "{refused}"
+    );
+    assert_eq!(names(plain), before);
+    let refused = TreeStore::open(TreeStoreConfig::for_testing(layers)).unwrap_err();
+    assert!(
+        matches!(refused, StoreError::OtherLayout { .. }),
+        "{refused}"
+    );
+    assert!(!p.store.ballast_path().exists());
+}

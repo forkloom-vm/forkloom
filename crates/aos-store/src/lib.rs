@@ -8,6 +8,7 @@
 //! | [`safe_tar`] | Untrusted tar stream unpacking (symlink/hardlink/special-node/traversal/`.git`/limit guards) |
 //! | [`oci`] | OCI image import: layout and digest checks, layer merge, create-only unpack |
 //! | [`patch`] | Zero-trust `export_patch` (`Untrusted<RawPatchBundle>` -> `PatchPathValidator` -> `PatchBundle`) |
+//! | [`layered`] | Pools on XFS and ext4: frames made of layers for OverlayFS, and who uses which layer |
 //! | [`tree_store`] | `TreeStore`: Btrfs pool guardrails, ballast management, cold-fork snapshots, subvolume destroy |
 //!
 //! All core logic is `#![deny(unsafe_code)]`; minimal Linux syscall wrappers are isolated in
@@ -21,6 +22,7 @@ pub mod block_store;
 pub mod btrfs;
 pub mod error;
 pub mod kind;
+pub mod layered;
 pub mod oci;
 pub mod openat2;
 pub mod patch;
@@ -73,6 +75,6 @@ pub use safe_tar::{
     TarImportOptions,
 };
 pub use tree_store::{
-    BALLAST_FILE, BallastStatus, DEFAULT_BALLAST_BYTES, OBJECTS_DIR, QUARANTINE_DIR, TreeStore,
-    TreeStoreConfig, TreeStoreRecoveryHooks, WORLDS_DIR,
+    BALLAST_FILE, BallastStatus, DEFAULT_BALLAST_BYTES, OBJECTS_DIR, QUARANTINE_DIR, StagedTree,
+    TreeStore, TreeStoreConfig, TreeStoreRecoveryHooks, WORLDS_DIR,
 };

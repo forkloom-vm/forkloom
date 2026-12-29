@@ -1,4 +1,5 @@
-//! `TreeStore`: Btrfs subvolume storage engine for Phase 1 Namespace cold forks.
+//! `TreeStore`: Btrfs subvolume storage engine for Phase 1 Namespace cold forks. On XFS and ext4 a
+//! frame is a list of layers instead of a subvolume, see [`crate::layered`].
 //!
 //! Layout under `pool_root` (e.g. `/var/lib/forkloom/pool`):
 //! * `objects/` — canonical `aos_meta::ManagedObject` read-only subvolumes (`f-<frame>-subvol`);
@@ -10,6 +11,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use aos_meta::{ManagedObject, ObjectKind, RecoveryHooks};
 use aos_types::{EpochId, FrameId, PersistProof, Persisted};
@@ -18,6 +20,7 @@ use aos_types::{EpochId, FrameId, PersistProof, Persisted};
 use crate::error::is_enospc;
 use crate::error::{Result, StoreError};
 use crate::kind::SubvolHandle;
+use crate::layered::{HeldLayers, LAYERS_DIR, Layered, STAGING_DIR, TRASH_DIR, WorldLayers};
 use crate::patch::{ExportPatchOptions, PatchBundle, export_patch_cancellable};
 use crate::safe_tar::{TarImportOptions, unpack_tar_safely};
 
@@ -35,12 +38,15 @@ pub const DEFAULT_BALLAST_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Configuration for opening a [`TreeStore`].
 #[derive(Debug, Clone)]
 pub struct TreeStoreConfig {
-    /// Pool root directory (must live on a Btrfs mount on Linux in production).
+    /// Pool root directory (on Btrfs, XFS or ext4 on Linux in production).
     pub pool_root: PathBuf,
     /// Size in bytes of the `pool_root/ballast` emergency file (`0` disables pre-allocation).
+    /// Only Btrfs needs one.
     pub ballast_bytes: u64,
-    /// Allow opening on a non-Btrfs filesystem (for unit tests only; defaults to `false`).
+    /// Copy whole trees on whatever filesystem it is (for unit tests only; defaults to `false`).
     pub allow_non_btrfs_for_testing: bool,
+    /// Open a pool of layers, though nothing limits the space a world takes there.
+    pub allow_unlimited_disk: bool,
 }
 
 impl TreeStoreConfig {
@@ -50,6 +56,7 @@ impl TreeStoreConfig {
             pool_root: pool_root.into(),
             ballast_bytes: DEFAULT_BALLAST_BYTES,
             allow_non_btrfs_for_testing: false,
+            allow_unlimited_disk: false,
         }
     }
 
@@ -67,6 +74,7 @@ impl TreeStoreConfig {
             pool_root: pool_root.into(),
             ballast_bytes: 0,
             allow_non_btrfs_for_testing: true,
+            allow_unlimited_disk: false,
         }
     }
 }
@@ -84,12 +92,80 @@ pub struct BallastStatus {
     pub actual_bytes: u64,
 }
 
-/// Directory-tree storage engine (`kind::Tree`) backed by a Btrfs storage pool.
+/// How a pool keeps its trees.
+#[derive(Debug, Clone)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+enum PoolKind {
+    /// Subvolumes and snapshots.
+    Btrfs,
+    /// Directories, copied file by file. For tests.
+    Plain,
+    /// Layers that OverlayFS puts together.
+    Layered(Arc<Layered>),
+}
+
+/// Directory-tree storage engine (`kind::Tree`) of a storage pool.
 #[derive(Debug, Clone)]
 pub struct TreeStore {
     pool_root: PathBuf,
     ballast_bytes: u64,
-    btrfs_backed: bool,
+    kind: PoolKind,
+}
+
+/// The tree of a frame that is being made. Once nothing can write to it any more,
+/// [`Self::seal`] makes it the frame; dropped before that, it is deleted.
+#[derive(Debug)]
+#[must_use]
+pub struct StagedTree {
+    store: TreeStore,
+    name: String,
+    path: PathBuf,
+    /// What lies below the tree in a pool of layers.
+    below: Option<HeldLayers>,
+    sealed: bool,
+    #[cfg(target_os = "linux")]
+    pool: fs::File,
+}
+
+impl StagedTree {
+    /// Where to write the tree.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Make the tree read-only, put it on disk and make it the frame.
+    pub fn seal(mut self) -> Result<Persisted<SubvolHandle>> {
+        let dst = self.store.objects_dir().join(&self.name);
+        let proof = if let PoolKind::Layered(l) = &self.store.kind {
+            #[cfg(target_os = "linux")]
+            crate::btrfs::linux_impl::syncfs(&self.pool)
+                .map_err(|e| StoreError::io_or_enospc("syncfs of a new layer", e))?;
+            l.publish(&self.name, self.below.as_ref())?
+        } else {
+            self.store.seal_subvolume_readonly(&dst)?;
+            PersistProof::fsync_subvolume(&dst).map_err(|e| {
+                StoreError::io_or_enospc(format!("fsync_subvolume {}", dst.display()), e)
+            })?
+        };
+        self.sealed = true;
+        let object = ManagedObject::parse_name(&self.name);
+        let handle = SubvolHandle::new(dst, self.name.clone(), object, true);
+        Ok(Persisted::new(handle, proof))
+    }
+}
+
+impl Drop for StagedTree {
+    fn drop(&mut self) {
+        if self.sealed {
+            return;
+        }
+        if let PoolKind::Layered(l) = &self.store.kind {
+            l.discard(&self.name);
+        } else {
+            let _ = self.store.destroy_subvolume(&self.path);
+        }
+    }
 }
 
 impl TreeStore {
@@ -97,7 +173,8 @@ impl TreeStore {
     ///
     /// On Linux (unless `allow_non_btrfs_for_testing` is set), enforces:
     /// * `pool_root` is not on `/mnt/*` or 9p/DrvFs;
-    /// * `pool_root` is on a real Btrfs filesystem (`BTRFS_SUPER_MAGIC`);
+    /// * `pool_root` is on a real Btrfs filesystem (`BTRFS_SUPER_MAGIC`), or on XFS or ext4, for a
+    ///   pool of layers, which needs [`Self::start_layers`] once recovery has succeeded;
     /// * `autodefrag` mount option is NOT enabled;
     /// * Btrfs `qgroups` are disabled (fail closed).
     pub fn open(cfg: TreeStoreConfig) -> Result<Self> {
@@ -116,22 +193,59 @@ impl TreeStore {
         })?;
 
         #[cfg(target_os = "linux")]
-        let btrfs_backed = if cfg.allow_non_btrfs_for_testing {
-            false
+        let kind = if cfg.allow_non_btrfs_for_testing {
+            PoolKind::Plain
         } else {
-            crate::btrfs::linux_impl::verify_btrfs_pool_guardrails(&cfg.pool_root)?;
-            true
+            match crate::btrfs::linux_impl::verify_btrfs_pool_guardrails(&cfg.pool_root) {
+                Err(StoreError::NotBtrfs { fs_magic, .. }) if crate::layered::supports(fs_magic) => {
+                    if !cfg.allow_unlimited_disk {
+                        return Err(StoreError::NoDiskLimits {
+                            path: cfg.pool_root,
+                        });
+                    }
+                    PoolKind::Layered(Layered::new(&cfg.pool_root))
+                }
+                r => r.map(|()| PoolKind::Btrfs)?,
+            }
         };
-
         #[cfg(not(target_os = "linux"))]
-        let btrfs_backed = false;
+        let kind = PoolKind::Plain;
+        Self::open_as(cfg, kind)
+    }
 
+    /// Open `cfg` as a pool of layers, whatever filesystem it is on.
+    #[cfg(test)]
+    pub(crate) fn open_layered_for_testing(cfg: TreeStoreConfig) -> Result<Self> {
+        let kind = PoolKind::Layered(Layered::new(&cfg.pool_root));
+        fs::create_dir_all(&cfg.pool_root).unwrap();
+        Self::open_as(cfg, kind)
+    }
+
+    fn open_as(cfg: TreeStoreConfig, kind: PoolKind) -> Result<Self> {
         // A pool holding nothing is new, also when an earlier open failed after creating the
         // subdirectories. Unreadable counts as empty, which keeps the stricter rule.
         let holds_data = [OBJECTS_DIR, WORLDS_DIR, QUARANTINE_DIR].iter().any(|sub| {
             fs::read_dir(cfg.pool_root.join(sub)).is_ok_and(|mut d| d.next().is_some())
         });
-        for sub in [OBJECTS_DIR, WORLDS_DIR, QUARANTINE_DIR] {
+        let layers_dir = cfg.pool_root.join(LAYERS_DIR);
+        let mut subdirs = vec![OBJECTS_DIR, WORLDS_DIR, QUARANTINE_DIR];
+        let mut ballast_bytes = cfg.ballast_bytes;
+        if let PoolKind::Layered(_) = kind {
+            if holds_data && !path_exists_nofollow(&layers_dir)? {
+                return Err(StoreError::OtherLayout {
+                    path: cfg.pool_root,
+                    reason: "holds frames that are not made of layers, as pools on Btrfs do",
+                });
+            }
+            subdirs.extend([LAYERS_DIR, STAGING_DIR, TRASH_DIR]);
+            ballast_bytes = 0;
+        } else if path_exists_nofollow(&layers_dir)? {
+            return Err(StoreError::OtherLayout {
+                path: cfg.pool_root,
+                reason: "holds frames made of layers, as pools on XFS and ext4 do",
+            });
+        }
+        for sub in &subdirs {
             let dir = cfg.pool_root.join(sub);
             fs::create_dir_all(&dir).map_err(|e| {
                 StoreError::io_or_enospc(format!("creating pool subdir {}", dir.display()), e)
@@ -141,7 +255,7 @@ impl TreeStore {
         // Sandboxes write through idmapped mounts, so a file a world makes setuid is setuid-root
         // on disk. Only the pool owner may reach it.
         #[cfg(unix)]
-        for dir in [PathBuf::new(), OBJECTS_DIR.into(), WORLDS_DIR.into(), QUARANTINE_DIR.into()] {
+        for dir in std::iter::once("").chain(subdirs) {
             use std::os::unix::fs::PermissionsExt;
             let dir = cfg.pool_root.join(dir);
             fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
@@ -151,8 +265,8 @@ impl TreeStore {
 
         let store = Self {
             pool_root: cfg.pool_root,
-            ballast_bytes: cfg.ballast_bytes,
-            btrfs_backed,
+            ballast_bytes,
+            kind,
         };
 
         match store.ensure_ballast() {
@@ -200,7 +314,36 @@ impl TreeStore {
     /// `true` when operating on a verified Linux Btrfs pool.
     #[must_use]
     pub fn is_btrfs_backed(&self) -> bool {
-        self.btrfs_backed
+        matches!(self.kind, PoolKind::Btrfs)
+    }
+
+    /// The layers of a pool on XFS or ext4.
+    #[must_use]
+    pub fn layered(&self) -> Option<&Arc<Layered>> {
+        match &self.kind {
+            PoolKind::Layered(l) => Some(l),
+            _ => None,
+        }
+    }
+
+    fn layers(&self) -> Result<&Arc<Layered>> {
+        self.layered().ok_or_else(|| {
+            let unsupported = io::ErrorKind::Unsupported.into();
+            StoreError::io("the pool does not consist of layers", unsupported)
+        })
+    }
+
+    /// Clean up what an earlier run left in a pool of layers, and learn which layers are in use.
+    /// Call it once, after recovery and before anything else: until then nobody knows whether the
+    /// pool is what `aos-meta` takes it for, and nothing but a rename can be undone.
+    pub fn start_layers(&self) -> Result<()> {
+        self.layered().map_or(Ok(()), |l| l.start())
+    }
+
+    /// What the root of the world at `path` consists of in a pool of layers.
+    pub fn world_layers(&self, path: &Path) -> Result<Option<WorldLayers>> {
+        self.validate_managed_subvol_path(path, false)?;
+        self.layered().map(|l| l.world(path)).transpose()
     }
 
     /// Canonical path for a `ManagedObject` under `pool_root/objects/`.
@@ -302,7 +445,7 @@ impl TreeStore {
             .map_err(|e| StoreError::io(format!("fsync pool root {}", self.pool_root.display()), e))?;
 
         #[cfg(target_os = "linux")]
-        if self.btrfs_backed {
+        if self.is_btrfs_backed() {
             let root_dir = crate::btrfs::linux_impl::open_dir_nofollow(&self.pool_root)
                 .map_err(|e| StoreError::io("opening pool root for btrfs_sync", e))?;
             crate::btrfs::linux_impl::btrfs_sync(&root_dir)
@@ -332,7 +475,7 @@ impl TreeStore {
         let _ = PersistProof::fsync_dir(&self.pool_root);
 
         #[cfg(target_os = "linux")]
-        if self.btrfs_backed
+        if self.is_btrfs_backed()
             && let Ok(root_dir) = crate::btrfs::linux_impl::open_dir_nofollow(&self.pool_root)
         {
             // Commit Btrfs transaction so unlinked ballast extents return to available space.
@@ -361,7 +504,7 @@ impl TreeStore {
             });
         }
         #[cfg(target_os = "linux")]
-        let readonly = if self.btrfs_backed {
+        let readonly = if self.is_btrfs_backed() {
             let f = crate::btrfs::linux_impl::open_dir_nofollow(path)
                 .map_err(|e| StoreError::io(format!("opening subvol {}", path.display()), e))?;
             (crate::btrfs::linux_impl::btrfs_subvol_getflags(&f)
@@ -405,70 +548,52 @@ impl TreeStore {
         reader: R,
         opts: &TarImportOptions,
     ) -> Result<Persisted<SubvolHandle>> {
+        let staged = self.stage_tree(target_name)?;
+        unpack_tar_safely(staged.path(), reader, opts)?;
+        staged.seal()
+    }
+
+    /// Begin the frame object `pool_root/objects/<target_name>`: an empty tree for the caller, or
+    /// an isolated worker, to fill.
+    pub fn stage_tree(&self, target_name: &str) -> Result<StagedTree> {
+        self.stage(target_name, None)
+    }
+
+    /// Like [`Self::stage_tree`], in a pool of layers: the frame is to consist of the tree, which
+    /// has to become a copy of the world's own layer ([`WorldLayers`]), and the layers below it.
+    pub fn stage_checkpoint(&self, world: &Path, target_name: &str) -> Result<StagedTree> {
+        self.validate_managed_subvol_path(world, false)?;
+        let below = self.layers()?.hold(world)?;
+        self.stage(target_name, Some(below))
+    }
+
+    fn stage(&self, target_name: &str, below: Option<HeldLayers>) -> Result<StagedTree> {
         validate_single_name(target_name)?;
         let objects_dir = self.objects_dir();
         let dst = objects_dir.join(target_name);
         if path_exists_nofollow(&dst)? {
             return Err(StoreError::AlreadyExists { path: dst });
         }
-
-        self.create_empty_subvolume(&objects_dir, target_name)?;
-
-        let res = (|| -> Result<Persisted<SubvolHandle>> {
-            unpack_tar_safely(&dst, reader, opts)?;
-            self.seal_subvolume_readonly(&dst)?;
-            let proof = PersistProof::fsync_subvolume(&dst).map_err(|e| {
-                StoreError::io_or_enospc(format!("fsync_subvolume {}", dst.display()), e)
-            })?;
-            let object = ManagedObject::parse_name(target_name);
-            Ok(Persisted::new(
-                SubvolHandle::new(dst.clone(), target_name.to_owned(), object, true),
-                proof,
-            ))
-        })();
-
-        if res.is_err() {
-            // Rollback partial/unsafe subvolume cleanly so no unsealed artifact lingers.
-            let _ = self.destroy_subvolume(&dst);
-        }
-        res
-    }
-
-    /// Create the empty subvolume `pool_root/objects/<target_name>` for a caller that fills it
-    /// by other means (the isolated unpack worker), then seals it with
-    /// [`Self::seal_import_target`] or removes it with [`Self::destroy_subvolume`].
-    pub fn create_import_target(&self, target_name: &str) -> Result<PathBuf> {
-        validate_single_name(target_name)?;
-        let objects_dir = self.objects_dir();
-        let dst = objects_dir.join(target_name);
-        if path_exists_nofollow(&dst)? {
-            return Err(StoreError::AlreadyExists { path: dst });
-        }
-        self.create_empty_subvolume(&objects_dir, target_name)?;
-        Ok(dst)
-    }
-
-    /// Seal a subvolume made by [`Self::create_import_target`] read-only and `fsync` it, as
-    /// [`Self::import_tar_named`] does. Call it only once nothing can write to it any more. On
-    /// failure the subvolume is destroyed before returning `Err`.
-    pub fn seal_import_target(&self, target_name: &str) -> Result<Persisted<SubvolHandle>> {
-        validate_single_name(target_name)?;
-        let dst = self.objects_dir().join(target_name);
-        let res = (|| -> Result<Persisted<SubvolHandle>> {
-            self.seal_subvolume_readonly(&dst)?;
-            let proof = PersistProof::fsync_subvolume(&dst).map_err(|e| {
-                StoreError::io_or_enospc(format!("fsync_subvolume {}", dst.display()), e)
-            })?;
-            let object = ManagedObject::parse_name(target_name);
-            Ok(Persisted::new(
-                SubvolHandle::new(dst.clone(), target_name.to_owned(), object, true),
-                proof,
-            ))
-        })();
-        if res.is_err() {
-            let _ = self.destroy_subvolume(&dst);
-        }
-        res
+        // It reports only what goes wrong after it was opened.
+        #[cfg(target_os = "linux")]
+        let pool = fs::File::open(&self.pool_root)
+            .map_err(|e| StoreError::io(format!("opening {}", self.pool_root.display()), e))?;
+        let path = match &self.kind {
+            PoolKind::Layered(l) => l.stage(target_name)?,
+            _ => {
+                self.create_empty_subvolume(&objects_dir, target_name)?;
+                dst
+            }
+        };
+        Ok(StagedTree {
+            store: self.clone(),
+            name: target_name.to_owned(),
+            path,
+            below,
+            sealed: false,
+            #[cfg(target_os = "linux")]
+            pool,
+        })
     }
 
     /// Anonymous `O_TMPFILE` file in the pool root for spooling an incoming OCI archive. It has
@@ -521,43 +646,18 @@ impl TreeStore {
         opts: &crate::OciImportOptions,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<Persisted<SubvolHandle>> {
-        validate_single_name(target_name)?;
-        let objects_dir = self.objects_dir();
-        let dst = objects_dir.join(target_name);
-        if path_exists_nofollow(&dst)? {
-            return Err(StoreError::AlreadyExists { path: dst });
+        let staged = self.stage_tree(target_name)?;
+        #[cfg(target_os = "linux")]
+        crate::oci::write_plan(plan, archive, staged.path(), opts, cancel)?;
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (plan, archive, opts, cancel);
+            return Err(StoreError::InvalidImage {
+                reason: "OCI import needs Linux".into(),
+            });
         }
-
-        self.create_empty_subvolume(&objects_dir, target_name)?;
-
-        let res = (|| -> Result<Persisted<SubvolHandle>> {
-            #[cfg(target_os = "linux")]
-            crate::oci::write_plan(plan, archive, &dst, opts, cancel)?;
-            #[cfg(not(target_os = "linux"))]
-            {
-                let _ = (plan, archive, opts, cancel);
-                return Err(StoreError::InvalidImage {
-                    reason: "OCI import needs Linux".into(),
-                });
-            }
-            #[cfg(target_os = "linux")]
-            {
-                self.seal_subvolume_readonly(&dst)?;
-                let proof = PersistProof::fsync_subvolume(&dst).map_err(|e| {
-                    StoreError::io_or_enospc(format!("fsync_subvolume {}", dst.display()), e)
-                })?;
-                let object = ManagedObject::parse_name(target_name);
-                Ok(Persisted::new(
-                    SubvolHandle::new(dst.clone(), target_name.to_owned(), object, true),
-                    proof,
-                ))
-            }
-        })();
-
-        if res.is_err() {
-            let _ = self.destroy_subvolume(&dst);
-        }
-        res
+        #[cfg(target_os = "linux")]
+        staged.seal()
     }
 
     /// Import a local host workspace directory into an immutable frame subvolume by streaming it
@@ -603,6 +703,10 @@ impl TreeStore {
 
         let worlds_dir = self.worlds_dir();
         let dst = worlds_dir.join(target_name);
+        if let Some(l) = self.layered() {
+            l.create_world(base_subvol.path(), &dst)?;
+            return Ok(SubvolHandle::new(dst, target_name.to_owned(), None, false));
+        }
         if path_exists_nofollow(&dst)? {
             return Err(StoreError::AlreadyExists { path: dst });
         }
@@ -613,13 +717,18 @@ impl TreeStore {
     }
 
     /// Take a sealed read-only Btrfs snapshot of `live_subvol` at `pool_root/objects/<target_name>`,
-    /// returning [`Persisted<SubvolHandle>`] backed by [`PersistProof::fsync_subvolume`].
+    /// returning [`Persisted<SubvolHandle>`] backed by [`PersistProof::fsync_subvolume`]. Not in a
+    /// pool of layers, see [`Self::stage_checkpoint`].
     pub fn snapshot_readonly(
         &self,
         live_subvol: &SubvolHandle,
         target_name: &str,
     ) -> Result<Persisted<SubvolHandle>> {
         validate_single_name(target_name)?;
+        if self.layered().is_some() {
+            let unsupported = io::ErrorKind::Unsupported.into();
+            return Err(StoreError::io("a snapshot of layers", unsupported));
+        }
         if !path_exists_nofollow(live_subvol.path())? {
             return Err(StoreError::NotFound {
                 path: live_subvol.path().to_path_buf(),
@@ -671,9 +780,17 @@ impl TreeStore {
     /// * On Linux Btrfs: clears `BTRFS_SUBVOL_RDONLY` if set, calls `BTRFS_IOC_SNAP_DESTROY_V2`
     ///   (falling back to v1 on `ENOTTY`), and if `ENOSPC` occurs, automatically releases the
     ///   emergency `ballast` file and retries once.
+    /// * In a pool of layers it is only moved to `trash/`.
     /// * Anything that is not a directory goes through [`Self::destroy_file_object`].
     pub fn destroy_subvolume(&self, path: &Path) -> Result<()> {
         let (name, _in_objects) = self.validate_managed_subvol_path(path, true)?;
+        if let Some(l) = self.layered() {
+            l.remove(path)?;
+            if let Some(parent) = path.parent() {
+                let _ = PersistProof::fsync_dir(parent);
+            }
+            return Ok(());
+        }
         let md = match fs::symlink_metadata(path) {
             Ok(md) => md,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -691,7 +808,7 @@ impl TreeStore {
         })?;
 
         #[cfg(target_os = "linux")]
-        if self.btrfs_backed
+        if self.is_btrfs_backed()
             && crate::btrfs::linux_impl::is_btrfs_subvolume(path).unwrap_or(false)
         {
             return self.destroy_btrfs_subvol_with_ballast(parent, path, &name);
@@ -870,7 +987,7 @@ impl TreeStore {
     fn create_empty_subvolume(&self, parent: &Path, name: &str) -> Result<()> {
         let dst = parent.join(name);
         #[cfg(target_os = "linux")]
-        if self.btrfs_backed {
+        if self.is_btrfs_backed() {
             let parent_fd = crate::btrfs::linux_impl::open_dir_nofollow(parent)
                 .map_err(|e| StoreError::io(format!("opening {}", parent.display()), e))?;
             return crate::btrfs::linux_impl::btrfs_subvol_create(&parent_fd, name).map_err(|e| {
@@ -893,7 +1010,7 @@ impl TreeStore {
 
     fn seal_subvolume_readonly(&self, subvol_path: &Path) -> Result<()> {
         #[cfg(target_os = "linux")]
-        if self.btrfs_backed {
+        if self.is_btrfs_backed() {
             let f = crate::btrfs::linux_impl::open_dir_nofollow(subvol_path).map_err(|e| {
                 StoreError::io(format!("opening subvol {}", subvol_path.display()), e)
             })?;
@@ -933,7 +1050,7 @@ impl TreeStore {
             });
         }
         #[cfg(target_os = "linux")]
-        if self.btrfs_backed {
+        if self.is_btrfs_backed() {
             let f = crate::btrfs::linux_impl::open_dir_nofollow(path)
                 .map_err(|e| StoreError::io(format!("opening {}", path.display()), e))?;
             let flags = crate::btrfs::linux_impl::btrfs_subvol_getflags(&f).map_err(|e| {
@@ -957,7 +1074,7 @@ impl TreeStore {
     ) -> Result<()> {
         let dst = dst_parent.join(target_name);
         #[cfg(target_os = "linux")]
-        if self.btrfs_backed {
+        if self.is_btrfs_backed() {
             let src_fd = crate::btrfs::linux_impl::open_dir_nofollow(src_subvol)
                 .map_err(|e| StoreError::io(format!("opening source {}", src_subvol.display()), e))?;
             if readonly {
@@ -999,7 +1116,7 @@ impl TreeStore {
 
     fn sync_after_readonly_snapshot(&self, dst: &Path) -> Result<()> {
         #[cfg(target_os = "linux")]
-        if self.btrfs_backed {
+        if self.is_btrfs_backed() {
             let f = crate::btrfs::linux_impl::open_dir_nofollow(dst)
                 .map_err(|e| StoreError::io(format!("opening snapshot {}", dst.display()), e))?;
             crate::btrfs::linux_impl::btrfs_sync(&f)
@@ -1192,7 +1309,7 @@ impl RecoveryHooks for TreeStoreRecoveryHooks {
         #[cfg(target_os = "linux")]
         {
             use crate::btrfs::linux_impl as btrfs;
-            if store.btrfs_backed && btrfs::is_btrfs_subvolume(from)? {
+            if store.is_btrfs_backed() && btrfs::is_btrfs_subvolume(from)? {
                 let flags = btrfs::btrfs_subvol_getflags(&btrfs::open_dir_nofollow(from)?)?;
                 if flags & crate::btrfs::BTRFS_SUBVOL_RDONLY != 0 {
                     let (Some(dir), Some(name)) = (to.parent(), to.file_name().and_then(|n| n.to_str()))
@@ -1215,7 +1332,11 @@ impl RecoveryHooks for TreeStoreRecoveryHooks {
         }
         store
             .retry_once_without_ballast(|| {
-                fs::rename(from, to).map_err(|e| {
+                let renamed = match store.layered() {
+                    Some(l) => l.rename(from, to),
+                    None => fs::rename(from, to),
+                };
+                renamed.map_err(|e| {
                     StoreError::io_or_enospc(
                         format!("renaming {} to {}", from.display(), to.display()),
                         e,
@@ -1258,7 +1379,7 @@ fn path_exists_nofollow(path: &Path) -> Result<bool> {
     }
 }
 
-fn copy_tree_nofollow(src: &Path, dst: &Path) -> Result<()> {
+pub(crate) fn copy_tree_nofollow(src: &Path, dst: &Path) -> Result<()> {
     fs::create_dir(dst).map_err(|e| {
         if e.kind() == io::ErrorKind::AlreadyExists {
             StoreError::AlreadyExists {

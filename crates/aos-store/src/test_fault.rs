@@ -9,6 +9,7 @@ use std::cell::{Cell, RefCell};
 thread_local! {
     static ENOSPC_UNLINKS: Cell<u32> = const { Cell::new(0) };
     static TRACE: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static ON_STEP: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
 }
 
 /// Make the next `n` file-object unlinks on this thread fail with `ENOSPC`.
@@ -25,6 +26,20 @@ pub(crate) fn take_enospc() -> bool {
         }
         n > 0
     })
+}
+
+/// Call `f` on this thread after every change that a pool of layers makes on disk.
+pub(crate) fn on_step(f: Option<Box<dyn FnMut()>>) {
+    ON_STEP.with(|s| *s.borrow_mut() = f);
+}
+
+/// Something on disk has changed.
+pub(crate) fn step() {
+    ON_STEP.with(|s| {
+        if let Some(f) = &mut *s.borrow_mut() {
+            f();
+        }
+    });
 }
 
 /// Append one event to this thread's trace.

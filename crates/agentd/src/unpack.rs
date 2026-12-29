@@ -295,11 +295,11 @@ mod linux {
         }
     }
 
-    /// Hand `session`'s worker a fresh subvolume `target_name`, let it write, then seal.
+    /// Hand `session`'s worker a fresh tree for the frame `target_name`, let it write, then seal.
     fn write_target(store: &TreeStore, target_name: &str, mut session: Session<'_>) -> Result<PersistProof, BackendError> {
-        let path = store.create_import_target(target_name).map_err(map_store_error)?;
+        let staged = store.stage_tree(target_name).map_err(map_store_error)?;
         let res = (|| {
-            session.send_write(&path)?;
+            session.send_write(staged.path())?;
             match session.recv()? {
                 FromWorker::Done => session.finish(),
                 FromWorker::Failed { kind, message } => Err(failed(kind, &message)),
@@ -308,16 +308,9 @@ mod linux {
         })();
         // Reap the worker, close the socket, remove its cgroup: nothing can write any more.
         drop(session);
-        match res {
-            Ok(()) => store
-                .seal_import_target(target_name)
-                .map(|p| p.into_parts().1)
-                .map_err(map_store_error),
-            Err(e) => {
-                let _ = store.destroy_subvolume(&path);
-                Err(e)
-            }
-        }
+        res?;
+        let sealed = staged.seal().map_err(map_store_error)?;
+        Ok(sealed.into_parts().1)
     }
 
     /// `ImportTar` through a worker: unpack `input` into a new sealed subvolume `target_name`.

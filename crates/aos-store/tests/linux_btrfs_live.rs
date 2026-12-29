@@ -172,12 +172,25 @@ fn btrfs_guardrails_reject_non_btrfs_mnt_autodefrag_and_qgroups() {
         .unwrap_err();
     assert!(matches!(err, StoreError::ForbiddenPoolRoot { .. }), "got {err:?}");
 
-    // 2. Refuse non-Btrfs (ext4 / tmpfs under TEST_ROOT)
-    fs::create_dir_all(TEST_ROOT).unwrap();
-    let non_btrfs = Path::new(TEST_ROOT).join(format!("ext4-check-{}", std::process::id()));
-    let err = TreeStore::open(TreeStoreConfig::new(&non_btrfs).with_ballast_bytes(0)).unwrap_err();
-    let _ = fs::remove_dir_all(&non_btrfs);
+    // 2. Refuse what is neither Btrfs, nor XFS or ext4, where a frame is made of layers. These
+    //    have no limits yet.
+    let check = format!("fs-check-{}", std::process::id());
+    let tmpfs = Path::new("/dev/shm").join(&check);
+    let err = TreeStore::open(TreeStoreConfig::new(&tmpfs)).unwrap_err();
+    let _ = fs::remove_dir_all(&tmpfs);
     assert!(matches!(err, StoreError::NotBtrfs { .. }), "got {err:?}");
+    fs::create_dir_all(TEST_ROOT).unwrap();
+    let ext4 = Path::new(TEST_ROOT).join(&check);
+    let mut cfg = TreeStoreConfig::new(&ext4);
+    let err = TreeStore::open(cfg.clone()).unwrap_err();
+    cfg.allow_unlimited_disk = true;
+    let layered = TreeStore::open(cfg).map(|s| s.layered().is_some());
+    let _ = fs::remove_dir_all(&ext4);
+    assert!(
+        matches!(err, StoreError::NoDiskLimits { .. }),
+        "got {err:?}"
+    );
+    assert!(layered.unwrap());
 
     // 3. Refuse autodefrag mount option
     {
