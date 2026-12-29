@@ -219,9 +219,17 @@ impl OperatorConfig {
                      whose names must be listed one by one"
                 )));
             }
+            let tcp_upstreams = all(&o.tcp_upstreams, "tcp_upstreams", dns_name)?;
+            let mut names = tcp_upstreams.iter().map(|(u, _)| u);
+            if let Some(u) = names.find(|u| is_shared_multi_tenant_cdn(u)) {
+                return Err(file_error(format!(
+                    "owners: {owner:?}: tcp_upstreams: {u} belongs to a platform many customers \
+                     share, which no TCP route may reach"
+                )));
+            }
             let allowed = Allowed {
                 upstreams,
-                tcp_upstreams: all(&o.tcp_upstreams, "tcp_upstreams", dns_name)?,
+                tcp_upstreams,
                 credentials: o.credentials,
             };
             out.owners.insert(owner, allowed);
@@ -1008,6 +1016,7 @@ mod tests {
             r#""owners": {"a": {"upstreams": ["*.github.io:443"]}}"#,
             r#""owners": {"a": {"upstreams": ["*.a.test"]}}"#,
             r#""owners": {"a": {"tcp_upstreams": ["*.a.test:22"]}}"#,
+            r#""owners": {"a": {"tcp_upstreams": ["ssh.github.io:22"]}}"#,
             r#""private_upstreams": ["*.a.test:443"]"#,
             r#""upstream_addresses": {"*.a.test:443": ["10.0.0.1"]}"#,
             r#""credentials": {"c": {"kind": "bearer", "value": "0123456789abcdef",
