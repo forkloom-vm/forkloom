@@ -1904,15 +1904,23 @@ impl WorldService for AgentdService {
             };
             #[cfg(target_os = "linux")]
             let egress_status = egress.as_ref().map(|e| e.status());
-            if let Err(e) = svc.inner.sandbox.spawn_world(SpawnWorldSpec {
-                world_id: world_rec.world_id,
-                driver,
-                rootfs_path: rootfs_path.clone(),
-                snapshot,
-                vmem_staging,
-                #[cfg(target_os = "linux")]
-                egress: egress.map(|e| e as _),
-            }) {
+            let spawned = svc
+                .inner
+                .tree
+                .world_layers(&rootfs_path)
+                .and_then(|layers| {
+                    svc.inner.sandbox.spawn_world(SpawnWorldSpec {
+                        world_id: world_rec.world_id,
+                        driver,
+                        rootfs_path: rootfs_path.clone(),
+                        layers,
+                        snapshot,
+                        vmem_staging,
+                        #[cfg(target_os = "linux")]
+                        egress: egress.map(|e| e as _),
+                    })
+                });
+            if let Err(e) = spawned {
                 #[cfg(target_os = "linux")]
                 if egress_status.is_some() {
                     svc.forget_egress(world_rec.world_id);

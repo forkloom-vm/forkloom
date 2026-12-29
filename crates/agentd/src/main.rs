@@ -29,6 +29,8 @@ use agentd::container::Container;
 use agentd::egress::{Egress, EgressSettings};
 use agentd::host_lock::{acquire_host_lock, DEFAULT_HOST_LOCK_PATH};
 #[cfg(target_os = "linux")]
+use agentd::layers::delete_in_background;
+#[cfg(target_os = "linux")]
 use agentd::owners::{self, OwnersFile, RELOAD_INTERVAL};
 use agentd::materialize::{
     default_mkfs_bin, MaterializeSettings, DEFAULT_MATERIALIZE_TIMEOUT, DEFAULT_MAX_DISK_SIZE_MIB,
@@ -36,6 +38,8 @@ use agentd::materialize::{
 use aos_sandbox::firecracker::{
     DEFAULT_FC_HANDSHAKE_TIMEOUT, DEFAULT_FC_SNAPSHOT_TIMEOUT, FirecrackerConfig, InspectorConfig, NetConfig,
 };
+#[cfg(target_os = "linux")]
+use aos_sandbox::layers::probe_layers;
 use aos_sandbox::materialize_worker::MaterializeConfig;
 #[cfg(target_os = "linux")]
 use agentd::service::VolatileResources;
@@ -58,6 +62,11 @@ const GC_INTERVAL: Duration = Duration::from_secs(30);
 const UNPACK_SPAWN_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a materialize worker may take from `clone3` to `execve`.
 const MATERIALIZE_SPAWN_TIMEOUT: Duration = Duration::from_secs(10);
+/// `memory.max` of the worker that deletes trees of layers, and how long it may take for one.
+#[cfg(target_os = "linux")]
+const DELETE_WORKER_MEMORY: u64 = 64 << 20;
+#[cfg(target_os = "linux")]
+const DELETE_TIMEOUT: Duration = Duration::from_secs(3600);
 /// How long a reaped materialize worker's cgroup may take to empty.
 const MATERIALIZE_REAP_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -109,6 +118,10 @@ struct Cli {
     /// Allow `TreeStore` on a non-Btrfs filesystem in `production` mode (testing ONLY).
     #[arg(long, default_value_t = false)]
     allow_non_btrfs: bool,
+    /// Accept a pool on XFS or ext4, where this version cannot limit how much of it a world or an
+    /// owner fills. One of them can then keep all others from writing anything.
+    #[arg(long, default_value_t = false)]
+    allow_unlimited_disk: bool,
     /// Emergency Btrfs ballast file size in MiB for `production` mode (`0` disables pre-allocation).
     #[arg(long, default_value_t = 64)]
     ballast_mib: u64,
@@ -402,6 +415,7 @@ async fn run(mut cli: Cli) -> Result<()> {
             let mut store_cfg = TreeStoreConfig::new(&cli.pool_dir)
                 .with_ballast_bytes(cli.ballast_mib.saturating_mul(1024 * 1024));
             store_cfg.allow_non_btrfs_for_testing = cli.allow_non_btrfs;
+            store_cfg.allow_unlimited_disk = cli.allow_unlimited_disk;
             let store = TreeStore::open(store_cfg)
                 .map_err(|e| anyhow!("TreeStore::open failed: {e}"))?;
             let ballast = store.ballast_status().map_or(0, |b| b.actual_bytes);
@@ -411,6 +425,16 @@ async fn run(mut cli: Cli) -> Result<()> {
                     cli.ballast_mib,
                     ballast / (1024 * 1024)
                 );
+            }
+            #[cfg(target_os = "linux")]
+            if store.layered().is_some() {
+                probe_layers(&cli.pool_dir).map_err(|e| {
+                    anyhow!(
+                        "worlds cannot run on the file system of {}: {e}. This takes Linux 5.19 or a \
+                         distribution's kernel with idmapped layers for overlayfs, or a pool on Btrfs",
+                        cli.pool_dir.display()
+                    )
+                })?;
             }
             // The operator-mounted tmpfs is checked before recovery, which deletes volatile
             // objects through it; a failed check disables Volatile only (R-016 design §六, D6).
@@ -436,6 +460,10 @@ async fn run(mut cli: Cli) -> Result<()> {
             let (meta, summary) =
                 MetaEngine::open_and_recover(cfg, boot_id, hooks, Arc::new(SystemClock))
                     .map_err(|e| anyhow!("MetaEngine::open_and_recover failed: {e}"))?;
+            // Only now is it known which frames there are.
+            store
+                .start_layers()
+                .map_err(|e| anyhow!("TreeStore::start_layers failed: {e}"))?;
 
             let guest_source = match cli.guest_agent_host_bin {
                 Some(host_path) => GuestAgentSource::BindMountHostBinary {
@@ -468,6 +496,14 @@ async fn run(mut cli: Cli) -> Result<()> {
             };
             if let Err(e) = unpack.precheck() {
                 eprintln!("agentd: warning: ImportTar and ImportOci are unavailable: {e}");
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(layered) = store.layered() {
+                let mut settings = unpack.clone();
+                settings.worker.memory_max = DELETE_WORKER_MEMORY;
+                settings.worker.memory_total = None;
+                settings.timeout = DELETE_TIMEOUT;
+                delete_in_background(layered.clone(), settings)?;
             }
             let mkfs_bin = match cli.mkfs_ext4_bin {
                 Some(p) => p,

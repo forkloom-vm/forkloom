@@ -15,6 +15,8 @@ pub mod egress;
 pub mod error;
 pub mod host_lock;
 pub mod inspect;
+#[cfg(target_os = "linux")]
+pub mod layers;
 pub mod materialize;
 #[cfg(target_os = "linux")]
 pub mod owners;

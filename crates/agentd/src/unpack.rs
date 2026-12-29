@@ -44,19 +44,19 @@ impl UnpackSettings {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) use linux::{import_tar, start_oci};
+pub(crate) use linux::{LayerWorker, import_tar, start_oci};
 
 #[cfg(target_os = "linux")]
 mod linux {
     use std::fs::File;
     use std::io::{self, Read, Write};
-    use std::os::fd::AsRawFd;
+    use std::os::fd::{AsRawFd, OwnedFd, RawFd};
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
     use aos_sandbox::SandboxError;
-    use aos_sandbox::linux_sys::{poll_readable, send_with_fd};
+    use aos_sandbox::linux_sys::{poll_readable, send_with_fds};
     use aos_sandbox::unpack_worker::{ChildExit, UnpackWorker, WorkerJob};
     use aos_store::unpack_ipc::{
         FailKind, FromWorker, Job, MAX_FAILURE_MESSAGE, ToWorker, decode, encode, max_from_worker_frame,
@@ -118,6 +118,35 @@ mod linux {
     }
 
     impl<'a> Session<'a> {
+        fn spawn(
+            settings: &UnpackSettings,
+            input: Option<&File>,
+            job: WorkerJob,
+            max_frame: usize,
+            cancel: &'a AtomicBool,
+        ) -> Result<Self, BackendError> {
+            let worker =
+                UnpackWorker::spawn(&settings.worker, input, job).map_err(|e| match e {
+                    SandboxError::ResourceExhausted(why) => BackendError::ResourceExhausted(why),
+                    e => {
+                        BackendError::FailedPrecondition(format!("starting the unpack worker: {e}"))
+                    }
+                },
+            )?;
+            let ipc = worker
+                .ipc_file()
+                .map_err(|e| internal(format!("unpack worker socket: {e}")))?;
+            Ok(Self {
+                worker,
+                ipc,
+                deadline: Instant::now() + settings.timeout,
+                timeout: settings.timeout,
+                memory_max: settings.worker.memory_max,
+                cancel,
+                max_frame,
+            })
+        }
+
         /// Spawn a worker on a fresh read-only open of `input` and send it `job`.
         fn start(
             settings: &UnpackSettings,
@@ -129,27 +158,14 @@ mod linux {
             // A new open file description: offset 0, read-only, nothing shared with ours.
             let reopened = File::open(format!("/proc/self/fd/{}", input.as_raw_fd()))
                 .map_err(|e| internal(format!("reopening the unpack input: {e}")))?;
-            let worker = UnpackWorker::spawn(&settings.worker, Some(&reopened), WorkerJob::Import)
-                .map_err(|e| match e {
-                    SandboxError::ResourceExhausted(why) => BackendError::ResourceExhausted(why),
-                    e => {
-                        BackendError::FailedPrecondition(format!("starting the unpack worker: {e}"))
-                    }
-                },
+            let mut s = Self::spawn(
+                settings,
+                Some(&reopened),
+                WorkerJob::Import,
+                max_frame,
+                cancel,
             )?;
             drop(reopened);
-            let ipc = worker
-                .ipc_file()
-                .map_err(|e| internal(format!("unpack worker socket: {e}")))?;
-            let mut s = Self {
-                worker,
-                ipc,
-                deadline: Instant::now() + settings.timeout,
-                timeout: settings.timeout,
-                memory_max: settings.worker.memory_max,
-                cancel,
-                max_frame,
-            };
             let start = encode(&ToWorker::Start(job)).map_err(|e| internal(format!("encoding Start: {e}")))?;
             if s.ipc.write_all(&start).is_err() {
                 return Err(s.ended());
@@ -157,15 +173,18 @@ mod linux {
             Ok(s)
         }
 
-        /// Hand the worker an idmapped detached mount of `subvol` with `Write`.
-        fn send_write(&mut self, subvol: &Path) -> Result<(), BackendError> {
-            let mnt = self
-                .worker
-                .target_mount(subvol)
-                .map_err(|e| BackendError::FailedPrecondition(format!("idmapped target mount: {e}")))?;
+        /// An idmapped detached mount of `tree`, for the worker to write to.
+        fn target(&self, tree: &Path) -> Result<OwnedFd, BackendError> {
+            (self.worker.target_mount(tree)).map_err(|e| {
+                BackendError::FailedPrecondition(format!("idmapped target mount: {e}"))
+            })
+        }
+
+        /// Hand the worker its trees with `Write`. Our copies are closed.
+        fn send_write(&mut self, trees: Vec<OwnedFd>) -> Result<(), BackendError> {
             let frame = encode(&ToWorker::Write).map_err(|e| internal(format!("encoding Write: {e}")))?;
-            // Our copy of the mount fd closes when `mnt` drops at the end of this call.
-            if send_with_fd(self.ipc.as_raw_fd(), &frame, mnt.as_raw_fd()).is_err() {
+            let fds: Vec<RawFd> = trees.iter().map(AsRawFd::as_raw_fd).collect();
+            if send_with_fds(self.ipc.as_raw_fd(), &frame, &fds).is_err() {
                 return Err(self.ended());
             }
             Ok(())
@@ -301,7 +320,7 @@ mod linux {
     fn write_target(store: &TreeStore, target_name: &str, mut session: Session<'_>) -> Result<PersistProof, BackendError> {
         let staged = store.stage_tree(target_name).map_err(map_store_error)?;
         let res = (|| {
-            session.send_write(staged.path())?;
+            session.send_write(vec![session.target(staged.path())?])?;
             match session.recv()? {
                 FromWorker::Done => session.finish(),
                 FromWorker::Failed { kind, message } => Err(failed(kind, &message)),
@@ -326,6 +345,41 @@ mod linux {
     ) -> Result<PersistProof, BackendError> {
         let session = Session::start(settings, input, Job::Tar(opts.into()), max_from_worker_frame(0), cancel)?;
         write_target(store, target_name, session)
+    }
+
+    /// A worker that is to copy or delete the tree of a layer. It has started, and waits for it.
+    pub(crate) struct LayerWorker<'a>(Session<'a>);
+
+    impl<'a> LayerWorker<'a> {
+        pub(crate) fn start(
+            settings: &UnpackSettings,
+            job: WorkerJob,
+            cancel: &'a AtomicBool,
+        ) -> Result<Self, BackendError> {
+            let mut s = Session::spawn(settings, None, job, max_from_worker_frame(0), cancel)?;
+            match s.recv()? {
+                FromWorker::Ready => Ok(Self(s)),
+                FromWorker::Failed { kind, message } => Err(failed(kind, &message)),
+                other => Err(unexpected(&other)),
+            }
+        }
+
+        pub(crate) fn target(&self, tree: &Path) -> Result<OwnedFd, BackendError> {
+            self.0.target(tree)
+        }
+
+        /// Let it do its job. It is gone when this returns.
+        pub(crate) fn run(mut self, trees: Vec<OwnedFd>) -> Result<(), BackendError> {
+            self.0.send_write(trees)?;
+            loop {
+                match self.0.recv()? {
+                    FromWorker::Progress { .. } => {}
+                    FromWorker::Done => return self.0.finish(),
+                    FromWorker::Failed { kind, message } => return Err(failed(kind, &message)),
+                    other => return Err(unexpected(&other)),
+                }
+            }
+        }
     }
 
     /// An `ImportOci` whose worker finished pass 1 and waits for its target.

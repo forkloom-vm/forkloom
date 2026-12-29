@@ -24,6 +24,7 @@ use aos_sandbox::{
     SpawnWorldSpec as DriverSpawnSpec, WorldHandle, DEFAULT_CGROUP_SLICE_ROOT,
     DEFAULT_HANDSHAKE_TIMEOUT,
 };
+use aos_store::layered::WorldLayers;
 use aos_store::{
     ExportPatchOptions, OciImportOptions, OciPlanSummary, OciPlatform, PatchFileChange, StoreError,
     TarImportOptions, TreeStore, TreeStoreRecoveryHooks,
@@ -174,6 +175,13 @@ pub trait TreeBackend: Send + Sync {
         base_path: &Path,
         world_id: WorldId,
     ) -> Result<PathBuf, BackendError>;
+
+    /// The layers that the world whose root [`Self::create_writable_clone`] returned as `root` is
+    /// made of; `None` if `root` has everything itself.
+    fn world_layers(&self, root: &Path) -> Result<Option<WorldLayers>, BackendError> {
+        let _ = root;
+        Ok(None)
+    }
 
     /// Snapshot `live_path` into a sealed read-only subvolume at `target_path` and return its
     /// [`PersistProof`] (`ProofKind::Subvolume`).
@@ -326,6 +334,8 @@ pub struct SpawnWorldSpec {
     pub driver: DriverKind,
     /// Writable rootfs path created by [`TreeBackend::create_writable_clone`].
     pub rootfs_path: PathBuf,
+    /// From [`TreeBackend::world_layers`].
+    pub layers: Option<WorldLayers>,
     /// The frame objects a Firecracker world is restored from; `None` boots it.
     pub snapshot: Option<SnapshotFiles>,
     /// A Firecracker world's tmpfs staging file (`VOL/worlds/w-<id>.mem.vsnap`), opened
@@ -1298,7 +1308,9 @@ impl TreeStoreBackend {
 impl TreeBackend for TreeStoreBackend {
     #[cfg(target_os = "linux")]
     fn block_store(&self) -> Option<aos_store::BlockStore> {
-        Some(aos_store::BlockStore::new(self.store.clone()))
+        // Images need the clones that every Btrfs has.
+        let layered = self.store.layered().is_some();
+        (!layered).then(|| aos_store::BlockStore::new(self.store.clone()))
     }
 
     fn new_tar_input(&self, on_disk: bool) -> Result<ImportInput, BackendError> {
@@ -1376,6 +1388,11 @@ impl TreeBackend for TreeStoreBackend {
     }
 
     fn materialize_precheck(&self) -> Result<(), BackendError> {
+        if self.store.layered().is_some() {
+            return Err(BackendError::FailedPrecondition(
+                "MaterializeBlock needs a pool on Btrfs".into(),
+            ));
+        }
         self.materialize_settings()?.precheck()
     }
 
@@ -1421,6 +1438,10 @@ impl TreeBackend for TreeStoreBackend {
             .create_writable_clone(&base, &target_name)
             .map_err(map_store_error)?;
         Ok(clone.path().to_path_buf())
+    }
+
+    fn world_layers(&self, root: &Path) -> Result<Option<WorldLayers>, BackendError> {
+        self.store.world_layers(root).map_err(map_store_error)
     }
 
     fn snapshot_readonly(
@@ -1973,6 +1994,7 @@ impl SandboxBackend for NamespaceSandboxBackend {
             &spec.rootfs_path,
             self.cfg.guest_agent.clone(),
         );
+        drv_spec.layers = spec.layers;
         drv_spec.cgroup_root = self.cfg.cgroup_root.clone();
         drv_spec.enable_cgroup = self.cfg.enable_cgroup;
         drv_spec.limits = self.cfg.limits;

@@ -33,6 +33,8 @@
 mod container;
 #[path = "linux_cold_fork_e2e/egress.rs"]
 mod egress;
+#[path = "linux_cold_fork_e2e/layers.rs"]
+mod layers;
 #[path = "linux_cold_fork_e2e/net.rs"]
 mod net;
 #[path = "linux_cold_fork_e2e/owners.rs"]
@@ -51,6 +53,8 @@ struct E2eHarness {
     base_dir: PathBuf,
     img_path: PathBuf,
     pool_dir: PathBuf,
+    /// The file system of the pool.
+    pool_fs: String,
     meta_dir: PathBuf,
     tmpfs_dir: PathBuf,
     cgroup_root: PathBuf,
@@ -68,7 +72,12 @@ struct E2eHarness {
 }
 
 impl E2eHarness {
+    /// With a pool on Btrfs, or on what `FORKLOOM_E2E_POOL` names (`xfs`, `ext4`).
     fn new() -> Option<Self> {
+        Self::with_pool(&std::env::var("FORKLOOM_E2E_POOL").unwrap_or("btrfs".to_owned()))
+    }
+
+    fn with_pool(pool_fs: &str) -> Option<Self> {
         if !Path::new(DEFAULT_ROOTFS_STAGE).is_dir()
             || !Path::new("/sys/fs/cgroup/cgroup.controllers").exists()
         {
@@ -83,7 +92,7 @@ impl E2eHarness {
             "/var/lib/forkloom/phase1-e2e-test/run-{}-{nanos}",
             std::process::id()
         ));
-        let img_path = base_dir.join("pool.btrfs.img");
+        let img_path = base_dir.join("pool.img");
         let pool_dir = base_dir.join("pool");
         let meta_dir = base_dir.join("meta");
         let tmpfs_dir = base_dir.join("volatile");
@@ -98,31 +107,32 @@ impl E2eHarness {
         fs::create_dir_all(&tmpfs_dir).unwrap();
         fs::create_dir_all(&cgroup_root).unwrap();
 
-        // Format and mount a 2 GiB loop Btrfs pool (separate from ext4 meta_dir!); each
+        // Format and mount a 2 GiB loop pool (separate from ext4 meta_dir!); each
         // Firecracker snapshot frame holds the guest's whole memory (256 MiB here).
         let f = fs::File::create(&img_path).unwrap();
         f.set_len(2048 * 1024 * 1024).unwrap();
         drop(f);
 
-        let mkfs = Command::new("mkfs.btrfs")
-            .args(["-f", "-q"])
+        let mkfs = Command::new(format!("mkfs.{pool_fs}"))
+            .args([if pool_fs == "ext4" { "-F" } else { "-f" }, "-q"])
             .arg(&img_path)
             .status()
-            .expect("mkfs.btrfs");
-        assert!(mkfs.success(), "mkfs.btrfs failed");
+            .expect("mkfs");
+        assert!(mkfs.success(), "mkfs.{pool_fs} failed");
 
         let mount = Command::new("mount")
             .args(["-o", "loop,noatime"])
             .arg(&img_path)
             .arg(&pool_dir)
             .status()
-            .expect("mount loop btrfs");
-        assert!(mount.success(), "mount loop btrfs failed");
+            .expect("mount the loop pool");
+        assert!(mount.success(), "mounting the loop pool failed");
 
         Some(Self {
             base_dir,
             img_path,
             pool_dir,
+            pool_fs: pool_fs.to_owned(),
             meta_dir,
             tmpfs_dir,
             cgroup_root,
@@ -185,7 +195,7 @@ impl E2eHarness {
         let err_file = log_file.try_clone().unwrap();
 
         // Notice: we do NOT pass `--allow-same-fs` or `--allow-non-btrfs` because `meta_dir` is on
-        // ext4 and `pool_dir` is a real mounted Btrfs filesystem!
+        // ext4 and `pool_dir` is a mounted file system of its own!
         let child = self
             .agentd_command(agentd_bin)
             .arg("--backend")
@@ -212,6 +222,7 @@ impl E2eHarness {
             .arg(self.world_memory_max_mib)
             .arg("--world-pids-max")
             .arg("256")
+            .args((self.pool_fs != "btrfs").then_some("--allow-unlimited-disk"))
             .args(extra_args)
             .stdout(Stdio::from(log_file))
             .stderr(Stdio::from(err_file))
@@ -841,7 +852,7 @@ fn live_quarantined_btrfs_orphans_are_purged_only_after_their_grace_period() {
     use aos_store::{TreeStore, TreeStoreConfig};
     use std::sync::Arc;
 
-    let Some(h) = E2eHarness::new() else {
+    let Some(h) = E2eHarness::with_pool("btrfs") else {
         return;
     };
     let clock = Arc::new(ManualClock::new(1_760_000_000_000));
@@ -1189,7 +1200,9 @@ fn live_materialize_block_builds_a_sealed_ext4_image_of_a_tree_frame() {
         eprintln!("skipping: FORKLOOM_MKE2FS is not set");
         return;
     };
-    let Some(mut h) = E2eHarness::new() else { return };
+    let Some(mut h) = E2eHarness::with_pool("btrfs") else {
+        return;
+    };
     let aos = build_aos();
     let agentd_bin = PathBuf::from(env!("CARGO_BIN_EXE_agentd"));
     let mkfs_arg = mkfs.to_str().unwrap().to_owned();
