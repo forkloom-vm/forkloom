@@ -12,7 +12,7 @@
 | 原设计表述 | v2.1 最终架构决策 | 工程与内核事实依据 |
 | :--- | :--- | :--- |
 | 统一 `MountedView` 传给 Namespace 与 Firecracker | **彻底撤回**。在 Rust 类型层拆分为 `TreeStore`（目录树，服务 Namespace 冷分叉）与 `BlockStore`（块镜像，服务 Firecracker `virtio-blk` 热分叉） | Firecracker 无 `virtio-fs`，仅支持块设备；两者文件系统元数据所有权分属宿主内核与访客内核。 |
-| 活宿主目录挂 `OverlayFS` / Phase 2 自研 `FUSE` | **彻底撤回**。全面弃用 `OverlayFS`，冻结自研 `FUSE`；采用**独立 Btrfs 存储池（子卷快照 + 稀疏 `ext4` 块镜像 `FICLONE` reflink）**，备选 `XFS reflink` 块后端 | 活目录做 `lowerdir` 属内核未定义行为；本地工作区导入统一改为 tar 流安全解包成不可变 Base 子卷；`Turso AgentFS` GitHub Issue `#228` 已证实 FUSE+SQLite 在多核编译下存在约 10x 性能瓶颈。 |
+| 活宿主目录挂 `OverlayFS` / Phase 2 自研 `FUSE` | **彻底撤回**。全面弃用 `OverlayFS`，冻结自研 `FUSE`；采用**独立 Btrfs 存储池（子卷快照 + 稀疏 `ext4` 块镜像 `FICLONE` reflink）**，备选 `XFS reflink` 块后端。**后续调整**：没有 Btrfs 的节点可用 XFS 或 ext4 上的分层池，它的下层是池内不可变的层，不是活目录（第 3.1 节） | 活目录做 `lowerdir` 属内核未定义行为；本地工作区导入统一改为 tar 流安全解包成不可变 Base 子卷；`Turso AgentFS` GitHub Issue `#228` 已证实 FUSE+SQLite 在多核编译下存在约 10x 性能瓶颈。 |
 | `FrameId` = 全盘 `blake3` Merkle Root | **撤回**。`FrameId` 改为随机 128-bit ID（不依赖时钟排序，血统完全由显式 `parent` 指针表达） | 全盘求哈希是 $O(\text{数据量})$，且 WSL2 休眠唤醒存在时钟跳变，不依赖单调时间戳排血统。 |
 | 基于请求指纹命中的“LLM 确定性重放” | **撤回确定性承诺**。改为**快照闪回 + 分段加密 I/O 审计日志 + 回归测试按序录制回放（发散即报错 `Divergence`）** | 工具输出任意时间戳/PID 差异都会导致后续 LLM 请求指纹失效；状态回退直接靠恢复 `Frame`。 |
 | `Staged` 状态崩溃前滚（Roll-forward） | **撤回前滚（A4）**。恢复规则极简化：**凡非 `Committed` 状态的帧在恢复时一律回滚清理**，客户端凭幂等 `RequestId` 重试 | 稀疏内存文件长度无法检测撕裂写，前滚会静默恢复损坏的 VM，且破坏 `T3` 唯一提交点不变式。 |
@@ -87,6 +87,15 @@ flowchart TB
 - **块镜像默认保留 Btrfs CoW 与数据校验和**：不使用全局镜像 `NOCOW`（因为 `NOCOW` 文件一旦执行 `FICLONE` 共享，首次覆盖写依然触发 CoW，却永久丧失数据块校验和）；具体 extent 碎片对 `FICLONE` 耗时的影响由 Phase 0 实测数据裁决是否切换 `XFS` 块后端。
 - **`meta/` 分盘存放（以 `HANDOFF.md` Phase 0 实测转向定论为准）**：`forkloom.redb` **存放于 Btrfs 数据池之外**的独立宿主机 `ext4/XFS` 目录（如 `/var/lib/forkloom/meta/forkloom.redb`），**不再放入 `/var/lib/forkloom/pool/` Btrfs 池内**（F0-1 实测同池快照全局事务使 `redb` 提交 P99 显著升高；F0-4 实测池写满 `ENOSPC` 时同池删除事务 100% 失败）。`meta/` 目录**严禁**对其创建子卷快照或 reflink；其所在宿主文件系统若为 `ext4/XFS` 则无需 `NOCOW` 处理，池内 `pool/` 仅存放受管对象与 `quarantine/`。
 - **防死锁压舱石与池护栏**：启动时强制检查禁用 `qgroups` 与 `autodefrag`；预分配 `ballast` 压舱文件（生产 `2GiB`，WSL2 小池按比例配置），并在 Phase 0 验证池满释放压舱文件后 `redb` 删除事务可正常提交。
+
+**没有 Btrfs 的节点：XFS 或 ext4 上的分层池。** `agentd` 按池所在的文件系统自动选择，两种布局不能混用。只有 Namespace World；`MaterializeBlock` 与 Firecracker 仍然需要 Btrfs。
+- **帧由层组成**：`layers/l-*/t` 是一层的目录树，写好并落盘之后才改名到位，此后不再改动；帧目录里只有一个文件 `layers`，自上而下列出它的层，至多 64 层。层的引用计数只在内存里，启动时从各帧重建；任何一帧的名单读不出来，这次运行就不删除任何层。
+- **World 的根**：World 的第一个进程在自己的用户命名空间里，用 `OverlayFS`（`userxattr`）把帧的各层与自己的上层叠在一起，随后卸掉层的目录。`agentd` 与宿主的挂载表里没有这些挂载。
+- **存档**：冻结 World，由隔离的 worker 把它的上层复制成新的一层（XFS 上 reflink，ext4 上复制内容），解冻，再落盘、提交。冻结有时限（默认 60 秒），超时则存档失败，World 继续运行。同时复制的数目有限，每个属主至多一个，其余排队。复制期间租约到期不影响这次提交；World 被接管或销毁则提交被拒绝。
+- **删除**：只改名到 `trash/`，由后台的 worker 逐个删除。`agentd` 自己在 K8s 上没有权限进入 World 建的目录。
+- **读取**：`ExportPatch` 在一个有自己挂载命名空间的线程里挂载两帧，线程结束挂载即消失。
+- **启动**：先在池里实际试一次叠加；`aos-meta` 的恢复成功之前，除改名外不动池里原有的东西。
+- **限额**：还没有单个 World 的磁盘上限，所以要带 `--allow-unlimited-disk` 才能启动，只供试用。复制与导入时剩余空间过低会中止。
 
 ### 3.2 OCI 镜像与本地目录的不可变导入
 1. **OCI 镜像导入（`FrameService.ImportOci`）**：

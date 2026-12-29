@@ -16,13 +16,13 @@ forkloom/
 ├── proto/forkloom/v1/         # Single source of truth for gRPC service contracts
 ├── crates/
 │   ├── aos-types/             # Core primitives (WorldId, FrameId, Persisted/Ephemeral, Untrusted)
-│   ├── aos-store/             # TreeStore (Btrfs subvols) & BlockStore (CoW disk images)
+│   ├── aos-store/             # TreeStore (Btrfs subvols, or layers on XFS/ext4) & BlockStore (CoW disk images)
 │   ├── aos-meta/              # redb single-commit-point state machine & epoch recovery
 │   ├── aos-sandbox/           # NamespaceDriver (cold fork) & FirecrackerDriver (hot fork)
 │   ├── aos-gw/                # Zero-trust egress & credential injection gateway (library)
 │   ├── aos-gw-worker/         # Static musl process that runs one World's gateway in isolation
 │   ├── aos-guest/             # Static musl PID-1 guest agent (cgroup freeze, vsock reseed)
-│   ├── aos-unpack/            # Static musl worker that unpacks ImportTar / ImportOci input in isolation
+│   ├── aos-unpack/            # Static musl worker that unpacks images, and copies and deletes layers, in isolation
 │   ├── agentd/                # Host control daemon (gRPC over Unix Domain Socket)
 │   └── aos-cli/               # Command-line interface (`aos`)
 ├── deploy/k8s/                # agentd on Kubernetes: DaemonSet, admission policy and their README

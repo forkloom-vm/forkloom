@@ -53,6 +53,8 @@ spec:
             #   two owners with 2 worlds each, all with TLS routes only, and two imports:
             #   4 x 1280 MiB + 2 x 1024 MiB = 7 GiB;
             #   or the same with egress routes, and one import: 4 x 1408 MiB + 1024 MiB = 6.5 GiB.
+            # With a pool on XFS or ext4, 320 MiB more are kept for copying and deleting layers: make
+            # the limit below 8512Mi for the same, and add --allow-unlimited-disk (README.md).
             - --agentd-memory-reserve-mib=1024
             - --world-memory-max-mib=1024
             - --unpack-memory-max-mib=1024
@@ -84,7 +86,7 @@ spec:
           emptyDir: {}
         - name: sockets
           hostPath: {path: /run/forkloom, type: DirectoryOrCreate}
-        # The administrator makes and mounts it; agentd refuses anything but Btrfs.
+        # The administrator makes and mounts it, on Btrfs, XFS or ext4: README.md.
         - name: pool
           hostPath: {path: /var/lib/forkloom/pool, type: Directory}
         - name: meta

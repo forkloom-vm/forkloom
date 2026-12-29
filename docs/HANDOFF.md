@@ -92,6 +92,8 @@ export FORKLOOM_FC_TEST_DISK=/var/lib/forkloom/fc-test/alpine.img
 cargo test --workspace --locked --no-fail-fast 2>&1 | tee /tmp/forkloom-test.log
 grep -c skipping /tmp/forkloom-test.log   # 必须为 0
 cargo test -p aos-store --test linux_btrfs_live --locked -- --ignored
+# 同样的端到端测试，池在 XFS 与 ext4 上（不设时为 Btrfs）
+for fs in xfs ext4; do FORKLOOM_E2E_POOL=$fs cargo test -p agentd --test linux_cold_fork_e2e --locked; done
 # Python SDK：安装 SDK 本身及 dev 依赖（其中固定 grpcio-tools 1.85.3，其他版本生成的桩代码会使 --check 失败）
 python3 -m venv ~/work/forkloom-vm/venv
 ~/work/forkloom-vm/venv/bin/pip install -e "./sdk/python[dev]"

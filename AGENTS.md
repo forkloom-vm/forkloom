@@ -11,7 +11,7 @@
    - 在 WSL2 下实验存储池镜像大小必须按宿主机物理剩余空间严格封顶（`<= 16 GiB`），严禁轻信 WSL 虚拟磁盘显示的 950G；WSL2 嵌套虚拟化跑出的延迟数字**严禁作为正式性能指标对外发布**。
 2. **严控单机范围**：`v1.0` 打穿单机高密度运行时之前，冻结自研 `FUSE`、冻结多节点分布式集群控制面、不引入 `CRIU`、不自研源码三路合并引擎（交由 `git`）、不引入 `napi-rs` 跨平台二进制矩阵。
 3. **类型安全双模存储与零宿主挂载不可信镜像**：
-   - 全面弃用 `OverlayFS`，严禁用宿主活目录做底层只读层；统一采用独立 Btrfs 存储池（备选 XFS 块后端）。
+   - 严禁用宿主活目录做底层只读层。存储池独立于 `meta/`，用 Btrfs；没有 Btrfs 的节点可用 XFS 或 ext4 上由不可变的层组成的池，只供 Namespace World，`OverlayFS` 只在私有的挂载命名空间里挂载（World 自己的，或 `agentd` 读取帧的线程的），宿主看不到（`ARCHITECTURE_V2.md` 第 3.1 节）。
    - 编译期严格分离 `TreeStore`（Namespace 冷分叉）与 `BlockStore`（Firecracker 热分叉）。**宿主机内核严禁 `mount` 任何经不可信访客运行过的块镜像**；块级 Diff 必须经一次性无网 `Inspector VM` 提取，且所有沙箱导出的补丁均封装为 `Untrusted<PatchBundle>` 强制校验路径穿越、`.git/` 污染与大小写折叠冲突。
 4. **唯一提交点与唯回滚恢复（Crash Semantics First）**：
    - 以 `redb` 单写者事务作为全系统唯一原子提交点，强制执行 `Preparing(意图先行) -> Committed`；崩溃恢复时**凡非 `Committed` 状态一律回滚销毁（严禁对稀疏内存文件做猜测性前滚）**。
