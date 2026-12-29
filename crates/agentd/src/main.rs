@@ -49,6 +49,8 @@ use agentd::service::{
     AgentdService, DEFAULT_MAX_CONCURRENT_INSPECTIONS, DEFAULT_MAX_CONCURRENT_TAR_IMPORTS,
 };
 use agentd::unpack::UnpackSettings;
+#[cfg(target_os = "linux")]
+use agentd::unpack::pool_is_full;
 use aos_sandbox::unpack_worker::{on_cgroup2, UnpackWorkerConfig};
 use agentd::transport::{serve_uds, DEFAULT_SOCKET_PATH};
 
@@ -471,13 +473,21 @@ async fn run(mut cli: Cli) -> Result<()> {
             }
             #[cfg(target_os = "linux")]
             if store.layered().is_some() {
-                probe_layers(&cli.pool_dir).map_err(|e| {
-                    anyhow!(
-                        "worlds cannot run on the file system of {}: {e}. This takes Linux 5.19 or a \
-                         distribution's kernel with idmapped layers for overlayfs, or a pool on Btrfs",
-                        cli.pool_dir.display()
-                    )
-                })?;
+                match probe_layers(&cli.pool_dir) {
+                    // Only a running agentd gets space back.
+                    Err(e) if pool_is_full(&store) => eprintln!(
+                        "agentd: warning: the pool is full, so whether worlds can run on it is not \
+                         known: {e}"
+                    ),
+                    r => r.map_err(|e| {
+                        anyhow!(
+                            "worlds cannot run on the file system of {}: {e}. This takes Linux 5.19 \
+                             or a distribution's kernel with idmapped layers for overlayfs, or a \
+                             pool on Btrfs",
+                            cli.pool_dir.display()
+                        )
+                    })?,
+                }
             }
             // The operator-mounted tmpfs is checked before recovery, which deletes volatile
             // objects through it; a failed check disables Volatile only (R-016 design §六, D6).

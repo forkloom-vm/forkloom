@@ -401,6 +401,78 @@ fn live_a_checkpoint_on_ext4_that_fails_leaves_nothing() {
     a_checkpoint_that_fails_leaves_nothing("ext4");
 }
 
+/// A world has taken all the space there is. Destroying it, or the next start after a crash, gives
+/// that back, though nothing can be added to `trash/` at first.
+fn a_full_pool_empties_with_its_world(pool_fs: &str, crash: bool) {
+    let Some(mut h) = E2eHarness::with_pool(pool_fs) else {
+        return;
+    };
+    let (aos, base) = start_with_base_frame(&mut h);
+    let w = create_world(&aos, &h, &base, "600000");
+    exec(
+        &aos,
+        &h,
+        &w,
+        "mkdir /d; for i in $(seq 500); do mkdir -p /d/$i/s; echo > /d/$i/s/f; done",
+    );
+    // XFS keeps a short directory in its inode. Full, it takes a block for one more name.
+    let trash = h.pool_dir.join("trash");
+    let names = (0..200).map(|i| trash.join(format!("{i:026}")));
+    let mut made = Vec::new();
+    for name in names {
+        fs::create_dir(&name).unwrap();
+        made.push(name);
+        if fs::metadata(&trash).unwrap().len() >= 4096 {
+            break;
+        }
+    }
+    if pool_fs == "xfs" {
+        fs::remove_dir(made.pop().unwrap()).unwrap();
+        assert!(fs::metadata(&trash).unwrap().len() < 4096);
+    }
+    exec(
+        &aos,
+        &h,
+        &w,
+        "for m in 512 64 8 1; do i=0; while fallocate -l ${m}M /d/1/s/$m.$i; do i=$((i+1)); done; \
+         done 2>/dev/null; dd if=/dev/zero of=/d/1/s/last bs=4k 2>/dev/null; sync; true",
+    );
+    let free = |h: &E2eHarness| {
+        let st = nix::sys::statvfs::statvfs(&h.pool_dir).unwrap();
+        st.blocks_available() * st.fragment_size()
+    };
+    assert!(free(&h) < 1 << 20, "{} bytes are free", free(&h));
+
+    if crash {
+        let agentd = PathBuf::from(env!("CARGO_BIN_EXE_agentd"));
+        h.start_agentd(&agentd);
+    } else {
+        destroy(&aos, &h, &w);
+    }
+    wait_until("the space is back", 90, || free(&h) > 1 << 30);
+    assert_only(&h, 1, 0, "destroyed");
+}
+
+#[test]
+fn live_a_full_pool_on_xfs_empties_with_its_world() {
+    a_full_pool_empties_with_its_world("xfs", false);
+}
+
+#[test]
+fn live_a_full_pool_on_ext4_empties_with_its_world() {
+    a_full_pool_empties_with_its_world("ext4", false);
+}
+
+#[test]
+fn live_a_full_pool_on_xfs_empties_after_a_crash() {
+    a_full_pool_empties_with_its_world("xfs", true);
+}
+
+#[test]
+fn live_a_full_pool_on_ext4_empties_after_a_crash() {
+    a_full_pool_empties_with_its_world("ext4", true);
+}
+
 /// Owners that keep their worlds or the copying busy do not keep others from it.
 #[test]
 fn live_checkpoints_of_layers_wait_in_line() {

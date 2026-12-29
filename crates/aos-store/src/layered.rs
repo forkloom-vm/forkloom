@@ -90,6 +90,8 @@ pub struct Layered {
     /// Counts what went to `trash/`.
     trashed: Mutex<u64>,
     more_trash: Condvar,
+    /// What is to go to `trash/` as soon as there is space for its name there.
+    waiting: Mutex<Vec<PathBuf>>,
 }
 
 /// Keeps layers from being deleted until dropped.
@@ -135,6 +137,7 @@ impl Layered {
             state: Mutex::default(),
             trashed: Mutex::default(),
             more_trash: Condvar::new(),
+            waiting: Mutex::default(),
         })
     }
 
@@ -250,12 +253,13 @@ impl Layered {
         }
     }
 
-    /// Move the frame or world at `path` out of the way and let go of its layers. There may be no
-    /// such directory.
+    /// Move the frame or world at `path` out of the way and let go of its layers, at once or as
+    /// soon as there is space for that. There may be no such directory.
     pub(crate) fn remove(&self, path: &Path) -> Result<()> {
         let mut state = self.lock();
-        self.trash(path)?;
-        if let Some(layers) = state.lists.remove(&self.key(path)) {
+        if self.trash(path)?
+            && let Some(layers) = state.lists.remove(&self.key(path))
+        {
             self.release(&mut state, &layers);
         }
         Ok(())
@@ -391,12 +395,18 @@ impl Layered {
         Ok(layers)
     }
 
-    /// Move `path` to `trash/`; nothing if it does not exist.
-    fn trash(&self, path: &Path) -> Result<()> {
+    /// Move `path` to `trash/`; nothing if it does not exist. `false` if there is no space for that
+    /// yet: [`Self::trash_waiting`] tries again.
+    fn trash(&self, path: &Path) -> Result<bool> {
         let to = self.dir(TRASH_DIR).join(WorldId::random().to_string());
         match fs::rename(path, &to) {
             Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
+            // Not an error: a full pool has to stay usable, for that is how it gets space again.
+            Err(e) if crate::error::is_enospc(&e) => {
+                self.waiting().push(path.to_owned());
+                return Ok(false);
+            }
             Err(e) => {
                 let what = format!("moving {} to {TRASH_DIR}", path.display());
                 return Err(StoreError::io_or_enospc(what, e));
@@ -406,7 +416,21 @@ impl Layered {
         crate::test_fault::step();
         *self.trashed.lock().unwrap_or_else(PoisonError::into_inner) += 1;
         self.more_trash.notify_all();
-        Ok(())
+        Ok(true)
+    }
+
+    fn waiting(&self) -> MutexGuard<'_, Vec<PathBuf>> {
+        self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Try again to move to `trash/` what there was no space for.
+    pub fn trash_waiting(&self) {
+        let waiting = std::mem::take(&mut *self.waiting());
+        for path in waiting {
+            if let Err(e) = self.remove(&path) {
+                eprintln!("aos-store: warning: {e}");
+            }
+        }
     }
 
     /// What is in `trash/`.
@@ -435,8 +459,9 @@ impl Layered {
         if !is_dir {
             return gone(fs::remove_file(path)).map(|()| true);
         }
-        if path.join(LIST_FILE).is_file() {
-            gone(fs::remove_file(path.join(LIST_FILE)))?;
+        let list = path.join(LIST_FILE);
+        if list.symlink_metadata().is_ok_and(|m| m.is_file()) {
+            gone(fs::remove_file(list))?;
         }
         match fs::remove_dir(path) {
             Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => Ok(false),

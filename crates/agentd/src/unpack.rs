@@ -44,6 +44,8 @@ impl UnpackSettings {
 }
 
 #[cfg(target_os = "linux")]
+pub use linux::pool_is_full;
+#[cfg(target_os = "linux")]
 pub(crate) use linux::{LayerWorker, import_tar, start_oci};
 
 #[cfg(target_os = "linux")]
@@ -151,6 +153,13 @@ mod linux {
             }
             Ok(())
         }
+    }
+
+    /// Whether a pool of layers has no space left, or no inodes, of which ext4 has a fixed number.
+    pub fn pool_is_full(store: &TreeStore) -> bool {
+        let no_inodes =
+            |s: &PoolSpace| statvfs(&s.pool).is_ok_and(|st| st.files_available() < 1000);
+        matches!(PoolSpace::of(store), Ok(Some(s)) if s.check().is_err() || no_inodes(&s))
     }
 
     impl<'a> Session<'a> {
@@ -427,7 +436,12 @@ mod linux {
         /// Delete what is in the directory `tree`, before the time runs out that it was given.
         pub(crate) fn delete(&mut self, tree: &Path) -> Result<(), BackendError> {
             let tree = self.session.target(tree)?;
-            self.run(vec![tree])
+            self.session.send_write(vec![tree])?;
+            match self.session.recv()? {
+                FromWorker::Done => self.session.finish(),
+                FromWorker::Failed { kind, message } => Err(failed(kind, &message)),
+                other => Err(unexpected(&other)),
+            }
         }
 
         /// Copy the tree `from` into the empty tree `to`, in no more than `within`, and not if it
@@ -446,11 +460,7 @@ mod linux {
                 BackendError::FailedPrecondition(format!("idmapped source mount: {e}"))
             })?;
             let to = s.target(to)?;
-            self.run(vec![from, to])
-        }
-
-        fn run(&mut self, trees: Vec<OwnedFd>) -> Result<(), BackendError> {
-            self.session.send_write(trees)?;
+            s.send_write(vec![from, to])?;
             loop {
                 match self.session.recv()? {
                     FromWorker::Progress { entries, bytes } => {

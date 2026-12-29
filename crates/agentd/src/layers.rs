@@ -208,6 +208,8 @@ pub fn delete_in_background(
         let mut seen = layered.wait_for_trash(0, Duration::ZERO);
         loop {
             empty_trash(&layered, &settings, &mut retry_at);
+            // That may have made space for what could not get there.
+            layered.trash_waiting();
             seen = layered.wait_for_trash(seen, TRASH_RETRY);
         }
     };
