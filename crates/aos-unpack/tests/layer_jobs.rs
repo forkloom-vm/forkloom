@@ -15,6 +15,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt, lchown, symlink};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Duration;
 
 use aos_sandbox::DEFAULT_CGROUP_SLICE_ROOT;
@@ -444,15 +445,16 @@ fn chain(dir: &Path, depth: usize, name: &str) {
     }
 }
 
-/// As deep, wide and unwilling as a tree can be, with names that `delete_tree` itself uses.
+/// As deep, wide and unwilling as a tree can be, with names that `delete_tree` itself uses. The
+/// kernel would need more than the worker may have to be in all of the deepest one's directories.
 #[test]
 fn a_delete_leaves_nothing_whatever_the_tree_is_like() {
     let Some(s) = Scratch::new("delete", 64) else {
         return;
     };
     let dir = s.dir("trash");
-    chain(&dir, 20_000, "1-0");
-    chain(&dir, 20_000, "deep");
+    chain(&dir, 20_000, "0");
+    chain(&dir, 60_000, "deep");
     let wide = dir.join("deep/deep/wide");
     fs::create_dir(&wide).unwrap();
     for i in 0..20_000 {
@@ -479,6 +481,87 @@ fn a_delete_leaves_nothing_whatever_the_tree_is_like() {
     assert_eq!(s.delete(&dir), FromWorker::Done);
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
     assert!(s.dir.join("trash").exists());
+}
+
+/// A filesystem of its own that can be filled up.
+struct SmallPool(PathBuf);
+
+impl SmallPool {
+    fn new(s: &Scratch, pool_fs: &str) -> Self {
+        let (img, dir) = (s.dir.join(format!("{pool_fs}.img")), s.dir(pool_fs));
+        File::create(&img).unwrap().set_len(400 * MIB).unwrap();
+        let run = |cmd: &mut Command| assert!(cmd.status().unwrap().success(), "{cmd:?}");
+        let options: &[&str] = match pool_fs {
+            "ext4" => &["-q", "-b", "4096", "-i", "4096"],
+            _ => &["-q"],
+        };
+        run(Command::new(format!("mkfs.{pool_fs}"))
+            .args(options)
+            .arg(&img));
+        let mount = ["-o", "loop,noatime"];
+        run(Command::new("mount").args(mount).arg(&img).arg(&dir));
+        Self(dir)
+    }
+
+    /// Write to `file` until there is no room for one more block.
+    fn fill(&self, file: &Path) {
+        let mut f = File::create(file).unwrap();
+        for size in [MIB as usize, 4096] {
+            while f.write_all(&vec![1; size]).is_ok() {}
+        }
+        // What is only in memory so far may take less in the end.
+        while f.sync_all().is_ok() && f.write_all(&[1; 4096]).is_ok() {}
+    }
+}
+
+impl Drop for SmallPool {
+    fn drop(&mut self) {
+        let _ = Command::new("umount").arg(&self.0).status();
+    }
+}
+
+/// Not even a block is left. A world can leave its pool like this, and deleting it is what makes
+/// room again.
+fn a_delete_needs_no_free_space(pool_fs: &str) {
+    let Some(s) = Scratch::new(&format!("full-{pool_fs}"), 64) else {
+        return;
+    };
+    let pool = SmallPool::new(&s, pool_fs);
+    // More directories than one block has names for, each with one that is not empty.
+    let wide = pool.0.join("wide");
+    for i in 0..2000 {
+        let sub = wide.join(format!("up/d/{i}/s"));
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("f"), "").unwrap();
+    }
+    pool.fill(&wide.join("up/d/0/s/big"));
+    assert_eq!(s.delete(&wide), FromWorker::Done);
+    assert_eq!(fs::read_dir(&wide).unwrap().count(), 0);
+
+    // Deep, and at every level another deep one, listed before the first or after it.
+    for (on, aside) in [("a", "b"), ("b", "a")] {
+        let deep = pool.0.join(on);
+        let mut at = deep.join("up");
+        for _ in 0..400 {
+            fs::create_dir_all(at.join(aside)).unwrap();
+            chain(&at.join(aside), 70, "c");
+            at.push(on);
+        }
+        fs::create_dir(&at).unwrap();
+        pool.fill(&at.join("big"));
+        assert_eq!(s.delete(&deep), FromWorker::Done);
+        assert_eq!(fs::read_dir(&deep).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn a_delete_on_ext4_needs_no_free_space() {
+    a_delete_needs_no_free_space("ext4");
+}
+
+#[test]
+fn a_delete_on_xfs_needs_no_free_space() {
+    a_delete_needs_no_free_space("xfs");
 }
 
 /// Memory for a tree with very many hard links, and for a file much larger than the limit.

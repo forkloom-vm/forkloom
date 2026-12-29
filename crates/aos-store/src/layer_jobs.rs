@@ -250,75 +250,85 @@ fn copy_xattrs(src: &impl Attrs, dst: &impl Attrs) -> io::Result<()> {
     Ok(())
 }
 
+/// Most directories below each other that a delete is in at a time. Each stays in the kernel's
+/// memory, which counts as the worker's, as long as one further down is open.
+const MAX_INSIDE: usize = 64;
+
 /// Delete everything in the directory `dir`, which has to be the caller's own.
 ///
-/// Subdirectories that are not empty are first moved to `dir` itself, so nothing here depends on
-/// how deep the tree is. A call that finds what an earlier one left goes on with it.
+/// It takes neither more memory for a deeper tree nor any free space: a world may have left none. A
+/// call goes on with what an earlier one left.
 pub fn delete_tree(dir: &OwnedFd) -> Result<()> {
-    empty_out(dir).map_err(|e| StoreError::io_or_enospc("deleting a tree", e))
-}
-
-/// The run and the number in the name of a directory that was moved: `<run>-<number>`.
-fn moved(name: &CStr) -> Option<(u64, u64)> {
-    let (run, n) = name.to_str().ok()?.split_once('-')?;
-    Some((run.parse().ok()?, n.parse().ok()?))
-}
-
-fn empty_out(root: &OwnedFd) -> io::Result<()> {
-    let list = |dir: &OwnedFd, f: &mut dyn FnMut(&CStr) -> io::Result<bool>| {
-        sys::list(sys::open_dir(dir, c".")?, f)
-    };
-    let mut last_run = 0;
-    list(root, &mut |name| {
-        last_run = last_run.max(moved(name).map_or(0, |(run, _)| run));
-        Ok(true)
-    })?;
-    let run = last_run + 1;
-    let name_of = |n: u64| CString::new(format!("{run}-{n}")).map_err(io::Error::other);
-
-    // Directories of this run, the last one first. Some numbers may be gone already.
-    let mut top = 0;
-    // `false` if there is no space to move another one, though some were.
-    let clear = |dir: &OwnedFd, is_root: bool, top: &mut u64| -> io::Result<bool> {
-        let before = *top;
-        let mut all = true;
-        list(dir, &mut |name| {
-            if is_root && moved(name).is_some_and(|(r, _)| r == run) {
-                return Ok(true);
+    let delete = || {
+        let mut n = 0;
+        // Some name that `dir` does not have.
+        let spare = loop {
+            let name = CString::new(format!("{n}")).map_err(io::Error::other)?;
+            match sys::open_dir(dir, &name) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => break name,
+                Err(e) if e.kind() != io::ErrorKind::NotADirectory => return Err(e),
+                _ => n += 1,
             }
-            if sys::unlink(dir, name, false)? || sys::unlink(dir, name, true)? {
-                return Ok(true);
-            }
-            match sys::rename(dir, name, root, &name_of(*top)?) {
-                Err(e) if crate::error::is_enospc(&e) && *top > before => {
-                    all = false;
-                    return Ok(false);
-                }
-                r => r?,
-            }
-            *top += 1;
-            Ok(true)
-        })?;
-        Ok(all)
-    };
-    loop {
-        let root_done = clear(root, true, &mut top)?;
-        while top > 0 {
-            let name = name_of(top - 1)?;
-            let dir = match sys::open_dir(root, &name) {
-                Ok(dir) => dir,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    top -= 1;
-                    continue;
-                }
-                Err(e) => return Err(e),
-            };
-            if clear(&dir, false, &mut top)? && !sys::unlink(root, &name, true)? {
-                return Err(io::ErrorKind::DirectoryNotEmpty.into());
-            }
+        };
+        match (Delete { root: dir, spare }).inside(dir, 0)? {
+            Left::Nothing => Ok(()),
+            _ => Err(io::ErrorKind::DirectoryNotEmpty.into()),
         }
-        if root_done {
-            return Ok(());
+    };
+    delete().map_err(|e| StoreError::io_or_enospc("deleting a tree", e))
+}
+
+struct Delete<'a> {
+    root: &'a OwnedFd,
+    /// A name in `root` for what is on its way to another place.
+    spare: CString,
+}
+
+/// The subdirectories of a directory that could not be deleted from there.
+enum Left {
+    Nothing,
+    One(CString),
+    More,
+}
+
+impl Delete<'_> {
+    /// Delete what is in `dir`, which is `depth` levels below the root.
+    fn inside(&self, dir: &OwnedFd, depth: usize) -> io::Result<Left> {
+        let mut left = Left::Nothing;
+        sys::list(sys::open_dir(dir, c".")?, |name| {
+            if sys::unlink(dir, name, false)?
+                || sys::unlink(dir, name, true)?
+                || (depth < MAX_INSIDE && self.subdir(dir, name, depth + 1)?)
+            {
+                return Ok(true);
+            }
+            let first = matches!(left, Left::Nothing);
+            left = match first {
+                true => Left::One(name.to_owned()),
+                false => Left::More,
+            };
+            Ok(first)
+        })?;
+        Ok(left)
+    }
+
+    /// Delete the directory `name` in `parent`, unless two of its subdirectories cannot be deleted
+    /// from there. Each of those has two such again, and so on down to [`MAX_INSIDE`], so there is
+    /// no tree large enough for that to be true of a directory in the root.
+    fn subdir(&self, parent: &OwnedFd, name: &CStr, depth: usize) -> io::Result<bool> {
+        loop {
+            let dir = sys::open_dir(parent, name)?;
+            match self.inside(&dir, depth)? {
+                Left::Nothing if sys::unlink(parent, name, true)? => return Ok(true),
+                Left::Nothing => return Err(io::ErrorKind::DirectoryNotEmpty.into()),
+                // Nothing else is in `dir`, so this can have its place, one level up. No directory
+                // gets a longer list by that, except the root, which has few entries, for a moment.
+                Left::One(sub) => {
+                    sys::rename(&dir, &sub, self.root, &self.spare)?;
+                    sys::rename(self.root, &self.spare, parent, name)?;
+                }
+                Left::More => return Ok(false),
+            }
         }
     }
 }
