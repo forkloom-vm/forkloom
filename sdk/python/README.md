@@ -99,8 +99,10 @@ and needs `aos-unpack` next to it (or `--unpack-worker-bin`); otherwise
 imports fail with `RESOURCE_EXHAUSTED`. If the pool of agentd is on XFS or ext4,
 `create_world(..., disk_limit_bytes=2 << 30)` limits what one world can write: from 16 MiB up to the
 limit that agentd has for every world. A world that has reached its limit sees `ENOSPC` (`EDQUOT` on
-ext4). There, creating a world from the 64th checkpoint in a row first merges all of them, which can
-take minutes. Both need `api_minor` 10.
+ext4). Both need `api_minor` 10.
+
+On such a pool every checkpoint of a checkpoint adds a layer to the frame. The first world created
+from a frame with 64 layers waits until they are merged into one, which can take minutes.
 
 ## Firecracker worlds
 
