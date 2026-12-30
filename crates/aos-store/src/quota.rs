@@ -23,7 +23,7 @@ const BYTES_PER_FILE: u64 = 16 << 10;
 
 /// The numbers of worlds, far from those that kubelet gives out, which begin at 1048577.
 const FIRST: u32 = 1_800_000_000;
-const NUMBERS: u32 = 1 << 16;
+const NUMBERS: u32 = if cfg!(test) { 4 } else { 1 << 16 };
 
 /// What a world has of the pool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

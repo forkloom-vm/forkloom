@@ -534,6 +534,62 @@ fn a_frame_has_64_layers_at_most() {
     assert_eq!(count(&p.store, LAYERS_DIR), MAX_LAYERS);
 }
 
+/// D8: an owner who makes and deletes worlds for ever does not use up the project numbers, of which
+/// there are four in this build.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_deleted_world_gives_its_project_number_back() {
+    let run = |cmd: &str, args: &[&str]| {
+        let out = std::process::Command::new(cmd).args(args).output().unwrap();
+        assert!(out.status.success(), "{cmd} {args:?}: {out:?}");
+        out.stdout
+    };
+    if run("id", &["-u"]) != b"0\n" {
+        eprintln!("skipping project number test: needs root");
+        return;
+    }
+    struct Mounted(PathBuf);
+    impl Drop for Mounted {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("umount").arg(&self.0).status();
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (img, pool) = (dir.path().join("img"), dir.path().join("pool"));
+    let file = fs::File::create(&img).unwrap();
+    file.set_len(64 << 20).unwrap();
+    fs::create_dir(&pool).unwrap();
+    let [i, p] = [&img, &pool].map(|p| p.to_str().unwrap());
+    let quota = ["-q", "-O", "quota,project", "-E", "quotatype=prjquota", i];
+    run("mkfs.ext4", &quota);
+    run("mount", &["-o", "loop,prjquota", i, p]);
+    let mounted = Mounted(pool.clone());
+
+    let store = TreeStore::open(TreeStoreConfig::new(&pool)).unwrap();
+    store.start_layers().unwrap();
+    let layered = store.layered().unwrap();
+    let base = import(&store, "base");
+    let delete = |w: &SubvolHandle| {
+        store.destroy_subvolume(w.path()).unwrap();
+        for old in layered.trashed().unwrap() {
+            for dir in [UPPER_DIR, WORK_DIR, MOUNT_DIR] {
+                fs::remove_dir_all(old.join(dir)).unwrap();
+            }
+            assert!(layered.delete_empty(&old).unwrap());
+        }
+    };
+    for _ in 0..10 {
+        delete(&world(&store, &base));
+    }
+    let worlds: Vec<_> = (0..4).map(|_| world(&store, &base)).collect();
+    let e = store.create_writable_clone(&base, "w-5").unwrap_err();
+    assert!(e.to_string().contains("in use"), "{e}");
+    delete(&worlds[2]);
+    world(&store, &base);
+    drop(store);
+    drop(mounted);
+}
+
 /// D7: each kind of pool leaves the other's alone.
 #[test]
 fn a_pool_of_the_other_kind_is_refused_untouched() {
