@@ -1,6 +1,7 @@
 //! What only pools on XFS and ext4 do (R-046 design). The tests above cover them as well, with
 //! `FORKLOOM_E2E_POOL`.
 
+use super::merge::{deepen, hold_merge};
 use super::*;
 
 /// The names in `dir` of the pool.
@@ -526,6 +527,18 @@ fn live_checkpoints_of_layers_wait_in_line() {
     };
     drop(base);
 
+    // A merge takes nobody's turn.
+    let d = world_of(&h, "d");
+    let args = ["world", "exec", &d.0, "--fence", &d.1, "--", "/bin/sh"];
+    as_owner(&h, "d", &[&args[..], &["-c", MANY_FILES]].concat());
+    let deep = as_owner(&h, "d", &["world", "checkpoint", &d.0, "--fence", &d.1]);
+    let deep = json_of(&deep)["frame_id"].as_str().unwrap().to_owned();
+    h.stop_agentd();
+    deepen(&h, &deep);
+    h.start_agentd(&agentd);
+    let mut merging = spawn_as(&h, "d", &["world", "create", "--base", &deep]);
+    let merge = hold_merge(&h);
+
     // Both could copy at a time, but wait for a command of their own world.
     let (a, b, c) = (world_of(&h, "a"), world_of(&h, "b"), world_of(&h, "c"));
     let mut busy = Vec::new();
@@ -557,6 +570,9 @@ fn live_checkpoints_of_layers_wait_in_line() {
     for child in &mut busy {
         assert!(child.try_wait().unwrap().is_none(), "it was not busy");
     }
+    assert!(merging.try_wait().unwrap().is_none());
+    drop(merge);
+    assert!(merging.wait_with_output().unwrap().status.success());
     for child in busy {
         assert!(child.wait_with_output().unwrap().status.success());
     }

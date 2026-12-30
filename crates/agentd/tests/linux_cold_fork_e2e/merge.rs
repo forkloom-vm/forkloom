@@ -63,16 +63,17 @@ fn a_chain_of_checkpoints_has_no_end(pool_fs: &str) {
         frames.push(checkpoint_as(&aos, &h, &w.0, &w.1, "durable"));
         destroy(&aos, &h, &w);
     }
-    let (last, middle) = (&frames[MAX_LAYERS - 1], &frames[30]);
+    let (last, below) = (&frames[MAX_LAYERS - 1], &frames[MAX_LAYERS - 2]);
     assert_eq!(list(&h, last).len(), MAX_LAYERS);
     let old = patch(&aos, &h, last, &base).unwrap();
     assert_only(&h, MAX_LAYERS, 0, "before");
     assert_eq!(names(&h, "layers").len(), MAX_LAYERS);
 
+    let running = create_world(&aos, &h, below, "600000");
     let w = create_world(&aos, &h, last, "600000");
     assert_eq!(list(&h, last).len(), 1);
-    // The other frames need all of the layers below.
-    assert_only(&h, MAX_LAYERS, 1, "merged");
+    // The other frames need all of the layers below, and so does a world.
+    assert_only(&h, MAX_LAYERS, 2, "merged");
     assert_eq!(names(&h, "layers").len(), MAX_LAYERS);
     assert_eq!(exec(&aos, &h, &w, LISTING), listing);
     let lines = "/bin/busybox wc -l < /workspace/app.txt";
@@ -89,16 +90,17 @@ fn a_chain_of_checkpoints_has_no_end(pool_fs: &str) {
     assert_eq!(list(&h, &next).len(), 2);
     let entries = |to: &str| patch(&aos, &h, to, last).unwrap()["entries"].clone();
     assert_eq!(entries(&next).as_array().unwrap().len(), 2);
-    let m = create_world(&aos, &h, middle, "600000");
-    assert_eq!(exec(&aos, &h, &m, lines), "31");
-    for w in [&w, &m] {
+    let read = exec(&aos, &h, &running, lines);
+    assert_eq!(read, (MAX_LAYERS - 1).to_string());
+    checkpoint_as(&aos, &h, &running.0, &running.1, "durable");
+    for w in [&w, &running] {
         destroy(&aos, &h, w);
     }
 
     h.start_agentd(&PathBuf::from(env!("CARGO_BIN_EXE_agentd")));
     let w = create_world(&aos, &h, &next, "600000");
     assert_eq!(exec(&aos, &h, &w, lines), (MAX_LAYERS + 1).to_string());
-    assert_only(&h, MAX_LAYERS + 1, 1, "after a restart");
+    assert_only(&h, MAX_LAYERS + 2, 1, "after a restart");
 }
 
 #[test]
@@ -113,7 +115,7 @@ fn live_a_chain_of_checkpoints_on_ext4_has_no_end() {
 
 /// Give `frame` as many layers as it can have, without waiting for as many checkpoints: the others
 /// are empty. `agentd` must not be running.
-fn deepen(h: &E2eHarness, frame: &str) {
+pub(super) fn deepen(h: &E2eHarness, frame: &str) {
     let mut layers = list(h, frame);
     for _ in layers.len()..MAX_LAYERS {
         let layer = format!("l-{}", WorldId::random());
@@ -130,7 +132,7 @@ fn deepen(h: &E2eHarness, frame: &str) {
 }
 
 /// Stop the worker that merges, somewhere in the middle.
-fn hold_merge(h: &E2eHarness) -> Thaw {
+pub(super) fn hold_merge(h: &E2eHarness) -> Thaw {
     let mut found = Vec::new();
     wait_until("a merge", 60, || {
         found = Cgroups::below(&h.cgroup_root, "u-");
@@ -187,7 +189,12 @@ fn live_a_merge_holds_up_only_those_who_want_it() {
     gone.kill().unwrap();
     gone.wait().unwrap();
     std::thread::sleep(Duration::from_secs(4));
+    // They read the old layers.
+    let patches = [(); 2].map(|()| spawn_patch(&aos, &h, &frames[1], &frames[0]));
     drop(thaw);
+    for p in patches {
+        assert_eq!(patch_result(p).unwrap()["entries"], serde_json::json!([]));
+    }
     let out = waits.wait_with_output().unwrap();
     assert!(out.status.success(), "{out:?}");
     let w = json_of(&String::from_utf8_lossy(&out.stdout));
