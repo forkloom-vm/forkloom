@@ -27,7 +27,8 @@ use aos_types::{PersistProof, WorldId};
 use sha2::{Digest, Sha256};
 
 use crate::error::{Result, StoreError};
-use crate::tree_store::{OBJECTS_DIR, QUARANTINE_DIR};
+use crate::quota::{DEFAULT_WORLD_DISK_BYTES, DiskUse, Projects};
+use crate::tree_store::{OBJECTS_DIR, QUARANTINE_DIR, WORLDS_DIR};
 
 /// The layers.
 pub const LAYERS_DIR: &str = "layers";
@@ -92,6 +93,8 @@ pub struct Layered {
     more_trash: Condvar,
     /// What is to go to `trash/` as soon as there is space for its name there.
     waiting: Mutex<Vec<PathBuf>>,
+    /// What limits the space of worlds, if anything does.
+    projects: Option<Projects>,
 }
 
 /// Keeps layers from being deleted until dropped.
@@ -131,13 +134,14 @@ pub struct WorldLayers {
 }
 
 impl Layered {
-    pub(crate) fn new(pool_root: &Path) -> Arc<Self> {
+    pub(crate) fn new(pool_root: &Path, projects: Option<Projects>) -> Arc<Self> {
         Arc::new(Self {
             pool_root: pool_root.to_path_buf(),
             state: Mutex::default(),
             trashed: Mutex::default(),
             more_trash: Condvar::new(),
             waiting: Mutex::default(),
+            projects,
         })
     }
 
@@ -158,6 +162,17 @@ impl Layered {
     /// Sweep what an earlier run left and learn who uses which layer. To be called once recovery
     /// has succeeded: until then nothing but renames of frames and worlds is safe.
     pub(crate) fn start(&self) -> Result<()> {
+        if let Some(projects) = &self.projects {
+            for dir in [WORLDS_DIR, TRASH_DIR] {
+                for path in entries(&self.dir(dir))? {
+                    if path.is_dir() {
+                        projects.note(&path).map_err(|e| {
+                            StoreError::io(format!("project of {}", path.display()), e)
+                        })?;
+                    }
+                }
+            }
+        }
         for dir in [STAGING_DIR, ""] {
             for path in entries(&self.dir(dir))? {
                 let probe = file_name(&path).is_some_and(|n| n.starts_with(PROBE_PREFIX));
@@ -275,11 +290,34 @@ impl Layered {
         Ok(())
     }
 
-    /// Make the directories of a new world at `path`, on top of the frame at `base`.
-    pub(crate) fn create_world(self: &Arc<Self>, base: &Path, path: &Path) -> Result<()> {
+    /// Make the directories of a new world at `path`, on top of the frame at `base`. It can use
+    /// `limit` bytes, or [`DEFAULT_WORLD_DISK_BYTES`]; asking for a limit where there are none is an
+    /// error.
+    pub(crate) fn create_world(
+        self: &Arc<Self>,
+        base: &Path,
+        path: &Path,
+        limit: Option<u64>,
+    ) -> Result<()> {
         let layers = self.hold(base)?;
+        let fail = |e| StoreError::io_or_enospc("limiting the space of a world", e);
+        let number = match (&self.projects, limit) {
+            (Some(p), limit) => {
+                let bytes = limit.unwrap_or(DEFAULT_WORLD_DISK_BYTES);
+                Some((p, p.take(bytes).map_err(fail)?))
+            }
+            (None, None) => None,
+            (None, Some(_)) => return Err(fail(io::ErrorKind::Unsupported.into())),
+        };
         let made = (|| {
-            make_dir(path)?;
+            let made = make_dir(path);
+            if let Some((p, number)) = number {
+                // From here on the directory has it, also in `trash/`.
+                made.and_then(|()| p.assign(path, number).map_err(fail))
+                    .inspect_err(|_| p.give_back(number))?;
+            } else {
+                made?;
+            }
             for dir in [UPPER_DIR, WORK_DIR, MOUNT_DIR] {
                 make_dir(&path.join(dir))?;
             }
@@ -294,6 +332,20 @@ impl Layered {
         let mut state = self.lock();
         self.enter(&mut state, self.key(path), layers.layers.clone());
         Ok(())
+    }
+
+    /// What the world at `path` uses, where that is limited.
+    pub(crate) fn disk(&self, path: &Path) -> Result<Option<DiskUse>> {
+        let usage = self.projects.as_ref().map(|p| p.usage(path));
+        let usage = usage.transpose();
+        Ok(usage
+            .map_err(|e| StoreError::io(format!("disk usage of {}", path.display()), e))?
+            .flatten())
+    }
+
+    /// Whether the space of worlds is limited.
+    pub(crate) fn has_limits(&self) -> bool {
+        self.projects.is_some()
     }
 
     /// The root of the world at `path`.
@@ -463,10 +515,16 @@ impl Layered {
         if list.symlink_metadata().is_ok_and(|m| m.is_file()) {
             gone(fs::remove_file(list))?;
         }
+        let projects = self.projects.as_ref();
+        let number = projects.and_then(|p| Some((p, p.number_of(path).ok()??)));
         match fs::remove_dir(path) {
-            Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => Ok(false),
-            r => gone(r).map(|()| true),
+            Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => return Ok(false),
+            r => gone(r)?,
         }
+        if let Some((projects, number)) = number {
+            projects.give_back(number);
+        }
+        Ok(true)
     }
 }
 

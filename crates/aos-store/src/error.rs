@@ -32,8 +32,9 @@ pub enum StoreError {
 
     /// Worlds in a pool of layers can use all of its space.
     #[error(
-        "pool root {path}: on XFS and ext4 nothing limits the space of a world yet, so that a \
-         single one can fill the pool; --allow-unlimited-disk accepts this for a trial"
+        "pool root {path}: nothing limits the space of a world there, so that a single one can fill \
+         the pool. On XFS mount it with the option prjquota; ext4 also has to be made with `mkfs.ext4 \
+         -O quota,project -E quotatype=prjquota`. --allow-unlimited-disk accepts it for a trial"
     )]
     NoDiskLimits {
         /// Pool path.

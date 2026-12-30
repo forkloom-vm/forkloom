@@ -22,6 +22,7 @@ use crate::error::{Result, StoreError};
 use crate::kind::SubvolHandle;
 use crate::layered::{HeldLayers, LAYERS_DIR, Layered, STAGING_DIR, TRASH_DIR, WorldLayers};
 use crate::patch::{ExportPatchOptions, PatchBundle, export_patch_cancellable};
+use crate::quota::{DiskUse, Projects};
 use crate::safe_tar::{TarImportOptions, unpack_tar_safely};
 
 /// Subdirectory holding canonical `aos_meta::ManagedObject` frame subvolumes.
@@ -45,7 +46,7 @@ pub struct TreeStoreConfig {
     pub ballast_bytes: u64,
     /// Copy whole trees on whatever filesystem it is (for unit tests only; defaults to `false`).
     pub allow_non_btrfs_for_testing: bool,
-    /// Open a pool of layers, though nothing limits the space a world takes there.
+    /// Open a pool of layers even if nothing limits the space a world takes there.
     pub allow_unlimited_disk: bool,
 }
 
@@ -198,12 +199,15 @@ impl TreeStore {
         } else {
             match crate::btrfs::linux_impl::verify_btrfs_pool_guardrails(&cfg.pool_root) {
                 Err(StoreError::NotBtrfs { fs_magic, .. }) if crate::layered::supports(fs_magic) => {
-                    if !cfg.allow_unlimited_disk {
+                    let projects = Projects::open(&cfg.pool_root).map_err(|e| {
+                        StoreError::io(format!("quotas of {}", cfg.pool_root.display()), e)
+                    })?;
+                    if projects.is_none() && !cfg.allow_unlimited_disk {
                         return Err(StoreError::NoDiskLimits {
                             path: cfg.pool_root,
                         });
                     }
-                    PoolKind::Layered(Layered::new(&cfg.pool_root))
+                    PoolKind::Layered(Layered::new(&cfg.pool_root, projects))
                 }
                 r => r.map(|()| PoolKind::Btrfs)?,
             }
@@ -216,7 +220,7 @@ impl TreeStore {
     /// Open `cfg` as a pool of layers, whatever filesystem it is on.
     #[cfg(test)]
     pub(crate) fn open_layered_for_testing(cfg: TreeStoreConfig) -> Result<Self> {
-        let kind = PoolKind::Layered(Layered::new(&cfg.pool_root));
+        let kind = PoolKind::Layered(Layered::new(&cfg.pool_root, None));
         fs::create_dir_all(&cfg.pool_root).unwrap();
         Self::open_as(cfg, kind)
     }
@@ -344,6 +348,18 @@ impl TreeStore {
     pub fn world_layers(&self, path: &Path) -> Result<Option<WorldLayers>> {
         self.validate_managed_subvol_path(path, false)?;
         self.layered().map(|l| l.world(path)).transpose()
+    }
+
+    /// Whether every world has a limit on the space it can use.
+    #[must_use]
+    pub fn has_disk_limits(&self) -> bool {
+        self.layered().is_some_and(|l| l.has_limits())
+    }
+
+    /// What the world at `path` uses, if that is limited.
+    pub fn world_disk(&self, path: &Path) -> Result<Option<DiskUse>> {
+        self.validate_managed_subvol_path(path, false)?;
+        self.layered().map_or(Ok(None), |l| l.disk(path))
     }
 
     /// The layers of `frame` in a pool of layers. They stay as long as this is held.
@@ -698,6 +714,17 @@ impl TreeStore {
         base_subvol: &SubvolHandle,
         target_name: &str,
     ) -> Result<SubvolHandle> {
+        self.create_world(base_subvol, target_name, None)
+    }
+
+    /// [`Self::create_writable_clone`] for a world that can use `limit` bytes. Where nothing limits
+    /// worlds ([`Self::has_disk_limits`]) there may be none.
+    pub fn create_world(
+        &self,
+        base_subvol: &SubvolHandle,
+        target_name: &str,
+        limit: Option<u64>,
+    ) -> Result<SubvolHandle> {
         validate_single_name(target_name)?;
         if !base_subvol.is_readonly() {
             return Err(StoreError::NotReadOnly {
@@ -709,8 +736,12 @@ impl TreeStore {
         let worlds_dir = self.worlds_dir();
         let dst = worlds_dir.join(target_name);
         if let Some(l) = self.layered() {
-            l.create_world(base_subvol.path(), &dst)?;
+            l.create_world(base_subvol.path(), &dst, limit)?;
             return Ok(SubvolHandle::new(dst, target_name.to_owned(), None, false));
+        }
+        if limit.is_some() {
+            let unsupported = io::ErrorKind::Unsupported.into();
+            return Err(StoreError::io("limiting the space of a world", unsupported));
         }
         if path_exists_nofollow(&dst)? {
             return Err(StoreError::AlreadyExists { path: dst });
