@@ -117,6 +117,12 @@ impl HeldLayers {
         &self.layers
     }
 
+    /// Their trees, top first, relative to [`Self::dir`].
+    #[must_use]
+    pub fn trees(&self) -> Vec<String> {
+        self.layers.iter().map(|l| tree_of(l)).collect()
+    }
+
     /// The directory they are in.
     #[must_use]
     pub fn dir(&self) -> PathBuf {
@@ -361,7 +367,7 @@ impl Layered {
         let held = self.hold(path)?;
         Ok(WorldLayers {
             dir: self.dir(LAYERS_DIR),
-            lower: held.names().iter().map(|l| tree_of(l)).collect(),
+            lower: held.trees(),
         })
     }
 
@@ -391,6 +397,21 @@ impl Layered {
         }
     }
 
+    /// Turn `staging/<name>` into a layer, which the caller holds. The data is on disk already
+    /// (`syncfs`), and so is the layer when this returns. `staging/<name>` can be made again.
+    fn add_layer(self: &Arc<Self>, name: &str) -> Result<HeldLayers> {
+        let layer = format!("{LAYER_PREFIX}{}", WorldId::random());
+        let layers_dir = self.dir(LAYERS_DIR);
+        let staged = self.dir(STAGING_DIR).join(name);
+        let new = {
+            let mut state = self.lock();
+            move_to(&staged, &layers_dir.join(&layer))?;
+            self.held(&mut state, [layer].into())
+        };
+        fsync_dir(&layers_dir)?;
+        Ok(new)
+    }
+
     /// Turn `staging/<name>` into a layer and `objects/<name>` into the frame that has it on top of
     /// `below`. The data is on disk already (`syncfs`). What the frame refers to is durable before
     /// the frame appears.
@@ -399,19 +420,11 @@ impl Layered {
         name: &str,
         below: Option<&HeldLayers>,
     ) -> Result<PersistProof> {
-        let layer = format!("{LAYER_PREFIX}{}", WorldId::random());
-        let layers_dir = self.dir(LAYERS_DIR);
-        let staged = self.dir(STAGING_DIR).join(name);
         // Released at the end of this function, when the frame has it or has failed.
-        let _new = {
-            let mut state = self.lock();
-            move_to(&staged, &layers_dir.join(&layer))?;
-            self.held(&mut state, [layer.clone()].into())
-        };
-        fsync_dir(&layers_dir)?;
-
+        let new = self.add_layer(name)?;
+        let staged = self.dir(STAGING_DIR).join(name);
         let below = below.map_or(&[][..], HeldLayers::names);
-        let layers: Layers = std::iter::once(&layer).chain(below).cloned().collect();
+        let layers: Layers = new.names().iter().chain(below).cloned().collect();
         let text = list_text(&layers)?;
         make_dir(&staged)?;
         let frame = self.dir(OBJECTS_DIR).join(name);
@@ -436,6 +449,38 @@ impl Layered {
             let _ = self.remove(&frame, None);
             StoreError::io_or_enospc(format!("fsync_subvolume {}", frame.display()), e)
         })
+    }
+
+    /// Turn `staging/<name>` into a layer and the only one of `frame`, which consists of `old` and
+    /// looks the same as before. The data is on disk already (`syncfs`). At any moment the disk has
+    /// a list of layers that are all there. If the frame is deleted meanwhile, it stays so.
+    pub(crate) fn merge(
+        self: &Arc<Self>,
+        name: &str,
+        frame: &Path,
+        old: &HeldLayers,
+    ) -> Result<()> {
+        let new = self.add_layer(name)?;
+        let staged = self.dir(STAGING_DIR).join(name);
+        let list = staged.join(LIST_FILE);
+        make_dir(&staged)?;
+        write_synced(&list, &list_text(new.names())?)?;
+        {
+            let mut state = self.lock();
+            let key = self.key(frame);
+            if state.lists.get(&key) != Some(&old.layers) {
+                return Ok(());
+            }
+            move_to(&list, &frame.join(LIST_FILE))?;
+            self.enter(&mut state, key, new.layers.clone());
+        }
+        // As long as the disk may still have the old list, the frame's use of the old layers is not
+        // given up: the next start will know.
+        match fsync_dir(frame) {
+            Err(e) if frame.symlink_metadata().is_ok() => return Err(e),
+            _ => self.release(&mut self.lock(), old.names()),
+        }
+        Ok(())
     }
 
     /// The layers named by the frame directory `frame`, all of which must exist.

@@ -1,7 +1,7 @@
 //! Frames made of layers, and who keeps which layer (R-046 design, D1, D2, D6 and section 6). What
 //! needs a kernel that mounts them is tested with `agentd`.
 
-use std::cell::Cell;
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -62,6 +62,15 @@ fn checkpoint(store: &TreeStore, world: &SubvolHandle, text: &str) -> SubvolHand
     let staged = store.stage_checkpoint(world.path(), &object()).unwrap();
     fs::write(staged.path().join("f"), text).unwrap();
     staged.seal().unwrap().into_parts().0
+}
+
+/// Merge the layers of `frame` into one with `text`.
+fn merge(store: &TreeStore, frame: &SubvolHandle, text: &str) {
+    let staged = store
+        .stage_merge(frame, store.frame_layers(frame).unwrap())
+        .unwrap();
+    fs::write(staged.path().join("f"), text).unwrap();
+    staged.seal().unwrap();
 }
 
 /// The contents of `f` in every layer of the world or frame, top first.
@@ -244,30 +253,42 @@ fn a_damaged_frame_keeps_every_layer_until_it_is_deleted() {
     }
 }
 
+/// The pool as it was after each change on disk that `f` made.
+fn copies_at_every_step(p: &Pool, f: impl FnOnce()) -> Vec<PathBuf> {
+    let copies = Rc::new(RefCell::new(Vec::new()));
+    let (c, dir) = (copies.clone(), p.dir.path().to_path_buf());
+    let root = p.store.pool_root().to_path_buf();
+    test_fault::on_step(Some(Box::new(move || {
+        let to = dir.join(format!("at-{}", c.borrow().len()));
+        copy_tree_nofollow(&root, &to).unwrap();
+        c.borrow_mut().push(to);
+    })));
+    f();
+    test_fault::on_step(None);
+    copies.take()
+}
+
 /// I1 and I4: whatever moment `agentd` is killed at, a frame is there with all of its layers or not
 /// at all, and the next start leaves no layer that nobody uses.
 #[test]
 fn killed_at_any_step_a_frame_is_whole_or_absent() {
     let p = pool();
-    let root = p.store.pool_root().to_path_buf();
-    let steps = Rc::new(Cell::new(0));
-    let (n, from, to) = (steps.clone(), root.clone(), p.dir.path().to_path_buf());
-    test_fault::on_step(Some(Box::new(move || {
-        copy_tree_nofollow(&from, &to.join(format!("at-{}", n.get()))).unwrap();
-        n.set(n.get() + 1);
-    })));
-    let base = import(&p.store, "base");
-    let w = world(&p.store, &base);
-    let child = checkpoint(&p.store, &w, "child");
-    p.store.destroy_subvolume(w.path()).unwrap();
-    p.store.destroy_subvolume(base.path()).unwrap();
-    p.store.destroy_subvolume(child.path()).unwrap();
-    test_fault::on_step(None);
+    let mut made = None;
+    let copies = copies_at_every_step(&p, || {
+        let base = import(&p.store, "base");
+        let w = world(&p.store, &base);
+        let child = checkpoint(&p.store, &w, "child");
+        p.store.destroy_subvolume(w.path()).unwrap();
+        p.store.destroy_subvolume(base.path()).unwrap();
+        p.store.destroy_subvolume(child.path()).unwrap();
+        made = Some((base, child));
+    });
+    let (base, child) = made.unwrap();
 
     let mut seen = BTreeSet::new();
-    assert!(steps.get() > 15, "{}", steps.get());
-    for i in 0..steps.get() {
-        let store = open(&p.dir.path().join(format!("at-{i}"))).unwrap();
+    assert!(copies.len() > 15, "{}", copies.len());
+    for (i, copy) in copies.iter().enumerate() {
+        let store = open(copy).unwrap();
         for w in entries(&store.worlds_dir()).unwrap() {
             store.destroy_subvolume(&w).unwrap();
         }
@@ -289,6 +310,85 @@ fn killed_at_any_step_a_frame_is_whole_or_absent() {
     }
     let all: [&[usize]; 4] = [&[], &[1], &[1, 2], &[2]];
     assert_eq!(seen, all.map(<[usize]>::to_vec).into());
+}
+
+/// D9: worlds and frames that have the old layers keep them, and the merged frame is as good as any.
+#[test]
+fn a_merged_frame_has_one_layer_and_takes_none_from_others() {
+    let p = pool();
+    let base = import(&p.store, "base");
+    let w = world(&p.store, &base);
+    let frame = checkpoint(&p.store, &w, "child");
+    let above = world(&p.store, &frame);
+    let read = p.store.frame_layers(&frame).unwrap();
+    p.store.destroy_subvolume(w.path()).unwrap();
+    p.store.destroy_subvolume(base.path()).unwrap();
+    merge(&p.store, &frame, "merged");
+    assert_eq!(contents(&p.store, frame.path()), ["merged"]);
+    assert_eq!(contents(&p.store, above.path()), ["child", "base"]);
+    assert_eq!(count(&p.store, STAGING_DIR), 0);
+    let next = checkpoint(&p.store, &world(&p.store, &frame), "next");
+    assert_eq!(contents(&p.store, next.path()), ["next", "merged"]);
+    let old = checkpoint(&p.store, &above, "old");
+    assert_eq!(contents(&p.store, old.path()), ["old", "child", "base"]);
+    for h in [&above, &old] {
+        p.store.destroy_subvolume(h.path()).unwrap();
+    }
+    // Somebody reads it still.
+    assert_eq!(count(&p.store, LAYERS_DIR), 4);
+    drop(read);
+    assert_eq!(count(&p.store, LAYERS_DIR), 2);
+    let store = started(p.store.pool_root());
+    assert_eq!(contents(&store, frame.path()), ["merged"]);
+
+    // Given up, it has changed nothing.
+    let layers = store.frame_layers(&next).unwrap();
+    drop(store.stage_merge(&next, layers).unwrap());
+    assert_eq!(contents(&store, next.path()), ["next", "merged"]);
+    assert_eq!(count(&store, STAGING_DIR), 0);
+}
+
+/// N13: a frame that is deleted while its layers are merged leaves nothing.
+#[test]
+fn a_frame_deleted_during_its_merge_is_gone() {
+    let p = pool();
+    let frame = checkpoint(&p.store, &world(&p.store, &import(&p.store, "a")), "b");
+    let layers = p.store.frame_layers(&frame).unwrap();
+    let staged = p.store.stage_merge(&frame, layers).unwrap();
+    p.store.destroy_subvolume(frame.path()).unwrap();
+    let before = count(&p.store, LAYERS_DIR);
+    staged.seal().unwrap();
+    assert!(!frame.path().exists());
+    assert_eq!((before, count(&p.store, LAYERS_DIR)), (2, 1));
+    assert_eq!(count(&p.store, STAGING_DIR), 0);
+}
+
+/// D9: at whatever moment `agentd` is killed, the frame has either the old layers or the new one.
+#[test]
+fn killed_at_any_step_of_a_merge_the_frame_is_whole() {
+    let p = pool();
+    let frame = checkpoint(&p.store, &world(&p.store, &import(&p.store, "a")), "b");
+    let copies = copies_at_every_step(&p, || merge(&p.store, &frame, "merged"));
+    // Until the list is replaced, that itself, and the old layers' way to the trash.
+    let mut seen = Vec::new();
+    for (i, copy) in copies.iter().enumerate() {
+        let store = open(copy).unwrap();
+        for w in entries(&store.worlds_dir()).unwrap() {
+            store.destroy_subvolume(&w).unwrap();
+        }
+        store.start_layers().unwrap();
+        for f in entries(&store.objects_dir()).unwrap() {
+            if file_name(&f) != Some(frame.name()) {
+                store.destroy_subvolume(&f).unwrap();
+            }
+        }
+        let text = contents(&store, &store.objects_dir().join(frame.name()));
+        assert_eq!(count(&store, LAYERS_DIR), text.len(), "step {i}");
+        assert_eq!(count(&store, STAGING_DIR), 0, "step {i}");
+        seen.push(text);
+    }
+    seen.dedup();
+    assert_eq!(seen, [vec!["b", "a"], vec!["merged"]]);
 }
 
 /// I2 and I5: nobody finds a frame whose layers are gone already.
@@ -330,6 +430,7 @@ fn worlds_and_reads_race_with_deletes() {
             let base = import(store, "base");
             let w = world(store, &base);
             let child = checkpoint(store, &w, "child");
+            merge(store, &child, "base");
             for h in [&base, &w, &child] {
                 store.destroy_subvolume(h.path()).unwrap();
             }

@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use aos_meta::{ManagedObject, ObjectKind, RecoveryHooks};
-use aos_types::{EpochId, FrameId, PersistProof, Persisted};
+use aos_types::{EpochId, FrameId, PersistProof, Persisted, WorldId};
 
 #[cfg(target_os = "linux")]
 use crate::error::is_enospc;
@@ -137,13 +137,19 @@ impl StagedTree {
         &self.path
     }
 
+    /// Everything that was written so far is on disk when this returns.
+    #[cfg(target_os = "linux")]
+    fn sync(&self) -> Result<()> {
+        crate::btrfs::linux_impl::syncfs(&self.pool)
+            .map_err(|e| StoreError::io_or_enospc("syncfs of a new layer", e))
+    }
+
     /// Make the tree read-only, put it on disk and make it the frame.
     pub fn seal(mut self) -> Result<Persisted<SubvolHandle>> {
         let dst = self.store.objects_dir().join(&self.name);
         let proof = if let PoolKind::Layered(l) = &self.store.kind {
             #[cfg(target_os = "linux")]
-            crate::btrfs::linux_impl::syncfs(&self.pool)
-                .map_err(|e| StoreError::io_or_enospc("syncfs of a new layer", e))?;
+            self.sync()?;
             l.publish(&self.name, self.below.as_ref())?
         } else {
             self.store.seal_subvolume_readonly(&dst)?;
@@ -168,6 +174,33 @@ impl Drop for StagedTree {
         } else {
             let _ = self.store.destroy_subvolume(&self.path);
         }
+    }
+}
+
+/// The layers of a frame while they are merged into one. Dropped before [`Self::seal`], nothing has
+/// changed.
+#[derive(Debug)]
+#[must_use]
+pub struct StagedMerge {
+    tree: StagedTree,
+    frame: PathBuf,
+    old: HeldLayers,
+}
+
+impl StagedMerge {
+    /// Where to write a tree that looks as the layers do together.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        self.tree.path()
+    }
+
+    /// Put the tree on disk and make it the only layer of the frame. Worlds and other frames keep
+    /// the layers they have.
+    pub fn seal(self) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        self.tree.sync()?;
+        let layered = self.tree.store.layers()?;
+        layered.merge(&self.tree.name, &self.frame, &self.old)
     }
 }
 
@@ -574,6 +607,15 @@ impl TreeStore {
         let staged = self.stage_tree(target_name)?;
         unpack_tar_safely(staged.path(), reader, opts)?;
         staged.seal()
+    }
+
+    /// Begin to merge `layers`, all that `frame` consists of, into one.
+    pub fn stage_merge(&self, frame: &SubvolHandle, layers: HeldLayers) -> Result<StagedMerge> {
+        Ok(StagedMerge {
+            tree: self.stage(&format!("merge-{}", WorldId::random()), None)?,
+            frame: frame.path().to_path_buf(),
+            old: layers,
+        })
     }
 
     /// Begin the frame object `pool_root/objects/<target_name>`: an empty tree for the caller, or
