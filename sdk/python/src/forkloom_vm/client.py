@@ -223,6 +223,19 @@ class ForkloomClient:
         self._server_info = resp
         return resp
 
+    def get_pool_status(self, *, timeout: float | None = None) -> pb.GetPoolStatusResponse:
+        """How full the daemon's storage pool is (`SystemService.GetPoolStatus`).
+
+        Needs a daemon with api_minor >= 10.
+        """
+        self._ensure_negotiated(timeout=timeout)
+        try:
+            return self._system.GetPoolStatus(
+                pb.GetPoolStatusRequest(), timeout=self._effective_timeout(timeout)
+            )
+        except grpc.RpcError as exc:
+            raise decode_grpc_error(exc) from exc
+
     # =========================================================================
     # FrameService (9 RPCs)
     # =========================================================================
@@ -518,6 +531,7 @@ class ForkloomClient:
         egress: Iterable[pb.EgressRoute] = (),
         tls_routes: Iterable[pb.TlsRoute] = (),
         tcp_routes: Iterable[pb.TcpRoute] = (),
+        disk_limit_bytes: int = 0,
         idempotency_key: pb.IdempotencyKey | None = None,
         timeout: float | None = None,
     ) -> pb.CreateWorldResponse:
@@ -527,6 +541,9 @@ class ForkloomClient:
         proxy, ``tls_routes`` the names it may open TLS connections to by itself, and
         ``tcp_routes`` those for any other TCP connection, each with its port; without all of
         them the World has no network. The World can send anything to a host in the last two.
+
+        ``disk_limit_bytes`` is the most that the World's changes may take up on disk, from
+        16 MiB to the daemon's own limit, which is the default.
         """
         self._ensure_negotiated(timeout=timeout)
         egress = list(egress)
@@ -539,6 +556,8 @@ class ForkloomClient:
         tcp_routes = list(tcp_routes)
         if tcp_routes and (self._server_info is None or self._server_info.api_minor < 9):
             raise ForkloomError("tcp_routes requires a daemon with api_minor >= 9")
+        if disk_limit_bytes and (self._server_info is None or self._server_info.api_minor < 10):
+            raise ForkloomError("disk_limit_bytes requires a daemon with api_minor >= 10")
         req = pb.CreateWorldRequest(
             owner=owner,
             base_frame_id=base_frame_id,
@@ -549,6 +568,7 @@ class ForkloomClient:
             egress=egress,
             tls_routes=tls_routes,
             tcp_routes=tcp_routes,
+            disk_limit_bytes=disk_limit_bytes,
         )
         try:
             return self._worlds.CreateWorld(req, timeout=self._effective_timeout(timeout))

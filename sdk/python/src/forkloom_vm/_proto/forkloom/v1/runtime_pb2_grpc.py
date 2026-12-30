@@ -45,6 +45,11 @@ class SystemServiceStub:
                 request_serializer=forkloom_dot_v1_dot_runtime__pb2.NegotiateVersionRequest.SerializeToString,
                 response_deserializer=forkloom_dot_v1_dot_runtime__pb2.NegotiateVersionResponse.FromString,
                 _registered_method=True)
+        self.GetPoolStatus = channel.unary_unary(
+                '/forkloom.v1.SystemService/GetPoolStatus',
+                request_serializer=forkloom_dot_v1_dot_runtime__pb2.GetPoolStatusRequest.SerializeToString,
+                response_deserializer=forkloom_dot_v1_dot_runtime__pb2.GetPoolStatusResponse.FromString,
+                _registered_method=True)
 
 
 class SystemServiceServicer:
@@ -62,6 +67,13 @@ class SystemServiceServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def GetPoolStatus(self, request, context):
+        """How full the storage pool of this node is. Since api_minor 10.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_SystemServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -69,6 +81,11 @@ def add_SystemServiceServicer_to_server(servicer, server):
                     servicer.NegotiateVersion,
                     request_deserializer=forkloom_dot_v1_dot_runtime__pb2.NegotiateVersionRequest.FromString,
                     response_serializer=forkloom_dot_v1_dot_runtime__pb2.NegotiateVersionResponse.SerializeToString,
+            ),
+            'GetPoolStatus': grpc.unary_unary_rpc_method_handler(
+                    servicer.GetPoolStatus,
+                    request_deserializer=forkloom_dot_v1_dot_runtime__pb2.GetPoolStatusRequest.FromString,
+                    response_serializer=forkloom_dot_v1_dot_runtime__pb2.GetPoolStatusResponse.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -104,6 +121,33 @@ class SystemService:
             '/forkloom.v1.SystemService/NegotiateVersion',
             forkloom_dot_v1_dot_runtime__pb2.NegotiateVersionRequest.SerializeToString,
             forkloom_dot_v1_dot_runtime__pb2.NegotiateVersionResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def GetPoolStatus(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/forkloom.v1.SystemService/GetPoolStatus',
+            forkloom_dot_v1_dot_runtime__pb2.GetPoolStatusRequest.SerializeToString,
+            forkloom_dot_v1_dot_runtime__pb2.GetPoolStatusResponse.FromString,
             options,
             channel_credentials,
             insecure,

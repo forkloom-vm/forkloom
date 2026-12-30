@@ -122,6 +122,22 @@ class NegotiateVersionRequest(_message.Message):
     supported_api_major: int
     def __init__(self, client_name: _Optional[str] = ..., client_version: _Optional[str] = ..., supported_api_major: _Optional[int] = ...) -> None: ...
 
+class GetPoolStatusRequest(_message.Message):
+    __slots__ = ()
+    def __init__(self) -> None: ...
+
+class GetPoolStatusResponse(_message.Message):
+    __slots__ = ("total_bytes", "free_bytes", "reserve_bytes", "accepts_worlds")
+    TOTAL_BYTES_FIELD_NUMBER: _ClassVar[int]
+    FREE_BYTES_FIELD_NUMBER: _ClassVar[int]
+    RESERVE_BYTES_FIELD_NUMBER: _ClassVar[int]
+    ACCEPTS_WORLDS_FIELD_NUMBER: _ClassVar[int]
+    total_bytes: int
+    free_bytes: int
+    reserve_bytes: int
+    accepts_worlds: bool
+    def __init__(self, total_bytes: _Optional[int] = ..., free_bytes: _Optional[int] = ..., reserve_bytes: _Optional[int] = ..., accepts_worlds: _Optional[bool] = ...) -> None: ...
+
 class NegotiateVersionResponse(_message.Message):
     __slots__ = ("daemon_version", "api_major", "api_minor", "daemon_epoch", "enabled_drivers")
     DAEMON_VERSION_FIELD_NUMBER: _ClassVar[int]
@@ -234,7 +250,7 @@ class TimelineInfo(_message.Message):
     def __init__(self, name: _Optional[str] = ..., owner: _Optional[str] = ..., head_frame_id: _Optional[str] = ...) -> None: ...
 
 class WorldInfo(_message.Message):
-    __slots__ = ("world_id", "owner", "base_frame_id", "driver", "state", "labels", "fencing_token", "origin_epoch", "lost_in_epoch", "ended_at_ms", "end_reason", "egress_state")
+    __slots__ = ("world_id", "owner", "base_frame_id", "driver", "state", "labels", "fencing_token", "origin_epoch", "lost_in_epoch", "ended_at_ms", "end_reason", "egress_state", "disk_used_bytes", "disk_limit_bytes")
     class LabelsEntry(_message.Message):
         __slots__ = ("key", "value")
         KEY_FIELD_NUMBER: _ClassVar[int]
@@ -254,6 +270,8 @@ class WorldInfo(_message.Message):
     ENDED_AT_MS_FIELD_NUMBER: _ClassVar[int]
     END_REASON_FIELD_NUMBER: _ClassVar[int]
     EGRESS_STATE_FIELD_NUMBER: _ClassVar[int]
+    DISK_USED_BYTES_FIELD_NUMBER: _ClassVar[int]
+    DISK_LIMIT_BYTES_FIELD_NUMBER: _ClassVar[int]
     world_id: str
     owner: str
     base_frame_id: str
@@ -266,7 +284,9 @@ class WorldInfo(_message.Message):
     ended_at_ms: int
     end_reason: str
     egress_state: EgressState
-    def __init__(self, world_id: _Optional[str] = ..., owner: _Optional[str] = ..., base_frame_id: _Optional[str] = ..., driver: _Optional[_Union[DriverKind, str]] = ..., state: _Optional[_Union[WorldStateKind, str]] = ..., labels: _Optional[_Mapping[str, str]] = ..., fencing_token: _Optional[_Union[FencingToken, _Mapping]] = ..., origin_epoch: _Optional[int] = ..., lost_in_epoch: _Optional[int] = ..., ended_at_ms: _Optional[int] = ..., end_reason: _Optional[str] = ..., egress_state: _Optional[_Union[EgressState, str]] = ...) -> None: ...
+    disk_used_bytes: int
+    disk_limit_bytes: int
+    def __init__(self, world_id: _Optional[str] = ..., owner: _Optional[str] = ..., base_frame_id: _Optional[str] = ..., driver: _Optional[_Union[DriverKind, str]] = ..., state: _Optional[_Union[WorldStateKind, str]] = ..., labels: _Optional[_Mapping[str, str]] = ..., fencing_token: _Optional[_Union[FencingToken, _Mapping]] = ..., origin_epoch: _Optional[int] = ..., lost_in_epoch: _Optional[int] = ..., ended_at_ms: _Optional[int] = ..., end_reason: _Optional[str] = ..., egress_state: _Optional[_Union[EgressState, str]] = ..., disk_used_bytes: _Optional[int] = ..., disk_limit_bytes: _Optional[int] = ...) -> None: ...
 
 class BoundedOutput(_message.Message):
     __slots__ = ("head", "tail", "total_bytes", "omitted_bytes", "truncated")
@@ -591,7 +611,7 @@ class ExportPatchResponse(_message.Message):
     def __init__(self, base_frame_id: _Optional[str] = ..., target_frame_id: _Optional[str] = ..., unified_diff: _Optional[bytes] = ..., entries: _Optional[_Iterable[_Union[PatchEntry, _Mapping]]] = ..., blake3_hex: _Optional[str] = ...) -> None: ...
 
 class CreateWorldRequest(_message.Message):
-    __slots__ = ("owner", "base_frame_id", "driver", "labels", "lease_ttl_ms", "idempotency_key", "egress", "tls_routes", "tcp_routes")
+    __slots__ = ("owner", "base_frame_id", "driver", "labels", "lease_ttl_ms", "idempotency_key", "egress", "tls_routes", "tcp_routes", "disk_limit_bytes")
     class LabelsEntry(_message.Message):
         __slots__ = ("key", "value")
         KEY_FIELD_NUMBER: _ClassVar[int]
@@ -608,6 +628,7 @@ class CreateWorldRequest(_message.Message):
     EGRESS_FIELD_NUMBER: _ClassVar[int]
     TLS_ROUTES_FIELD_NUMBER: _ClassVar[int]
     TCP_ROUTES_FIELD_NUMBER: _ClassVar[int]
+    DISK_LIMIT_BYTES_FIELD_NUMBER: _ClassVar[int]
     owner: str
     base_frame_id: str
     driver: DriverKind
@@ -617,7 +638,8 @@ class CreateWorldRequest(_message.Message):
     egress: _containers.RepeatedCompositeFieldContainer[EgressRoute]
     tls_routes: _containers.RepeatedCompositeFieldContainer[TlsRoute]
     tcp_routes: _containers.RepeatedCompositeFieldContainer[TcpRoute]
-    def __init__(self, owner: _Optional[str] = ..., base_frame_id: _Optional[str] = ..., driver: _Optional[_Union[DriverKind, str]] = ..., labels: _Optional[_Mapping[str, str]] = ..., lease_ttl_ms: _Optional[int] = ..., idempotency_key: _Optional[_Union[IdempotencyKey, _Mapping]] = ..., egress: _Optional[_Iterable[_Union[EgressRoute, _Mapping]]] = ..., tls_routes: _Optional[_Iterable[_Union[TlsRoute, _Mapping]]] = ..., tcp_routes: _Optional[_Iterable[_Union[TcpRoute, _Mapping]]] = ...) -> None: ...
+    disk_limit_bytes: int
+    def __init__(self, owner: _Optional[str] = ..., base_frame_id: _Optional[str] = ..., driver: _Optional[_Union[DriverKind, str]] = ..., labels: _Optional[_Mapping[str, str]] = ..., lease_ttl_ms: _Optional[int] = ..., idempotency_key: _Optional[_Union[IdempotencyKey, _Mapping]] = ..., egress: _Optional[_Iterable[_Union[EgressRoute, _Mapping]]] = ..., tls_routes: _Optional[_Iterable[_Union[TlsRoute, _Mapping]]] = ..., tcp_routes: _Optional[_Iterable[_Union[TcpRoute, _Mapping]]] = ..., disk_limit_bytes: _Optional[int] = ...) -> None: ...
 
 class TlsRoute(_message.Message):
     __slots__ = ("host", "port")

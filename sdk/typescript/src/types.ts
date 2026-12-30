@@ -137,6 +137,9 @@ export interface WorldInfo {
   endedAtMs: bigint;
   endReason: string;
   egressState: EgressState;
+  /** What the World's changes take up on disk; 0 if the daemon's pool does not limit them. */
+  diskUsedBytes: bigint;
+  diskLimitBytes: bigint;
 }
 
 /** HTTPS requests a World may send to one upstream. */
@@ -193,6 +196,15 @@ export interface NegotiateVersionResponse {
   apiMinor: number;
   daemonEpoch: bigint;
   enabledDrivers: string[];
+}
+
+export interface GetPoolStatusResponse {
+  totalBytes: bigint;
+  freeBytes: bigint;
+  /** What new Worlds and imports leave free, for checkpoints. */
+  reserveBytes: bigint;
+  /** Whether new Worlds and imports are accepted. */
+  acceptsWorlds: boolean;
 }
 
 export interface ImportTarOptions {
@@ -346,6 +358,8 @@ export interface CreateWorldRequest {
   tlsRoutes?: TlsRoute[];
   /** Servers the World may open other TCP connections to by itself, and so send anything to. */
   tcpRoutes?: TcpRoute[];
+  /** Most that the World's changes may take up on disk, from 16 MiB to the daemon's own limit. */
+  diskLimitBytes?: Uint64Input;
   idempotencyKey?: IdempotencyKey;
 }
 

@@ -105,6 +105,7 @@ export {
   type ListFramesResponse,
   type NegotiateVersionRequest,
   type NegotiateVersionResponse,
+  type GetPoolStatusResponse,
   type PatchEntry,
   type PinFrameResponse,
   type PinSpec,

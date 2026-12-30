@@ -138,6 +138,9 @@ function createMockServer(): Promise<{
 
   /* eslint-disable @typescript-eslint/no-explicit-any */
   server.addService(pkg.forkloom.v1.SystemService.service, {
+    GetPoolStatus(_call: any, cb: any) {
+      cb(null, { totalBytes: "100", freeBytes: "30", reserveBytes: "10", acceptsWorlds: true });
+    },
     NegotiateVersion(_call: any, cb: any) {
       state.negotiateCalls += 1;
       state.recordedCalls.push("NegotiateVersion");
@@ -804,6 +807,19 @@ describe("@forkloom-vm/sdk", () => {
       await client.negotiateVersion();
       await client.createWorld(tcp);
       assert.deepEqual({ ...state.lastCreateWorld.tcpRoutes[0] }, tcp.tcpRoutes[0]);
+      const limited = { ...req, egress: [], diskLimitBytes: 1n << 30n };
+      await assert.rejects(() => client.createWorld(limited), /apiMinor/);
+      state.apiMinor = 10;
+      await client.negotiateVersion();
+      const { world: w } = await client.createWorld(limited);
+      assert.equal(state.lastCreateWorld.diskLimitBytes, "1073741824");
+      assert.equal(w.diskLimitBytes, 0n);
+      assert.deepEqual(await client.getPoolStatus(), {
+        totalBytes: 100n,
+        freeBytes: 30n,
+        reserveBytes: 10n,
+        acceptsWorlds: true,
+      });
     } finally {
       state.apiMinor = 0;
       client.close();

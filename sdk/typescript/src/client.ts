@@ -34,6 +34,7 @@ import {
   FrameInfo,
   FrameStateKind,
   GetFrameResponse,
+  GetPoolStatusResponse,
   GetWorldResponse,
   HoldInfo,
   IdempotencyKey,
@@ -137,6 +138,8 @@ function mapWorld(raw: any): WorldInfo {
     endedAtMs: toBigInt(raw?.endedAtMs),
     endReason: raw?.endReason ?? "",
     egressState: (raw?.egressState ?? EgressState.NONE) as EgressState,
+    diskUsedBytes: toBigInt(raw?.diskUsedBytes),
+    diskLimitBytes: toBigInt(raw?.diskLimitBytes),
   };
 }
 
@@ -353,7 +356,7 @@ export class ForkloomClient {
   }
 
   // ==========================================================================
-  // SystemService (1 RPC)
+  // SystemService (2 RPCs)
   // ==========================================================================
 
   async negotiateVersion(
@@ -411,6 +414,18 @@ export class ForkloomClient {
 
     this.negotiatedInfo = resp;
     return resp;
+  }
+
+  /** How full the daemon's storage pool is. Needs a daemon with apiMinor >= 10. */
+  async getPoolStatus(opts?: CallOptions): Promise<GetPoolStatusResponse> {
+    await this.ensureNegotiated(opts);
+    const raw = await this.unary<any>(this.systemClient, "GetPoolStatus", {}, opts);
+    return {
+      totalBytes: toBigInt(raw?.totalBytes),
+      freeBytes: toBigInt(raw?.freeBytes),
+      reserveBytes: toBigInt(raw?.reserveBytes),
+      acceptsWorlds: Boolean(raw?.acceptsWorlds),
+    };
   }
 
   // ==========================================================================
@@ -728,6 +743,9 @@ export class ForkloomClient {
     if (req.tcpRoutes?.length && (this.negotiatedInfo?.apiMinor ?? 0) < 9) {
       throw new ForkloomError("tcpRoutes requires a daemon with apiMinor >= 9");
     }
+    if (req.diskLimitBytes && (this.negotiatedInfo?.apiMinor ?? 0) < 10) {
+      throw new ForkloomError("diskLimitBytes requires a daemon with apiMinor >= 10");
+    }
     const raw = await this.unary<any>(
       this.worldClient,
       "CreateWorld",
@@ -741,6 +759,7 @@ export class ForkloomClient {
         egress: req.egress ?? [],
         tlsRoutes: req.tlsRoutes ?? [],
         tcpRoutes: req.tcpRoutes ?? [],
+        diskLimitBytes: toUint64String(req.diskLimitBytes),
       },
       opts,
     );

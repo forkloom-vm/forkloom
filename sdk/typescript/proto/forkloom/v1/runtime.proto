@@ -10,12 +10,25 @@ package forkloom.v1;
 // so satellite tools like forkloom-mcp can detect version skew cleanly).
 service SystemService {
   rpc NegotiateVersion(NegotiateVersionRequest) returns (NegotiateVersionResponse);
+  // How full the storage pool of this node is. Since api_minor 10.
+  rpc GetPoolStatus(GetPoolStatusRequest) returns (GetPoolStatusResponse);
 }
 
 message NegotiateVersionRequest {
   string client_name = 1;
   string client_version = 2;
   uint32 supported_api_major = 3;
+}
+
+message GetPoolStatusRequest {}
+
+message GetPoolStatusResponse {
+  uint64 total_bytes = 1;
+  uint64 free_bytes = 2;
+  // What CreateWorld and imports leave free, for checkpoints of the worlds there are.
+  uint64 reserve_bytes = 3;
+  // false: CreateWorld and imports fail with RESOURCE_EXHAUSTED until there is more free space.
+  bool accepts_worlds = 4;
 }
 
 message NegotiateVersionResponse {
@@ -173,6 +186,10 @@ message WorldInfo {
   string end_reason = 11;
   // Since api_minor 6.
   EgressState egress_state = 12;
+  // What the changes of a running world take up on disk, and the most that they may. Only
+  // GetWorld and CreateWorld look it up. 0 if the pool does not limit worlds. Since api_minor 10.
+  uint64 disk_used_bytes = 13;
+  uint64 disk_limit_bytes = 14;
 }
 
 message BoundedOutput {
@@ -429,6 +446,10 @@ message CreateWorldRequest {
   // be sent to it, and the world itself holds the passwords or keys it logs in with. Empty: none.
   // Never inherited from the base frame. Since api_minor 9; DRIVER_UNAVAILABLE for FIRECRACKER.
   repeated TcpRoute tcp_routes = 9;
+  // Most that the world's changes may take up on disk: from 16 MiB to agentd's
+  // --world-disk-max-mib, which is what 0 stands for. The world may have one file for every 16 KiB.
+  // FAILED_PRECONDITION if the pool cannot limit worlds. Since api_minor 10; older daemons ignore it.
+  uint64 disk_limit_bytes = 10;
 }
 
 message TlsRoute {

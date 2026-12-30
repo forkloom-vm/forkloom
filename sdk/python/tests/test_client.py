@@ -154,6 +154,15 @@ class MockAgentd(
             enabled_drivers=self.state.enabled_drivers,
         )
 
+    def GetPoolStatus(
+        self,
+        request: pb.GetPoolStatusRequest,
+        context: grpc.ServicerContext,
+    ) -> pb.GetPoolStatusResponse:
+        return pb.GetPoolStatusResponse(
+            total_bytes=100, free_bytes=30, reserve_bytes=10, accepts_worlds=True
+        )
+
     # FrameService
     def ImportTar(
         self,
@@ -623,6 +632,13 @@ def test_all_17_rpcs_and_streaming(mock_server: tuple[str, MockState]) -> None:
         client.negotiate_version()
         client.create_world("alice", "frm_01", tcp_routes=iter([tcp]))
         assert list(state.last_create_world.tcp_routes) == [tcp]
+        with pytest.raises(ForkloomError, match="api_minor"):
+            client.create_world("alice", "frm_01", disk_limit_bytes=1 << 30)
+        state.api_minor = 10
+        client.negotiate_version()
+        client.create_world("alice", "frm_01", disk_limit_bytes=1 << 30)
+        assert state.last_create_world.disk_limit_bytes == 1 << 30
+        assert client.get_pool_status().free_bytes == 30
 
         # 16. Checkpoint
         ck = client.checkpoint(
