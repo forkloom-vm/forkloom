@@ -536,7 +536,46 @@ mod linux {
     mod tests {
         use std::mem::discriminant;
 
+        use aos_sandbox::DEFAULT_CGROUP_SLICE_ROOT;
+        use aos_sandbox::linux_sys::current_euid_egid;
+
         use super::*;
+
+        /// As `aos-unpack` root tests, this needs a worker: the one that misbehaves.
+        #[test]
+        fn a_delete_reports_no_progress() {
+            if !cfg!(target_arch = "x86_64") || current_euid_egid().0 != 0 {
+                eprintln!("skipping test of a worker that misbehaves: needs root on x86_64");
+                return;
+            }
+            let bin = std::env::var_os("FORKLOOM_UNPACK_FAKE_WORKER").map_or_else(
+                || {
+                    let target = "../../target/x86_64-unknown-linux-musl/release/aos-unpack-fake";
+                    Path::new(env!("CARGO_MANIFEST_DIR")).join(target)
+                },
+                Into::into,
+            );
+            let name = format!("test-delete-{}", std::process::id());
+            let cgroup_root = Path::new(DEFAULT_CGROUP_SLICE_ROOT).join(name);
+            let worker = UnpackWorkerConfig {
+                worker_bin: bin,
+                cgroup_root: cgroup_root.clone(),
+                epoch: 1,
+                memory_max: 64 << 20,
+                memory_total: None,
+                spawn_timeout: Duration::from_secs(5),
+            };
+            let timeout = Duration::from_secs(30);
+            let settings = UnpackSettings { worker, timeout };
+            let dir = tempfile::tempdir().unwrap();
+            let never = AtomicBool::new(false);
+            let mut w = LayerWorker::start(&settings, WorkerJob::Delete, &never).unwrap();
+            let e = w.delete(dir.path()).unwrap_err();
+            assert!(e.to_string().contains("sent Progress out of order"), "{e}");
+            drop(w);
+            std::fs::remove_dir(cgroup_root.join("epoch-1")).unwrap();
+            std::fs::remove_dir(cgroup_root).unwrap();
+        }
 
         #[test]
         fn worker_failures_map_like_in_process_errors() {

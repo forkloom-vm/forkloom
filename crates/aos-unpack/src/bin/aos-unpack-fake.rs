@@ -3,7 +3,8 @@
 //! Built only with `--features fake-worker`, so a plain build never ships it. `agentd` spawns
 //! it exactly like the real worker (same sandbox; the environment is cleared), so the mode
 //! comes from the first line of the input, `FAKE <mode>\n`, which the test sends as its
-//! "archive". It skips the worker allowlist so it can do what a compromised worker might
+//! "archive"; one that is to delete a layer gets none and reports progress, which only a copy may.
+//! It skips the worker allowlist so it can do what a compromised worker might
 //! (for example `sendmsg` with `SCM_RIGHTS`).
 
 #![deny(unsafe_code)]
@@ -66,6 +67,19 @@ mod linux {
 
     pub fn run() -> i32 {
         let Some((mut ipc, mut input)) = adopt_worker_fds() else { return 4 };
+        if std::env::args().nth(1).as_deref() == Some("delete") {
+            send(&mut ipc, &FromWorker::Ready);
+            wait_write(&mut ipc);
+            send(
+                &mut ipc,
+                &FromWorker::Progress {
+                    entries: 1,
+                    bytes: 1,
+                },
+            );
+            send(&mut ipc, &FromWorker::Done);
+            return 0;
+        }
         let mut line = Vec::new();
         let mut b = [0u8; 1];
         while line.len() < 64 && input.read(&mut b).unwrap_or(0) == 1 && b[0] != b'\n' {
