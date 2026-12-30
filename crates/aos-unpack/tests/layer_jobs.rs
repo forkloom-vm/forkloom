@@ -23,7 +23,8 @@ use aos_sandbox::linux_sys;
 use aos_sandbox::unpack_worker::{
     ChildExit, UnpackWorker, UnpackWorkerConfig, WorkerJob, unpack_worker_unavailable,
 };
-use aos_store::unpack_ipc::{FailKind, FromWorker, ToWorker, encode, read_frame};
+use aos_store::TarImportOptions;
+use aos_store::unpack_ipc::{FailKind, FromWorker, Job, ToWorker, encode, read_frame};
 
 const MIB: u64 = 1024 * 1024;
 
@@ -90,6 +91,17 @@ impl Scratch {
 
     fn merge(&self, layers: &Layers, dst: &Path) -> FromWorker {
         let (w, ipc) = self.merging(layers);
+        send_write(&w, &[w.target_mount(dst).unwrap()]);
+        last(w, ipc)
+    }
+
+    fn import(&self, image: &Path, dst: &Path) -> FromWorker {
+        let image = File::open(image).unwrap();
+        let w = UnpackWorker::spawn(&self.cfg, Some(&image), WorkerJob::Import).unwrap();
+        let mut ipc = w.ipc_file().unwrap();
+        let job = Job::Tar((&TarImportOptions::default()).into());
+        let start = encode(&ToWorker::Start(job)).unwrap();
+        ipc.write_all(&start).unwrap();
         send_write(&w, &[w.target_mount(dst).unwrap()]);
         last(w, ipc)
     }
@@ -671,19 +683,19 @@ fn run(cmd: &mut Command) -> String {
 
 impl StallingPool {
     /// `None` without `dmsetup`.
-    fn new(s: &Scratch) -> Option<Self> {
+    fn new(s: &Scratch, size: u64) -> Option<Self> {
         let dmsetup = Command::new("dmsetup").arg("version").output();
         if !dmsetup.is_ok_and(|o| o.status.success()) {
             eprintln!("skipping test of a disk that stands still: needs dmsetup");
             return None;
         }
         let (img, dir) = (s.dir.join("img"), s.dir("stalling"));
-        File::create(&img).unwrap().set_len(1024 * MIB).unwrap();
+        File::create(&img).unwrap().set_len(size).unwrap();
         run(Command::new("mkfs.ext4").arg("-q").arg(&img));
         let disk = run(Command::new("losetup").args(["-f", "--show"]).arg(&img));
         let name = s.dir.file_name().unwrap().to_str().unwrap().to_owned();
         let pool = Self { name, disk, dir };
-        let table = format!("0 {} linear {} 0", 1024 * MIB / 512, pool.disk);
+        let table = format!("0 {} linear {} 0", size / 512, pool.disk);
         run(Command::new("dmsetup").args(["create", &pool.name, "--table", &table]));
         let device = Path::new("/dev/mapper").join(&pool.name);
         run(Command::new("mount").arg(device).arg(&pool.dir));
@@ -702,10 +714,12 @@ impl Drop for StallingPool {
 
 /// What is on its way to the disk cannot be thrown out of memory, and counts as the worker's.
 fn a_job_waits_for_the_disk(job: WorkerJob, tag: &str, files: u32, kib: usize) {
-    let Some(s) = Scratch::new(tag, 128) else {
+    // As much as `agentd` gives it, and then more than twice that to write.
+    let memory = if job == WorkerJob::Import { 1024 } else { 128 };
+    let Some(s) = Scratch::new(tag, memory) else {
         return;
     };
-    let Some(pool) = StallingPool::new(&s) else {
+    let Some(pool) = StallingPool::new(&s, 8 * memory * MIB) else {
         return;
     };
     let (layers, src) = Layers::on_nothing(pool.dir.join("layers"));
@@ -713,6 +727,11 @@ fn a_job_waits_for_the_disk(job: WorkerJob, tag: &str, files: u32, kib: usize) {
     fs::create_dir(&dst).unwrap();
     for i in 0..files {
         fs::write(src.join(i.to_string()), vec![1; kib << 10]).unwrap();
+    }
+    let image = s.dir.join("image");
+    if job == WorkerJob::Import {
+        let tar = ["-C", src.to_str().unwrap(), "."];
+        run(Command::new("tar").arg("-cf").arg(&image).args(tar));
     }
     run(Command::new("sync").arg("-f").arg(&pool.dir));
     let stall = ["suspend", "--nolockfs", "--noflush", &pool.name];
@@ -723,6 +742,7 @@ fn a_job_waits_for_the_disk(job: WorkerJob, tag: &str, files: u32, kib: usize) {
             run(Command::new("dmsetup").args(["resume", &pool.name]));
         });
         let done = match job {
+            WorkerJob::Import => s.import(&image, &dst),
             WorkerJob::Merge => s.merge(&layers, &dst),
             _ => s.copy(&src, &dst),
         };
@@ -749,6 +769,16 @@ fn a_merge_with_a_large_file_waits_for_the_disk() {
 #[test]
 fn a_merge_of_small_files_waits_for_the_disk() {
     a_job_waits_for_the_disk(WorkerJob::Merge, "merge-small", 5000, 60);
+}
+
+#[test]
+fn an_import_of_a_large_file_waits_for_the_disk() {
+    a_job_waits_for_the_disk(WorkerJob::Import, "import-large", 2, 1 << 20);
+}
+
+#[test]
+fn an_import_of_small_files_waits_for_the_disk() {
+    a_job_waits_for_the_disk(WorkerJob::Import, "import-small", 23_000, 100);
 }
 
 /// A filesystem of its own that can be filled up.
