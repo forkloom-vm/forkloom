@@ -358,7 +358,8 @@ async fn fds_a_worker_attaches_never_reach_agentd() {
 #[tokio::test]
 async fn a_worker_out_of_memory_is_resource_exhausted() {
     let Some(env) = Env::new("oom") else { return };
-    let svc = env.service(worker_bin(), 16 * MIB, Duration::from_secs(120));
+    // Long before the kernel, which would first slow it down, has to end it.
+    let svc = env.service(worker_bin(), 16 * MIB, Duration::from_secs(10));
     let mut conn = connect(&svc).await;
     // Pass 1 holds the whole merge tree in memory: ~60 000 entries need well over 16 MiB.
     let mut t = RawTar::default();

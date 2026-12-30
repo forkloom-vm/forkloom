@@ -263,6 +263,7 @@ pub(crate) mod linux {
         ipc: OwnedFd,
         userns: File,
         cgroup: PathBuf,
+        memory_high: u64,
         host_ids: Option<HostIdRange>,
         exit: Option<ChildExit>,
         killed: bool,
@@ -309,8 +310,8 @@ pub(crate) mod linux {
             // Almost all of its memory is the kernel's, for files. The kernel can get that back, but
             // not before it is on disk: above this limit it lets the worker wait, at the other one
             // it soon kills it.
-            let high = (cfg.memory_max / 4 * 3).to_string();
-            fs::write(cgroup.join("memory.high"), high).map_err(|e| {
+            let memory_high = cfg.memory_max / 4 * 3;
+            fs::write(cgroup.join("memory.high"), memory_high.to_string()).map_err(|e| {
                 remove_cgroup(&cgroup);
                 SandboxError::cgroup(&cgroup, e)
             })?;
@@ -329,6 +330,7 @@ pub(crate) mod linux {
                     ipc,
                     userns,
                     cgroup,
+                    memory_high,
                     host_ids: Some(host_ids),
                     exit: None,
                     killed: false,
@@ -420,6 +422,19 @@ pub(crate) mod linux {
                     .filter_map(|l| l.strip_prefix("oom_kill "))
                     .any(|n| n.trim().parse::<u64>().is_ok_and(|n| n > 0))
             })
+        }
+
+        /// Whether what the worker itself keeps in memory, which the kernel cannot get back, is more
+        /// than `memory.high`. The kernel then slows it down so much that it would not end in time.
+        #[must_use]
+        pub fn starved(&self) -> bool {
+            let anon = fs::read_to_string(self.cgroup.join("memory.stat"))
+                .ok()
+                .and_then(|s| {
+                    let anon = s.lines().find_map(|l| l.strip_prefix("anon "))?;
+                    anon.parse::<u64>().ok()
+                });
+            anon.is_some_and(|n| n > self.memory_high)
         }
 
         /// Highest memory use of the worker's cgroup (`memory.peak`), when the kernel has it.

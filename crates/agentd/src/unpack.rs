@@ -235,6 +235,10 @@ mod linux {
                     self.worker.kill();
                     return Err(e);
                 }
+                if self.worker.starved() {
+                    self.worker.kill();
+                    return Err(self.out_of_memory());
+                }
                 match poll_readable(self.ipc.as_raw_fd(), (self.deadline - now).min(POLL_SLICE)) {
                     Ok(true) => {}
                     Ok(false) => continue,
@@ -274,12 +278,16 @@ mod linux {
                 }
             };
             if !self.worker.killed_by_us() && self.worker.oom_killed() {
-                return BackendError::ResourceExhausted(format!(
-                    "the unpack worker ran out of memory (memory.max {} bytes)",
-                    self.memory_max
-                ));
+                return self.out_of_memory();
             }
             internal(format!("unpack worker ended without a reply ({exit:?})"))
+        }
+
+        fn out_of_memory(&self) -> BackendError {
+            BackendError::ResourceExhausted(format!(
+                "the unpack worker ran out of memory (memory.max {} bytes)",
+                self.memory_max
+            ))
         }
 
         /// After `Done`: the worker must exit 0 on its own, promptly. What it wrote since the last
