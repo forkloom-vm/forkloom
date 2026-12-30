@@ -37,6 +37,8 @@ mod disk;
 mod egress;
 #[path = "linux_cold_fork_e2e/layers.rs"]
 mod layers;
+#[path = "linux_cold_fork_e2e/merge.rs"]
+mod merge;
 #[path = "linux_cold_fork_e2e/net.rs"]
 mod net;
 #[path = "linux_cold_fork_e2e/owners.rs"]
@@ -168,7 +170,7 @@ impl E2eHarness {
 
     /// What a container needs besides for `agentd` and worlds, in MiB.
     fn layer_workers_mib(&self) -> u64 {
-        if self.pool_fs == "btrfs" { 0 } else { 320 }
+        if self.pool_fs == "btrfs" { 0 } else { 448 }
     }
 
     /// Mount a sized tmpfs at `--tmpfs-dir` as the operator does (R-016 design §六), which turns

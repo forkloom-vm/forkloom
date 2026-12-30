@@ -618,6 +618,45 @@ impl AgentdService {
         }
     }
 
+    /// If `owner`'s frame `base` has as many layers as it can have, wait until they are merged. What
+    /// is wrong with the frame otherwise is for `create_world` to say.
+    async fn merge_layers(&self, base: FrameId, owner: &str) -> Result<(), Status> {
+        let path = {
+            let meta = self.inner.meta.lock().unwrap();
+            let Some(rec) = meta.frame(base).map_err(map_meta_error)? else {
+                return Ok(());
+            };
+            let tree = rec
+                .state
+                .objects()
+                .iter()
+                .find(|o| o.kind == ObjectKind::TreeSubvol);
+            match (&rec.state, tree) {
+                (FrameState::Committed { owner: of, .. }, Some(tree)) if of == owner => {
+                    meta.config().objects_dir().join(tree.name())
+                }
+                _ => return Ok(()),
+            }
+        };
+        let Some(mut merge) = self.inner.tree.merge_layers(&path, owner)? else {
+            return Ok(());
+        };
+        loop {
+            if self.inner.stopping.load(Ordering::SeqCst) {
+                return Err(BackendError::Internal("agentd is stopping".into()).into());
+            }
+            let ended = merge.wait_for(Option::is_some);
+            return match tokio::time::timeout(Duration::from_millis(100), ended).await {
+                Err(_) => continue,
+                Ok(Ok(result)) => result.clone().unwrap_or(Ok(())).map_err(Into::into),
+                Ok(Err(_)) => Err(BackendError::Internal(
+                    "merging the layers of the frame failed".into(),
+                )
+                .into()),
+            };
+        }
+    }
+
     fn teardown_world(&self, wid: WorldId) {
         let lock = self
             .inner
@@ -1874,6 +1913,11 @@ impl WorldService for AgentdService {
             .into());
         }
         let disk_limit = self.inner.tree.world_disk_limit(req.disk_limit_bytes)?;
+        // It can take minutes: what follows may have changed by then, and the lease of the world is
+        // not to begin before.
+        if driver == DriverKind::Namespace {
+            self.merge_layers(base_frame, &req.owner).await?;
+        }
         self.inner.tree.room(Floor::Reserve)?;
 
         #[cfg(target_os = "linux")]
@@ -2460,9 +2504,6 @@ impl AgentdService {
                 })?;
             if is_vm && durability == MetaDurability::Volatile {
                 self.volatile_precheck(wid, live_vmem, vm_status)?;
-            }
-            if !is_vm {
-                self.inner.tree.capture_precheck(&live_rootfs)?;
             }
             if !self.is_replay(&meta, idem.as_ref())? {
                 room?;

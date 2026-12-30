@@ -11,11 +11,12 @@ use std::time::{Duration, Instant};
 
 use aos_sandbox::linux_sys::syncfs_dir_nofollow;
 use aos_sandbox::unpack_worker::WorkerJob;
-use aos_store::layered::{Layered, UPPER_DIR};
+use aos_store::layered::{Layered, MAX_LAYERS, UPPER_DIR};
 use aos_store::{StagedTree, StoreError, TreeStore};
 use aos_types::PersistProof;
+use tokio::sync::watch;
 
-use crate::backend::{TreeCapture, map_store_error};
+use crate::backend::{MergeResult, TreeCapture, map_store_error};
 use crate::error::BackendError;
 use crate::space::{Booking, PoolSpace};
 use crate::unpack::{LayerWorker, UnpackSettings};
@@ -204,6 +205,153 @@ impl TreeCapture for LayerCapture<'_> {
         // On disk now.
         drop(self.booked);
         Ok(sealed.into_parts().1)
+    }
+}
+
+/// How long merging the layers of one frame may take.
+pub const MERGE_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Merging the layers of frames that have as many as a frame can have (R-046 design, D9): one at a
+/// time, as it reads and writes everything a frame has. The owners take turns, so none has to wait
+/// for all that another one has asked for.
+#[derive(Debug)]
+pub struct Merges {
+    settings: UnpackSettings,
+    state: Mutex<MergeState>,
+}
+
+#[derive(Debug, Default)]
+struct MergeState {
+    running: Option<Merge>,
+    waiting: VecDeque<Merge>,
+}
+
+#[derive(Debug, Clone)]
+struct Merge {
+    store: TreeStore,
+    space: Arc<PoolSpace>,
+    frame: PathBuf,
+    owner: String,
+    result: Arc<watch::Sender<Option<Result<(), BackendError>>>>,
+}
+
+impl Merges {
+    /// Each by a worker as `settings` say.
+    #[must_use]
+    pub fn new(settings: UnpackSettings) -> Self {
+        let state = Mutex::default();
+        Self { settings, state }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, MergeState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Merge the layers of `owner`'s frame at `frame`, unless it has fewer than it could have. Once
+    /// begun, a merge goes on if nobody waits for it any more; whoever asks for the frame meanwhile
+    /// gets the same result.
+    pub(crate) fn merge(
+        self: &Arc<Self>,
+        store: &TreeStore,
+        space: &Arc<PoolSpace>,
+        frame: &Path,
+        owner: &str,
+    ) -> Result<Option<MergeResult>, BackendError> {
+        let mut state = self.lock();
+        // With the lock held: one that ended just now must not begin again.
+        let layers = store
+            .open_subvolume(frame)
+            .and_then(|f| store.frame_layers(&f));
+        match layers {
+            // Deleted just now. Whoever wants it will be told.
+            Err(StoreError::NotFound { .. }) => return Ok(None),
+            layers if layers.as_ref().is_ok_and(|l| l.names().len() < MAX_LAYERS) => {
+                return Ok(None);
+            }
+            layers => drop(layers.map_err(map_store_error)?),
+        }
+        let mut all = state.running.iter().chain(&state.waiting);
+        if let Some(same) = all.find(|m| m.frame == frame) {
+            return Ok(Some(same.result.subscribe()));
+        }
+        let (result, ended) = watch::channel(None);
+        state.waiting.push_back(Merge {
+            store: store.clone(),
+            space: space.clone(),
+            frame: frame.to_owned(),
+            owner: owner.to_owned(),
+            result: Arc::new(result),
+        });
+        self.start_next(&mut state);
+        Ok(Some(ended))
+    }
+
+    fn start_next(self: &Arc<Self>, state: &mut MergeState) {
+        if state.running.is_some() {
+            return;
+        }
+        state.waiting.retain(|m| m.result.receiver_count() > 0);
+        let Some(next) = state.waiting.pop_front() else {
+            return;
+        };
+        state.running = Some(next.clone());
+
+        /// Makes way for the next one, however this one ends.
+        struct Running(Arc<Merges>);
+        impl Drop for Running {
+            fn drop(&mut self) {
+                let mut state = self.0.lock();
+                let owner = state.running.take().map(|m| m.owner);
+                // Whoever asked while this one ran, the other owners are next.
+                let (same, mut others): (VecDeque<_>, VecDeque<_>) =
+                    (state.waiting.drain(..)).partition(|m| Some(&m.owner) == owner.as_ref());
+                others.extend(same);
+                state.waiting = others;
+                self.0.start_next(&mut state);
+            }
+        }
+        let merges = self.clone();
+        let run = move || {
+            let running = Running(merges);
+            let result = next.run(&running.0.settings);
+            next.result.send_replace(Some(result));
+        };
+        let thread = std::thread::Builder::new().name("merge".to_owned());
+        if let Err(e) = thread.spawn(run) {
+            eprintln!("agentd: warning: starting a thread to merge layers: {e}");
+            // Nothing would start the others, so they fail too.
+            *state = MergeState::default();
+        }
+    }
+}
+
+impl Merge {
+    fn run(&self, settings: &UnpackSettings) -> Result<(), BackendError> {
+        let frame = self.store.open_subvolume(&self.frame);
+        let held = frame.and_then(|f| Ok((self.store.frame_layers(&f)?, f)));
+        let (layers, frame) = match held {
+            // Deleted while this waited. Whoever wants it will be told.
+            Err(StoreError::NotFound { .. }) => return Ok(()),
+            held => held.map_err(map_store_error)?,
+        };
+        // The end of this process ends the worker too.
+        let never = AtomicBool::new(false);
+        let mut worker = LayerWorker::start_merge(settings, &layers, &never)?;
+        let staged = self.store.stage_merge(&frame, layers);
+        let staged = staged.map_err(map_store_error)?;
+        let merged = worker.merge(&self.space, staged.path());
+        // Nothing can write any more.
+        drop(worker);
+        merged.map_err(|e| match e {
+            BackendError::DeadlineExceeded(_) => BackendError::DeadlineExceeded(format!(
+                "this frame has {MAX_LAYERS} layers, one for each checkpoint that it is based on, \
+                 and merging them into one took longer than {} s. The frame is unchanged; use an \
+                 earlier one, or a new import of what this one contains",
+                settings.timeout.as_secs()
+            )),
+            e => e,
+        })?;
+        staged.seal().map_err(map_store_error)
     }
 }
 

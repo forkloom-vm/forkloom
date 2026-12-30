@@ -63,12 +63,13 @@ mod linux {
         FailKind, FromWorker, Job, MAX_FAILURE_MESSAGE, ToWorker, decode, encode, max_from_worker_frame,
     };
     use aos_store::layer_jobs::Copied;
+    use aos_store::layered::HeldLayers;
     use aos_store::{
         OciImportOptions, OciPlanSummary, OciPlatform, StoreError, TarImportOptions, TreeStore,
     };
     use aos_types::PersistProof;
 
-    use super::UnpackSettings;
+    use super::{UnpackSettings, UnpackWorkerConfig};
     use crate::backend::{OciImportSession, map_store_error};
     use crate::error::BackendError;
     use crate::space::{Floor, PoolSpace};
@@ -128,19 +129,14 @@ mod linux {
     impl<'a> Session<'a> {
         fn spawn(
             settings: &UnpackSettings,
-            input: Option<&File>,
-            job: WorkerJob,
+            spawn: impl FnOnce(&UnpackWorkerConfig) -> Result<UnpackWorker, SandboxError>,
             max_frame: usize,
             cancel: &'a AtomicBool,
         ) -> Result<Self, BackendError> {
-            let worker =
-                UnpackWorker::spawn(&settings.worker, input, job).map_err(|e| match e {
-                    SandboxError::ResourceExhausted(why) => BackendError::ResourceExhausted(why),
-                    e => {
-                        BackendError::FailedPrecondition(format!("starting the unpack worker: {e}"))
-                    }
-                },
-            )?;
+            let worker = spawn(&settings.worker).map_err(|e| match e {
+                SandboxError::ResourceExhausted(why) => BackendError::ResourceExhausted(why),
+                e => BackendError::FailedPrecondition(format!("starting the unpack worker: {e}")),
+            })?;
             let ipc = worker
                 .ipc_file()
                 .map_err(|e| internal(format!("unpack worker socket: {e}")))?;
@@ -169,8 +165,7 @@ mod linux {
                 .map_err(|e| internal(format!("reopening the unpack input: {e}")))?;
             let mut s = Self::spawn(
                 settings,
-                Some(&reopened),
-                WorkerJob::Import,
+                |cfg| UnpackWorker::spawn(cfg, Some(&reopened), WorkerJob::Import),
                 max_frame,
                 cancel,
             )?;
@@ -375,7 +370,8 @@ mod linux {
         write_target(store, space, target_name, session)
     }
 
-    /// A worker that is to copy or delete the tree of a layer. It has started, and waits for it.
+    /// A worker that is to copy, merge or delete the trees of layers. It has started, and waits for
+    /// where to do it.
     pub(crate) struct LayerWorker<'a> {
         session: Session<'a>,
         /// What it reported last.
@@ -388,7 +384,25 @@ mod linux {
             job: WorkerJob,
             cancel: &'a AtomicBool,
         ) -> Result<Self, BackendError> {
-            let mut s = Session::spawn(settings, None, job, max_from_worker_frame(0), cancel)?;
+            Self::ready(settings, |cfg| UnpackWorker::spawn(cfg, None, job), cancel)
+        }
+
+        /// One that is to merge `layers`.
+        pub(crate) fn start_merge(
+            settings: &UnpackSettings,
+            layers: &HeldLayers,
+            cancel: &'a AtomicBool,
+        ) -> Result<Self, BackendError> {
+            let spawn = |cfg: &_| UnpackWorker::spawn_merge(cfg, &layers.dir(), &layers.trees());
+            Self::ready(settings, spawn, cancel)
+        }
+
+        fn ready(
+            settings: &UnpackSettings,
+            spawn: impl FnOnce(&UnpackWorkerConfig) -> Result<UnpackWorker, SandboxError>,
+            cancel: &'a AtomicBool,
+        ) -> Result<Self, BackendError> {
+            let mut s = Session::spawn(settings, spawn, max_from_worker_frame(0), cancel)?;
             match s.recv()? {
                 FromWorker::Ready => Ok(Self {
                     session: s,
@@ -426,7 +440,23 @@ mod linux {
                 BackendError::FailedPrecondition(format!("idmapped source mount: {e}"))
             })?;
             let to = s.target(to)?;
-            s.send_write(vec![from, to])?;
+            self.write(vec![from, to])
+        }
+
+        /// Write the tree that the layers make together into the empty tree `to`, before the time
+        /// runs out that the worker was given, and not if it needs what is reserved in the pool.
+        pub(crate) fn merge(
+            &mut self,
+            space: &Arc<PoolSpace>,
+            to: &Path,
+        ) -> Result<(), BackendError> {
+            self.session.space = Some((space.clone(), Floor::Reserve));
+            let to = self.session.target(to)?;
+            self.write(vec![to])
+        }
+
+        fn write(&mut self, trees: Vec<OwnedFd>) -> Result<(), BackendError> {
+            self.session.send_write(trees)?;
             loop {
                 match self.session.recv()? {
                     FromWorker::Progress { entries, bytes } => {

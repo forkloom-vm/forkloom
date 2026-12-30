@@ -30,7 +30,7 @@ use agentd::container::Container;
 use agentd::egress::{Egress, EgressSettings};
 use agentd::host_lock::{acquire_host_lock, DEFAULT_HOST_LOCK_PATH};
 #[cfg(target_os = "linux")]
-use agentd::layers::{Copies, delete_in_background};
+use agentd::layers::{Copies, MERGE_TIMEOUT, Merges, delete_in_background};
 #[cfg(target_os = "linux")]
 use agentd::owners::{self, OwnersFile, RELOAD_INTERVAL};
 use agentd::materialize::{
@@ -66,7 +66,7 @@ const GC_INTERVAL: Duration = Duration::from_secs(30);
 const UNPACK_SPAWN_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a materialize worker may take from `clone3` to `execve`.
 const MATERIALIZE_SPAWN_TIMEOUT: Duration = Duration::from_secs(10);
-/// `memory.max` of a worker that copies the layer of a world.
+/// `memory.max` of a worker that copies the layer of a world, or merges those of a frame.
 #[cfg(target_os = "linux")]
 const COPY_WORKER_MEMORY: u64 = 128 << 20;
 /// `memory.max` of the worker that deletes trees of layers, and how long it may take for one.
@@ -586,7 +586,7 @@ async fn run(mut cli: Cli) -> Result<()> {
                 eprintln!("agentd: warning: ImportTar and ImportOci are unavailable: {e}");
             }
             #[cfg(target_os = "linux")]
-            let copies = {
+            let (copies, merges) = {
                 let settings = |memory_max, timeout| {
                     let mut worker = unpack.worker.clone();
                     if let Some(root) = &layer_workers {
@@ -601,9 +601,10 @@ async fn run(mut cli: Cli) -> Result<()> {
                     delete_in_background(layered.clone(), settings)?;
                 }
                 let freeze_max = Duration::from_secs(cli.checkpoint_freeze_max_seconds);
-                Copies::new(
-                    settings(COPY_WORKER_MEMORY, freeze_max),
-                    cli.max_concurrent_copies,
+                let copies = settings(COPY_WORKER_MEMORY, freeze_max);
+                (
+                    Copies::new(copies, cli.max_concurrent_copies),
+                    Merges::new(settings(COPY_WORKER_MEMORY, MERGE_TIMEOUT)),
                 )
             };
             let mkfs_bin = match cli.mkfs_ext4_bin {
@@ -713,7 +714,7 @@ async fn run(mut cli: Cli) -> Result<()> {
             }
             #[cfg(target_os = "linux")]
             {
-                tree = tree.with_copies(copies);
+                tree = tree.with_copies(copies).with_merges(merges);
             }
             let tree: Arc<dyn TreeBackend> = Arc::new(tree);
             let sandbox = NamespaceSandboxBackend::new(sbx_cfg);
@@ -873,7 +874,8 @@ fn enter_container(cli: &mut Cli, layers: bool) -> Result<(Container, Option<Pat
         .max(cli.unpack_memory_max_mib)
         .max(cli.materialize_memory_max_mib);
     let layer_workers = match layers {
-        true => cli.max_concurrent_copies as u64 * COPY_WORKER_MEMORY + DELETE_WORKER_MEMORY,
+        // One merge at a time.
+        true => (cli.max_concurrent_copies as u64 + 1) * COPY_WORKER_MEMORY + DELETE_WORKER_MEMORY,
         false => 0,
     };
     let container = Container::check(

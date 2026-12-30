@@ -277,6 +277,9 @@ fn a_pool_keeps_a_reserve(pool_fs: &str) {
     assert!(e.contains("the pool is full"), "{e}");
     exec_as("a", &aos, &sock, &a.2, "echo x > /workspace/again");
     fs::remove_file(&filler.file).unwrap();
+    // Btrfs counts it as free with its next transaction, which may be half a minute away.
+    let sync = Command::new("sync").arg("-f").arg(&h.pool_dir).status();
+    assert!(sync.unwrap().success());
     wait_until("new worlds are accepted", 20, || {
         status()["accepts_worlds"] == true
     });

@@ -24,7 +24,7 @@ use aos_sandbox::{
     SpawnWorldSpec as DriverSpawnSpec, WorldHandle, DEFAULT_CGROUP_SLICE_ROOT,
     DEFAULT_HANDSHAKE_TIMEOUT,
 };
-use aos_store::layered::{KeptUntilDeleted, MAX_LAYERS, WorldLayers};
+use aos_store::layered::{KeptUntilDeleted, WorldLayers};
 use aos_store::quota::{DEFAULT_WORLD_DISK_BYTES, DiskUse, MIN_WORLD_DISK_BYTES};
 use aos_store::{
     ExportPatchOptions, OciImportOptions, OciPlanSummary, OciPlatform, PatchFileChange, StoreError,
@@ -33,13 +33,16 @@ use aos_store::{
 use std::sync::atomic::AtomicBool;
 use aos_types::patch_path::{BaseKind, BaseTree, PatchEntry, PatchPathValidator, PatchSet};
 use aos_types::{EpochId, FrameId, PersistProof, Untrusted, WorldId};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::error::BackendError;
 use crate::materialize::MaterializeSettings;
 use crate::proto::{BoundedOutput, DriverKind, OutputStreamKind};
 use crate::space::{DEFAULT_RESERVE_PERCENT, Floor, PoolSpace, PoolStatus};
 use crate::unpack::UnpackSettings;
+
+/// How a merge of layers ended, once it has.
+pub type MergeResult = watch::Receiver<Option<Result<(), BackendError>>>;
 
 /// One validated file change entry in an exported patch.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -277,10 +280,11 @@ pub trait TreeBackend: Send + Sync {
         target_path: &Path,
     ) -> Result<PersistProof, BackendError>;
 
-    /// Whether the world at `live_path` can be checkpointed at all; looked up before T1.
-    fn capture_precheck(&self, live_path: &Path) -> Result<(), BackendError> {
-        let _ = live_path;
-        Ok(())
+    /// What has to end before a world can be made of `owner`'s frame at `base`, if anything. It goes
+    /// on if nobody waits for it.
+    fn merge_layers(&self, base: &Path, owner: &str) -> Result<Option<MergeResult>, BackendError> {
+        let _ = (base, owner);
+        Ok(None)
     }
 
     /// Make a sealed tree at `target_path` of what `owner`'s world at `live_path` contains.
@@ -1374,6 +1378,8 @@ pub struct TreeStoreBackend {
     world_disk_max: u64,
     #[cfg(target_os = "linux")]
     copies: Option<Arc<crate::layers::Copies>>,
+    #[cfg(target_os = "linux")]
+    merges: Option<Arc<crate::layers::Merges>>,
 }
 
 impl TreeStoreBackend {
@@ -1403,6 +1409,8 @@ impl TreeStoreBackend {
             imports_on_disk: false,
             #[cfg(target_os = "linux")]
             copies: None,
+            #[cfg(target_os = "linux")]
+            merges: None,
         }
     }
 
@@ -1435,6 +1443,14 @@ impl TreeStoreBackend {
     #[must_use]
     pub fn with_copies(mut self, copies: crate::layers::Copies) -> Self {
         self.copies = Some(Arc::new(copies));
+        self
+    }
+
+    /// Merge the layers of frames as `merges` says. Only a pool of layers needs it.
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub fn with_merges(mut self, merges: crate::layers::Merges) -> Self {
+        self.merges = Some(Arc::new(merges));
         self
     }
 
@@ -1669,15 +1685,14 @@ impl TreeBackend for TreeStoreBackend {
         Ok(persisted.into_parts().1)
     }
 
-    fn capture_precheck(&self, live_path: &Path) -> Result<(), BackendError> {
-        let layers = self.world_layers(live_path)?;
-        if layers.is_some_and(|l| l.lower.len() >= MAX_LAYERS) {
-            return Err(BackendError::FailedPrecondition(format!(
-                "the frame of this world is a checkpoint of a checkpoint, {MAX_LAYERS} levels deep, \
-                 and this version of agentd can add no more"
-            )));
+    #[cfg(target_os = "linux")]
+    fn merge_layers(&self, base: &Path, owner: &str) -> Result<Option<MergeResult>, BackendError> {
+        match &self.merges {
+            Some(m) if self.store.layered().is_some() => {
+                m.merge(&self.store, &self.space, base, owner)
+            }
+            _ => Ok(None),
         }
-        Ok(())
     }
 
     #[cfg(target_os = "linux")]

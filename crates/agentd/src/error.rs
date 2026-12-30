@@ -200,7 +200,7 @@ pub fn map_meta_error(err: MetaError) -> Status {
 }
 
 /// Errors returned by [`crate::backend::TreeBackend`] and [`crate::backend::SandboxBackend`].
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum BackendError {
     /// Unsafe patch rejected by `PatchPathValidator`.
     #[error("unsafe patch rejected: {0}")]

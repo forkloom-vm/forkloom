@@ -147,12 +147,12 @@ impl Cgroups {
     }
 }
 
-fn is_frozen(cgroup: &Path) -> bool {
+pub(super) fn is_frozen(cgroup: &Path) -> bool {
     let events = fs::read_to_string(cgroup.join("cgroup.events"));
     events.is_ok_and(|e| e.contains("frozen 1"))
 }
 
-fn pids(cgroup: &Path) -> Vec<String> {
+pub(super) fn pids(cgroup: &Path) -> Vec<String> {
     let procs = fs::read_to_string(cgroup.join("cgroup.procs")).unwrap();
     procs.lines().map(str::to_owned).collect()
 }
@@ -168,7 +168,7 @@ fn large_world(aos: &Path, h: &E2eHarness, base: &str, ttl_ms: &str) -> (String,
 }
 
 /// Tell `agentd` to end; how long that took.
-fn terminate(h: &mut E2eHarness) -> Duration {
+pub(super) fn terminate(h: &mut E2eHarness) -> Duration {
     let daemon = h.daemon.as_mut().unwrap();
     let start = std::time::Instant::now();
     let term = Command::new("kill").arg(daemon.id().to_string()).status();
@@ -190,7 +190,7 @@ pub(super) fn destroy(aos: &Path, h: &E2eHarness, (wid, fence): &(String, String
 }
 
 /// Nothing but these frames, and what they and `worlds` worlds are made of.
-fn assert_only(h: &E2eHarness, frames: usize, worlds: usize, what: &str) {
+pub(super) fn assert_only(h: &E2eHarness, frames: usize, worlds: usize, what: &str) {
     assert_eq!(names(h, "objects").len(), frames, "{what}");
     assert_eq!(names(h, "worlds").len(), worlds, "{what}");
     wait_until(what, 60, || {
@@ -659,34 +659,6 @@ fn live_a_lease_that_ends_during_a_copy_ends_the_world_after_it() {
     wait_until("the world reaped", 20, || names(&h, "worlds").is_empty());
     let fork = create_world(&aos, &h, &frame, "600000");
     exec(&aos, &h, &fork, "ls /workspace/many/29/999");
-}
-
-/// Each checkpoint adds a layer, until the kernel could not mount them.
-#[test]
-fn live_a_world_has_a_limited_number_of_layers() {
-    let Some(mut h) = E2eHarness::with_pool("xfs") else {
-        return;
-    };
-    let (aos, base) = start_with_base_frame(&mut h);
-    let mut frame = base.clone();
-    for n in 2..=64 {
-        let w = create_world(&aos, &h, &frame, "600000");
-        exec(&aos, &h, &w, &format!("echo {n} >> /workspace/app.txt"));
-        frame = checkpoint_as(&aos, &h, &w.0, &w.1, "durable");
-        destroy(&aos, &h, &w);
-    }
-    let w = create_world(&aos, &h, &frame, "600000");
-    let lines = exec(&aos, &h, &w, "/bin/busybox wc -l < /workspace/app.txt");
-    assert_eq!(lines, "64");
-    let err = refused(spawn_checkpoint(&aos, &h, &w.0, &w.1, "durable"));
-    assert!(err.contains("64 levels deep"), "{err}");
-    let all = &patch(&aos, &h, &frame, &base).unwrap()["entries"];
-    assert_eq!(
-        (all[0]["path"].as_str(), all.as_array().unwrap().len()),
-        (Some("workspace/app.txt"), 1)
-    );
-    exec(&aos, &h, &w, ":");
-    assert_only(&h, 64, 1, "refused");
 }
 
 /// The frame is whole when the world cannot go on.
