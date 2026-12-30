@@ -117,6 +117,15 @@ On the production backend, agentd must also run as root on x86_64 with cgroup v2
 and needs `aos-unpack` next to it (or `--unpack-worker-bin`); otherwise
 `ImportTar` and `ImportOci` fail with `FAILED_PRECONDITION`.
 
+## Disk space
+
+`getPoolStatus()` says how much space there is; while `acceptsWorlds` is false, new worlds and
+imports fail with `RESOURCE_EXHAUSTED`. If the pool of agentd is on XFS or ext4,
+`createWorld({ ..., diskLimitBytes: 2n << 30n })` limits what one world can write: from 16 MiB up to
+the limit that agentd has for every world. A world that has reached its limit sees `ENOSPC` (`EDQUOT`
+on ext4). There, creating a world from the 64th checkpoint in a row first merges all of them, which
+can take minutes. Both need `apiMinor` 10.
+
 ## Firecracker worlds
 
 A Firecracker world is a microVM that boots from a block Frame: a sealed ext4 disk image.

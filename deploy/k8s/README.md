@@ -18,7 +18,7 @@ On Kubernetes there are `NAMESPACE` worlds only: they share the node's kernel, c
 ## What you need
 
 - Kubernetes 1.30 or later, x86_64 nodes, containerd with the systemd cgroup driver. Tested with Kubernetes 1.30 (runc 1.2) and 1.37 on Ubuntu 24.04 (Linux 6.8), as K3s. CRI-O should do with another path for `50-forkloom.conf`, which `daemonset.yaml` names too; it is not tested.
-- On each node: cgroup v2 (`stat -fc %T /sys/fs/cgroup` says `cgroup2fs`), and a disk or partition for the pool, with Btrfs. A node without Btrfs in its kernel, or without a disk to spare, can have [a pool on XFS or ext4](#a-pool-without-btrfs); so far only for trials.
+- On each node: cgroup v2 (`stat -fc %T /sys/fs/cgroup` says `cgroup2fs`), and a disk or partition for the pool, with Btrfs. A node without Btrfs in its kernel, or without a disk to spare, can have [a pool on XFS or ext4](#a-pool-without-btrfs).
 - SELinux in enforcing mode is not tested.
 - Best nodes that do nothing else: `agentd` gives the memory it has been given to sandboxes, and the systemd setting changes a detail for other containers (see below).
 
@@ -42,7 +42,7 @@ kubectl label node NODE forkloom.dev/node=true
 
 ### A pool without Btrfs
 
-Red Hat Enterprise Linux and its relatives have no Btrfs, and many nodes have one disk only. There the pool can be on XFS, in a file on the system disk. **For trials only: nothing limits yet how much of the pool one world fills, and when it is full no world can write any more.** So `agentd` does not start with such a pool unless you add `--allow-unlimited-disk` to its `args`.
+Red Hat Enterprise Linux and its relatives have no Btrfs, and many nodes have one disk only. There the pool can be on XFS, in a file on the system disk:
 
 ```bash
 fallocate -l 50G /var/lib/forkloom/pool.img      # not a sparse file: the system disk could fill up below it
@@ -52,17 +52,30 @@ echo "/var/lib/forkloom/pool.img /var/lib/forkloom/pool xfs loop,prjquota,nofail
 mount /var/lib/forkloom/pool
 ```
 
-The rest is as above: `50-forkloom.conf`, `/var/lib/forkloom/meta` outside the pool, the label. A disk or partition with XFS does as well. The kernel has to be able to use what images are made of in a world's user namespace (idmapped layers for overlayfs: in Linux since 5.19 and in the 5.14 of Rocky Linux 9, but not in the 5.15 of Ubuntu 22.04): `agentd` tries it out when it starts, and says so if not.
+`prjquota` lets `agentd` limit how much each world writes; without it `agentd` does not start. The rest is as above: `50-forkloom.conf`, `/var/lib/forkloom/meta` outside the pool, the label. A disk or partition with XFS does as well. The kernel has to be able to use what images are made of in a world's user namespace (idmapped layers for overlayfs: in Linux since 5.19 and in the 5.14 of Rocky Linux 9, but not in the 5.15 of Ubuntu 22.04): `agentd` tries it out when it starts, and says so if not.
 
 What is different there:
 
 - **A checkpoint freezes the world until what it changed since its frame has been copied**, at most 60 seconds (`--checkpoint-freeze-max-seconds`). If that is not enough the checkpoint fails, and the world runs on. On XFS the contents of files are shared, not copied, so that the number of files counts; on ext4 their size does too. Write less into the world: `pip --no-cache-dir`, for example.
 - Commands that arrive meanwhile wait, and run afterwards even if their client has gone. Connections of the world stay open, but whoever is at the other end may lose patience.
 - Two worlds are copied at a time (`--max-concurrent-copies`), one of each owner; other checkpoints wait.
-- `agentd` keeps 320 MiB more of the container's memory: 128 MiB for each of these copies, and 64 MiB to delete files.
-- Frames are made of layers: one more for each checkpoint of a checkpoint, and with 64 there can be no further one. Deleting a frame gives back only the space of layers that no other frame or world has, and a little later: a parent whose children are still there gives back nothing.
-- ext4 has room for a fixed number of files, by default one for every 16 KiB. Prefer XFS.
+- `agentd` keeps 448 MiB more of the container's memory: 128 MiB for each of these copies, 128 MiB to merge layers, and 64 MiB to delete files.
+- Frames are made of layers: one more for each checkpoint of a checkpoint, up to 64. The first world made of a frame with 64 has to wait until they are merged into one, which takes as long as copying everything in the frame, at most ten minutes, and needs the space for that. A client that gives up earlier can ask again: the merge goes on without it. Nobody else waits, except for another merge.
+- Deleting a frame gives back only the space of layers that no other frame or world has, and a little later: a parent whose children are still there gives back nothing.
+- ext4 has room for a fixed number of files, by default one for every 16 KiB, and needs `mkfs.ext4 -O quota,project -E quotatype=prjquota`. Some kernels, such as those of Ubuntu's cloud images, cannot mount that. Prefer XFS.
 - A pool stays what it is. To change to or from Btrfs, begin with an empty one, and an empty `/var/lib/forkloom/meta`.
+
+### How much disk space
+
+Every pool keeps a tenth free (`--pool-reserve-percent`): with less, there are no new worlds and imports, while checkpoints may use three quarters of that. `aos pool` shows how much is left. Frames stay until someone deletes them.
+
+On XFS and ext4 a world can write 10 GiB (`--world-disk-max-mib`), or less if whoever makes it asks for less: `aos world create --disk-limit-mib 2048`, `disk_limit_bytes` in the SDKs. The files of its frame do not count, unless the world changes them. It can have one file for every 16 KiB of its limit. A world that has reached its limit gets `No space left on device`, on ext4 `Disk quota exceeded`; it can delete something and go on.
+
+**The limits of all worlds together may be more than the pool has.** Then it can still get full, and no world can write until something is deleted. If that must not happen, make the pool larger than
+
+    (worlds x --world-disk-max-mib + everything in frames, with a merge) / 0.9
+
+On Btrfs nothing limits a single world.
 
 ### Why the systemd setting
 
@@ -91,9 +104,9 @@ kubectl -n forkloom-system exec ds/agentd -- aos version
 
     limit = reserve + worlds x --world-memory-max-mib + imports at the same time x --unpack-memory-max-mib
                     + worlds with egress (HTTP) routes x 384 MiB + other worlds with a network x 256 MiB
-                    + 320 MiB if the pool is on XFS or ext4
+                    + 448 MiB if the pool is on XFS or ext4
 
-Set `--max-worlds-per-owner` so that one owner cannot have everything, and leave room for imports. What a world has is free again when the world is gone, not when its processes are.
+Set `--max-worlds-per-owner` so that one owner cannot have everything, and leave room for imports. What a world has is free again when the world is gone, not when its processes are. On XFS and ext4 it takes one of its owner's places until its files are deleted.
 
 If the kubelet has a `podPidsLimit`, it must be at least 512 (`--world-pids-max`) for each world and import, and 1024 for `agentd`.
 
@@ -228,7 +241,10 @@ kubectl -n forkloom-system delete pod -l app.kubernetes.io/name=forkloom-agentd 
 | `agentd` Pod waits, `FailedMount ... oom-policy` | The node lacks `50-forkloom.conf` |
 | `agentd` Pod waits, `FailedMount ... pool` | The node lacks `/var/lib/forkloom/pool` |
 | `agentd` ends with `has to be on Btrfs, XFS or ext4`, `autodefrag` or `qgroups` in the message | The pool is on another file system, or a Btrfs pool has one of these |
-| `agentd` ends with `--allow-unlimited-disk accepts this for a trial` | The pool is on XFS or ext4: [see above](#a-pool-without-btrfs). Or it is not mounted, and this is the system disk |
+| `agentd` ends with `--allow-unlimited-disk accepts it for a trial` | The pool on XFS or ext4 is mounted without `prjquota`: [see above](#a-pool-without-btrfs) |
+| `the pool is full` | Less is free than [the pool keeps](#how-much-disk-space): delete frames or worlds, or make it larger |
+| In a world, `No space left on device` or `Disk quota exceeded` | The world has reached its limit, or the pool is full: `aos pool` |
+| `merging them into one took longer than` | A frame with 64 layers on XFS or ext4: [see above](#a-pool-without-btrfs) |
 | `agentd` ends with `worlds cannot run on the file system of ...` | The kernel is too old for a pool without Btrfs |
 | `agentd` ends with `... use an empty directory` | The pool was made on another kind of file system |
 | `copying what this world changed took longer than` | A checkpoint on XFS or ext4: [see above](#a-pool-without-btrfs) |
@@ -243,5 +259,5 @@ kubectl -n forkloom-system delete pod -l app.kubernetes.io/name=forkloom-agentd 
 | In a world, `502` with `the proxy did not connect to the upstream` | The proxy refuses the server, its port, or the `username` and `password` |
 | `no credential "..." for this target` | There is no such label, it is not in the owner's `credentials`, or the route allows more than the credential |
 | In a world, `certificate verify failed` | The image does not trust the CA of the server |
-| `owner "..." has N running worlds` | `--max-worlds-per-owner` |
+| `owner "..." has N worlds, running or still being deleted` | `--max-worlds-per-owner` |
 | `agentd` ran before and its last state says `OOMKilled` with exit code 0 | containerd says so once any sandbox has met its limit. If that also ended `agentd`, `50-forkloom.conf` has no effect: see the check above |

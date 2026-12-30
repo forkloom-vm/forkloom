@@ -1,6 +1,6 @@
 # 跨设备研发交接与进度基线（Handoff & Progress State）
 
-> **最新同步状态**：当前版本 **`v0.2.0`**（Rust crate `0.2.0-alpha.0`，Python `forkloom-vm` `0.2.0a0`，TypeScript `@forkloom-vm/sdk` `0.2.0-alpha.0`；接口版本 `api_minor = 6`）。`v0.2.0` 首次发布 Firecracker World，包含 Phase 2 的 S1–S5：块镜像物化与冷启动（第二节第 9 项）、Durable 快照与恢复（第 10 项）、Volatile 快照与恢复（第 11 项）、Inspector VM 与盘帧的 `ExportPatch`（第 12 项）、经 `vsock` 的 L1 出网网关（第 13 项）。**它不是 `v0.5` 里程碑**：tap 网卡、`nftables` 与白名单 DNS（L3）、预取器与裸金属校准尚未完成。**从 `v0.1.2` 升级的注意事项**：生产后端每台主机只能运行一个 `agentd`（`--host-lock`）；上次运行留下的 cgroup 在 `--stale-kill-timeout-secs` 内清不空时，`agentd` 拒绝启动；生产后端不再创建 `--tmpfs-dir`，由运维挂载，未通过校验时只禁用 Volatile 快照；树帧的 `ExportPatch` 要求两帧属于同一属主，并对条目数、路径字节与符号链接展开设了上限（第 12 项末尾）；Firecracker World 另需固定摘要的客体内核、initramfs、`mke2fs` 与 Firecracker/jailer v1.18.0（第 9 项）。**请勿再使用 `v0.1.0`**，它有已知的隔离与控制面问题，包括 P0，`v0.1.1` 起已修复（第二节第 7 项）。各批代码经外部评审通过后合入，并在 WSL2（`wsl -d Forkloom-Dev`，Ubuntu 24.04，Linux `6.18.58.1-WSL2`）完成实机验证。`main` 上在 `v0.2.0` 之后增加了六项，均未发布：L3 网络（`--fc-net` 与按域名放行 TLS，第二节第 14 项）、每个属主一个套接字（第 15 项，`api_minor = 8`，**元数据升为版本 2，不能降级**）、在 Kubernetes 上部署（第 16 项，只支持 Namespace World）、Namespace World 的 TLS 路由（第 17 项）、它的 HTTP 路由与出网代理（第 18 项）、裸 TCP 与通配域名（第 19 项，`api_minor = 9`）；里程碑仍是 **Phase 2 — Firecracker Live Hot-Fork Engine（`v0.5`）**，设计取舍见 `ARCHITECTURE_V2.md` 第九节。
+> **最新同步状态**：当前版本 **`v0.2.0`**（Rust crate `0.2.0-alpha.0`，Python `forkloom-vm` `0.2.0a0`，TypeScript `@forkloom-vm/sdk` `0.2.0-alpha.0`；接口版本 `api_minor = 6`）。`v0.2.0` 首次发布 Firecracker World，包含 Phase 2 的 S1–S5：块镜像物化与冷启动（第二节第 9 项）、Durable 快照与恢复（第 10 项）、Volatile 快照与恢复（第 11 项）、Inspector VM 与盘帧的 `ExportPatch`（第 12 项）、经 `vsock` 的 L1 出网网关（第 13 项）。**它不是 `v0.5` 里程碑**：tap 网卡、`nftables` 与白名单 DNS（L3）、预取器与裸金属校准尚未完成。**从 `v0.1.2` 升级的注意事项**：生产后端每台主机只能运行一个 `agentd`（`--host-lock`）；上次运行留下的 cgroup 在 `--stale-kill-timeout-secs` 内清不空时，`agentd` 拒绝启动；生产后端不再创建 `--tmpfs-dir`，由运维挂载，未通过校验时只禁用 Volatile 快照；树帧的 `ExportPatch` 要求两帧属于同一属主，并对条目数、路径字节与符号链接展开设了上限（第 12 项末尾）；Firecracker World 另需固定摘要的客体内核、initramfs、`mke2fs` 与 Firecracker/jailer v1.18.0（第 9 项）。**请勿再使用 `v0.1.0`**，它有已知的隔离与控制面问题，包括 P0，`v0.1.1` 起已修复（第二节第 7 项）。各批代码经外部评审通过后合入，并在 WSL2（`wsl -d Forkloom-Dev`，Ubuntu 24.04，Linux `6.18.58.1-WSL2`）完成实机验证。`main` 上在 `v0.2.0` 之后增加了七项，均未发布：L3 网络（`--fc-net` 与按域名放行 TLS，第二节第 14 项）、每个属主一个套接字（第 15 项，`api_minor = 8`，**元数据升为版本 2，不能降级**）、在 Kubernetes 上部署（第 16 项，只支持 Namespace World）、Namespace World 的 TLS 路由（第 17 项）、它的 HTTP 路由与出网代理（第 18 项）、裸 TCP 与通配域名（第 19 项，`api_minor = 9`）、没有 Btrfs 的存储池与磁盘限额（第 20 项，`api_minor = 10`）；里程碑仍是 **Phase 2 — Firecracker Live Hot-Fork Engine（`v0.5`）**，设计取舍见 `ARCHITECTURE_V2.md` 第九节。
 
 ---
 
@@ -489,6 +489,17 @@ python3 -m venv ~/work/forkloom-vm/venv
    - **修正**：代理应答的行必须以 CRLF 结尾；只用 LF 的应答视为不合格。
    - **验证**：`aos-gw` 的 `names`、`control` 与 `tunnel` 测试；`aos-gw-worker` 的 `live` 测试；`aos-sandbox` 的 `linux_hardening_tests` 的 `net` 模块；`agentd` 单元测试的 `egress::config` 与 `egress::gateway`；`control_plane` 的 `egress` 模块；`linux_cold_fork_e2e` 的 `live_namespace_*`。另在两套单节点 K3s 上手工实测（2026-12-26，环境同第 16 项）：服务器先说话的协议、两个名字用同一端口、内网的明文 HTTP；只列在 `upstreams` 里的目标不能用作裸 TCP；通配范围内的名字若解析到内网或元数据地址，连接被拒绝，网关继续工作；经带认证的代理使用通配与裸 TCP，列为内网的名字不会经通配到达代理。`agentd` 真的崩溃时没有留下内存转储，只在 1.37.4 上试过。真实的客户端与公网只在 1.30.8 的云主机上试过：`ssh`、经 SSH 的 `git clone` 与 `git push`、`psql`（TLS，以及一次 5 MB 的查询）、`redis-cli`、`mariadb`，以及用 `*.pythonhosted.org` 与 `*.npmjs.org` 放行的 `pip install` 与 `npm install`。未测：数据库连接池与长时间空闲的连接、经真实的公司代理使用裸 TCP。
 
+20. **没有 Btrfs 的存储池与磁盘限额（R-046 设计，R-047 与 R-048 实现，`api_minor = 10`）**：
+   - **池可以在 XFS（推荐）或 ext4 上**，由 `agentd` 按文件系统自动选择，设计见 `ARCHITECTURE_V2.md` 第 3.1 节，节点的准备见 `deploy/k8s/README.md`。只有 Namespace World；块镜像与 Firecracker 仍需要 Btrfs。需要 Linux 5.19 或带有同等功能的发行版内核（Rocky Linux 9 与 Alibaba Cloud Linux 4 可以，Ubuntu 22.04 的 5.15 不行），启动时会实际试一次。
+   - **存档会冻结 World**，直到它写过的内容复制完，至多 60 秒（`--checkpoint-freeze-max-seconds`），超时则存档失败、World 继续运行。同时复制的数目由 `--max-concurrent-copies`（2）限制。
+   - **单个 World 的磁盘上限**：默认 10 GiB（`--world-disk-max-mib`），每 16 KiB 可有一个文件；建 World 时可以要得更少：`CreateWorldRequest.disk_limit_bytes`、`aos world create --disk-limit-mib`、SDK `disk_limit_bytes` / `diskLimitBytes`。只算 World 自己写的，不算帧里的。写满时 XFS 返回 `ENOSPC`，ext4 返回 `EDQUOT`，删掉一些可以继续。Btrfs 池没有这项限制，要求限额的请求会被拒绝。
+   - **池的余量，三种文件系统都有**：默认 10%（`--pool-reserve-percent`）。`SystemService.GetPoolStatus`、`aos pool`、SDK `get_pool_status` / `getPoolStatus` 返回总量、剩余、余量与是否接受新的 World。各 World 的上限之和可以超过池的大小，这时池仍可能写满，算法见 `deploy/k8s/README.md`。
+   - **待删除的 World 占名额**：`--max-worlds-per-owner` 把文件还没删完的 World 也算在内，反复建删不能绕过上限。
+   - **合并层**：连续存档到 64 层后，从最后一帧建 World 会先把它合并成一层，至多 10 分钟；World 的租约从合并之后算起，客户端断开也不中断合并。
+   - **内存**：带 `--container-cgroup` 时，分层池另扣 448 MiB：两个复制 worker 与一个合并 worker 各 128 MiB，删除 worker 64 MiB。
+   - **修正**：磁盘较慢时，导入大于内存上限的镜像可能因内存不足失败，现在会等待写回；池没有挂上时，`agentd` 在建任何目录之前就拒绝启动。
+   - **验证**：`aos-store` 的 `layered` 单元测试（含在每一步被杀）与 `disk_limits` 测试；`aos-unpack` 的 `layer_jobs` 测试；`linux_cold_fork_e2e` 的 `layers`、`disk` 与 `merge` 模块，并用 `FORKLOOM_E2E_POOL` 在 XFS 与 ext4 上重跑全部端到端测试。
+
 ## 三、下一阶段任务清单（Next：Phase 2 — Firecracker Live Hot-Fork Engine `v0.5`）
 
 1. **`crates/aos-store` `BlockStore` 与 `Inspector VM` 块级补丁提取（`Forge` 负责）**：
@@ -507,7 +518,7 @@ python3 -m venv ~/work/forkloom-vm/venv
    - `sdk/typescript`：`live_e2e.test.ts` 在外部传入 `FORKLOOM_LIVE_SOCKET` 模式下使用独立临时目录初始化 `baseDir` 并显式关闭临时文件描述符；`sync-proto` 在仓库之外跳过同步，使 `sdk/typescript` 可单独打包。
    - `aos-sandbox`：启用 `CLONE_NEWCGROUP`；`aos-guest` 与工作负载分属不同 cgroup（`w-<id>/agent` 与 `workload`）。
    - `agentd`：`CreateWorld` 的克隆与启动、`DestroyWorld` 的拆除（R-013-N3）以及 `Checkpoint`（R-014 D6）已移到阻塞线程；`ExportPatch` 的扫描与比较也已移出（R-027）；`CreateWorld` 中其余的同步 I/O 仍在 tokio 工作线程上，待移出。
-   - `agentd`：`API_MINOR` 随各刀提升，当前为 9，`control_plane.rs` 断言握手返回 `(1, 9)`（R-011-C1 已关闭）。
+   - `agentd`：`API_MINOR` 随各刀提升，当前为 10，`control_plane.rs` 断言握手返回 `(1, 10)`（R-011-C1 已关闭）。
    - Inspector：各上限默认值、256 MiB 客体内存与 600 s 时限在真实大镜像上的余量待裸金属实测。
    - `aos-meta` / `aos-store`：隔离宽限期跨重启保持单调计时；清理文件名非 UTF-8 或含 `\` 的隔离对象。
    - `aos-store` 测试：R6 满池实机测试的前半段没有真正走到"池满时释放压舱文件再重试"的分支，需要另行构造元数据空间耗尽的场景（R-006-N1）。
