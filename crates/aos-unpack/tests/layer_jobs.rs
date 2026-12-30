@@ -1,5 +1,5 @@
-//! Copying and deleting the tree of a layer through the sandboxed worker (R-046 design, D4 and
-//! section 11). Root only.
+//! Copying, merging and deleting the trees of layers through the sandboxed worker (R-046 design, D4,
+//! D9 and section 11). Root only.
 //!
 //! Needs the static worker like `worker_jobs.rs`. The trees are made in `FORKLOOM_LAYER_TEST_DIR`,
 //! by default the temporary directory: XFS and ext4 both matter.
@@ -81,10 +81,76 @@ impl Scratch {
         last(w, ipc)
     }
 
+    fn merging(&self, layers: &Layers) -> (UnpackWorker, File) {
+        let w = UnpackWorker::spawn_merge(&self.cfg, &layers.dir, &layers.trees).unwrap();
+        let mut ipc = w.ipc_file().unwrap();
+        assert_eq!(next(&mut ipc).unwrap(), FromWorker::Ready);
+        (w, ipc)
+    }
+
+    fn merge(&self, layers: &Layers, dst: &Path) -> FromWorker {
+        let (w, ipc) = self.merging(layers);
+        send_write(&w, &[w.target_mount(dst).unwrap()]);
+        last(w, ipc)
+    }
+
     fn delete(&self, dir: &Path) -> FromWorker {
         let (w, ipc) = self.ready(WorkerJob::Delete);
         send_write(&w, &[w.target_mount(dir).unwrap()]);
         last(w, ipc)
+    }
+}
+
+/// Layers as a pool has them.
+struct Layers {
+    dir: PathBuf,
+    /// Top first.
+    trees: Vec<String>,
+}
+
+impl Layers {
+    /// Two in `dir`, of which the lower one is empty.
+    fn on_nothing(dir: PathBuf) -> (Self, PathBuf) {
+        let top = dir.join("l-2/t");
+        fs::create_dir_all(&top).unwrap();
+        fs::create_dir_all(dir.join("l-1/t")).unwrap();
+        let trees = ["l-2/t", "l-1/t"].map(String::from).into();
+        (Self { dir, trees }, top)
+    }
+
+    fn mount(&self, at: &Path, options: &str) {
+        let trees: Vec<_> = self.trees.iter().map(|t| self.dir.join(t)).collect();
+        let trees: Vec<_> = trees.iter().map(|t| t.to_str().unwrap()).collect();
+        let options = format!("lowerdir={},userxattr{options}", trees.join(":"));
+        let mount = ["-t", "overlay", "overlay", "-o", &options];
+        run(Command::new("mount").args(mount).arg(at));
+    }
+
+    /// Let `f` see the layers as one tree.
+    fn seen<T>(&self, s: &Scratch, f: impl FnOnce(&Path) -> T) -> T {
+        let at = s.dir("seen");
+        self.mount(&at, "");
+        let seen = f(&at);
+        run(Command::new("umount").arg(&at));
+        fs::remove_dir(&at).unwrap();
+        seen
+    }
+
+    /// Put another layer on top: what `f` changes in the tree of those so far.
+    fn add(&mut self, s: &Scratch, f: impl FnOnce(&Path)) {
+        let name = format!("l-{}/t", self.trees.len() + 1);
+        let (at, work, up) = (s.dir("at"), s.dir("work"), self.dir.join(&name));
+        fs::create_dir_all(&up).unwrap();
+        // As the first process of a world does it.
+        let below = fs::metadata(self.dir.join(&self.trees[0])).unwrap();
+        own(&up, below.uid(), below.gid(), below.mode() & 0o7777);
+        let (up, w) = (up.to_str().unwrap(), work.to_str().unwrap());
+        self.mount(&at, &format!(",upperdir={up},workdir={w},index=off"));
+        f(&at);
+        run(Command::new("umount").arg(&at));
+        fs::remove_dir(&at).unwrap();
+        fs::remove_dir_all(&work).unwrap();
+        self.trees.insert(0, name);
     }
 }
 
@@ -204,7 +270,7 @@ fn old(path: &Path) {
 }
 
 /// All there is to know about an entry, except where the filesystem keeps it.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Entry {
     mode: u32,
     owner: (u32, u32),
@@ -392,6 +458,113 @@ fn a_copy_is_the_same_down_to_the_last_attribute() {
     assert_eq!(fs::read_dir(&dst).unwrap().count(), 0);
 }
 
+/// D9: what the kernel makes of many layers, it makes of the one they are merged into.
+#[test]
+fn merged_layers_look_the_same() {
+    let Some(s) = Scratch::new("merged", 128) else {
+        return;
+    };
+    let (mut layers, image) = Layers::on_nothing(s.dir("layers"));
+    let make = |path: PathBuf, text: &str| {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    for f in [
+        "kept/a",
+        "kept/b",
+        "gone/in",
+        "replaced/old",
+        "both/one",
+        "file",
+        "dir/in",
+    ] {
+        make(image.join(f), f);
+    }
+    make(image.join("names/1"), "three names");
+    for n in ["names/2", "kept/3"] {
+        fs::hard_link(image.join("names/1"), image.join(n)).unwrap();
+    }
+    own(&image.join("kept/a"), 1000, 1001, 0o4751);
+    own(&image, 0, 1002, 0o1775);
+    old(&image.join("kept/a"));
+    set_xattr(&image.join("both"), "system.posix_acl_default", &acl(5)).unwrap();
+
+    // Whether this kernel lets a world have such an attribute at all.
+    let mut marks = false;
+    layers.add(&s, |at| {
+        fs::remove_file(at.join("kept/b")).unwrap();
+        fs::remove_dir_all(at.join("gone")).unwrap();
+        // Another directory, a file, and a directory again, in the place of what was there.
+        fs::remove_dir_all(at.join("replaced")).unwrap();
+        make(at.join("replaced/new"), "new");
+        fs::remove_dir_all(at.join("dir")).unwrap();
+        make(at.join("dir"), "a file now");
+        fs::remove_file(at.join("file")).unwrap();
+        make(at.join("file/in"), "a directory now");
+        make(at.join("both/two"), "two");
+        fs::remove_file(at.join("names/1")).unwrap();
+        fs::hard_link(at.join("both/two"), at.join("kept/two")).unwrap();
+        symlink("kept/a", at.join("link")).unwrap();
+        mknod(&at.join("pipe"), libc::S_IFIFO | 0o640, 0);
+        drop(UnixListener::bind(at.join("socket")).unwrap());
+        set_xattr(&at.join("kept/a"), "user.name", b"value").unwrap();
+        set_xattr(&at.join("both/one"), "system.posix_acl_access", &acl(4)).unwrap();
+        marks = set_xattr(&at.join("both"), "user.overlay.opaque", b"y").is_ok();
+        if marks {
+            set_xattr(&at.join("both/two"), "user.overlay.overlay.x", b"z").unwrap();
+            set_xattr(at, "user.overlay.opaque", b"y").unwrap();
+        }
+        let sparse = File::create(at.join("sparse")).unwrap();
+        sparse.write_all_at(b"data", 70 * MIB + 5).unwrap();
+        sparse
+            .write_all_at(&vec![7; 40 * MIB as usize], 90 * MIB)
+            .unwrap();
+        sparse.set_len(1024 * MIB + 1).unwrap();
+    });
+    layers.add(&s, |at| {
+        let f = File::options().write(true).open(at.join("sparse")).unwrap();
+        f.write_all_at(b"later", 400 * MIB).unwrap();
+        make(at.join("both/three"), "three");
+        fs::rename(at.join("replaced/new"), at.join("gone")).unwrap();
+        own(at, 0, 1002, 0o1770);
+        old(&at.join("both"));
+        old(at);
+    });
+    assert!(marks || kernel_is_older_than(6, 7));
+    let before = layers.seen(&s, entries);
+    assert!(before.len() > 15 && !before.contains_key(Path::new("names/1")));
+
+    let (one, dst) = Layers::on_nothing(s.dir("one"));
+    assert_eq!(s.merge(&layers, &dst), FromWorker::Done);
+    let after = one.seen(&s, entries);
+    for (path, entry) in &before {
+        let mut expected = entry.clone();
+        // One of its names is not visible, and no copy could know about it.
+        if path.ends_with("names/2") || path.ends_with("kept/3") {
+            assert_eq!(expected.links.1, 3);
+            expected.links.1 = 2;
+        }
+        assert_eq!(after.get(path), Some(&expected), "{path:?}");
+    }
+    assert_eq!(after.len(), before.len());
+    let blocks = fs::metadata(dst.join("sparse")).unwrap().blocks() / 2048;
+    assert!(blocks < 60, "{blocks} MiB for a file with holes");
+    if marks {
+        let raw = xattrs(&dst.join("both/two"));
+        assert!(raw.contains_key(&b"user.overlay.overlay.overlay.x\0"[..]));
+    }
+    let mut again = one;
+    again.add(&s, |at| fs::remove_dir_all(at.join("both")).unwrap());
+    let left = again.seen(&s, entries);
+    assert!(!left.keys().any(|p| p.starts_with("both")) && left.len() > 10);
+}
+
+fn kernel_is_older_than(major: u32, minor: u32) -> bool {
+    let release = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap();
+    let mut n = release.split(['.', '-']).map(|n| n.parse().unwrap_or(0));
+    (n.next().unwrap(), n.next().unwrap()) < (major, minor)
+}
+
 #[test]
 fn a_copy_refuses_what_no_world_can_have_made() {
     let Some(s) = Scratch::new("refuse", 128) else {
@@ -528,15 +701,15 @@ impl Drop for StallingPool {
 }
 
 /// What is on its way to the disk cannot be thrown out of memory, and counts as the worker's.
-fn a_copy_waits_for_the_disk(tag: &str, files: u32, kib: usize) {
+fn a_job_waits_for_the_disk(job: WorkerJob, tag: &str, files: u32, kib: usize) {
     let Some(s) = Scratch::new(tag, 128) else {
         return;
     };
     let Some(pool) = StallingPool::new(&s) else {
         return;
     };
-    let (src, dst) = (pool.dir.join("src"), pool.dir.join("dst"));
-    fs::create_dir(&src).unwrap();
+    let (layers, src) = Layers::on_nothing(pool.dir.join("layers"));
+    let dst = pool.dir.join("dst");
     fs::create_dir(&dst).unwrap();
     for i in 0..files {
         fs::write(src.join(i.to_string()), vec![1; kib << 10]).unwrap();
@@ -549,19 +722,33 @@ fn a_copy_waits_for_the_disk(tag: &str, files: u32, kib: usize) {
             std::thread::sleep(Duration::from_secs(10));
             run(Command::new("dmsetup").args(["resume", &pool.name]));
         });
-        assert_eq!(s.copy(&src, &dst), FromWorker::Done);
+        let done = match job {
+            WorkerJob::Merge => s.merge(&layers, &dst),
+            _ => s.copy(&src, &dst),
+        };
+        assert_eq!(done, FromWorker::Done);
     });
     assert_eq!(fs::read_dir(&dst).unwrap().count(), files as usize);
 }
 
 #[test]
 fn a_copy_of_a_large_file_waits_for_the_disk() {
-    a_copy_waits_for_the_disk("large", 1, 300 << 10);
+    a_job_waits_for_the_disk(WorkerJob::Copy, "large", 1, 300 << 10);
 }
 
 #[test]
 fn a_copy_of_small_files_waits_for_the_disk() {
-    a_copy_waits_for_the_disk("small", 5000, 60);
+    a_job_waits_for_the_disk(WorkerJob::Copy, "small", 5000, 60);
+}
+
+#[test]
+fn a_merge_with_a_large_file_waits_for_the_disk() {
+    a_job_waits_for_the_disk(WorkerJob::Merge, "merge-large", 1, 300 << 10);
+}
+
+#[test]
+fn a_merge_of_small_files_waits_for_the_disk() {
+    a_job_waits_for_the_disk(WorkerJob::Merge, "merge-small", 5000, 60);
 }
 
 /// A filesystem of its own that can be filled up.
@@ -646,11 +833,11 @@ fn a_delete_on_xfs_needs_no_free_space() {
 
 /// Memory for a tree with very many hard links, and for a file much larger than the limit.
 #[test]
-fn a_copy_fits_into_its_memory() {
+fn copies_and_merges_fit_into_their_memory() {
     let Some(s) = Scratch::new("memory", 128) else {
         return;
     };
-    let (src, dst) = (s.dir("src"), s.dir("dst"));
+    let (layers, src) = Layers::on_nothing(s.dir("layers"));
     let (a, b) = (src.join("a"), src.join("b"));
     fs::create_dir(&a).unwrap();
     fs::create_dir(&b).unwrap();
@@ -663,11 +850,16 @@ fn a_copy_fits_into_its_memory() {
     for _ in 0..512 {
         big.write_all(&vec![1; MIB as usize]).unwrap();
     }
-    assert_eq!(s.copy(&src, &dst), FromWorker::Done);
-    let m = fs::metadata(dst.join("b/77")).unwrap();
-    assert_eq!(m.ino(), fs::metadata(dst.join("a/77")).unwrap().ino());
-    assert_eq!(m.nlink(), 2);
-    assert_eq!(fs::metadata(dst.join("big")).unwrap().len(), 512 * MIB);
+    let copied = s.dir("copied");
+    assert_eq!(s.copy(&src, &copied), FromWorker::Done);
+    let merged = s.dir("merged");
+    assert_eq!(s.merge(&layers, &merged), FromWorker::Done);
+    for dst in [copied, merged] {
+        let m = fs::metadata(dst.join("b/77")).unwrap();
+        assert_eq!(m.ino(), fs::metadata(dst.join("a/77")).unwrap().ino());
+        assert_eq!(m.nlink(), 2);
+        assert_eq!(fs::metadata(dst.join("big")).unwrap().len(), 512 * MIB);
+    }
 }
 
 /// Each worker has the rights of its job, one more filter than it was started with, and before it
@@ -677,8 +869,16 @@ fn a_worker_waits_with_no_more_than_its_rights() {
     let Some(s) = Scratch::new("rights", 64) else {
         return;
     };
-    for (job, caps) in [(WorkerJob::Copy, 0b11011), (WorkerJob::Delete, 0b1010)] {
-        let (w, ipc) = s.ready(job);
+    let (layers, _) = Layers::on_nothing(s.dir("layers"));
+    for (job, caps) in [
+        (WorkerJob::Copy, 0b11011),
+        (WorkerJob::Merge, 0b11011),
+        (WorkerJob::Delete, 0b1010),
+    ] {
+        let (w, ipc) = match job {
+            WorkerJob::Merge => s.merging(&layers),
+            job => s.ready(job),
+        };
         let proc = |f: &str| fs::read_to_string(format!("/proc/{}/{f}", w.pid())).unwrap();
         let status = proc("status");
         let field = |name: &str| {
@@ -694,11 +894,19 @@ fn a_worker_waits_with_no_more_than_its_rights() {
         assert_eq!(field("NoNewPrivs:"), "1");
         let mounts = proc("mountinfo");
         for line in mounts.lines() {
+            // Merging needs the layers, but only as one tree, and not to write to it.
+            let merged = job == WorkerJob::Merge
+                && line.contains(" - overlay ")
+                && line.contains(" /src ro,nosuid,nodev,noexec");
             assert!(
-                line.contains(" - tmpfs ") || line.contains(" /aos-unpack "),
+                line.contains(" - tmpfs ") || line.contains(" /aos-unpack ") || merged,
                 "{mounts}"
             );
         }
+        assert_eq!(
+            mounts.lines().count(),
+            2 + usize::from(job == WorkerJob::Merge)
+        );
         // Another number of mounts than the job takes.
         let wrong = if job == WorkerJob::Copy { 1 } else { 2 };
         let mounts: Vec<_> = (0..wrong)

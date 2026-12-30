@@ -115,6 +115,7 @@ mod linux {
                 keep_caps: Vec::new(),
                 die_with_parent_thread: false,
                 spawn_timeout: cfg.spawn_timeout,
+                merged: None,
             };
             let res = launch.spawn_into(None, args, &cgroup, &host_ids).and_then(
                 |(pid, control, _userns)| match linux_sys::pidfd_open(pid) {

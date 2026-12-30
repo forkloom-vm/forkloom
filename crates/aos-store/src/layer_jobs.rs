@@ -1,8 +1,8 @@
-//! Copying and deleting the tree of a layer (R-046 design, D4). `aos-unpack` does both: `agentd`
-//! may lack the rights to what the uids of a world own, and a tree is as hostile as the world that
-//! left it.
+//! Copying, merging and deleting the trees of layers (R-046 design, D4 and D9). `aos-unpack` does it:
+//! `agentd` may lack the rights to what the uids of a world own, and a tree is as hostile as the
+//! world that left it.
 //!
-//! Neither follows a symlink or leaves the directory it was given, and neither needs more memory or
+//! Nothing here follows a symlink or leaves the directory it was given, or needs more memory or
 //! descriptors for a deeper tree, except that a copy remembers the names on its way.
 
 use std::collections::HashMap;
@@ -14,7 +14,7 @@ use crate::error::{Result, StoreError};
 
 /// Longest path from the root of a tree that is copied. The kernel takes no longer one.
 const MAX_PATH: usize = libc::PATH_MAX as usize - 1;
-/// Most bytes in one `copy_file_range`, after which a copy can report how far it is. Some kernels
+/// Most bytes in one system call, after which a copy can report how far it is. Some kernels
 /// hold the worker to its `memory.high` only after a system call, so this has to fit in between that
 /// and `memory.max`.
 const CHUNK: u64 = 16 << 20;
@@ -37,6 +37,8 @@ pub struct Copied {
 pub type Report<'a> = dyn FnMut(Copied) -> io::Result<()> + 'a;
 
 struct Copy<'a> {
+    /// The source is an overlay.
+    merged: bool,
     report: &'a mut Report<'a>,
     done: Copied,
     reported: Copied,
@@ -52,8 +54,21 @@ struct Copy<'a> {
 /// times, hard links, `user.*` attributes and POSIX ACLs. An entry of any other kind than a world
 /// can make, and an attribute it cannot set, is an error.
 pub fn copy_tree(src: &OwnedFd, dst: &OwnedFd, report: &mut Report<'_>) -> Result<Copied> {
+    copy(src, dst, false, report)
+}
+
+/// [`copy_tree`] of layers, which the kernel shows as one tree at `src`: `dst` becomes a layer that
+/// looks the same without them. No marks of OverlayFS are visible in `src`, and a world's own have
+/// to be renamed as OverlayFS does it.
+pub fn merge_tree(src: &CStr, dst: &OwnedFd, report: &mut Report<'_>) -> Result<Copied> {
+    let src = sys::open_root(src).map_err(|e| StoreError::io("opening the layers", e))?;
+    copy(&src, dst, true, report)
+}
+
+fn copy(src: &OwnedFd, dst: &OwnedFd, merged: bool, report: &mut Report<'_>) -> Result<Copied> {
     let open = |d: &OwnedFd| sys::open_dir(d, c".").map_err(|e| StoreError::io("opening", e));
     let mut c = Copy {
+        merged,
         report,
         done: Copied::default(),
         reported: Copied::default(),
@@ -92,7 +107,7 @@ impl Copy<'_> {
             // would go to what is made in it.
             let st = sys::fstat(&src)?;
             sys::chown(&dst, st.st_uid, st.st_gid)?;
-            copy_xattrs(&Open(&src), &Open(&dst))?;
+            self.xattrs(&Open(&src), &Open(&dst))?;
             sys::chmod(&dst, st.st_mode & 0o7777)?;
             sys::set_mtime(&dst, None, &st)?;
             left.pop();
@@ -154,7 +169,7 @@ impl Copy<'_> {
         st: &libc::stat,
     ) -> io::Result<()> {
         let kind = st.st_mode & libc::S_IFMT;
-        let whiteout = kind == libc::S_IFCHR && st.st_rdev == 0;
+        let whiteout = kind == libc::S_IFCHR && st.st_rdev == 0 && !self.merged;
         // OverlayFS makes many names for one whiteout, some in its work directory.
         if st.st_nlink > 1 && !whiteout {
             if let Some((first, more)) = self.links.get_mut(&st.st_ino) {
@@ -176,7 +191,7 @@ impl Copy<'_> {
             _ => return Err(invalid("a device")),
         }
         sys::chown_at(dst, name, st.st_uid, st.st_gid)?;
-        copy_xattrs(&Named(src, name), &Named(dst, name))?;
+        self.xattrs(&Named(src, name), &Named(dst, name))?;
         if kind != libc::S_IFLNK {
             sys::chmod_at(dst, name, st.st_mode & 0o7777)?;
         }
@@ -201,7 +216,12 @@ impl Copy<'_> {
             at = start;
             let end = sys::seek(&src, at, libc::SEEK_HOLE)?.unwrap_or(size);
             while at < end {
-                let n = sys::copy_range(&src, &dst, at, (end - at).min(CHUNK))?;
+                let copy = match self.merged {
+                    // There is no `copy_file_range` from an overlay to the filesystem below it.
+                    true => sys::send_range,
+                    false => sys::copy_range,
+                };
+                let n = copy(&src, &dst, at, (end - at).min(CHUNK))?;
                 if n == 0 {
                     return Err(invalid("it has become shorter meanwhile"));
                 }
@@ -215,11 +235,39 @@ impl Copy<'_> {
         // An owner takes the set-user-ID and set-group-ID bits away, and an ACL has a part of the
         // mode.
         sys::chown(&dst, st.st_uid, st.st_gid)?;
-        copy_xattrs(&Open(&src), &Open(&dst))?;
+        self.xattrs(&Open(&src), &Open(&dst))?;
         sys::chmod(&dst, st.st_mode & 0o7777)?;
         sys::set_mtime(&dst, None, &st)
     }
+
+    fn xattrs(&self, src: &impl Attrs, dst: &impl Attrs) -> io::Result<()> {
+        for name in src.list()?.split_inclusive(|b| *b == 0) {
+            let name = CStr::from_bytes_with_nul(name).map_err(io::Error::other)?;
+            match name.to_bytes() {
+                // The pool's own label is the right one for the copy.
+                b"security.selinux" => {}
+                // Set by a world, under the name that OverlayFS shows it. In a layer it would be a
+                // mark of OverlayFS.
+                n if self.merged && n.starts_with(OVERLAY_ATTR) => {
+                    let escaped = [OVERLAY_ATTR, b"overlay.", &n[OVERLAY_ATTR.len()..]].concat();
+                    dst.set(&CString::new(escaped)?, &src.get(name)?)?;
+                }
+                // `user.overlay.*` are the marks of OverlayFS, and those a world has set, which it
+                // renames: both have to stay as they are.
+                n if n.starts_with(b"user.")
+                    || n == b"system.posix_acl_access"
+                    || n == b"system.posix_acl_default" =>
+                {
+                    dst.set(name, &src.get(name)?)?;
+                }
+                n => return Err(invalid(format!("the attribute {}", n.escape_ascii()))),
+            }
+        }
+        Ok(())
+    }
 }
+
+const OVERLAY_ATTR: &[u8] = b"user.overlay.";
 
 /// Something with attributes.
 trait Attrs {
@@ -231,26 +279,6 @@ trait Attrs {
 struct Open<'a>(&'a OwnedFd);
 /// What cannot be opened without consequences.
 struct Named<'a>(&'a OwnedFd, &'a CStr);
-
-fn copy_xattrs(src: &impl Attrs, dst: &impl Attrs) -> io::Result<()> {
-    for name in src.list()?.split_inclusive(|b| *b == 0) {
-        let name = CStr::from_bytes_with_nul(name).map_err(io::Error::other)?;
-        match name.to_bytes() {
-            // The pool's own label is the right one for the copy.
-            b"security.selinux" => {}
-            // `user.overlay.*` are the marks of OverlayFS, and those a world has set, which it
-            // renames: both have to stay as they are.
-            n if n.starts_with(b"user.")
-                || n == b"system.posix_acl_access"
-                || n == b"system.posix_acl_default" =>
-            {
-                dst.set(name, &src.get(name)?)?;
-            }
-            n => return Err(invalid(format!("the attribute {}", n.escape_ascii()))),
-        }
-    }
-    Ok(())
-}
 
 /// Most directories below each other that a delete is in at a time. Each stays in the kernel's
 /// memory, which counts as the worker's, as long as one further down is open.
@@ -357,10 +385,20 @@ mod sys {
     }
 
     fn open(dir: &OwnedFd, name: &CStr, flags: c_int) -> io::Result<OwnedFd> {
+        open_at(dir.as_raw_fd(), name, flags)
+    }
+
+    /// The directory at the absolute `path`. `File::open` would make another system call for that
+    /// than all of the rest here.
+    pub fn open_root(path: &CStr) -> io::Result<OwnedFd> {
+        open_at(libc::AT_FDCWD, path, libc::O_RDONLY | libc::O_DIRECTORY)
+    }
+
+    fn open_at(dir: c_int, name: &CStr, flags: c_int) -> io::Result<OwnedFd> {
         let flags = flags | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-        // SAFETY: `dir` is open and `name` ends with NUL. A descriptor that is returned is new.
+        // SAFETY: `name` ends with NUL. A descriptor that is returned is new.
         unsafe {
-            let fd = libc::openat(dir.as_raw_fd(), name.as_ptr(), flags, 0o600 as libc::mode_t);
+            let fd = libc::openat(dir, name.as_ptr(), flags, 0o600 as libc::mode_t);
             if fd < 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -567,6 +605,15 @@ mod sys {
         // SAFETY: both offsets are live for the call.
         let n = unsafe { libc::copy_file_range(src, &mut from, dst, &mut to, n as usize, 0) };
         len(n).map(|n| n as u64)
+    }
+
+    /// [`copy_range`] between any two filesystems.
+    pub fn send_range(src: &OwnedFd, dst: &OwnedFd, at: u64, n: u64) -> io::Result<u64> {
+        seek(dst, at, libc::SEEK_SET)?;
+        let mut from = at as libc::off_t;
+        let (src, dst) = (src.as_raw_fd(), dst.as_raw_fd());
+        // SAFETY: the offset is live for the call.
+        len(unsafe { libc::sendfile(dst, src, &mut from, n as usize) }).map(|n| n as u64)
     }
 
     /// Ask `f` for the length first, and then for a list or value of this length.

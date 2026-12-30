@@ -114,7 +114,8 @@ fn unpack_worker_allowlist_allows_only_its_calls_and_checks_arguments() {
 fn layer_worker_filters_kill_whatever_is_not_listed() {
     use aos_sandbox::seccomp::{
         COPY_WORKER_ALLOWED, DELETE_WORKER_ALLOWED, UNPACK_WORKER_ALLOWED,
-        build_x86_64_copy_worker_filter, build_x86_64_delete_worker_filter, worker_nr as w,
+        build_x86_64_copy_worker_filter, build_x86_64_delete_worker_filter,
+        build_x86_64_merge_worker_filter, worker_nr as w,
     };
     let kill = SECCOMP_RET_KILL_PROCESS;
     let checked = [w::FCNTL, w::MMAP, w::MPROTECT];
@@ -122,7 +123,12 @@ fn layer_worker_filters_kill_whatever_is_not_listed() {
         (
             build_x86_64_copy_worker_filter(3),
             COPY_WORKER_ALLOWED,
-            vec![w::LINKAT],
+            vec![w::LINKAT, w::COPY_FILE_RANGE],
+        ),
+        (
+            build_x86_64_merge_worker_filter(3),
+            COPY_WORKER_ALLOWED,
+            vec![w::LINKAT, w::SENDFILE],
         ),
         (
             build_x86_64_delete_worker_filter(3),
@@ -171,6 +177,7 @@ fn layer_worker_filters_kill_whatever_is_not_listed() {
         w::UNLINKAT,
         w::RENAMEAT,
         w::COPY_FILE_RANGE,
+        w::SENDFILE,
     ] {
         assert!(!UNPACK_WORKER_ALLOWED.contains(&nr), "nr {nr}");
     }

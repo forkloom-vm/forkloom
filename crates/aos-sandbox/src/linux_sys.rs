@@ -1448,6 +1448,10 @@ pub const WORKER_IPC_FD: RawFd = 3;
 /// Fd number of the read-only input inside the worker.
 pub const WORKER_INPUT_FD: RawFd = 4;
 
+/// Where a worker that merges layers finds them as one tree, and where they are before that.
+pub const WORKER_MERGED_DIR: &CStr = c"/src";
+pub const WORKER_LAYERS_DIR: &CStr = c"/layers";
+
 /// What a worker mount point is: an empty file or an empty directory in the worker's root.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkerMountPoint {
@@ -1466,6 +1470,9 @@ pub struct WorkerLaunchPlan {
     /// Mount points for detached mounts the parent sends over the IPC socket (`SCM_RIGHTS`, in
     /// this order) once the child's user namespace exists, e.g. an idmapped source tree.
     pub late_mounts: Vec<(CString, WorkerMountPoint)>,
+    /// Options of a read-only overlay for [`WORKER_MERGED_DIR`], of what is in the directory
+    /// [`WORKER_LAYERS_DIR`] among the mounts above, which is gone then.
+    pub overlay: Option<CString>,
     /// Capabilities (bit numbers) kept in the bounding, permitted and effective sets.
     pub keep_caps: Vec<u32>,
     pub argv_storage: Vec<CString>,
@@ -1512,6 +1519,7 @@ impl WorkerLaunchPlan {
             mounts: vec![(binary_mount_fd, exec_path.clone(), WorkerMountPoint::File)],
             exec_path,
             late_mounts: Vec::new(),
+            overlay: None,
             keep_caps,
             argv_storage,
             argv_ptrs,
@@ -1611,6 +1619,30 @@ unsafe fn child_attach_at(err_wr_fd: RawFd, mnt_fd: RawFd, path: &CString, kind:
         if child_move_mount(mnt_fd, rel) != 0 {
             fail_child(err_wr_fd, ChildStage::WorkerMount, raw_errno());
         }
+    }
+}
+
+/// Mount the layers in [`WORKER_LAYERS_DIR`] as one tree at [`WORKER_MERGED_DIR`], both in the
+/// current directory still, and take the layers themselves away. The kernel keeps what it needs.
+unsafe fn child_mount_merged(options: &CStr) -> Result<(), i32> {
+    let check = |failed| stage_check(ChildStage::MountLayers, failed).map_err(|e| e.1);
+    // SAFETY: raw system calls on static strings, of which each is longer than its slash, and on one
+    // from the pre-allocated plan.
+    unsafe {
+        check(libc::mkdir(WORKER_MERGED_DIR.as_ptr().add(1), 0o755) != 0)?;
+        // Layers are named relative to their directory: 64 names have to fit into one page.
+        check(libc::chdir(WORKER_LAYERS_DIR.as_ptr().add(1)) != 0)?;
+        check(
+            libc::mount(
+                c"overlay".as_ptr(),
+                c"../src".as_ptr(),
+                c"overlay".as_ptr(),
+                libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+                options.as_ptr().cast(),
+            ) != 0,
+        )?;
+        check(libc::chdir(c"..".as_ptr()) != 0)?;
+        check(libc::umount2(WORKER_LAYERS_DIR.as_ptr().add(1), libc::MNT_DETACH) != 0)
     }
 }
 
@@ -1744,6 +1776,11 @@ unsafe fn run_worker_child_setup(
                 child_attach_at(err_wr_fd, fds[i], path, *kind);
                 libc::close(fds[i]);
             }
+        }
+        if let Some(options) = &plan.overlay
+            && let Err(errno) = child_mount_merged(options)
+        {
+            fail_child(err_wr_fd, ChildStage::MountLayers, errno);
         }
         // Fresh `/dev/null` for fds 0..=2, opened before the host tree goes away.
         let null_fd = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC);

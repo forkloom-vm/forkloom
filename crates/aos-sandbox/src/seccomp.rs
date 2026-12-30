@@ -437,6 +437,7 @@ pub mod worker_nr {
     pub const UTIMENSAT: u32 = 280;
     pub const SYNCFS: u32 = 306;
     pub const COPY_FILE_RANGE: u32 = 326;
+    pub const SENDFILE: u32 = 40;
 }
 
 /// Syscalls the unpack worker may make with any arguments (R-009 design-final §四).
@@ -477,8 +478,8 @@ pub const UNPACK_WORKER_ALLOWED: &[u32] = &[
     worker_nr::GETEGID,
 ];
 
-/// What `aos-unpack` may call with any arguments while it copies a layer (R-046 design, D4).
-/// `write` is checked: file contents go through `copy_file_range`.
+/// What `aos-unpack` may call with any arguments while it copies or merges layers (R-046 design, D4).
+/// `write` is checked: file contents have a call of their own, `copy_file_range` or `sendfile`.
 pub const COPY_WORKER_ALLOWED: &[u32] = &[
     worker_nr::READ,
     worker_nr::LSEEK,
@@ -491,7 +492,6 @@ pub const COPY_WORKER_ALLOWED: &[u32] = &[
     worker_nr::GETDENTS64,
     worker_nr::FCHDIR,
     worker_nr::FTRUNCATE,
-    worker_nr::COPY_FILE_RANGE,
     worker_nr::SYNCFS,
     worker_nr::FCHOWN,
     worker_nr::FCHOWNAT,
@@ -562,6 +562,7 @@ pub const PROT_EXEC: u32 = 0x4;
 pub fn build_x86_64_unpack_worker_filter() -> Vec<SockFilter> {
     unpack_worker_filter(&WorkerRules {
         allowed: UNPACK_WORKER_ALLOWED,
+        contents: None,
         linkat: true,
         write_to: None,
         openat_reads: false,
@@ -569,11 +570,22 @@ pub fn build_x86_64_unpack_worker_filter() -> Vec<SockFilter> {
     })
 }
 
-/// [`COPY_WORKER_ALLOWED`], and `linkat`, `fcntl` and `mmap` like
+/// [`COPY_WORKER_ALLOWED`] and `copy_file_range`, and `linkat`, `fcntl` and `mmap` like
 /// [`build_x86_64_unpack_worker_filter`]. `write` only to `ipc`. Anything else kills the worker.
 pub fn build_x86_64_copy_worker_filter(ipc: u32) -> Vec<SockFilter> {
+    layer_filter(ipc, worker_nr::COPY_FILE_RANGE)
+}
+
+/// [`build_x86_64_copy_worker_filter`] with `sendfile` instead: no kernel shares or copies a range
+/// from an overlay to the filesystem below it.
+pub fn build_x86_64_merge_worker_filter(ipc: u32) -> Vec<SockFilter> {
+    layer_filter(ipc, worker_nr::SENDFILE)
+}
+
+fn layer_filter(ipc: u32, contents: u32) -> Vec<SockFilter> {
     unpack_worker_filter(&WorkerRules {
         allowed: COPY_WORKER_ALLOWED,
+        contents: Some(contents),
         linkat: true,
         write_to: Some(ipc),
         openat_reads: false,
@@ -586,6 +598,7 @@ pub fn build_x86_64_copy_worker_filter(ipc: u32) -> Vec<SockFilter> {
 pub fn build_x86_64_delete_worker_filter(ipc: u32) -> Vec<SockFilter> {
     unpack_worker_filter(&WorkerRules {
         allowed: DELETE_WORKER_ALLOWED,
+        contents: None,
         linkat: false,
         write_to: Some(ipc),
         openat_reads: true,
@@ -596,6 +609,8 @@ pub fn build_x86_64_delete_worker_filter(ipc: u32) -> Vec<SockFilter> {
 struct WorkerRules {
     /// With any arguments.
     allowed: &'static [u32],
+    /// One more of these, for file contents.
+    contents: Option<u32>,
     linkat: bool,
     /// The one descriptor for `write`, if that is not in `allowed`.
     write_to: Option<u32>,
@@ -617,7 +632,7 @@ fn unpack_worker_filter(rules: &WorkerRules) -> Vec<SockFilter> {
     a.stmt(LD, OFF_NR);
     a.jump(BPF_JMP | BPF_JGE | BPF_K, X32_SYSCALL_BIT, Some(Kill), None);
 
-    for &sys_nr in rules.allowed {
+    for &sys_nr in rules.allowed.iter().chain(&rules.contents) {
         a.jump(JEQ, sys_nr, Some(Allow), None);
     }
     if rules.linkat {

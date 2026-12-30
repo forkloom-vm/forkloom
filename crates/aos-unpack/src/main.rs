@@ -1,6 +1,6 @@
 //! `aos-unpack`: the isolated unpack worker `agentd` spawns for `ImportTar` and `ImportOci`
-//! (R-009 design-final), and, with the argument `copy` or `delete`, for the layers of pools on XFS
-//! and ext4 (R-046 design, D4).
+//! (R-009 design-final), and, with the argument `copy`, `merge` or `delete`, for the layers of pools
+//! on XFS and ext4 (R-046 design, D4 and D9).
 //!
 //! `agentd` execs this binary inside a fresh user, mount, pid and network namespace, with a
 //! read-only tmpfs as root, only the capabilities of the job (`CAP_CHOWN | CAP_FOWNER` for an
@@ -9,7 +9,8 @@
 //! input (fd 4).
 //!
 //! It never sees a pool path: the target arrives as an idmapped detached mount fd with the
-//! `Write` message, after `agentd` has recorded the frame (T1).
+//! `Write` message, after `agentd` has recorded the frame (T1). Only layers that are to be merged
+//! are there from the start, as one read-only tree at `/src`.
 
 #![deny(unsafe_code)]
 
@@ -34,13 +35,15 @@ mod linux {
     use std::os::fd::{AsRawFd, OwnedFd};
     use std::sync::atomic::AtomicBool;
 
-    use aos_sandbox::linux_sys::{adopt_worker_fds, recv_with_fds, worker_lockdown};
+    use aos_sandbox::linux_sys::{
+        WORKER_MERGED_DIR, adopt_worker_fds, recv_with_fds, worker_lockdown,
+    };
     use aos_sandbox::seccomp::{
         build_x86_64_copy_worker_filter, build_x86_64_delete_worker_filter,
-        build_x86_64_unpack_worker_filter,
+        build_x86_64_merge_worker_filter, build_x86_64_unpack_worker_filter,
     };
     use aos_sandbox::unpack_worker::WorkerJob;
-    use aos_store::layer_jobs::{copy_tree, delete_tree};
+    use aos_store::layer_jobs::{Copied, copy_tree, delete_tree, merge_tree};
     use aos_store::openat2::linux_impl::open_dir_in_root;
     use aos_store::unpack_ipc::{
         FromWorker, Job, MAX_TO_WORKER_FRAME, ToWorker, failure, read_body, read_frame, write_frame,
@@ -63,6 +66,7 @@ mod linux {
         let filter = match job {
             WorkerJob::Import => build_x86_64_unpack_worker_filter(),
             WorkerJob::Copy => build_x86_64_copy_worker_filter(IPC_FD),
+            WorkerJob::Merge => build_x86_64_merge_worker_filter(IPC_FD),
             WorkerJob::Delete => build_x86_64_delete_worker_filter(IPC_FD),
         };
         // Before any input is read.
@@ -78,6 +82,7 @@ mod linux {
                 _ => return EXIT_PROTOCOL,
             },
             WorkerJob::Copy => copy(&mut ipc),
+            WorkerJob::Merge => merge(&mut ipc),
             WorkerJob::Delete => delete(&mut ipc),
         };
         match done {
@@ -106,14 +111,28 @@ mod linux {
         let Some([src, dst]) = recv_mounts(ipc)? else {
             return Ok(None);
         };
-        let copied = copy_tree(&src, &dst, &mut |c| {
-            let (entries, bytes) = (c.entries, c.bytes);
-            write_frame(ipc, &FromWorker::Progress { entries, bytes })
-        });
+        let copied = copy_tree(&src, &dst, &mut |c| progress(ipc, c));
         Ok(Some(match copied {
             Ok(_) => FromWorker::Done,
             Err(e) => failure(&e),
         }))
+    }
+
+    fn merge(ipc: &mut File) -> Result<Option<FromWorker>, Protocol> {
+        write_frame(ipc, &FromWorker::Ready)?;
+        let Some([dst]) = recv_mounts(ipc)? else {
+            return Ok(None);
+        };
+        let merged = merge_tree(WORKER_MERGED_DIR, &dst, &mut |c| progress(ipc, c));
+        Ok(Some(match merged {
+            Ok(_) => FromWorker::Done,
+            Err(e) => failure(&e),
+        }))
+    }
+
+    fn progress(ipc: &mut File, done: Copied) -> io::Result<()> {
+        let (entries, bytes) = (done.entries, done.bytes);
+        write_frame(ipc, &FromWorker::Progress { entries, bytes })
     }
 
     fn delete(ipc: &mut File) -> Result<Option<FromWorker>, Protocol> {

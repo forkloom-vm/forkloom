@@ -44,6 +44,8 @@ pub enum WorkerJob {
     Import,
     /// Copy a layer, from what belongs to anyone in a world.
     Copy,
+    /// Make one layer of many, see [`UnpackWorker::spawn_merge`].
+    Merge,
     /// Delete such a tree.
     Delete,
 }
@@ -55,6 +57,7 @@ impl WorkerJob {
         match self {
             Self::Import => &[],
             Self::Copy => &["copy"],
+            Self::Merge => &["merge"],
             Self::Delete => &["delete"],
         }
     }
@@ -62,7 +65,7 @@ impl WorkerJob {
     /// The job for which [`Self::args`] gives `args`.
     pub fn from_args(args: impl Iterator<Item = String>) -> Option<Self> {
         let args: Vec<_> = args.collect();
-        let jobs = [Self::Import, Self::Copy, Self::Delete];
+        let jobs = [Self::Import, Self::Copy, Self::Merge, Self::Delete];
         jobs.into_iter().find(|j| j.args() == args)
     }
 
@@ -75,7 +78,7 @@ impl WorkerJob {
         const FSETID: u32 = 4;
         match self {
             Self::Import => vec![CHOWN, FOWNER],
-            Self::Copy => vec![CHOWN, DAC_OVERRIDE, FOWNER, FSETID],
+            Self::Copy | Self::Merge => vec![CHOWN, DAC_OVERRIDE, FOWNER, FSETID],
             Self::Delete => vec![DAC_OVERRIDE, FOWNER],
         }
     }
@@ -123,6 +126,7 @@ pub use crate::linux_sys::ChildExit;
 
 #[cfg(target_os = "linux")]
 pub(crate) mod linux {
+    use std::ffi::CString;
     use std::fs::{self, File};
     use std::io::{self, Write};
     use std::os::fd::{AsRawFd, OwnedFd, RawFd};
@@ -133,7 +137,7 @@ pub(crate) mod linux {
     use super::{UnpackWorkerConfig, WorkerJob};
     use crate::config::{DEFAULT_USERNS_ID_COUNT, IdMapRange, ResourceLimits};
     use crate::error::SandboxError;
-    use crate::linux_sys::{self, ChildExit, ChildStage, WorkerLaunchPlan};
+    use crate::linux_sys::{self, ChildExit, ChildStage, WorkerLaunchPlan, WorkerMountPoint};
     use crate::namespace::linux_impl::{
         HostIdRange, configure_userns_maps, create_cgroup, enable_cgroup_controllers, leave_behind,
     };
@@ -149,6 +153,8 @@ pub(crate) mod linux {
         pub keep_caps: Vec<u32>,
         pub die_with_parent_thread: bool,
         pub spawn_timeout: Duration,
+        /// A directory, and trees in it, top first, that the worker is to find as one.
+        pub merged: Option<(&'a Path, &'a [String])>,
     }
 
     impl WorkerLaunch<'_> {
@@ -183,6 +189,17 @@ pub(crate) mod linux {
             )
             .map_err(|e| early(SandboxError::InvalidConfig(e.to_string())))?;
             plan.die_with_parent_thread = self.die_with_parent_thread;
+            if let Some((_, trees)) = self.merged {
+                let options = format!("lowerdir={},userxattr", trees.join(":"));
+                // The kernel takes one page and cuts off the rest.
+                let options = CString::new(options)
+                    .ok()
+                    .filter(|o| o.count_bytes() < 4096);
+                let invalid = || SandboxError::InvalidConfig("unusable names of layers".to_owned());
+                plan.overlay = Some(options.ok_or_else(|| early(invalid()))?);
+                let at = linux_sys::WORKER_LAYERS_DIR.to_owned();
+                plan.late_mounts.push((at, WorkerMountPoint::Dir));
+            }
             let (parent_sock, child_sock) = linux_sys::create_cloexec_socketpair().map_err(|e| early(SandboxError::Io(e)))?;
             let (sync_rd, sync_wr) = linux_sys::create_cloexec_pipe().map_err(|e| early(SandboxError::Io(e)))?;
             let (err_rd, err_wr) = linux_sys::create_cloexec_pipe().map_err(|e| early(SandboxError::Io(e)))?;
@@ -202,6 +219,11 @@ pub(crate) mod linux {
             let map = [IdMapRange::new(0, host_ids.first_id(), DEFAULT_USERNS_ID_COUNT)];
             configure_userns_maps(pid, &map, &map, true).map_err(late)?;
             let userns = File::open(format!("/proc/{pid}/ns/user")).map_err(|e| late(SandboxError::spawn("open_worker_userns", e)))?;
+            if let Some((dir, _)) = self.merged {
+                let mount = worker_mount(dir, true, &userns).map_err(late)?;
+                linux_sys::send_with_fd(parent_sock.as_raw_fd(), b"M", mount.as_raw_fd())
+                    .map_err(|e| late(SandboxError::spawn("send_layers_mount", e)))?;
+            }
             File::from(sync_wr)
                 .write_all(b"G")
                 .map_err(|e| late(SandboxError::spawn("sync_pipe_write", e)))?;
@@ -225,6 +247,16 @@ pub(crate) mod linux {
         }
     }
 
+    /// Detached mount of `tree`, idmapped with the user namespace of a worker and set
+    /// `nosuid,nodev,noexec`.
+    fn worker_mount(tree: &Path, read_only: bool, userns: &File) -> Result<OwnedFd, SandboxError> {
+        let mnt = linux_sys::clone_detached_mount(tree, read_only)
+            .map_err(|e| SandboxError::spawn("clone_target_mount", e))?;
+        linux_sys::idmap_mount_locked_down(mnt.as_raw_fd(), userns.as_raw_fd())
+            .map_err(|e| SandboxError::spawn("idmap_target_mount", e))?;
+        Ok(mnt)
+    }
+
     /// A running (or finished, not yet reaped) worker and everything claimed for it.
     pub struct UnpackWorker {
         pid: i32,
@@ -242,6 +274,25 @@ pub(crate) mod linux {
             cfg: &UnpackWorkerConfig,
             input: Option<&File>,
             job: WorkerJob,
+        ) -> Result<Self, SandboxError> {
+            Self::spawn_with(cfg, input, job, None)
+        }
+
+        /// Start a worker that is to merge `trees`, which are in the directory `layers`, top first.
+        /// It reads them as an overlay, and has no other way to them.
+        pub fn spawn_merge(
+            cfg: &UnpackWorkerConfig,
+            layers: &Path,
+            trees: &[String],
+        ) -> Result<Self, SandboxError> {
+            Self::spawn_with(cfg, None, WorkerJob::Merge, Some((layers, trees)))
+        }
+
+        fn spawn_with(
+            cfg: &UnpackWorkerConfig,
+            input: Option<&File>,
+            job: WorkerJob,
+            merged: Option<(&Path, &[String])>,
         ) -> Result<Self, SandboxError> {
             let host_ids = HostIdRange::claim()?;
             let epoch_dir = cfg.cgroup_root.join(format!("epoch-{}", cfg.epoch));
@@ -271,6 +322,7 @@ pub(crate) mod linux {
                 keep_caps: job.caps(),
                 die_with_parent_thread: true,
                 spawn_timeout: cfg.spawn_timeout,
+                merged,
             };
             let res = launch.spawn_into(input, job.args(), &cgroup, &host_ids);
             match res {
@@ -316,20 +368,12 @@ pub(crate) mod linux {
         /// Detached mount of `subvol`, idmapped with the worker's user namespace and set
         /// `nosuid,nodev,noexec`, ready to be passed to the worker.
         pub fn target_mount(&self, subvol: &Path) -> Result<OwnedFd, SandboxError> {
-            self.mount(subvol, false)
+            worker_mount(subvol, false, &self.userns)
         }
 
         /// [`Self::target_mount`] of a tree the worker only reads.
         pub fn source_mount(&self, tree: &Path) -> Result<OwnedFd, SandboxError> {
-            self.mount(tree, true)
-        }
-
-        fn mount(&self, tree: &Path, read_only: bool) -> Result<OwnedFd, SandboxError> {
-            let mnt = linux_sys::clone_detached_mount(tree, read_only)
-                .map_err(|e| SandboxError::spawn("clone_target_mount", e))?;
-            linux_sys::idmap_mount_locked_down(mnt.as_raw_fd(), self.userns.as_raw_fd())
-                .map_err(|e| SandboxError::spawn("idmap_target_mount", e))?;
-            Ok(mnt)
+            worker_mount(tree, true, &self.userns)
         }
 
         /// `SIGKILL` the worker (no-op once reaped).
