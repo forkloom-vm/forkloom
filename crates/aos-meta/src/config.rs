@@ -80,6 +80,12 @@ impl MetaConfig {
         }
     }
 
+    /// Refuse a `meta_dir` on the file system of the pool, as recovery does, without changing
+    /// anything. Both directories have to exist.
+    pub fn check_filesystems(&self) -> crate::Result<()> {
+        crate::pool::check_filesystems(self)
+    }
+
     /// `meta_dir/forkloom.redb`.
     #[must_use]
     pub fn db_path(&self) -> PathBuf {

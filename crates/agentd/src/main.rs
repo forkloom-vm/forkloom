@@ -477,6 +477,10 @@ async fn run(mut cli: Cli) -> Result<()> {
                     MIN_WORLD_DISK_BYTES >> 20
                 ));
             }
+            // Before that makes directories in what may only be where the pool is to be mounted.
+            if cli.pool_dir.is_dir() {
+                cfg.check_filesystems()?;
+            }
             let store = TreeStore::open(store_cfg)
                 .map_err(|e| anyhow!("TreeStore::open failed: {e}"))?;
             if !store.has_disk_limits() {

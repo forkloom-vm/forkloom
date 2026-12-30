@@ -940,6 +940,22 @@ fn live_a_refused_start_changes_nothing_in_the_pool() {
         assert!(err.contains(name), "{err}");
         assert!(listing(&h.pool_dir).is_empty());
     }
+    // The pool was not mounted.
+    let run = |cmd: &mut Command| assert!(cmd.status().unwrap().success(), "{cmd:?}");
+    run(Command::new("umount").arg(&h.pool_dir));
+    let out = h.production_command(&agentd, &["--allow-unlimited-disk"]);
+    let out = { out }.output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && err.contains("outside the pool"),
+        "{err}"
+    );
+    assert!(listing(&h.pool_dir).is_empty());
+    let mount = ["-o", "loop,prjquota"];
+    run(Command::new("mount")
+        .args(mount)
+        .arg(&h.img_path)
+        .arg(&h.pool_dir));
 
     let (aos, base) = start_with_base_frame(&mut h);
     let w = create_world(&aos, &h, &base, "600000");
