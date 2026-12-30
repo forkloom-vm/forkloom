@@ -73,7 +73,9 @@ On XFS and ext4 a world can write 10 GiB (`--world-disk-max-mib`), or less if wh
 
 **The limits of all worlds together may be more than the pool has.** Then it can still get full, and no world can write until something is deleted. If that must not happen, make the pool larger than
 
-    (worlds x --world-disk-max-mib + everything in frames, with a merge) / 0.9
+    (2 x worlds x --world-disk-max-mib + everything in frames, and the largest one once more) / 0.9
+
+Twice, because the files of worlds that have ended may still be there.
 
 On Btrfs nothing limits a single world.
 
@@ -106,7 +108,7 @@ kubectl -n forkloom-system exec ds/agentd -- aos version
                     + worlds with egress (HTTP) routes x 384 MiB + other worlds with a network x 256 MiB
                     + 448 MiB if the pool is on XFS or ext4
 
-Set `--max-worlds-per-owner` so that one owner cannot have everything, and leave room for imports. What a world has is free again when the world is gone, not when its processes are. On XFS and ext4 it takes one of its owner's places until its files are deleted.
+Set `--max-worlds-per-owner` so that one owner cannot have everything, and leave room for imports. What a world has is free again when the world is gone, not when its processes are. On XFS and ext4 its files are deleted a little later. An owner can have as many such worlds as running ones; more of them keep their place until their files are gone.
 
 If the kubelet has a `podPidsLimit`, it must be at least 512 (`--world-pids-max`) for each world and import, and 1024 for `agentd`.
 
