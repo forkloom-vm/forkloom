@@ -75,7 +75,7 @@ On XFS and ext4 a world can write 10 GiB (`--world-disk-max-mib`), or less if wh
 
     (2 x worlds x --world-disk-max-mib + everything in frames, and the largest one once more) / 0.9
 
-Twice, because the files of worlds that have ended may still be there.
+Twice, because the files of worlds that have ended may still be there. When `agentd` starts again it does not know whose they were, so until they are deleted there can be more; the tenth that stays free is for that as well.
 
 On Btrfs nothing limits a single world.
 

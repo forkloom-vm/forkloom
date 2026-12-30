@@ -494,7 +494,7 @@ python3 -m venv ~/work/forkloom-vm/venv
    - **存档会冻结 World**，直到它写过的内容复制完，至多 60 秒（`--checkpoint-freeze-max-seconds`），超时则存档失败、World 继续运行。同时复制的数目由 `--max-concurrent-copies`（2）限制。
    - **单个 World 的磁盘上限**：默认 10 GiB（`--world-disk-max-mib`），每 16 KiB 可有一个文件；建 World 时可以要得更少：`CreateWorldRequest.disk_limit_bytes`、`aos world create --disk-limit-mib`、SDK `disk_limit_bytes` / `diskLimitBytes`。只算 World 自己写的，不算帧里的。写满时 XFS 返回 `ENOSPC`，ext4 返回 `EDQUOT`，删掉一些可以继续。Btrfs 池没有这项限制，要求限额的请求会被拒绝。
    - **池的余量，三种文件系统都有**：默认 10%（`--pool-reserve-percent`）。`SystemService.GetPoolStatus`、`aos pool`、SDK `get_pool_status` / `getPoolStatus` 返回总量、剩余、余量与是否接受新的 World。各 World 的上限之和可以超过池的大小，这时池仍可能写满，算法见 `deploy/k8s/README.md`。
-   - **待删除的 World 也有名额**：每个属主可以有与 `--max-worlds-per-owner` 相同数目的、文件还没删完的 World，再多的就继续占着 World 的名额，直到删完。反复"写满、销毁、重建"因此至多占用两倍的空间。
+   - **待删除的 World 也有名额**：每个属主可以有与 `--max-worlds-per-owner` 相同数目的、文件还没删完的 World，再多的就继续占着 World 的名额，直到删完。反复"写满、销毁、重建"因此至多占用两倍的空间。例外：`agentd` 重启后不知道 `trash/` 里的 World 原来属于谁，不再计入名额，删完之前可能更多。
    - **合并层**：连续存档到 64 层后，从最后一帧建 World 会先把它合并成一层，至多 10 分钟；World 的租约从合并之后算起，客户端断开也不中断合并。
    - **内存**：带 `--container-cgroup` 时，分层池另扣 448 MiB：两个复制 worker 与一个合并 worker 各 128 MiB，删除 worker 64 MiB。
    - **修正**：磁盘较慢时，导入大于内存上限的镜像可能因内存不足失败，现在会等待写回；池没有挂上时，`agentd` 在建任何目录之前就拒绝启动。
