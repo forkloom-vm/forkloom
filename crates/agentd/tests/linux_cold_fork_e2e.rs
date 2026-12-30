@@ -31,6 +31,8 @@
 
 #[path = "linux_cold_fork_e2e/container.rs"]
 mod container;
+#[path = "linux_cold_fork_e2e/disk.rs"]
+mod disk;
 #[path = "linux_cold_fork_e2e/egress.rs"]
 mod egress;
 #[path = "linux_cold_fork_e2e/layers.rs"]
@@ -115,7 +117,16 @@ impl E2eHarness {
 
         // ext4 has places for a fixed number of files; one test makes many small ones.
         let options: &[&str] = match pool_fs {
-            "ext4" => &["-F", "-q", "-i", "4096"],
+            "ext4" => &[
+                "-F",
+                "-q",
+                "-i",
+                "4096",
+                "-O",
+                "quota,project",
+                "-E",
+                "quotatype=prjquota",
+            ],
             _ => &["-f", "-q"],
         };
         let mkfs = Command::new(format!("mkfs.{pool_fs}"))
@@ -125,8 +136,12 @@ impl E2eHarness {
             .expect("mkfs");
         assert!(mkfs.success(), "mkfs.{pool_fs} failed");
 
+        let options = match pool_fs {
+            "btrfs" => "loop,noatime",
+            _ => "loop,noatime,prjquota",
+        };
         let mount = Command::new("mount")
-            .args(["-o", "loop,noatime"])
+            .args(["-o", options])
             .arg(&img_path)
             .arg(&pool_dir)
             .status()
@@ -223,7 +238,6 @@ impl E2eHarness {
             .arg(self.world_memory_max_mib)
             .arg("--world-pids-max")
             .arg("256")
-            .args((self.pool_fs != "btrfs").then_some("--allow-unlimited-disk"))
             .args(extra_args);
         cmd
     }

@@ -17,6 +17,7 @@ use aos_types::PersistProof;
 
 use crate::backend::{TreeCapture, map_store_error};
 use crate::error::BackendError;
+use crate::space::{Booking, PoolSpace};
 use crate::unpack::{LayerWorker, UnpackSettings};
 
 /// How often who waits for their turn looks whether it is still wanted.
@@ -106,6 +107,7 @@ impl Copies {
     pub(crate) fn capture<'a>(
         self: &'a Arc<Self>,
         store: &'a TreeStore,
+        space: &'a Arc<PoolSpace>,
         world: &'a Path,
         target_name: &'a str,
         owner: &'a str,
@@ -114,10 +116,12 @@ impl Copies {
         LayerCapture {
             copies: self,
             store,
+            space,
             world,
             target_name,
             owner,
             cancel,
+            booked: None,
             ready: None,
             staged: None,
         }
@@ -127,10 +131,13 @@ impl Copies {
 struct LayerCapture<'a> {
     copies: &'a Arc<Copies>,
     store: &'a TreeStore,
+    space: &'a Arc<PoolSpace>,
     world: &'a Path,
     target_name: &'a str,
     owner: &'a str,
     cancel: &'a AtomicBool,
+    /// Room for as much as the world uses, if that is known. XFS may take less.
+    booked: Option<Booking>,
     /// What the copy needs; the worker goes before the turn does, and both before `staged`.
     ready: Option<(LayerWorker<'a>, Turn)>,
     staged: Option<StagedTree>,
@@ -139,6 +146,9 @@ struct LayerCapture<'a> {
 impl TreeCapture for LayerCapture<'_> {
     fn prepare(&mut self) -> Result<(), BackendError> {
         let turn = self.copies.turn(self.owner, self.cancel)?;
+        if let Some(disk) = self.store.world_disk(self.world).map_err(map_store_error)? {
+            self.booked = Some(self.space.book(disk.used)?);
+        }
         let worker = LayerWorker::start(&self.copies.settings, WorkerJob::Copy, self.cancel)?;
         self.ready = Some((worker, turn));
         let staged = self.store.stage_checkpoint(self.world, self.target_name);
@@ -159,7 +169,7 @@ impl TreeCapture for LayerCapture<'_> {
         };
         let within = self.copies.settings.timeout;
         let copied = worker.copy(
-            self.store,
+            self.space,
             &self.world.join(UPPER_DIR),
             staged.path(),
             within,
@@ -191,6 +201,8 @@ impl TreeCapture for LayerCapture<'_> {
         let staged = (self.staged)
             .ok_or_else(|| BackendError::Internal("the copy was not prepared".into()))?;
         let sealed = staged.seal().map_err(map_store_error)?;
+        // On disk now.
+        drop(self.booked);
         Ok(sealed.into_parts().1)
     }
 }

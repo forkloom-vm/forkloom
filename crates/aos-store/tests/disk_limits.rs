@@ -138,6 +138,15 @@ fn a_world_fills_its_limit_and_no_more(fs: &'static str) {
     assert!(!write(&one, MANY), "more files than it may have");
     assert!(write(&two, "echo z > g"));
 
+    // Nor can it leave its project: worlds run in user namespaces, where the kernel refuses that,
+    // also to who owns the file.
+    assert!(write(&two, "mkdir -p d/e"));
+    for change in ["chattr -p 0 d", "chattr -P d"] {
+        let in_a_namespace = format!("unshare --user --map-root-user {change}");
+        assert!(!write(&two, &in_a_namespace), "{change}");
+        assert!(write(&two, change), "{change}: refused for another reason");
+    }
+
     // What a checkpoint copies is not the world's.
     let name = ManagedObject::new(FrameId::random(), ObjectKind::TreeSubvol).name();
     let staged = store.stage_checkpoint(&two, &name).unwrap();

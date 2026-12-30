@@ -359,6 +359,54 @@ fn trash_waits_for_somebody_who_may_delete_it() {
     assert!(l.wait_for_trash(seen, Duration::from_secs(60)) > seen);
 }
 
+/// Whatever counts a destroyed world is told when its files are gone, not when it is out of the way.
+#[test]
+fn what_is_kept_for_a_world_goes_with_its_files() {
+    let p = pool();
+    let base = import(&p.store, "base");
+    let layered = p.store.layered().unwrap();
+    let destroy = || {
+        let w = world(&p.store, &base);
+        fs::write(w.path().join("up/f"), "x").unwrap();
+        let kept = Arc::new(());
+        p.store
+            .destroy_world(w.path(), Some(Box::new(kept.clone())))
+            .unwrap();
+        kept
+    };
+    let is_kept = |k: &Arc<()>| Arc::strong_count(k) == 2;
+    let delete = || {
+        for t in layered.trashed().unwrap() {
+            assert!(!layered.delete_empty(&t).unwrap(), "it has files");
+            for d in ["up", "wk", "root"] {
+                fs::remove_dir_all(t.join(d)).unwrap();
+            }
+            assert!(layered.delete_empty(&t).unwrap());
+        }
+    };
+    let one = destroy();
+    assert!(is_kept(&one));
+    delete();
+    assert!(!is_kept(&one));
+
+    // There was no space to move it out of the way.
+    test_fault::fail_unlinks_with_enospc(1);
+    let two = destroy();
+    assert!(is_kept(&two) && layered.trashed().unwrap().is_empty());
+    layered.trash_waiting();
+    assert!(is_kept(&two));
+    delete();
+    assert!(!is_kept(&two));
+
+    // Nothing to delete.
+    let none = Arc::new(());
+    let gone = p.store.pool_root().join("worlds/w-gone");
+    p.store
+        .destroy_world(&gone, Some(Box::new(none.clone())))
+        .unwrap();
+    assert!(!is_kept(&none));
+}
+
 #[test]
 fn a_frame_has_64_layers_at_most() {
     let p = pool();

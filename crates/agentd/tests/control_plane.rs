@@ -270,6 +270,7 @@ async fn full_phase1_control_plane_lifecycle_and_fencing() {
             egress: Vec::new(),
             tls_routes: Vec::new(),
             tcp_routes: Vec::new(),
+            disk_limit_bytes: 0,
             owner: "alice".into(),
             base_frame_id: base_frame_id.clone(),
             driver: DriverKind::Namespace as i32,
@@ -590,6 +591,7 @@ async fn daemon_restart_returns_explicit_world_lost_and_outcome_unknown() {
             egress: Vec::new(),
             tls_routes: Vec::new(),
             tcp_routes: Vec::new(),
+            disk_limit_bytes: 0,
             owner: "bob".into(),
             base_frame_id: fid,
             driver: DriverKind::Namespace as i32,
@@ -759,6 +761,7 @@ async fn idempotency_conflict_and_rollback_safety_across_import_checkpoint_world
             egress: Vec::new(),
             tls_routes: Vec::new(),
             tcp_routes: Vec::new(),
+            disk_limit_bytes: 0,
             owner: "alice".into(),
             base_frame_id: base_fid.clone(),
             driver: DriverKind::Firecracker as i32,
@@ -779,6 +782,7 @@ async fn idempotency_conflict_and_rollback_safety_across_import_checkpoint_world
             egress: Vec::new(),
             tls_routes: Vec::new(),
             tcp_routes: Vec::new(),
+            disk_limit_bytes: 0,
             owner: "alice".into(),
             base_frame_id: base_fid.clone(),
             driver: DriverKind::Namespace as i32,
@@ -801,6 +805,7 @@ async fn idempotency_conflict_and_rollback_safety_across_import_checkpoint_world
             egress: Vec::new(),
             tls_routes: Vec::new(),
             tcp_routes: Vec::new(),
+            disk_limit_bytes: 0,
             owner: "alice".into(),
             base_frame_id: base_fid.clone(),
             driver: DriverKind::Firecracker as i32,
@@ -957,6 +962,7 @@ async fn tree_store_backend_and_production_recovery_hooks_roundtrip() {
             egress: Vec::new(),
             tls_routes: Vec::new(),
             tcp_routes: Vec::new(),
+            disk_limit_bytes: 0,
             owner: "prod".into(),
             base_frame_id: base_fid.clone(),
             driver: DriverKind::Namespace as i32,
@@ -1726,8 +1732,13 @@ impl TreeBackend for HookedExport {
     ) -> Result<PersistProof, BackendError> {
         self.inner.import_tar(target, input, cancel)
     }
-    fn create_writable_clone(&self, base: &Path, w: WorldId) -> Result<PathBuf, BackendError> {
-        self.inner.create_writable_clone(base, w)
+    fn create_writable_clone(
+        &self,
+        base: &Path,
+        w: WorldId,
+        max: Option<u64>,
+    ) -> Result<PathBuf, BackendError> {
+        self.inner.create_writable_clone(base, w, max)
     }
     fn snapshot_readonly(&self, live: &Path, to: &Path) -> Result<PersistProof, BackendError> {
         self.inner.snapshot_readonly(live, to)
@@ -2143,8 +2154,13 @@ impl TreeBackend for HookedMaterialize {
     ) -> Result<PersistProof, BackendError> {
         self.inner.import_tar(target, input, cancel)
     }
-    fn create_writable_clone(&self, base: &Path, w: WorldId) -> Result<PathBuf, BackendError> {
-        self.inner.create_writable_clone(base, w)
+    fn create_writable_clone(
+        &self,
+        base: &Path,
+        w: WorldId,
+        max: Option<u64>,
+    ) -> Result<PathBuf, BackendError> {
+        self.inner.create_writable_clone(base, w, max)
     }
     fn snapshot_readonly(&self, live: &Path, to: &Path) -> Result<PersistProof, BackendError> {
         self.inner.snapshot_readonly(live, to)
@@ -2237,8 +2253,13 @@ impl TreeBackend for FailingMaterialize {
     ) -> Result<PersistProof, BackendError> {
         self.inner.import_tar(target, input, cancel)
     }
-    fn create_writable_clone(&self, base: &Path, w: WorldId) -> Result<PathBuf, BackendError> {
-        self.inner.create_writable_clone(base, w)
+    fn create_writable_clone(
+        &self,
+        base: &Path,
+        w: WorldId,
+        max: Option<u64>,
+    ) -> Result<PathBuf, BackendError> {
+        self.inner.create_writable_clone(base, w, max)
     }
     fn snapshot_readonly(&self, live: &Path, to: &Path) -> Result<PersistProof, BackendError> {
         self.inner.snapshot_readonly(live, to)
@@ -2358,7 +2379,7 @@ async fn negotiate_version_reports_api_1_9() {
         .await
         .unwrap()
         .into_inner();
-    assert_eq!((resp.api_major, resp.api_minor), (1, 9));
+    assert_eq!((resp.api_major, resp.api_minor), (1, 10));
 }
 
 // ---- Firecracker worlds on the dev backend (R-012 §4.1, §4.5, C9) ----

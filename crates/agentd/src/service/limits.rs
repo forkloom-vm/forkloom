@@ -70,6 +70,13 @@ pub(crate) struct Slot {
     _total: OwnedSemaphorePermit,
 }
 
+/// The place of a world among those of `owner`.
+#[derive(Debug, Clone)]
+pub(super) struct WorldSlot {
+    pub(super) owner: Arc<str>,
+    pub(super) slot: Arc<Slot>,
+}
+
 /// An import in progress.
 #[allow(dead_code)]
 pub(super) enum ImportPermit {

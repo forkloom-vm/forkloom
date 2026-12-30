@@ -18,6 +18,7 @@ use aos_store::{OciPlanSummary, OciPlatform, is_enospc};
 
 use super::*;
 use crate::proto::{ImportOciHeader, ImportOciRequest, ImportOciResponse, OciImageConfig};
+use crate::space::Floor;
 
 /// Default cap on the spooled `ImportOci` stream (4 GiB).
 pub const DEFAULT_MAX_OCI_SPOOL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
@@ -233,6 +234,7 @@ impl AgentdService {
                             "",
                         ));
                     }
+                    self.inner.tree.room(Floor::Reserve)?;
                     spool.write_all(&data).map_err(|e| {
                         if is_enospc(&e) {
                             Status::from(BackendError::ResourceExhausted(format!(

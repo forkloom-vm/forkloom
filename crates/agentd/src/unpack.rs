@@ -44,8 +44,6 @@ impl UnpackSettings {
 }
 
 #[cfg(target_os = "linux")]
-pub use linux::pool_is_full;
-#[cfg(target_os = "linux")]
 pub(crate) use linux::{LayerWorker, import_tar, start_oci};
 
 #[cfg(target_os = "linux")]
@@ -53,7 +51,8 @@ mod linux {
     use std::fs::File;
     use std::io::{self, Read, Write};
     use std::os::fd::{AsRawFd, OwnedFd, RawFd};
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
@@ -68,11 +67,11 @@ mod linux {
         OciImportOptions, OciPlanSummary, OciPlatform, StoreError, TarImportOptions, TreeStore,
     };
     use aos_types::PersistProof;
-    use nix::sys::statvfs::statvfs;
 
     use super::UnpackSettings;
     use crate::backend::{OciImportSession, map_store_error};
     use crate::error::BackendError;
+    use crate::space::{Floor, PoolSpace};
 
     /// Longest single `poll`, so cancellation is noticed promptly.
     const POLL_SLICE: Duration = Duration::from_millis(100);
@@ -121,45 +120,9 @@ mod linux {
         memory_max: u64,
         cancel: &'a AtomicBool,
         max_frame: usize,
-        space: Option<PoolSpace>,
-    }
-
-    /// On a pool of layers every byte of a tree takes up space, and workers are not limited by it.
-    struct PoolSpace {
-        pool: PathBuf,
-        /// Kept for what `agentd` and the running worlds have to write.
-        keep: u64,
-    }
-
-    impl PoolSpace {
-        fn of(store: &TreeStore) -> io::Result<Option<Self>> {
-            if store.layered().is_none() {
-                return Ok(None);
-            }
-            let pool = store.pool_root().to_path_buf();
-            let st = statvfs(&pool)?;
-            let keep = (st.blocks() * st.fragment_size() / 20).min(256 << 20);
-            Ok(Some(Self { pool, keep }))
-        }
-
-        fn check(&self) -> Result<(), BackendError> {
-            let st =
-                statvfs(&self.pool).map_err(|e| internal(format!("statvfs of the pool: {e}")))?;
-            if st.blocks_available() * st.fragment_size() < self.keep {
-                return Err(BackendError::ResourceExhausted(format!(
-                    "the pool is full: less than {} MiB are left",
-                    self.keep >> 20
-                )));
-            }
-            Ok(())
-        }
-    }
-
-    /// Whether a pool of layers has no space left, or no inodes, of which ext4 has a fixed number.
-    pub fn pool_is_full(store: &TreeStore) -> bool {
-        let no_inodes =
-            |s: &PoolSpace| statvfs(&s.pool).is_ok_and(|st| st.files_available() < 1000);
-        matches!(PoolSpace::of(store), Ok(Some(s)) if s.check().is_err() || no_inodes(&s))
+        /// What the worker has to leave of the pool. Nothing else limits it, and running worlds
+        /// write too.
+        space: Option<(Arc<PoolSpace>, Floor)>,
     }
 
     impl<'a> Session<'a> {
@@ -191,13 +154,6 @@ mod linux {
                 max_frame,
                 space: None,
             })
-        }
-
-        /// From here on, end the worker when it fills the pool.
-        fn watch_space(&mut self, store: &TreeStore) -> Result<(), BackendError> {
-            self.space =
-                PoolSpace::of(store).map_err(|e| internal(format!("statvfs of the pool: {e}")))?;
-            Ok(())
         }
 
         /// Spawn a worker on a fresh read-only open of `input` and send it `job`.
@@ -280,7 +236,7 @@ mod linux {
                         self.timeout.as_secs()
                     )));
                 }
-                if let Some(Err(e)) = self.space.as_ref().map(PoolSpace::check) {
+                if let Some(Err(e)) = self.space.as_ref().map(|(s, floor)| s.check(*floor)) {
                     self.worker.kill();
                     return Err(e);
                 }
@@ -331,10 +287,14 @@ mod linux {
             internal(format!("unpack worker ended without a reply ({exit:?})"))
         }
 
-        /// After `Done`: the worker must exit 0 on its own, promptly.
+        /// After `Done`: the worker must exit 0 on its own, promptly. What it wrote since the last
+        /// look may have been too much.
         fn finish(&mut self) -> Result<(), BackendError> {
             match self.wait_exit()? {
-                Some(ChildExit::Exited(0)) => Ok(()),
+                Some(ChildExit::Exited(0)) => match &self.space {
+                    Some((space, floor)) => space.check(*floor),
+                    None => Ok(()),
+                },
                 Some(exit) => Err(internal(format!("unpack worker reported Done but ended with {exit:?}"))),
                 None => Err(self.stalled("unpack worker did not exit after Done")),
             }
@@ -378,10 +338,15 @@ mod linux {
     }
 
     /// Hand `session`'s worker a fresh tree for the frame `target_name`, let it write, then seal.
-    fn write_target(store: &TreeStore, target_name: &str, mut session: Session<'_>) -> Result<PersistProof, BackendError> {
+    fn write_target(
+        store: &TreeStore,
+        space: &Arc<PoolSpace>,
+        target_name: &str,
+        mut session: Session<'_>,
+    ) -> Result<PersistProof, BackendError> {
         let staged = store.stage_tree(target_name).map_err(map_store_error)?;
         let res = (|| {
-            session.watch_space(store)?;
+            session.space = Some((space.clone(), Floor::Reserve));
             session.send_write(vec![session.target(staged.path())?])?;
             match session.recv()? {
                 FromWorker::Done => session.finish(),
@@ -400,13 +365,14 @@ mod linux {
     pub(crate) fn import_tar(
         settings: &UnpackSettings,
         store: &TreeStore,
+        space: &Arc<PoolSpace>,
         target_name: &str,
         input: &File,
         opts: &TarImportOptions,
         cancel: &AtomicBool,
     ) -> Result<PersistProof, BackendError> {
         let session = Session::start(settings, input, Job::Tar(opts.into()), max_from_worker_frame(0), cancel)?;
-        write_target(store, target_name, session)
+        write_target(store, space, target_name, session)
     }
 
     /// A worker that is to copy or delete the tree of a layer. It has started, and waits for it.
@@ -448,14 +414,14 @@ mod linux {
         /// fills the pool.
         pub(crate) fn copy(
             &mut self,
-            store: &TreeStore,
+            space: &Arc<PoolSpace>,
             from: &Path,
             to: &Path,
             within: Duration,
         ) -> Result<(), BackendError> {
             let s = &mut self.session;
             (s.deadline, s.timeout) = (Instant::now() + within, within);
-            s.watch_space(store)?;
+            s.space = Some((space.clone(), Floor::Quarter));
             let from = (s.worker.source_mount(from)).map_err(|e| {
                 BackendError::FailedPrecondition(format!("idmapped source mount: {e}"))
             })?;
@@ -482,6 +448,7 @@ mod linux {
     /// An `ImportOci` whose worker finished pass 1 and waits for its target.
     pub(crate) struct OciSession<'a> {
         store: &'a TreeStore,
+        space: &'a Arc<PoolSpace>,
         session: Session<'a>,
         summary: OciPlanSummary,
     }
@@ -490,6 +457,7 @@ mod linux {
     pub(crate) fn start_oci<'a>(
         settings: &UnpackSettings,
         store: &'a TreeStore,
+        space: &'a Arc<PoolSpace>,
         spool: &File,
         platform: &OciPlatform,
         opts: &OciImportOptions,
@@ -505,7 +473,12 @@ mod linux {
                 summary
                     .validate()
                     .map_err(|e| internal(format!("unpack worker sent an invalid plan: {e}")))?;
-                Ok(OciSession { store, session, summary })
+                Ok(OciSession {
+                    store,
+                    space,
+                    session,
+                    summary,
+                })
             }
             FromWorker::Failed { kind, message } => Err(failed(kind, &message)),
             other => Err(unexpected(&other)),
@@ -519,8 +492,13 @@ mod linux {
 
         fn write(self: Box<Self>, target_path: &Path) -> Result<PersistProof, BackendError> {
             let name = crate::backend::target_name(target_path)?;
-            let OciSession { store, session, .. } = *self;
-            write_target(store, name, session)
+            let OciSession {
+                store,
+                space,
+                session,
+                ..
+            } = *self;
+            write_target(store, space, name, session)
         }
     }
 

@@ -14,6 +14,7 @@ use super::oci::{CancelOnDrop, SpoolMsg, reject_reserved_labels};
 use super::*;
 use crate::backend::ImportInput;
 use crate::proto::ImportTarHeader;
+use crate::space::Floor;
 
 /// Default number of `ImportTar`s that may run at once.
 pub const DEFAULT_MAX_CONCURRENT_TAR_IMPORTS: usize = 4;
@@ -161,6 +162,9 @@ impl AgentdService {
                             format!("ImportTar stream exceeds max_import_bytes ({max})"),
                             "",
                         ));
+                    }
+                    if matches!(input, ImportInput::Spool { .. }) {
+                        self.inner.tree.room(Floor::Reserve)?;
                     }
                     input.append(&data).map_err(|e| {
                         if is_enospc(&e) {

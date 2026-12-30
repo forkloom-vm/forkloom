@@ -23,10 +23,11 @@ use aos_cli::proto::world_service_client::WorldServiceClient;
 use aos_cli::proto::{
     self, AdvanceTimelineRequest, CheckpointRequest, CreateWorldRequest, DeleteFrameRequest,
     DeleteTimelineRequest, DestroyWorldRequest, DriverKind, EgressRoute, ExecRequest,
-    ExportPatchRequest, FencingToken, FrameDurability, GetFrameRequest, GetWorldRequest,
-    IdempotencyKey, ImportOciHeader, ImportOciRequest, ImportTarHeader, ImportTarRequest,
-    ListFramesRequest, MaterializeBlockRequest, NegotiateVersionRequest, OutputStreamKind,
-    PinFrameRequest, PinSpec, RenewPinRequest, RenewWorldLeaseRequest, TcpRoute, TlsRoute,
+    ExportPatchRequest, FencingToken, FrameDurability, GetFrameRequest, GetPoolStatusRequest,
+    GetWorldRequest, IdempotencyKey, ImportOciHeader, ImportOciRequest, ImportTarHeader,
+    ImportTarRequest, ListFramesRequest, MaterializeBlockRequest, NegotiateVersionRequest,
+    OutputStreamKind, PinFrameRequest, PinSpec, RenewPinRequest, RenewWorldLeaseRequest, TcpRoute,
+    TlsRoute,
 };
 use aos_cli::{DEFAULT_SOCKET_PATH, SUPPORTED_API_MAJOR};
 
@@ -84,6 +85,8 @@ impl From<CliDriver> for DriverKind {
 enum Cmd {
     /// Negotiate protocol version and display daemon epoch & enabled drivers.
     Version,
+    /// Show how full the storage pool is and whether it accepts new Worlds.
+    Pool,
     /// Manage immutable Frames (import, list, get, pin, delete, patch).
     Frame {
         #[command(subcommand)]
@@ -253,6 +256,10 @@ enum WorldCmd {
         /// be sent to it.
         #[arg(long = "allow-tcp", value_name = "HOST:PORT", value_parser = parse_tcp_route)]
         allow_tcp: Vec<TcpRoute>,
+        /// Most that the World's changes may take up on disk, in MiB; at least 16, and no more than
+        /// agentd allows, which is also the default.
+        #[arg(long)]
+        disk_limit_mib: Option<u64>,
         #[arg(long)]
         request_id: Option<String>,
     },
@@ -485,6 +492,32 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     resp.api_minor,
                     resp.daemon_epoch,
                     resp.enabled_drivers.join(", ")
+                );
+            }
+        }
+        Cmd::Pool => {
+            let s = SystemServiceClient::new(channel)
+                .get_pool_status(GetPoolStatusRequest {})
+                .await
+                .map_err(|s| anyhow!("{}", format_status(&s)))?
+                .into_inner();
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "total_bytes": s.total_bytes,
+                        "free_bytes": s.free_bytes,
+                        "reserve_bytes": s.reserve_bytes,
+                        "accepts_worlds": s.accepts_worlds,
+                    }))?
+                );
+            } else {
+                println!(
+                    "pool: {} of {} MiB free, reserve {} MiB, accepts new worlds: {}",
+                    s.free_bytes >> 20,
+                    s.total_bytes >> 20,
+                    s.reserve_bytes >> 20,
+                    if s.accepts_worlds { "yes" } else { "no" }
                 );
             }
         }
@@ -976,14 +1009,17 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     egress_file,
                     allow_tls,
                     allow_tcp,
+                    disk_limit_mib,
                     request_id,
                 } => {
                     let egress = match egress_file {
                         Some(path) => read_egress_file(&path)?,
                         None => Vec::new(),
                     };
-                    // Older daemons ignore the fields and would create a World without egress.
-                    if !allow_tcp.is_empty() {
+                    // Older daemons ignore the fields and would create a World without them.
+                    if disk_limit_mib.is_some() {
+                        require_api_minor(channel, 10, "--disk-limit-mib").await?;
+                    } else if !allow_tcp.is_empty() {
                         require_api_minor(channel, 9, "--allow-tcp").await?;
                     } else if !allow_tls.is_empty() {
                         require_api_minor(channel, 7, "--allow-tls").await?;
@@ -1001,6 +1037,8 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                             egress,
                             tls_routes: allow_tls,
                             tcp_routes: allow_tcp,
+                            disk_limit_bytes: disk_limit_mib
+                                .map_or(0, |mib| mib.saturating_mul(1024 * 1024)),
                         })
                         .await
                         .map_err(|s| anyhow!("{}", format_status(&s)))?
@@ -1042,18 +1080,22 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                                 "lost_in_epoch": w.lost_in_epoch,
                                 "end_reason": w.end_reason,
                                 "egress_state": w.egress_state,
+                                "disk_used_bytes": w.disk_used_bytes,
+                                "disk_limit_bytes": w.disk_limit_bytes,
                             }))?
                         );
                     } else {
                         println!(
-                            "world {} state={} owner={} base={} fence={} epoch={} egress={}",
+                            "world {} state={} owner={} base={} fence={} epoch={} egress={} disk={}/{}",
                             w.world_id,
                             w.state,
                             w.owner,
                             w.base_frame_id,
                             fence,
                             w.origin_epoch,
-                            w.egress_state
+                            w.egress_state,
+                            w.disk_used_bytes,
+                            w.disk_limit_bytes
                         );
                     }
                 }

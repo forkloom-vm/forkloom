@@ -14,6 +14,7 @@ use aos_sandbox::{
     GuestAgentSource, ResourceLimits, DEFAULT_CGROUP_SLICE_ROOT, DEFAULT_DEV_TMPFS_AGENT_PATH,
     DEFAULT_FC_JAIL_ROOT,
 };
+use aos_store::quota::{DEFAULT_WORLD_DISK_BYTES, MIN_WORLD_DISK_BYTES};
 use aos_store::{TreeStore, TreeStoreConfig};
 use aos_types::BootId;
 use clap::{Parser, ValueEnum};
@@ -48,9 +49,10 @@ use agentd::service::limits::DEFAULT_MAX_WORLDS_PER_OWNER;
 use agentd::service::{
     AgentdService, DEFAULT_MAX_CONCURRENT_INSPECTIONS, DEFAULT_MAX_CONCURRENT_TAR_IMPORTS,
 };
-use agentd::unpack::UnpackSettings;
+use agentd::space::DEFAULT_RESERVE_PERCENT;
 #[cfg(target_os = "linux")]
-use agentd::unpack::pool_is_full;
+use agentd::space::pool_is_full;
+use agentd::unpack::UnpackSettings;
 use aos_sandbox::unpack_worker::{on_cgroup2, UnpackWorkerConfig};
 use agentd::transport::{serve_uds, DEFAULT_SOCKET_PATH};
 
@@ -123,10 +125,20 @@ struct Cli {
     /// Allow `TreeStore` on a non-Btrfs filesystem in `production` mode (testing ONLY).
     #[arg(long, default_value_t = false)]
     allow_non_btrfs: bool,
-    /// Accept a pool on XFS or ext4, where this version cannot limit how much of it a world or an
-    /// owner fills. One of them can then keep all others from writing anything.
+    /// Accept a pool on XFS or ext4 that is mounted without project quotas (`prjquota`), so that
+    /// nothing limits how much of it a world fills. One can then keep all others from writing
+    /// anything. With project quotas the limits hold all the same.
     #[arg(long, default_value_t = false)]
     allow_unlimited_disk: bool,
+    /// Most that the changes of one world may take up on disk, in MiB, and what a world gets for
+    /// which less was not asked (default 10240). It may have one file for every 16 KiB. Only for a
+    /// pool on XFS or ext4 with project quotas.
+    #[arg(long)]
+    world_disk_max_mib: Option<u64>,
+    /// Percent of the pool that new worlds and imports leave free. Checkpoints may use three
+    /// quarters of that.
+    #[arg(long, default_value_t = DEFAULT_RESERVE_PERCENT, value_parser = clap::value_parser!(u8).range(1..=90))]
+    pool_reserve_percent: u8,
     /// On a pool on XFS or ext4: how long, in seconds, a checkpoint may keep a world frozen to copy
     /// what it changed. One that takes longer fails, and the world runs on.
     #[arg(long, default_value_t = 60)]
@@ -455,8 +467,30 @@ async fn run(mut cli: Cli) -> Result<()> {
                 .with_ballast_bytes(cli.ballast_mib.saturating_mul(1024 * 1024));
             store_cfg.allow_non_btrfs_for_testing = cli.allow_non_btrfs;
             store_cfg.allow_unlimited_disk = cli.allow_unlimited_disk;
+            let world_disk_max = match cli.world_disk_max_mib {
+                None => DEFAULT_WORLD_DISK_BYTES,
+                Some(mib) => mib.saturating_mul(1024 * 1024),
+            };
+            if world_disk_max < MIN_WORLD_DISK_BYTES {
+                return Err(anyhow!(
+                    "--world-disk-max-mib must be at least {}",
+                    MIN_WORLD_DISK_BYTES >> 20
+                ));
+            }
             let store = TreeStore::open(store_cfg)
                 .map_err(|e| anyhow!("TreeStore::open failed: {e}"))?;
+            if !store.has_disk_limits() {
+                if cli.world_disk_max_mib.is_some() {
+                    return Err(anyhow!(
+                        "--world-disk-max-mib needs a pool on XFS or ext4 with project quotas"
+                    ));
+                }
+                if store.layered().is_some() {
+                    eprintln!(
+                        "agentd: warning: the pool has no project quotas, so one world can fill it"
+                    );
+                }
+            }
             // A pool made of layers has none.
             let wanted = if store.layered().is_some() {
                 0
@@ -671,6 +705,7 @@ async fn run(mut cli: Cli) -> Result<()> {
             sbx_cfg.memory_total = memory_total;
 
             let mut tree = TreeStoreBackend::new(store)
+                .with_disk_limits(cli.pool_reserve_percent, world_disk_max)
                 .with_unpack_worker(unpack)
                 .with_materialize_worker(materialize);
             if in_container {

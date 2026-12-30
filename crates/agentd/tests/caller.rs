@@ -169,6 +169,8 @@ async fn as_bob(rpc: &str, bob: &AgentdService, a: &Alice, named: &str) -> Vec<S
                 .await
                 .unwrap();
         }
+        // The same bytes of the whole pool for everybody.
+        "SystemService/GetPoolStatus" => {}
         "FrameService/ImportTar" => {
             let h = ImportTarHeader {
                 owner,

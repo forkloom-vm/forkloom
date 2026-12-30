@@ -20,7 +20,9 @@ use aos_types::{EpochId, FrameId, PersistProof, Persisted};
 use crate::error::is_enospc;
 use crate::error::{Result, StoreError};
 use crate::kind::SubvolHandle;
-use crate::layered::{HeldLayers, LAYERS_DIR, Layered, STAGING_DIR, TRASH_DIR, WorldLayers};
+use crate::layered::{
+    HeldLayers, KeptUntilDeleted, LAYERS_DIR, Layered, STAGING_DIR, TRASH_DIR, WorldLayers,
+};
 use crate::patch::{ExportPatchOptions, PatchBundle, export_patch_cancellable};
 use crate::quota::{DiskUse, Projects};
 use crate::safe_tar::{TarImportOptions, unpack_tar_safely};
@@ -819,9 +821,15 @@ impl TreeStore {
     /// * In a pool of layers it is only moved to `trash/`.
     /// * Anything that is not a directory goes through [`Self::destroy_file_object`].
     pub fn destroy_subvolume(&self, path: &Path) -> Result<()> {
+        self.destroy_world(path, None)
+    }
+
+    /// [`Self::destroy_subvolume`] for the root of a world. A pool of layers deletes it later:
+    /// `kept` is dropped when it has done so.
+    pub fn destroy_world(&self, path: &Path, kept: Option<KeptUntilDeleted>) -> Result<()> {
         let (name, _in_objects) = self.validate_managed_subvol_path(path, true)?;
         if let Some(l) = self.layered() {
-            l.remove(path)?;
+            l.remove(path, kept)?;
             if let Some(parent) = path.parent() {
                 let _ = PersistProof::fsync_dir(parent);
             }

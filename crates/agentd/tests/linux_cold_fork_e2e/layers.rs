@@ -4,11 +4,16 @@
 use super::*;
 
 /// The names in `dir` of the pool.
-fn names(h: &E2eHarness, dir: &str) -> Vec<String> {
+pub(super) fn names(h: &E2eHarness, dir: &str) -> Vec<String> {
     dir_entries(&h.pool_dir.join(dir))
 }
 
-fn exec(aos: &Path, h: &E2eHarness, (wid, fence): &(String, String), script: &str) -> String {
+pub(super) fn exec(
+    aos: &Path,
+    h: &E2eHarness,
+    (wid, fence): &(String, String),
+    script: &str,
+) -> String {
     let out = spawn_exec(aos, h, wid, fence, script)
         .wait_with_output()
         .unwrap();
@@ -100,18 +105,18 @@ fn live_worlds_on_ext4_share_a_layer_and_leave_nothing() {
 }
 
 /// Where the cgroups of worlds and of the workers that copy them are.
-struct Cgroups {
-    worlds: PathBuf,
-    workers: PathBuf,
+pub(super) struct Cgroups {
+    pub(super) worlds: PathBuf,
+    pub(super) workers: PathBuf,
 }
 
 impl Cgroups {
-    fn of(h: &E2eHarness) -> Self {
+    pub(super) fn of(h: &E2eHarness) -> Self {
         let (worlds, workers) = (h.cgroup_root.clone(), h.cgroup_root.clone());
         Self { worlds, workers }
     }
 
-    fn below(root: &Path, prefix: &str) -> Vec<PathBuf> {
+    pub(super) fn below(root: &Path, prefix: &str) -> Vec<PathBuf> {
         let epochs = fs::read_dir(root).into_iter().flatten().flatten();
         let all = epochs.flat_map(|e| fs::read_dir(e.path()).into_iter().flatten().flatten());
         all.map(|e| e.path())
@@ -124,7 +129,7 @@ impl Cgroups {
     }
 
     /// Stop the worker that copies the frozen world `wid` for the checkpoint `cp`.
-    fn hold(&self, wid: &str, cp: &mut Child) -> (Thaw, PathBuf) {
+    pub(super) fn hold(&self, wid: &str, cp: &mut Child) -> (Thaw, PathBuf) {
         let world = self.world(wid);
         wait_until("the world frozen", 60, || {
             if let Some(status) = cp.try_wait().unwrap() {
@@ -153,7 +158,7 @@ fn pids(cgroup: &Path) -> Vec<String> {
 }
 
 /// So many files that the copy can be stopped in the middle.
-const MANY_FILES: &str = "i=0; while [ $i -lt 30 ]; do mkdir -p /workspace/many/$i; j=0; \
+pub(super) const MANY_FILES: &str = "i=0; while [ $i -lt 30 ]; do mkdir -p /workspace/many/$i; j=0; \
     while [ $j -lt 1000 ]; do : > /workspace/many/$i/$j; j=$((j+1)); done; i=$((i+1)); done";
 
 fn large_world(aos: &Path, h: &E2eHarness, base: &str, ttl_ms: &str) -> (String, String) {
@@ -172,13 +177,13 @@ fn terminate(h: &mut E2eHarness) -> Duration {
     start.elapsed()
 }
 
-fn refused(cp: Child) -> String {
+pub(super) fn refused(cp: Child) -> String {
     let out = cp.wait_with_output().unwrap();
     assert!(!out.status.success(), "a frame was made");
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
-fn destroy(aos: &Path, h: &E2eHarness, (wid, fence): &(String, String)) {
+pub(super) fn destroy(aos: &Path, h: &E2eHarness, (wid, fence): &(String, String)) {
     let args = ["world", "destroy", wid, "--fence", fence];
     let (ok, _, err) = run_aos(aos, &h.sock_path, &args);
     assert!(ok, "{err}");
@@ -341,7 +346,7 @@ fn a_checkpoint_that_fails_leaves_nothing(pool_fs: &str) {
     let mut cp = spawn_checkpoint(&aos, &h, &w.0, &w.1, "durable");
     let (thaw, _) = cgroups.hold(&w.0, &mut cp);
     let st = nix::sys::statvfs::statvfs(&h.pool_dir).unwrap();
-    let left = st.blocks_available() * st.fragment_size() - (50 << 20);
+    let left = st.blocks_available() * st.fragment_size() - (20 << 20);
     let filler = h.pool_dir.join("staging/filler");
     let fill = Command::new("fallocate")
         .arg("-l")

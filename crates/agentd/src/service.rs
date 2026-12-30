@@ -18,6 +18,7 @@ use aos_meta::{
     ManagedObject, MetaEngine, ObjectKind, PinSpec as MetaPinSpec, PrepareFrameRequest,
     PreparedFrame, TimelineTarget, WorldFence, WorldRecord, WorldState,
 };
+use aos_store::layered::KeptUntilDeleted;
 use aos_types::{FrameId, Persisted, WorldId};
 use tokio::sync::{mpsc, Mutex as AsyncMutex, OwnedMutexGuard};
 use tokio_stream::wrappers::ReceiverStream;
@@ -41,12 +42,14 @@ use crate::proto::{
     DeleteTimelineResponse, DestroyWorldRequest, DestroyWorldResponse, DriverKind, EgressRoute,
     EgressState, ErrorCode, ExecEvent, ExecOutputChunk, ExecRequest, ExecResult,
     ExportPatchRequest, ExportPatchResponse, FrameDurability, FrameInfo, FrameStateKind,
-    GetFrameRequest, GetFrameResponse, GetWorldRequest, GetWorldResponse, HoldInfo,
-    ImportTarRequest, ImportTarResponse, ListFramesRequest, ListFramesResponse,
-    NegotiateVersionRequest, NegotiateVersionResponse, PatchEntry, PinFrameRequest,
-    PinFrameResponse, RenewPinRequest, RenewPinResponse, RenewWorldLeaseRequest,
-    RenewWorldLeaseResponse, TcpRoute, TimelineInfo, TlsRoute, WorldInfo, WorldStateKind,
+    GetFrameRequest, GetFrameResponse, GetPoolStatusRequest, GetPoolStatusResponse,
+    GetWorldRequest, GetWorldResponse, HoldInfo, ImportTarRequest, ImportTarResponse,
+    ListFramesRequest, ListFramesResponse, NegotiateVersionRequest, NegotiateVersionResponse,
+    PatchEntry, PinFrameRequest, PinFrameResponse, RenewPinRequest, RenewPinResponse,
+    RenewWorldLeaseRequest, RenewWorldLeaseResponse, TcpRoute, TimelineInfo, TlsRoute, WorldInfo,
+    WorldStateKind,
 };
+use crate::space::Floor;
 use crate::{API_MAJOR, API_MINOR};
 
 mod caller;
@@ -63,7 +66,7 @@ pub const DEFAULT_MAX_CONCURRENT_INSPECTIONS: usize = 2;
 const MAX_CONCURRENT_TREE_EXPORTS: usize = 4;
 pub use caller::Caller;
 pub(crate) use limits::{ExportPermit, Slot};
-use limits::{ExecCache, IdemDigests, Slots};
+use limits::{ExecCache, IdemDigests, Slots, WorldSlot};
 pub use oci::{DEFAULT_MAX_OCI_SPOOL_BYTES, LABEL_CONFIG_DIGEST, LABEL_MANIFEST_DIGEST};
 pub use tar::DEFAULT_MAX_CONCURRENT_TAR_IMPORTS;
 
@@ -98,7 +101,7 @@ struct LiveWorldMeta {
     /// Set once nobody needs a checkpoint of the world any more.
     cancel: Arc<AtomicBool>,
     /// Its place among the worlds of its owner, if it was made through the owner's socket.
-    _slot: Option<Arc<Slot>>,
+    slot: Option<WorldSlot>,
     /// Present when the world was created with egress routes.
     #[cfg(target_os = "linux")]
     egress: Option<Arc<EgressStatus>>,
@@ -144,6 +147,8 @@ struct AgentdInner {
     owner_lists: Slots,
     /// Worlds made through the owners' sockets, until they are gone.
     owner_worlds: Slots,
+    /// Those whose files are being deleted, see [`WorldSlot`].
+    owner_deleting: Slots,
     /// Concurrent Inspector VMs (`ExportPatch` of `DiskImage` frames).
     inspect_permits: Arc<tokio::sync::Semaphore>,
     /// Concurrent `ExportPatch`es of trees.
@@ -185,7 +190,7 @@ fn owner_tar_slots(n: usize) -> Slots {
 
 fn owner_worlds(max_per_owner: usize) -> Slots {
     Slots::new(
-        "running worlds",
+        "worlds, running or still being deleted",
         max_per_owner,
         tokio::sync::Semaphore::MAX_PERMITS,
     )
@@ -276,6 +281,7 @@ impl AgentdService {
                 owner_import_deadline: limits::IMPORT_RECEIVE_DEADLINE,
                 owner_lists: Slots::new("ListFrames requests in progress", 1, 1),
                 owner_worlds: owner_worlds(limits::DEFAULT_MAX_WORLDS_PER_OWNER),
+                owner_deleting: owner_worlds(limits::DEFAULT_MAX_WORLDS_PER_OWNER),
                 inspect_permits: Arc::new(tokio::sync::Semaphore::new(
                     DEFAULT_MAX_CONCURRENT_INSPECTIONS,
                 )),
@@ -354,11 +360,12 @@ impl AgentdService {
         let inner = Arc::get_mut(&mut self.inner).expect(
             "AgentdService::with_max_worlds_per_owner must be called before cloning the service",
         );
-        inner.owner_worlds = owner_worlds(if n == 0 {
-            tokio::sync::Semaphore::MAX_PERMITS
-        } else {
-            n
-        });
+        let n = match n {
+            0 => tokio::sync::Semaphore::MAX_PERMITS,
+            n => n,
+        };
+        inner.owner_worlds = owner_worlds(n);
+        inner.owner_deleting = owner_worlds(n);
         self
     }
 
@@ -453,7 +460,21 @@ impl AgentdService {
         driver: DriverKind,
         wid: WorldId,
         path: &Path,
+        slot: Option<WorldSlot>,
     ) -> Result<(), BackendError> {
+        // Until its files are deleted, which nobody waits for, it counts among the worlds being
+        // deleted, so that its owner can have a new one at once. If those are too many, it goes on
+        // counting as a world.
+        let mut _until_moved = None;
+        let kept = slot.map(|WorldSlot { owner, slot }| -> KeptUntilDeleted {
+            match self.inner.owner_deleting.take(&owner) {
+                Ok(other) => {
+                    _until_moved = Some(slot);
+                    Box::new(other)
+                }
+                Err(_) => Box::new(slot),
+            }
+        });
         match driver {
             DriverKind::Firecracker => {
                 let disk = self.inner.tree.destroy_world_disk(path);
@@ -461,7 +482,7 @@ impl AgentdService {
                 disk.and(vmem)
             }
             DriverKind::Namespace | DriverKind::Unspecified => {
-                self.inner.tree.destroy_subvolume(path)
+                self.inner.tree.destroy_world_root(path, kept)
             }
         }
     }
@@ -616,7 +637,8 @@ impl AgentdService {
         }
         let live = self.inner.live_worlds.lock().unwrap().remove(&wid);
         if let Some(live) = live {
-            if let Err(e) = self.destroy_world_root(live.driver, wid, &live.rootfs_path) {
+            if let Err(e) = self.destroy_world_root(live.driver, wid, &live.rootfs_path, live.slot)
+            {
                 eprintln!("agentd: destroying rootfs of world {wid} failed: {e}");
             }
             // The gateway went with the sandbox, and has said its last.
@@ -838,6 +860,32 @@ impl AgentdService {
             lost_in_epoch,
             ended_at_ms,
             end_reason,
+            disk_used_bytes: 0,
+            disk_limit_bytes: 0,
+        }
+    }
+
+    /// [`Self::world_to_proto`] with what the world uses of the disk. Not to be called with the
+    /// `meta` lock: a disk may be slow.
+    async fn world_with_disk(&self, rec: &WorldRecord) -> Result<WorldInfo, Status> {
+        let mut info = self.world_to_proto(rec);
+        let (svc, wid) = (self.clone(), rec.world_id);
+        let add = move || {
+            svc.add_disk_use(wid, &mut info);
+            info
+        };
+        tokio::task::spawn_blocking(add)
+            .await
+            .map_err(|e| Status::internal(format!("looking up a world's disk usage: {e}")))
+    }
+
+    /// Fill in the disk usage of a world that runs, and may be gone any moment.
+    fn add_disk_use(&self, wid: WorldId, info: &mut WorldInfo) {
+        let live = self.inner.live_worlds.lock().unwrap();
+        let root = live.get(&wid).map(|w| w.rootfs_path.clone());
+        drop(live);
+        if let Some(Ok(Some(disk))) = root.map(|r| self.inner.tree.world_disk(&r)) {
+            (info.disk_used_bytes, info.disk_limit_bytes) = (disk.used, disk.limit);
         }
     }
 
@@ -1168,6 +1216,7 @@ fn create_world_request_digest(
     egress: &[EgressRoute],
     tls_routes: &[TlsRoute],
     tcp_routes: &[TcpRoute],
+    disk_limit_bytes: u64,
 ) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     hash_str(&mut h, "create_world");
@@ -1200,6 +1249,10 @@ fn create_world_request_digest(
     for r in tcp_routes {
         hash_str(&mut h, &r.host);
         h.update(&r.port.to_le_bytes());
+    }
+    if disk_limit_bytes != 0 {
+        hash_str(&mut h, "disk limit");
+        h.update(&disk_limit_bytes.to_le_bytes());
     }
     *h.finalize().as_bytes()
 }
@@ -1253,6 +1306,19 @@ impl SystemService for AgentdService {
             api_minor: API_MINOR,
             daemon_epoch,
             enabled_drivers: self.inner.sandbox.enabled_drivers(),
+        }))
+    }
+
+    async fn get_pool_status(
+        &self,
+        _: Request<GetPoolStatusRequest>,
+    ) -> Result<Response<GetPoolStatusResponse>, Status> {
+        let s = self.inner.tree.pool_status()?;
+        Ok(Response::new(GetPoolStatusResponse {
+            total_bytes: s.total,
+            free_bytes: s.free,
+            reserve_bytes: s.reserve,
+            accepts_worlds: s.accepts_worlds,
         }))
     }
 }
@@ -1755,6 +1821,7 @@ impl WorldService for AgentdService {
             &req.egress,
             &req.tls_routes,
             &req.tcp_routes,
+            req.disk_limit_bytes,
         );
         self.check_idem_digest(idem.as_ref(), &req.owner, "create_world", full_digest)?;
 
@@ -1773,24 +1840,24 @@ impl WorldService for AgentdService {
         // Durable idempotent replay BEFORE validating driver / creating world. After a daemon
         // restart this returns the original world in its current (`Lost`) state.
         if let Some(ref k) = idem {
-            let meta = self.inner.meta.lock().unwrap();
-            let replayed = meta
+            let replayed = (self.inner.meta.lock().unwrap())
                 .replay_create_world(&meta_req, k)
                 .map_err(map_meta_error)?;
             if let Some(rec) = replayed {
-                let info = self.world_to_proto(&rec);
+                let info = self.world_with_disk(&rec).await?;
                 return Ok(Response::new(CreateWorldResponse { world: Some(info) }));
             }
         }
 
         let slot = match &self.caller {
             Caller::Admin => None,
-            Caller::Bound(owner) => Some(Arc::new(
-                self.inner
-                    .owner_worlds
-                    .take(owner)
-                    .map_err(limits::exhausted)?,
-            )),
+            Caller::Bound(owner) => {
+                let slot = self.inner.owner_worlds.take(owner);
+                Some(WorldSlot {
+                    owner: owner.clone(),
+                    slot: Arc::new(slot.map_err(limits::exhausted)?),
+                })
+            }
         };
 
         // Validate driver is enabled BEFORE calling meta.create_world.
@@ -1806,6 +1873,8 @@ impl WorldService for AgentdService {
             ))
             .into());
         }
+        let disk_limit = self.inner.tree.world_disk_limit(req.disk_limit_bytes)?;
+        self.inner.tree.room(Floor::Reserve)?;
 
         #[cfg(target_os = "linux")]
         let approved =
@@ -1892,7 +1961,7 @@ impl WorldService for AgentdService {
                 DriverKind::Namespace | DriverKind::Unspecified => svc
                     .inner
                     .tree
-                    .create_writable_clone(&base_subvol_path, world_rec.world_id),
+                    .create_writable_clone(&base_subvol_path, world_rec.world_id, disk_limit),
             };
             let rootfs_path = match created {
                 Ok(p) => p,
@@ -1905,7 +1974,7 @@ impl WorldService for AgentdService {
             let vmem_staging = match svc.create_world_vmem(driver, world_rec.world_id) {
                 Ok(v) => v,
                 Err(e) => {
-                    let _ = svc.destroy_world_root(driver, world_rec.world_id, &rootfs_path);
+                    let _ = svc.destroy_world_root(driver, world_rec.world_id, &rootfs_path, slot);
                     abort();
                     return Err(e.into());
                 }
@@ -1924,7 +1993,7 @@ impl WorldService for AgentdService {
                 Ok(e) => e.map(Arc::new),
                 Err(e) => {
                     svc.forget_egress(world_rec.world_id);
-                    let _ = svc.destroy_world_root(driver, world_rec.world_id, &rootfs_path);
+                    let _ = svc.destroy_world_root(driver, world_rec.world_id, &rootfs_path, slot);
                     abort();
                     return Err(
                         BackendError::Internal(format!("creating the audit key: {e}")).into(),
@@ -1954,7 +2023,7 @@ impl WorldService for AgentdService {
                 if egress_status.is_some() {
                     svc.forget_egress(world_rec.world_id);
                 }
-                let _ = svc.destroy_world_root(driver, world_rec.world_id, &rootfs_path);
+                let _ = svc.destroy_world_root(driver, world_rec.world_id, &rootfs_path, slot);
                 abort();
                 return Err(e.into());
             }
@@ -1967,14 +2036,15 @@ impl WorldService for AgentdService {
                     vmem,
                     checkpoint_lock: Arc::default(),
                     cancel: Arc::default(),
-                    _slot: slot,
+                    slot,
                     #[cfg(target_os = "linux")]
                     egress: egress_status,
                 },
             );
             svc.store_idem_digest(idem.as_ref(), "create_world", full_digest);
 
-            let info = svc.world_to_proto(&world_rec);
+            let mut info = svc.world_to_proto(&world_rec);
+            svc.add_disk_use(world_rec.world_id, &mut info);
             Ok(Response::new(CreateWorldResponse { world: Some(info) }))
         })
         .await
@@ -1987,13 +2057,12 @@ impl WorldService for AgentdService {
     ) -> Result<Response<GetWorldResponse>, Status> {
         let req = request.into_inner();
         let wid = parse_world_id(&req.world_id)?;
-        let meta = self.inner.meta.lock().unwrap();
-        let rec = meta
+        let rec = (self.inner.meta.lock().unwrap())
             .world(wid)
             .map_err(map_meta_error)?
             .filter(|w| self.sees(Some(&w.owner)))
             .ok_or_else(|| map_meta_error(aos_meta::MetaError::WorldNotFound(wid)))?;
-        let info = self.world_to_proto(&rec);
+        let info = self.world_with_disk(&rec).await?;
         Ok(Response::new(GetWorldResponse { world: Some(info) }))
     }
 
@@ -2355,6 +2424,8 @@ impl AgentdService {
             .then(|| self.inner.sandbox.vm_world_status(wid))
             .flatten();
 
+        let room = self.inner.tree.room(Floor::Quarter);
+
         let (prepared, target_path, live_rootfs, cancel, newly_created, is_vm, _op, _mark) = {
             let mut meta = self.inner.meta.lock().unwrap();
             Self::check_not_lost(&meta, wid, false)?;
@@ -2392,6 +2463,9 @@ impl AgentdService {
             }
             if !is_vm {
                 self.inner.tree.capture_precheck(&live_rootfs)?;
+            }
+            if !self.is_replay(&meta, idem.as_ref())? {
+                room?;
             }
             let before_ids = self.frames_before(
                 &meta,

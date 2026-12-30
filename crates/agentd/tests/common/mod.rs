@@ -7,7 +7,7 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use agentd::backend::{
     InMemorySandboxBackend, LocalDevTreeBackend, SandboxBackend, SandboxExecRequest,
-    SandboxExecResult, SandboxOutputChunk, SpawnWorldSpec,
+    SandboxExecResult, SandboxOutputChunk, SpawnWorldSpec, TreeBackend,
 };
 use agentd::error::{BackendError, decode_error_detail};
 use agentd::proto::{ErrorCode, IdempotencyKey};
@@ -32,6 +32,18 @@ pub fn open_seeded(
     sandbox: Arc<dyn SandboxBackend>,
     seed: impl FnOnce(&mut MetaEngine),
 ) -> AgentdService {
+    let tree = Arc::new(LocalDevTreeBackend::new(root.join("worlds")));
+    let clock = Arc::new(ManualClock::new(1_760_000_000_000));
+    open_on(root, tree, sandbox, clock, seed)
+}
+
+pub fn open_on(
+    root: &Path,
+    tree: Arc<dyn TreeBackend>,
+    sandbox: Arc<dyn SandboxBackend>,
+    clock: Arc<ManualClock>,
+    seed: impl FnOnce(&mut MetaEngine),
+) -> AgentdService {
     let tmpfs = root.join("tmpfs");
     std::fs::create_dir_all(&tmpfs).unwrap();
     let mut cfg = MetaConfig::new(root.join("meta"), root.join("pool"));
@@ -40,15 +52,11 @@ pub fn open_seeded(
         cfg,
         BootId::parse("33333333-3333-4333-8333-333333333333").unwrap(),
         Box::new(FsArtifactBackend::new(&tmpfs)),
-        Arc::new(ManualClock::new(1_760_000_000_000)),
+        clock,
     )
     .unwrap();
     seed(&mut engine);
-    AgentdService::new(
-        engine,
-        Arc::new(LocalDevTreeBackend::new(root.join("worlds"))),
-        sandbox,
-    )
+    AgentdService::new(engine, tree, sandbox)
 }
 
 pub fn code(e: &Status) -> ErrorCode {

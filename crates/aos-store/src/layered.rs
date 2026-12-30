@@ -15,6 +15,7 @@
 //!
 //! Who uses which layer is kept in memory ([`Layered`]). A layer nobody uses goes to `trash/`.
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -72,6 +73,9 @@ const LAYER_PREFIX: &str = "l-";
 /// Layers from top to bottom.
 type Layers = Arc<[String]>;
 
+/// Whatever is to be dropped once a world's directory is gone from the disk.
+pub type KeptUntilDeleted = Box<dyn Any + Send>;
+
 #[derive(Debug, Default)]
 struct State {
     /// The layers of every frame and world, by the path of its directory in the pool.
@@ -92,7 +96,9 @@ pub struct Layered {
     trashed: Mutex<u64>,
     more_trash: Condvar,
     /// What is to go to `trash/` as soon as there is space for its name there.
-    waiting: Mutex<Vec<PathBuf>>,
+    waiting: Mutex<Vec<(PathBuf, Option<KeptUntilDeleted>)>>,
+    /// By the path in `trash/`.
+    kept: Mutex<HashMap<PathBuf, KeptUntilDeleted>>,
     /// What limits the space of worlds, if anything does.
     projects: Option<Projects>,
 }
@@ -141,6 +147,7 @@ impl Layered {
             trashed: Mutex::default(),
             more_trash: Condvar::new(),
             waiting: Mutex::default(),
+            kept: Mutex::default(),
             projects,
         })
     }
@@ -177,7 +184,7 @@ impl Layered {
             for path in entries(&self.dir(dir))? {
                 let probe = file_name(&path).is_some_and(|n| n.starts_with(PROBE_PREFIX));
                 if dir == STAGING_DIR || probe {
-                    self.trash(&path)?;
+                    self.trash(&path, None)?;
                 }
             }
         }
@@ -208,7 +215,7 @@ impl Layered {
         for layer in entries(&self.dir(LAYERS_DIR))? {
             let used = file_name(&layer).is_some_and(|n| state.users.contains_key(n));
             if !used && !state.keep_all {
-                self.trash(&layer)?;
+                self.trash(&layer, None)?;
             }
         }
         Ok(())
@@ -236,7 +243,7 @@ impl Layered {
                 continue;
             }
             // Left where it is, the next start finds it unused.
-            if let Err(e) = self.trash(&self.dir(LAYERS_DIR).join(l)) {
+            if let Err(e) = self.trash(&self.dir(LAYERS_DIR).join(l), None) {
                 eprintln!("aos-store: warning: layer {l} is not used any more, but: {e}");
             }
         }
@@ -269,10 +276,11 @@ impl Layered {
     }
 
     /// Move the frame or world at `path` out of the way and let go of its layers, at once or as
-    /// soon as there is space for that. There may be no such directory.
-    pub(crate) fn remove(&self, path: &Path) -> Result<()> {
+    /// soon as there is space for that. There may be no such directory. `kept` is dropped when what
+    /// was in it is deleted.
+    pub(crate) fn remove(&self, path: &Path, kept: Option<KeptUntilDeleted>) -> Result<()> {
         let mut state = self.lock();
-        if self.trash(path)?
+        if self.trash(path, kept)?
             && let Some(layers) = state.lists.remove(&self.key(path))
         {
             self.release(&mut state, &layers);
@@ -325,7 +333,7 @@ impl Layered {
         })();
         if let Err(e) = made {
             if !matches!(e, StoreError::AlreadyExists { .. }) {
-                let _ = self.trash(path);
+                let _ = self.trash(path, None);
             }
             return Err(e);
         }
@@ -378,7 +386,7 @@ impl Layered {
 
     /// Give up what [`Self::stage`] made.
     pub(crate) fn discard(&self, name: &str) {
-        if let Err(e) = self.trash(&self.dir(STAGING_DIR).join(name)) {
+        if let Err(e) = self.trash(&self.dir(STAGING_DIR).join(name), None) {
             eprintln!("aos-store: warning: {name} stays in {STAGING_DIR}: {e}");
         }
     }
@@ -425,7 +433,7 @@ impl Layered {
             return Err(e);
         }
         PersistProof::fsync_subvolume(&frame).map_err(|e| {
-            let _ = self.remove(&frame);
+            let _ = self.remove(&frame, None);
             StoreError::io_or_enospc(format!("fsync_subvolume {}", frame.display()), e)
         })
     }
@@ -449,16 +457,32 @@ impl Layered {
 
     /// Move `path` to `trash/`; nothing if it does not exist. `false` if there is no space for that
     /// yet: [`Self::trash_waiting`] tries again.
-    fn trash(&self, path: &Path) -> Result<bool> {
+    fn trash(&self, path: &Path, kept: Option<KeptUntilDeleted>) -> Result<bool> {
         let to = self.dir(TRASH_DIR).join(WorldId::random().to_string());
-        match fs::rename(path, &to) {
+        // Before somebody can find it there and delete it.
+        if let Some(kept) = kept {
+            self.kept().insert(to.clone(), kept);
+        }
+        #[cfg(not(test))]
+        let moved = fs::rename(path, &to);
+        #[cfg(test)]
+        let moved = match crate::test_fault::take_enospc() {
+            true => Err(io::ErrorKind::StorageFull.into()),
+            false => fs::rename(path, &to),
+        };
+        match moved {
             Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.kept().remove(&to);
+                return Ok(true);
+            }
             // Not an error: a full pool has to stay usable, for that is how it gets space again.
             Err(e) if crate::error::is_enospc(&e) => {
-                self.waiting().push(path.to_owned());
+                let kept = self.kept().remove(&to);
+                self.waiting().push((path.to_owned(), kept));
                 return Ok(false);
             }
+            // It takes up space for as long as this process runs, and `kept` says so.
             Err(e) => {
                 let what = format!("moving {} to {TRASH_DIR}", path.display());
                 return Err(StoreError::io_or_enospc(what, e));
@@ -471,15 +495,19 @@ impl Layered {
         Ok(true)
     }
 
-    fn waiting(&self) -> MutexGuard<'_, Vec<PathBuf>> {
+    fn waiting(&self) -> MutexGuard<'_, Vec<(PathBuf, Option<KeptUntilDeleted>)>> {
         self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn kept(&self) -> MutexGuard<'_, HashMap<PathBuf, KeptUntilDeleted>> {
+        self.kept.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Try again to move to `trash/` what there was no space for.
     pub fn trash_waiting(&self) {
         let waiting = std::mem::take(&mut *self.waiting());
-        for path in waiting {
-            if let Err(e) = self.remove(&path) {
+        for (path, kept) in waiting {
+            if let Err(e) = self.remove(&path, kept) {
                 eprintln!("aos-store: warning: {e}");
             }
         }
@@ -524,6 +552,7 @@ impl Layered {
         if let Some((projects, number)) = number {
             projects.give_back(number);
         }
+        self.kept().remove(path);
         Ok(true)
     }
 }

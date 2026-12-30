@@ -24,7 +24,8 @@ use aos_sandbox::{
     SpawnWorldSpec as DriverSpawnSpec, WorldHandle, DEFAULT_CGROUP_SLICE_ROOT,
     DEFAULT_HANDSHAKE_TIMEOUT,
 };
-use aos_store::layered::{MAX_LAYERS, WorldLayers};
+use aos_store::layered::{KeptUntilDeleted, MAX_LAYERS, WorldLayers};
+use aos_store::quota::{DEFAULT_WORLD_DISK_BYTES, DiskUse, MIN_WORLD_DISK_BYTES};
 use aos_store::{
     ExportPatchOptions, OciImportOptions, OciPlanSummary, OciPlatform, PatchFileChange, StoreError,
     TarImportOptions, TreeStore, TreeStoreRecoveryHooks,
@@ -37,6 +38,7 @@ use tokio::sync::mpsc;
 use crate::error::BackendError;
 use crate::materialize::MaterializeSettings;
 use crate::proto::{BoundedOutput, DriverKind, OutputStreamKind};
+use crate::space::{DEFAULT_RESERVE_PERCENT, Floor, PoolSpace, PoolStatus};
 use crate::unpack::UnpackSettings;
 
 /// One validated file change entry in an exported patch.
@@ -207,6 +209,36 @@ pub trait TreeBackend: Send + Sync {
         Ok(ImportInput::Memory(Vec::new()))
     }
 
+    /// `ResourceExhausted` if less than `floor` is left of the pool.
+    fn room(&self, floor: Floor) -> Result<(), BackendError> {
+        let _ = floor;
+        Ok(())
+    }
+
+    /// The space of the pool.
+    fn pool_status(&self) -> Result<PoolStatus, BackendError> {
+        Err(BackendError::FailedPrecondition(
+            "this backend has no pool".into(),
+        ))
+    }
+
+    /// The limit on the space of a world for which `asked` bytes were asked, or 0 for no wish;
+    /// `None` if nothing limits worlds here.
+    fn world_disk_limit(&self, asked: u64) -> Result<Option<u64>, BackendError> {
+        match asked {
+            0 => Ok(None),
+            _ => Err(BackendError::FailedPrecondition(
+                "disk_limit_bytes needs a pool on XFS or ext4 with project quotas".into(),
+            )),
+        }
+    }
+
+    /// What the world at `root` uses, if that is limited.
+    fn world_disk(&self, root: &Path) -> Result<Option<DiskUse>, BackendError> {
+        let _ = root;
+        Ok(None)
+    }
+
     /// Whether imports can run here at all; checked before any data is received.
     fn unpack_precheck(&self) -> Result<(), BackendError> {
         Ok(())
@@ -222,10 +254,12 @@ pub trait TreeBackend: Send + Sync {
     ) -> Result<PersistProof, BackendError>;
 
     /// Create an O(1) writable clone of `base_path` for `world_id` and return the live root path.
+    /// `limit` is what [`Self::world_disk_limit`] returned.
     fn create_writable_clone(
         &self,
         base_path: &Path,
         world_id: WorldId,
+        limit: Option<u64>,
     ) -> Result<PathBuf, BackendError>;
 
     /// The layers that the world whose root [`Self::create_writable_clone`] returned as `root` is
@@ -264,6 +298,17 @@ pub trait TreeBackend: Send + Sync {
 
     /// Destroy a subvolume or writable world root (idempotent on `NotFound`).
     fn destroy_subvolume(&self, path: &Path) -> Result<(), BackendError>;
+
+    /// Destroy the root of a world, or have that done later: `kept` is dropped when its files are
+    /// gone.
+    fn destroy_world_root(
+        &self,
+        path: &Path,
+        kept: Option<KeptUntilDeleted>,
+    ) -> Result<(), BackendError> {
+        let _kept = kept;
+        self.destroy_subvolume(path)
+    }
 
     /// Compute and validate a zero-trust patch bundle from `base_path` to `target_path`.
     /// Every implementation MUST validate all paths through `Untrusted` + `PatchPathValidator`.
@@ -900,6 +945,7 @@ impl TreeBackend for LocalDevTreeBackend {
         &self,
         base_path: &Path,
         world_id: WorldId,
+        _: Option<u64>,
     ) -> Result<PathBuf, BackendError> {
         let dst = self.world_path(world_id);
         let _ = fs::remove_dir_all(&dst);
@@ -1324,6 +1370,8 @@ pub struct TreeStoreBackend {
     unpack: Option<UnpackSettings>,
     materialize: Option<MaterializeSettings>,
     imports_on_disk: bool,
+    space: Arc<PoolSpace>,
+    world_disk_max: u64,
     #[cfg(target_os = "linux")]
     copies: Option<Arc<crate::layers::Copies>>,
 }
@@ -1331,16 +1379,11 @@ pub struct TreeStoreBackend {
 impl TreeStoreBackend {
     /// Construct a production tree backend around an open [`TreeStore`].
     pub fn new(store: TreeStore) -> Self {
-        Self {
+        Self::with_options(
             store,
-            tar_opts: TarImportOptions::default(),
-            patch_opts: ExportPatchOptions::default(),
-            unpack: None,
-            materialize: None,
-            imports_on_disk: false,
-            #[cfg(target_os = "linux")]
-            copies: None,
-        }
+            TarImportOptions::default(),
+            ExportPatchOptions::default(),
+        )
     }
 
     /// Construct with custom tar import and patch export options.
@@ -1350,6 +1393,8 @@ impl TreeStoreBackend {
         patch_opts: ExportPatchOptions,
     ) -> Self {
         Self {
+            space: PoolSpace::new(store.pool_root().to_path_buf(), DEFAULT_RESERVE_PERCENT),
+            world_disk_max: DEFAULT_WORLD_DISK_BYTES,
             store,
             tar_opts,
             patch_opts,
@@ -1373,6 +1418,15 @@ impl TreeStoreBackend {
     #[must_use]
     pub fn with_imports_on_disk(mut self) -> Self {
         self.imports_on_disk = true;
+        self
+    }
+
+    /// Leave `reserve_percent` of the pool to checkpoints, and let no world use more than
+    /// `world_max` bytes, where that can be limited.
+    #[must_use]
+    pub fn with_disk_limits(mut self, reserve_percent: u8, world_max: u64) -> Self {
+        self.space = PoolSpace::new(self.store.pool_root().to_path_buf(), reserve_percent);
+        self.world_disk_max = world_max;
         self
     }
 
@@ -1431,8 +1485,42 @@ impl TreeBackend for TreeStoreBackend {
         Ok(ImportInput::Memory(Vec::new()))
     }
 
+    fn room(&self, floor: Floor) -> Result<(), BackendError> {
+        self.space.check(floor)
+    }
+
+    fn pool_status(&self) -> Result<PoolStatus, BackendError> {
+        self.space.status()
+    }
+
+    fn world_disk_limit(&self, asked: u64) -> Result<Option<u64>, BackendError> {
+        let max = self.world_disk_max;
+        let why = match (self.store.has_disk_limits(), asked) {
+            (false, 0) => return Ok(None),
+            (true, 0) => return Ok(Some(max)),
+            (true, n) if (MIN_WORLD_DISK_BYTES..=max).contains(&n) => return Ok(Some(n)),
+            (true, _) => {
+                return Err(BackendError::InvalidArgument(format!(
+                    "disk_limit_bytes must be 0, or from {MIN_WORLD_DISK_BYTES} to {max}"
+                )));
+            }
+            (false, _) if self.store.layered().is_some() => {
+                "its pool is mounted without project quotas (prjquota)"
+            }
+            (false, _) => "that takes a pool on XFS or ext4",
+        };
+        Err(BackendError::FailedPrecondition(format!(
+            "this agentd cannot limit the disk space of a world: {why}"
+        )))
+    }
+
+    fn world_disk(&self, root: &Path) -> Result<Option<DiskUse>, BackendError> {
+        self.store.world_disk(root).map_err(map_store_error)
+    }
+
     fn unpack_precheck(&self) -> Result<(), BackendError> {
-        self.unpack_settings()?.precheck()
+        self.unpack_settings()?.precheck()?;
+        self.room(Floor::Reserve)
     }
 
     fn import_tar(
@@ -1453,7 +1541,15 @@ impl TreeBackend for TreeStoreBackend {
                     "the production backend takes its tar input from new_tar_input".into(),
                 ));
             };
-            crate::unpack::import_tar(settings, &self.store, target_name, file, &self.tar_opts, cancel)
+            crate::unpack::import_tar(
+                settings,
+                &self.store,
+                &self.space,
+                target_name,
+                file,
+                &self.tar_opts,
+                cancel,
+            )
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -1480,7 +1576,9 @@ impl TreeBackend for TreeStoreBackend {
         let settings = self.unpack_settings()?;
         #[cfg(target_os = "linux")]
         {
-            let s = crate::unpack::start_oci(settings, &self.store, spool, platform, opts, cancel)?;
+            let (store, space) = (&self.store, &self.space);
+            let s =
+                crate::unpack::start_oci(settings, store, space, spool, platform, opts, cancel)?;
             Ok(Box::new(s))
         }
         #[cfg(not(target_os = "linux"))]
@@ -1496,7 +1594,8 @@ impl TreeBackend for TreeStoreBackend {
                 "MaterializeBlock needs a pool on Btrfs".into(),
             ));
         }
-        self.materialize_settings()?.precheck()
+        self.materialize_settings()?.precheck()?;
+        self.room(Floor::Reserve)
     }
 
     fn materialize_block(
@@ -1533,12 +1632,13 @@ impl TreeBackend for TreeStoreBackend {
         &self,
         base_path: &Path,
         world_id: WorldId,
+        limit: Option<u64>,
     ) -> Result<PathBuf, BackendError> {
         let base = self.store.open_subvolume(base_path).map_err(map_store_error)?;
         let target_name = format!("w-{world_id}");
         let clone = self
             .store
-            .create_writable_clone(&base, &target_name)
+            .create_world(&base, &target_name, limit)
             .map_err(map_store_error)?;
         Ok(clone.path().to_path_buf())
     }
@@ -1597,6 +1697,7 @@ impl TreeBackend for TreeStoreBackend {
         let name = target_name(target_path)?;
         Ok(Box::new(copies.capture(
             &self.store,
+            &self.space,
             live_path,
             name,
             owner,
@@ -1606,6 +1707,16 @@ impl TreeBackend for TreeStoreBackend {
 
     fn destroy_subvolume(&self, path: &Path) -> Result<(), BackendError> {
         self.store.destroy_subvolume(path).map_err(map_store_error)
+    }
+
+    fn destroy_world_root(
+        &self,
+        path: &Path,
+        kept: Option<KeptUntilDeleted>,
+    ) -> Result<(), BackendError> {
+        self.store
+            .destroy_world(path, kept)
+            .map_err(map_store_error)
     }
 
     fn create_world_disk(
