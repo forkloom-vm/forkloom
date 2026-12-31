@@ -192,6 +192,15 @@ async fn changes_come_in_order_with_their_contents() {
             ..Default::default()
         });
         assert!(events.contains(&link));
+        // Programs leave these behind. Whether it changed does not matter.
+        let _socket = std::os::unix::net::UnixListener::bind(target.tree.join("w/sock")).unwrap();
+        let e = env.export(request(&base, &target, "/w", &[".git"])).await;
+        let e = e.unwrap_err();
+        assert_eq!(code(&e), ErrorCode::UnsafePatch, "{e:?}");
+        assert!(e.message().contains("\"sock\""), "{e:?}");
+        env.export(request(&base, &target, "/w", &[".git", "sock"]))
+            .await
+            .unwrap();
     }
 }
 

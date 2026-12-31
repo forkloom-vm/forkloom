@@ -1414,6 +1414,7 @@ pub fn map_store_error(err: StoreError) -> BackendError {
     match err {
         StoreError::UnsafeTarEntry { .. }
         | StoreError::PatchValidation(_)
+        | StoreError::DiffError { .. }
         | StoreError::OutsidePool { .. } => BackendError::UnsafePatch(err.to_string()),
         StoreError::NoSpace { .. } | StoreError::PatchTooLarge { .. } => BackendError::ResourceExhausted(err.to_string()),
         StoreError::InvalidName { .. }
@@ -1435,7 +1436,6 @@ pub fn map_store_error(err: StoreError) -> BackendError {
         | StoreError::MountInfoCheckFailed { .. }
         | StoreError::AlreadyExists { .. }
         | StoreError::NotFound { .. }
-        | StoreError::DiffError { .. }
         | StoreError::Io { .. } => BackendError::Internal(err.to_string()),
     }
 }

@@ -516,7 +516,7 @@ python3 -m venv ~/work/forkloom-vm/venv
    - **结果**：每处改动的路径、种类、可执行位、链接目标与原样的内容，先删除后写入，各按路径排序。应用的步骤写在 proto 与两个 SDK 的 README 里。空目录、属主、时间与可执行位以外的权限不在结果里。
    - **`directory`**：只比较这个目录，外面的内容不打开，也不计入上限。须是规范的绝对路径（末尾没有 `/`），不能在 `.git` 里面。只在一帧里有，就都是新增或删除；两帧都没有返回 `FILE_NOT_FOUND`；它或上级是链接或文件返回 `FILE_REFUSED`。
    - **`exclude`**：至多 256 条，区分大小写，没有通配符。`.git` 这样的名字在任何深度略去；`/build/out` 是相对 `directory` 的确切位置。略去的路径全部列出，并给出每条规则略去的数目，包括 0。**略去的内容有没有改动，没有人看过。**
-   - **要么全部，要么没有**：沿用 `PatchPathValidator`。没有排除的 `.git` 有改动、新链接是绝对路径、指向目录之外或指向略去的位置，或者名字在 Windows 上不能用，都返回 `UNSAFE_PATCH` 并指出路径。有排除规则时，Windows 会当成同一个文件的其他写法（大小写、末尾的点或空格、`NODE_M~1` 这样的短名）也拒绝。
+   - **要么全部，要么没有**：沿用 `PatchPathValidator`。没有排除的 `.git` 有改动、新链接是绝对路径、指向目录之外或指向略去的位置，或者名字在 Windows 上不能用，都返回 `UNSAFE_PATCH` 并指出路径。目录里有套接字、FIFO、设备或不是 UTF-8 的名字时也一样，不管有没有改动（`ExportPatch` 也是，以前是 `INTERNAL`）。有排除规则时，Windows 会当成同一个文件的其他写法（大小写、末尾的点或空格、`NODE_M~1` 这样的短名）也拒绝。
    - **仍然存在的限制**：在 K8s 上 `agentd` 读不了镜像里属于其他用户的私有文件，所以导出 Debian 镜像的整个根目录会失败（`FILE_REFUSED`，`ExportPatch` 也是，以前是 `INTERNAL`）；指定目录或排除它们即可。Firecracker 的盘帧返回 `DRIVER_UNAVAILABLE`，请用 `ExportPatch`。
    - **验证**：`aos-types` 与 `aos-store` 的测试，其中用随机的树反复导出、应用再比较；`agentd` 的 `changes` 与 `owners` 测试；`linux_cold_fork_e2e` 的 `changes` 模块（三种池，World 里真实的 `git commit`，K8s 上的那几项权限）与 `owners` 里的内存测试；两个 SDK 的测试。
 

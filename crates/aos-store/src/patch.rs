@@ -558,8 +558,9 @@ fn open_tree(root: &Path, directory: &str) -> Result<Option<TreeRoot>> {
 }
 
 /// The leaves of the tree under `root_fd`, except for what `exclude` leaves out: that is not even
-/// looked at, and only listed in `left_out`, with the index of the rule. The depth of the tree is up to whoever wrote it, so this walks with an
-/// explicit stack of relative directory paths and keeps one directory open at a time.
+/// looked at, and only listed in `left_out`, with the index of the rule. The depth of the tree is up
+/// to whoever wrote it, so this walks with an explicit stack of relative directory paths and keeps
+/// one directory open at a time.
 #[cfg(target_os = "linux")]
 fn scan_tree(
     root_fd: &TreeRoot,

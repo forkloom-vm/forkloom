@@ -229,11 +229,13 @@ service FrameService {
   //
   // The changes were checked together: paths and new symlinks stay inside the directory, names work
   // on Linux, macOS and Windows, nothing is in .git. If one of them does not, the call fails with
-  // UNSAFE_PATCH, and the error names it: exclude it, or choose another directory.
+  // UNSAFE_PATCH, and the error names it: exclude it, or choose another directory. So it does if
+  // there is a socket, a FIFO, a device or a name that is not UTF-8, changed or not.
   //
   // To apply them to a copy of the directory as it is in the base frame, go through them in the
   // order they come, never following a symlink:
-  //   1. DELETE: remove the file or symlink, and then every directory above it that is empty now.
+  //   1. DELETE: remove the file or symlink, and then every directory above it that is empty now, up
+  //      to the copy itself, which stays.
   //   2. ADD, MODIFY: make the directories above it. If there is a file or symlink, remove it first;
   //      if there is a directory that holds nothing but directories, remove that. If the directory
   //      holds anything else, that is something that was left out here: a conflict.
