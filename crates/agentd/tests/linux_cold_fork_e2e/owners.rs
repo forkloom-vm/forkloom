@@ -507,26 +507,24 @@ async fn live_owners_at_every_limit_fit_into_the_memory_kept_for_agentd() {
     let target = checkpoint(c, &w).await;
 
     // Those of the changes. As much is left out as two trees can hold, and nothing twice: each
-    // directory has files with all the names that a request can exclude.
-    let w = world(c, &import(c, small.clone()).await).await;
+    // directory has files with all the names that a request can exclude. They are links to the
+    // first 256, since small pools have no room for as many files.
     let names: Vec<_> = (0..256).map(|i| format!("{}{i}", "n".repeat(80))).collect();
-    let deep = format!(
-        "i=0; while [ $i -lt {} ]; do /bin/mkdir -p /a/x/$i; j=0; while [ $j -lt 256 ]; do \
-         : > /a/x/$i/{}$j; j=$((j+1)); done; i=$((i+1)); done",
-        MAX_PATCH_TREE_ENTRIES / 258,
-        "n".repeat(80)
-    );
-    done(c, sh(&w, &deep)).await;
-    let changes_base = checkpoint(c, &w).await;
-    done(
-        c,
-        sh(
-            &w,
-            &format!("/bin/busybox mv /a/x /a/y; {write}; /bin/busybox mv /big /a/big"),
-        ),
-    )
-    .await;
-    let changes_target = checkpoint(c, &w).await;
+    let changes_frame = async |dir: &str, more: &str| {
+        let w = world(c, &import(c, small.clone()).await).await;
+        let deep = format!(
+            "set -e; /bin/mkdir -p {dir}/0; cd {dir}; j=0; while [ $j -lt 256 ]; do : > 0/{}$j; \
+             j=$((j+1)); done; i=1; while [ $i -lt {} ]; do /bin/mkdir $i; \
+             /bin/busybox ln 0/* $i; i=$((i+1)); done; {more}",
+            "n".repeat(80),
+            MAX_PATCH_TREE_ENTRIES / 258
+        );
+        done(c, sh(&w, &deep)).await;
+        checkpoint(c, &w).await
+    };
+    let changes_base = changes_frame("/a/x", "true").await;
+    let write = format!("{write}; /bin/busybox mv /big /a/big");
+    let changes_target = changes_frame("/a/y", &write).await;
 
     // a: commands that wait for their turn, each with a request of almost the largest size.
     let mut held = tokio::task::JoinSet::new();
