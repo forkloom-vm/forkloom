@@ -1616,10 +1616,17 @@ fn what_does_not_belong_into_an_upload_ends_the_connection() {
                 .write_frame(&mut wire, &RequestEnvelope::new(r.0, r.1))
                 .unwrap();
         }
-        let mut server = AgentServer::new(MockBackend::new());
+        let (mut server, mut sent) = (AgentServer::new(MockBackend::new()), Vec::new());
         server
-            .serve_connection(&mut Cursor::new(wire), &mut Vec::new())
+            .serve_connection(&mut Cursor::new(wire), &mut sent)
             .unwrap_err();
+        // For what was good, and not for more.
+        let mut asked = Vec::new();
+        for _ in 0..2 {
+            let need = ResponseEnvelope::new(7, GuestResponse::Need);
+            codec.write_frame(&mut asked, &need).unwrap();
+        }
+        assert_eq!(sent, asked);
     }
     // The host went away.
     let mut wire = Vec::new();

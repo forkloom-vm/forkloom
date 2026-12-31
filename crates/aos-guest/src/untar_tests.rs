@@ -297,6 +297,22 @@ fn directories_get_their_permissions_at_the_end() {
     check(&d);
 }
 
+/// Nor does the agent remember more of them than it has memory for.
+#[test]
+fn only_so_many_directories_get_their_permissions_at_the_end() {
+    let d = Dir::new();
+    let deep = format!("{}/", "d".repeat(250)).repeat(15);
+    let n = MAX_LATER_BYTES / deep.len();
+    let all = (0..n).flat_map(|i| [pax(&[("path", &format!("{deep}{i}"))]), dir("x", 0)]);
+    let e = unpack(&d, &all.collect::<Vec<_>>()).unwrap_err();
+    assert_eq!(e.code, ErrorCode::FileRefused, "{e:?}");
+    let made = d.names(&deep);
+    assert!(made.len() < n, "{}", made.len());
+    for name in made {
+        assert_eq!(d.mode(&format!("{deep}{name}")), 0);
+    }
+}
+
 #[test]
 fn permissions_go_to_the_directory_that_was_made() {
     for link_away in [true, false] {
@@ -432,6 +448,7 @@ fn extension_headers_are_read() {
     for bad in [
         vec![pax(&[("path", &too_long)]), file("f", b"")],
         vec![entry(b'L', "", 0, "", too_long.as_bytes()), file("f", b"")],
+        vec![pax(&[("comment", &too_long)]), file("f", b"")],
         vec![pax(&[("path", &deep)]), file("f", b"")],
         vec![pax(&[("path", "../x")]), file("f", b"")],
         vec![entry(b'L', "", 0, "", b"/x\0"), file("f", b"")],

@@ -4,9 +4,10 @@ use std::os::unix::fs::symlink;
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use super::*;
+use crate::linux_sys::RESOLVE_BENEATH;
 
 /// An empty directory, removed with everything in it.
 pub(crate) struct Dir(PathBuf);
@@ -368,6 +369,30 @@ fn a_large_directory_is_listed() {
     let (all, n) = pages(&d.at("."), 1000);
     assert_eq!((all.len(), n), (10_000, 10));
     assert!(all.is_sorted_by(|a, b| a.name.0 < b.name.0));
+}
+
+/// The kernel gives up on a `..` below a directory while anything is renamed.
+#[test]
+fn renames_do_not_get_in_the_way_of_a_path() {
+    let d = Dir::new();
+    fs::create_dir_all(d.at("a/b")).unwrap();
+    fs::write(d.at("f"), b"1").unwrap();
+    fs::write(d.at("old"), b"1").unwrap();
+    let root = OwnedFd::from(File::open(d.at(".")).unwrap());
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            while !stop.load(Ordering::Relaxed) {
+                fs::rename(d.at("old"), d.at("new")).unwrap();
+                fs::rename(d.at("new"), d.at("old")).unwrap();
+            }
+        });
+        let flags = libc::O_PATH;
+        let open = |_| open_at(Some(&root), b"a/b/../../f", flags, RESOLVE_BENEATH).err();
+        let failed: Vec<_> = (0..100_000).filter_map(open).collect();
+        stop.store(true, Ordering::Relaxed);
+        assert!(failed.is_empty(), "{failed:?}");
+    });
 }
 
 #[test]
