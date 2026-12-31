@@ -813,7 +813,8 @@ impl SmallPool {
 
 impl Drop for SmallPool {
     fn drop(&mut self) {
-        let _ = Command::new("umount").arg(&self.0).status();
+        // Lazily: a process that another test starts just now can hold a file here open.
+        let _ = Command::new("umount").arg("-l").arg(&self.0).status();
     }
 }
 

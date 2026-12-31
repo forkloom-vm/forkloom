@@ -305,6 +305,21 @@ async fn a_full_pool_takes_no_new_worlds_and_then_no_checkpoints() {
     assert_eq!(env.pool.limits.lock().unwrap().len(), 1, "it was begun");
     let merges = env.pool.merges.load(Ordering::Relaxed);
     assert_eq!(merges, 1, "it waited for layers to be merged");
+    // Nor does a world wait that cannot have the routes it asks for.
+    #[cfg(target_os = "linux")]
+    {
+        env.left(Some(Floor::Reserve));
+        let req = CreateWorldRequest {
+            base_frame_id: env.base[0].clone(),
+            lease_ttl_ms: 60_000,
+            idempotency_key: key("", "routes"),
+            egress: vec![EgressRoute::default()],
+            ..Default::default()
+        };
+        alice.create_world(Request::new(req)).await.unwrap_err();
+        assert_eq!(env.pool.merges.load(Ordering::Relaxed), 1);
+    }
+    env.left(Some(Floor::Quarter));
     // The world there is, and what is known already.
     let again = create(&alice, &env.base[0], "w", 0).await.unwrap();
     assert_eq!(again, w);
