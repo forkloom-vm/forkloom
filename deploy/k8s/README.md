@@ -83,6 +83,16 @@ On Btrfs nothing limits a single world.
 
 `aos world write` and `aos world unpack` (`write_file` and `unpack_tar` in the SDKs) take what `--max-import-mib` allows, 256 MiB by default. More than 512 KiB waits in the pool until the world has it, so an upload needs its size once more for a while, and is refused when the pool is down to its reserve. Each owner can have two such uploads at a time, all owners together 32.
 
+### Taking changes out of a frame
+
+`agentd` has few capabilities, so it cannot read files of an image that belong to another user and are private, or files that not even their owner may read. A Debian image has some below `/var`. `aos frame patch` always compares everything and fails there. `aos frame changes` (`export_changes` in the SDKs) fails, too, unless it is told which directory to compare or to leave them out:
+
+```bash
+aos frame changes FRAME --directory /workspace/repo --exclude .git --exclude node_modules
+```
+
+What worlds write into such a directory can be read, as long as its permissions let its owner read it. All owners together can have one comparison at a time; another is refused with `RESOURCE_EXHAUSTED` and can be tried again.
+
 ### Why the systemd setting
 
 The kernel ends a process of a sandbox that uses more memory than it may, and nothing else. But recent versions of runc (seen with 1.6.0; the change is also in 1.4.4 and 1.5.2) with systemd 253 to 258 (Ubuntu 24.04 has 255) then have systemd stop the whole container: one sandbox would end `agentd` and every other sandbox on the node. This is [a known bug](https://github.com/opencontainers/cgroups/issues/112).
@@ -258,6 +268,7 @@ kubectl -n forkloom-system delete pod -l app.kubernetes.io/name=forkloom-agentd 
 | Client Pod waits, `FailedMount ... /run/forkloom/owners/...` | The namespace is not in `owners.yaml`, or `agentd` does not run on this node |
 | `OWNER_MISMATCH` | The request names another owner; for `aos` set `FORKLOOM_OWNER` |
 | `no memory for another world or import` | All memory is given out |
+| `... cannot be read here` | [`agentd` may not read this file of the frame](#taking-changes-out-of-a-frame) |
 | `... is not allowed for this owner` | `egress.yaml` does not list this name with this port in the owner's `upstreams`; a wildcard there is not for names in `private_upstreams` or `upstream_addresses`, nor for those of shared platforms |
 | `... is not allowed for this owner over plain TCP` | The same for `tcp_upstreams` |
 | `the administrator's egress configuration is not valid` | There is no Secret `forkloom-egress`, or a mistake in it; `agentd`'s log says which |

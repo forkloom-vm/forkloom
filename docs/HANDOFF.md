@@ -1,6 +1,6 @@
 # 跨设备研发交接与进度基线（Handoff & Progress State）
 
-> **最新同步状态**：当前版本 **`v0.2.0`**（Rust crate `0.2.0-alpha.0`，Python `forkloom-vm` `0.2.0a0`，TypeScript `@forkloom-vm/sdk` `0.2.0-alpha.0`；接口版本 `api_minor = 6`）。`v0.2.0` 首次发布 Firecracker World，包含 Phase 2 的 S1–S5：块镜像物化与冷启动（第二节第 9 项）、Durable 快照与恢复（第 10 项）、Volatile 快照与恢复（第 11 项）、Inspector VM 与盘帧的 `ExportPatch`（第 12 项）、经 `vsock` 的 L1 出网网关（第 13 项）。**它不是 `v0.5` 里程碑**：tap 网卡、`nftables` 与白名单 DNS（L3）、预取器与裸金属校准尚未完成。**从 `v0.1.2` 升级的注意事项**：生产后端每台主机只能运行一个 `agentd`（`--host-lock`）；上次运行留下的 cgroup 在 `--stale-kill-timeout-secs` 内清不空时，`agentd` 拒绝启动；生产后端不再创建 `--tmpfs-dir`，由运维挂载，未通过校验时只禁用 Volatile 快照；树帧的 `ExportPatch` 要求两帧属于同一属主，并对条目数、路径字节与符号链接展开设了上限（第 12 项末尾）；Firecracker World 另需固定摘要的客体内核、initramfs、`mke2fs` 与 Firecracker/jailer v1.18.0（第 9 项）。**请勿再使用 `v0.1.0`**，它有已知的隔离与控制面问题，包括 P0，`v0.1.1` 起已修复（第二节第 7 项）。各批代码经外部评审通过后合入，并在 WSL2（`wsl -d Forkloom-Dev`，Ubuntu 24.04，Linux `6.18.58.1-WSL2`）完成实机验证。`main` 上在 `v0.2.0` 之后增加了七项，均未发布：L3 网络（`--fc-net` 与按域名放行 TLS，第二节第 14 项）、每个属主一个套接字（第 15 项，`api_minor = 8`，**元数据升为版本 2，不能降级**）、在 Kubernetes 上部署（第 16 项，只支持 Namespace World）、Namespace World 的 TLS 路由（第 17 项）、它的 HTTP 路由与出网代理（第 18 项）、裸 TCP 与通配域名（第 19 项，`api_minor = 9`）、没有 Btrfs 的存储池与磁盘限额（第 20 项，`api_minor = 10`）；里程碑仍是 **Phase 2 — Firecracker Live Hot-Fork Engine（`v0.5`）**，设计取舍见 `ARCHITECTURE_V2.md` 第九节。
+> **最新同步状态**：当前版本 **`v0.2.0`**（Rust crate `0.2.0-alpha.0`，Python `forkloom-vm` `0.2.0a0`，TypeScript `@forkloom-vm/sdk` `0.2.0-alpha.0`；接口版本 `api_minor = 6`）。`v0.2.0` 首次发布 Firecracker World，包含 Phase 2 的 S1–S5：块镜像物化与冷启动（第二节第 9 项）、Durable 快照与恢复（第 10 项）、Volatile 快照与恢复（第 11 项）、Inspector VM 与盘帧的 `ExportPatch`（第 12 项）、经 `vsock` 的 L1 出网网关（第 13 项）。**它不是 `v0.5` 里程碑**：tap 网卡、`nftables` 与白名单 DNS（L3）、预取器与裸金属校准尚未完成。**从 `v0.1.2` 升级的注意事项**：生产后端每台主机只能运行一个 `agentd`（`--host-lock`）；上次运行留下的 cgroup 在 `--stale-kill-timeout-secs` 内清不空时，`agentd` 拒绝启动；生产后端不再创建 `--tmpfs-dir`，由运维挂载，未通过校验时只禁用 Volatile 快照；树帧的 `ExportPatch` 要求两帧属于同一属主，并对条目数、路径字节与符号链接展开设了上限（第 12 项末尾）；Firecracker World 另需固定摘要的客体内核、initramfs、`mke2fs` 与 Firecracker/jailer v1.18.0（第 9 项）。**请勿再使用 `v0.1.0`**，它有已知的隔离与控制面问题，包括 P0，`v0.1.1` 起已修复（第二节第 7 项）。各批代码经外部评审通过后合入，并在 WSL2（`wsl -d Forkloom-Dev`，Ubuntu 24.04，Linux `6.18.58.1-WSL2`）完成实机验证。`main` 上在 `v0.2.0` 之后增加了九项，均未发布：L3 网络（`--fc-net` 与按域名放行 TLS，第二节第 14 项）、每个属主一个套接字（第 15 项，`api_minor = 8`，**元数据升为版本 2，不能降级**）、在 Kubernetes 上部署（第 16 项，只支持 Namespace World）、Namespace World 的 TLS 路由（第 17 项）、它的 HTTP 路由与出网代理（第 18 项）、裸 TCP 与通配域名（第 19 项，`api_minor = 9`）、没有 Btrfs 的存储池与磁盘限额（第 20 项，`api_minor = 10`）、文件进出运行中的 World（第 21 项，`api_minor = 11`）、可以应用的改动导出（第 22 项，`api_minor = 12`）；里程碑仍是 **Phase 2 — Firecracker Live Hot-Fork Engine（`v0.5`）**，设计取舍见 `ARCHITECTURE_V2.md` 第九节。
 
 ---
 
@@ -416,7 +416,7 @@ python3 -m venv ~/work/forkloom-vm/venv
      - 16 个运行中的 World（`--max-worlds-per-owner`，`0` 为不限），从创建到确实清理完都算；
      - `ImportTar` 与 `MaterializeBlock` 合计：全部属主同时 `--max-concurrent-tar-imports`（4）个，一个属主至多占一半；`ImportOci`：全部属主 2 个，每个属主 1 个。数据须在 600 秒内发完，超过返回 `DEADLINE_EXCEEDED`。管理套接字另有自己的名额；
      - `ListFrames` 全部属主轮流执行，每个属主至多一个在排队；
-     - 全部属主合计同时一个 `ExportPatch`：变更文件内容与 diff 各 64 MiB，两棵树各 30 万个条目，答复须在 60 秒内读完。
+     - 全部属主合计同时一个 `ExportPatch` 或 `ExportChanges`：变更文件内容与 diff 各 64 MiB，两棵树各 30 万个条目，答复须在 60 秒内读完。
    - **经管理套接字也能看到的变化**：不同属主的同名时间线不再冲突（以前是 `OWNER_MISMATCH`），用错属主删除时间线得到"不存在"；补丁超过大小限制，对所有调用者都返回 `RESOURCE_EXHAUSTED`（以前是 `INTERNAL`）；`api_minor` 为 8。
    - **内存**：所有上限同时打满时，`agentd` 自身的内存低于为它保留的 1024 MiB；（`live_owners_at_every_limit_fit_into_the_memory_kept_for_agentd`）。被攻破的沙箱发回超大回复也已计入：超过该请求应有大小的回复会被拒收。管理套接字的请求不在其内。
    - **属主之间仍会互相影响**：连接、请求、导入与导出的总名额由全部属主共用，几个属主合起来可以占满，其他属主会收到 `RESOURCE_EXHAUSTED`，稍后重试即可；导入的名额最多被占 600 秒加上处理时间。
@@ -510,6 +510,15 @@ python3 -m venv ~/work/forkloom-vm/venv
    - **需要新的 `aos-guest`**：镜像或 initramfs 里的较旧时返回 `DRIVER_UNAVAILABLE`，World 不受影响。Firecracker 须重建 initramfs。
    - **修正**：客户端取消请求时，gRPC 库告诉服务端的是"数据已经发完"。上传、`ImportTar` 与 `ImportOci` 现在不会再把只收到一半的数据当成完整的。
    - **验证**：`aos-guest` 与 `aos-sandbox` 的单元测试；`agentd` 的 `files`、`caller` 与 `disk` 测试；`linux_cold_fork_e2e` 的 `files` 模块（三种池、Firecracker、命令行）与 `owners` 里的内存测试；两个 SDK 的测试。
+
+22. **两帧之间可以应用的改动（R-049 设计，R-051 实现，`api_minor = 12`）**：
+   - **接口**：`FrameService.ExportChanges`，服务端流；Python `export_changes`，TypeScript `exportChanges`，都一次收齐再返回，没收完整就报错；命令行 `aos frame changes` 只列出路径。`ExportPatch` 不变，它给人看，不能拿来应用：文本 diff 里没有二进制内容。
+   - **结果**：每处改动的路径、种类、可执行位、链接目标与原样的内容，先删除后写入，各按路径排序。应用的步骤写在 proto 与两个 SDK 的 README 里。空目录、属主、时间与可执行位以外的权限不在结果里。
+   - **`directory`**：只比较这个目录，外面的内容不打开，也不计入上限。须是规范的绝对路径（末尾没有 `/`），不能在 `.git` 里面。只在一帧里有，就都是新增或删除；两帧都没有返回 `FILE_NOT_FOUND`；它或上级是链接或文件返回 `FILE_REFUSED`。
+   - **`exclude`**：至多 256 条，区分大小写，没有通配符。`.git` 这样的名字在任何深度略去；`/build/out` 是相对 `directory` 的确切位置。略去的路径全部列出，并给出每条规则略去的数目，包括 0。**略去的内容有没有改动，没有人看过。**
+   - **要么全部，要么没有**：沿用 `PatchPathValidator`。没有排除的 `.git` 有改动、新链接是绝对路径、指向目录之外或指向略去的位置，或者名字在 Windows 上不能用，都返回 `UNSAFE_PATCH` 并指出路径。有排除规则时，Windows 会当成同一个文件的其他写法（大小写、末尾的点或空格、`NODE_M~1` 这样的短名）也拒绝。
+   - **仍然存在的限制**：在 K8s 上 `agentd` 读不了镜像里属于其他用户的私有文件，所以导出 Debian 镜像的整个根目录会失败（`FILE_REFUSED`，`ExportPatch` 也是，以前是 `INTERNAL`）；指定目录或排除它们即可。Firecracker 的盘帧返回 `DRIVER_UNAVAILABLE`，请用 `ExportPatch`。
+   - **验证**：`aos-types` 与 `aos-store` 的测试，其中用随机的树反复导出、应用再比较；`agentd` 的 `changes` 与 `owners` 测试；`linux_cold_fork_e2e` 的 `changes` 模块（三种池，World 里真实的 `git commit`，K8s 上的那几项权限）与 `owners` 里的内存测试；两个 SDK 的测试。
 
 ## 三、下一阶段任务清单（Next：Phase 2 — Firecracker Live Hot-Fork Engine `v0.5`）
 
