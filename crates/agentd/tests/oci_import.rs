@@ -439,17 +439,24 @@ async fn the_dev_backend_does_not_offer_import_oci() {
     conn.close().await;
 }
 
-/// Start an import that sends its header and half an archive, then waits.
+/// Start an import that sends its header and half an archive, or all of it, then waits.
 fn open_import(
     client: &FrameServiceClient<Channel>,
     owner: &str,
+    whole: bool,
 ) -> (
     tokio::sync::mpsc::Sender<ImportOciRequest>,
     tokio::task::JoinHandle<Result<tonic::Response<ImportOciResponse>, Status>>,
 ) {
-    let (tx, rx) = tokio::sync::mpsc::channel(4);
     let archive = image("slow").build().archive;
-    for m in messages(header(owner), &archive[..archive.len() / 2]) {
+    let len = if whole {
+        archive.len()
+    } else {
+        archive.len() / 2
+    };
+    let msgs = messages(header(owner), &archive[..len]);
+    let (tx, rx) = tokio::sync::mpsc::channel(msgs.len());
+    for m in msgs {
         tx.try_send(m).unwrap();
     }
     let mut client = client.clone();
@@ -469,7 +476,7 @@ async fn a_second_import_is_refused_while_one_is_running() {
     let env = Env::new("concurrent");
     let svc = env.service();
     let mut conn = connect(&svc).await;
-    let (tx, first) = open_import(&conn.client, "fay");
+    let (tx, first) = open_import(&conn.client, "fay", false);
     tokio::time::sleep(Duration::from_millis(300)).await;
 
     let e = import(&mut conn.client, header("gil"), &tampered()).await.unwrap_err();
@@ -492,7 +499,7 @@ async fn a_client_that_disconnects_mid_stream_leaves_nothing_behind() {
     let env = Env::new("disconnect");
     let svc = env.service();
     let mut conn = connect(&svc).await;
-    let (tx, first) = open_import(&conn.client, "hal");
+    let (tx, first) = open_import(&conn.client, "hal", false);
     tokio::time::sleep(Duration::from_millis(300)).await;
     first.abort();
     drop(tx);
@@ -510,6 +517,13 @@ async fn a_client_that_disconnects_mid_stream_leaves_nothing_behind() {
     let e = last.expect("the permit was never released");
     assert_eq!(e.code(), Code::InvalidArgument, "{e:?}");
     assert!(frames(&mut conn.client, "hal").await.is_empty());
+
+    // One that has sent everything but has not said so.
+    let (_tx, call) = open_import(&conn.client, "jim", true);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    call.abort();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(frames(&mut conn.client, "jim").await.is_empty());
     env.assert_no_leftovers();
     conn.close().await;
 }

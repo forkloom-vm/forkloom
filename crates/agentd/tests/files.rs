@@ -19,6 +19,7 @@ use aos_meta::{ManualClock, MetaEngine};
 use common::{Unruly, code, connect, connect_over, key, open_on, recover};
 use tokio::io::{copy_bidirectional, duplex};
 use tokio::sync::mpsc;
+use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::Channel;
 use tonic::{Code, Status};
@@ -593,6 +594,31 @@ async fn an_upload_that_does_not_end_writes_nothing() {
     assert_eq!(env.sandbox.files.load(Ordering::SeqCst), 0);
     let e = env.read_at("/f", 0).await.unwrap_err();
     assert_eq!(code(&e), ErrorCode::FileNotFound);
+}
+
+/// Nor does an import of which everything was sent, but not that this was all.
+#[tokio::test]
+async fn an_import_that_is_cancelled_makes_no_frame() {
+    let env = Env::new().await;
+    let mut client = FrameServiceClient::new(connect(&env.svc.bound_to("bob")).await);
+    let tar = build_ustar_archive(&[("f", b"1".as_slice())]);
+    use import_tar_request::Chunk;
+    let msgs = [Chunk::Header(ImportTarHeader::default()), Chunk::Data(tar)];
+    let msgs = msgs.map(|c| ImportTarRequest { chunk: Some(c) });
+    let mut other = client.clone();
+    let call = tokio::spawn(async move {
+        let msgs = tokio_stream::iter(msgs).chain(tokio_stream::pending());
+        other.import_tar(msgs).await
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    call.abort();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let req = ListFramesRequest {
+        include_non_committed: true,
+        ..Default::default()
+    };
+    let frames = client.list_frames(req).await.unwrap().into_inner().frames;
+    assert!(frames.is_empty(), "{frames:?}");
 }
 
 #[tokio::test]

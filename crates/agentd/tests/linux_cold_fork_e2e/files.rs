@@ -343,6 +343,58 @@ async fn live_firecracker_files_go_in_and_out() {
     assert_eq!(w.read("/srv/f").await.unwrap(), b"unpacked");
 }
 
+/// Wait until the guest has some of what is written to a file in `/`.
+async fn begun(h: &E2eHarness, w: &World) {
+    let world = h
+        .pool_dir
+        .join("worlds")
+        .join(format!("w-{}", w.w.world_id));
+    // On a pool of layers, what the world changed is in a directory of its own.
+    let up = world.join("up");
+    let dir = if up.is_dir() { up } else { world };
+    let temporary = || {
+        let mut names = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name());
+        names.any(|n| n.to_string_lossy().starts_with(".aos-"))
+    };
+    while !temporary() {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+/// A frame has a file that is being written as a whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn live_a_checkpoint_waits_for_a_file_that_is_written() {
+    let Some(mut h) = E2eHarness::new() else {
+        return;
+    };
+    let agentd = PathBuf::from(env!("CARGO_BIN_EXE_agentd"));
+    start_with(&mut h, &agentd, &["alice"], &[]);
+    let c = connect(socket_of(&h, "alice")).await;
+    let base = import(&c, fs::read(prepare_clean_rootfs_tar(&h.base_dir)).unwrap()).await;
+    let w = World {
+        w: world(&c, &base).await,
+        c,
+    };
+    let big = noise(100 * MIB);
+    let frame = async {
+        begun(&h, &w).await;
+        checkpoint(&w.c, &w.w).await
+    };
+    let (written, frame) = tokio::join!(w.write("/big", &big), frame);
+    written.unwrap();
+    let next = World {
+        w: world(&w.c, &frame).await,
+        c: w.c.clone(),
+    };
+    let names = next.names("/").await.unwrap();
+    assert!(!names.iter().any(|n| n.starts_with(".aos-")), "{names:?}");
+    next.sh(&format!(
+        "test $(/bin/busybox stat -c %s /big) = {}",
+        big.len()
+    ))
+    .await;
+}
+
 /// Ending a world does not wait for what is written into it.
 #[tokio::test(flavor = "multi_thread")]
 async fn live_a_world_ends_while_it_is_written_to() {
@@ -365,24 +417,7 @@ async fn live_a_world_ends_while_it_is_written_to() {
         ..Default::default()
     };
     let end = async {
-        // Once the guest has some of it.
-        let world = h
-            .pool_dir
-            .join("worlds")
-            .join(format!("w-{}", w.w.world_id));
-        // On a pool of layers, what the world changed is in a directory of its own.
-        let up = world.join("up");
-        let dir = if up.is_dir() { up } else { world };
-        let begun = || {
-            let names = fs::read_dir(&dir).unwrap().map(|e| e.unwrap());
-            names
-                .filter(|e| e.file_name().to_string_lossy().starts_with(".aos-"))
-                .count()
-                > 0
-        };
-        while !begun() {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
+        begun(&h, &w).await;
         other.destroy_world(destroy).await.unwrap();
     };
     let (written, ()) = tokio::join!(w.write("/big", &big), end);
