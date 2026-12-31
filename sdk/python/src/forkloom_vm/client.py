@@ -22,6 +22,8 @@ from .types import (
     DEFAULT_CLIENT_NAME,
     SUPPORTED_API_MAJOR,
     FencingTokenInput,
+    FrameChange,
+    FrameChanges,
     fencing_token as make_fencing_token,
     normalize_target,
 )
@@ -520,6 +522,82 @@ class ForkloomClient:
             return self._frames.ExportPatch(req, timeout=self._effective_timeout(timeout))
         except grpc.RpcError as exc:
             raise decode_grpc_error(exc) from exc
+
+    def export_changes(
+        self,
+        target_frame_id: str,
+        owner: str,
+        *,
+        base_frame_id: str = "",
+        directory: str = "",
+        exclude: Iterable[str] = (),
+        timeout: float | None = None,
+    ) -> FrameChanges:
+        """What changed between two Frames, with exact contents (`FrameService.ExportChanges`).
+
+        ``directory`` is the absolute path to compare, by default everything. ``exclude`` lists
+        what to leave out: names at any depth, like ``.git``, and paths relative to ``directory``
+        that begin with ``/``. There are no wildcards. Look at ``left_out`` of the result: nobody
+        has checked what is there. All contents are held in memory.
+        """
+        self._ensure_negotiated(timeout=timeout)
+        if self._server_info is None or self._server_info.api_minor < 12:
+            raise ForkloomError("export_changes requires a daemon with api_minor >= 12")
+        if isinstance(exclude, str):
+            raise TypeError("exclude is a list of names and paths, not one string")
+        req = pb.ExportChangesRequest(
+            target_frame_id=target_frame_id,
+            base_frame_id=base_frame_id,
+            owner=owner,
+            directory=directory,
+            exclude=exclude,
+        )
+        begin = pb.ExportBegin()
+        got: list[tuple[pb.FrameChange, list[bytes]]] = []
+        left_out: list[str] = []
+        end: pb.ExportEnd | None = None
+        try:
+            for event in self._frames.ExportChanges(
+                req, timeout=self._effective_timeout(timeout)
+            ):
+                which = event.WhichOneof("event")
+                if which == "begin":
+                    begin = event.begin
+                elif which == "change":
+                    got.append((event.change, []))
+                elif which == "data" and got:
+                    got[-1][1].append(event.data)
+                elif which == "left_out":
+                    left_out.extend(event.left_out.paths)
+                elif which == "end":
+                    end = event.end
+        except grpc.RpcError as exc:
+            raise decode_grpc_error(exc) from exc
+        changes = [
+            FrameChange(
+                path=c.path,
+                kind=c.kind,
+                file_kind=c.file_kind,
+                executable=c.executable,
+                contents=b"".join(parts),
+                symlink_target=c.symlink_target,
+            )
+            for c, parts in got
+        ]
+        if (
+            end is None
+            or end.changes != len(changes)
+            or end.bytes != sum(len(c.contents) for c in changes)
+            or any(c.size != len(new.contents) for (c, _), new in zip(got, changes))
+        ):
+            raise ForkloomError("the changes did not arrive whole")
+        return FrameChanges(
+            base_frame_id=begin.base_frame_id,
+            target_frame_id=begin.target_frame_id,
+            changes=changes,
+            left_out=left_out,
+            left_out_by_rule=[(e.rule, e.left_out) for e in end.excluded],
+        )
 
     # =========================================================================
     # WorldService (11 RPCs)

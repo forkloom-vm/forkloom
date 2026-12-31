@@ -411,6 +411,14 @@ def test_live_agentd_parallel_cold_fork_swe_bench() -> None:
             assert f"branch-{branch_idx}.txt" in diff_text
             assert len(patch.blake3_hex) == 64
 
+            changes = client.export_changes(
+                ckpt_fid, owner, base_frame_id=base_fid, directory="/workspace", exclude=[".git"]
+            )
+            assert [(c.path, c.contents) for c in changes.changes] == [
+                (f"branch-{branch_idx}.txt", f"content-from-branch-{branch_idx}\n".encode())
+            ]
+            assert changes.left_out_by_rule == [(".git", 0)]
+
             # Destroy world
             client.destroy_world(wid, owner, token, idempotency_key=idempotency_key(owner, f"dw-{branch_idx}"))
 

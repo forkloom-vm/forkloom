@@ -12,6 +12,7 @@ import {
   AdvanceTimelineResponse,
   BoundedOutput,
   CLIENT_VERSION,
+  ChangeKind,
   CheckpointRequest,
   CheckpointResponse,
   CreateWorldRequest,
@@ -29,9 +30,11 @@ import {
   ExecOutputChunk,
   ExecRequest,
   ExecResult,
+  ExportChangesRequest,
   ExportPatchRequest,
   ExportPatchResponse,
   FileKind,
+  FrameChanges,
   FrameDurability,
   FrameInfo,
   FrameStateKind,
@@ -733,6 +736,75 @@ export class ForkloomClient {
       unifiedDiff: raw?.unifiedDiff ? Buffer.from(raw.unifiedDiff) : Buffer.alloc(0),
       entries: Array.isArray(raw?.entries) ? raw.entries.map(mapPatchEntry) : [],
       blake3Hex: raw?.blake3Hex ?? "",
+    };
+  }
+
+  /**
+   * What changed between two Frames, with exact contents (`FrameService.ExportChanges`). Look at
+   * `leftOut` of the result: nobody has checked what is there. All contents are held in memory.
+   */
+  async exportChanges(req: ExportChangesRequest, opts?: CallOptions): Promise<FrameChanges> {
+    await this.ensureNegotiated(opts);
+    if ((this.negotiatedInfo?.apiMinor ?? 0) < 12) {
+      throw new ForkloomError("exportChanges requires a daemon with apiMinor >= 12");
+    }
+    const stream: grpc.ClientReadableStream<any> = this.frameClient.ExportChanges(
+      {
+        targetFrameId: req.targetFrameId,
+        baseFrameId: req.baseFrameId ?? "",
+        owner: req.owner,
+        directory: req.directory ?? "",
+        exclude: req.exclude ?? [],
+      },
+      this.grpcCallOptions(opts),
+    );
+    let begin: any;
+    let end: any;
+    const got: { change: any; parts: Buffer[] }[] = [];
+    const leftOut: string[] = [];
+    try {
+      for await (const raw of stream) {
+        if (raw.begin) begin = raw.begin;
+        else if (raw.change) got.push({ change: raw.change, parts: [] });
+        else if (raw.data) got.at(-1)?.parts.push(raw.data);
+        else if (raw.leftOut) for (const path of raw.leftOut.paths) leftOut.push(path);
+        else if (raw.end) end = raw.end;
+      }
+    } catch (err) {
+      throw fromGrpcError(err);
+    }
+    let bytes = 0;
+    let whole = true;
+    const changes = got.map(({ change, parts }) => {
+      const contents = Buffer.concat(parts);
+      bytes += contents.length;
+      whole &&= toBigInt(change.size) === BigInt(contents.length);
+      return {
+        path: change.path as string,
+        kind: change.kind as ChangeKind,
+        fileKind: change.fileKind as FileKind,
+        executable: Boolean(change.executable),
+        contents,
+        symlinkTarget: change.symlinkTarget as string,
+      };
+    });
+    if (
+      !whole ||
+      !end ||
+      toBigInt(end.changes) !== BigInt(changes.length) ||
+      toBigInt(end.bytes) !== BigInt(bytes)
+    ) {
+      throw new ForkloomError("the changes did not arrive whole");
+    }
+    return {
+      baseFrameId: begin?.baseFrameId ?? "",
+      targetFrameId: begin?.targetFrameId ?? "",
+      changes,
+      leftOut,
+      leftOutByRule: end.excluded.map((e: any) => ({
+        rule: e.rule,
+        leftOut: toBigInt(e.leftOut),
+      })),
     };
   }
 

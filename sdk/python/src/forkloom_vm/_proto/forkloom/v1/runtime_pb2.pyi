@@ -72,6 +72,13 @@ class ErrorCode(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     ERROR_CODE_FILE_NOT_FOUND: _ClassVar[ErrorCode]
     ERROR_CODE_FILE_REFUSED: _ClassVar[ErrorCode]
 
+class ChangeKind(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    CHANGE_KIND_UNSPECIFIED: _ClassVar[ChangeKind]
+    CHANGE_KIND_ADD: _ClassVar[ChangeKind]
+    CHANGE_KIND_MODIFY: _ClassVar[ChangeKind]
+    CHANGE_KIND_DELETE: _ClassVar[ChangeKind]
+
 class FileKind(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = ()
     FILE_KIND_UNSPECIFIED: _ClassVar[FileKind]
@@ -123,6 +130,10 @@ ERROR_CODE_INTERNAL: ErrorCode
 ERROR_CODE_SNAPSHOT_INCOMPATIBLE: ErrorCode
 ERROR_CODE_FILE_NOT_FOUND: ErrorCode
 ERROR_CODE_FILE_REFUSED: ErrorCode
+CHANGE_KIND_UNSPECIFIED: ChangeKind
+CHANGE_KIND_ADD: ChangeKind
+CHANGE_KIND_MODIFY: ChangeKind
+CHANGE_KIND_DELETE: ChangeKind
 FILE_KIND_UNSPECIFIED: FileKind
 FILE_KIND_FILE: FileKind
 FILE_KIND_DIRECTORY: FileKind
@@ -626,6 +637,82 @@ class ExportPatchResponse(_message.Message):
     entries: _containers.RepeatedCompositeFieldContainer[PatchEntry]
     blake3_hex: str
     def __init__(self, base_frame_id: _Optional[str] = ..., target_frame_id: _Optional[str] = ..., unified_diff: _Optional[bytes] = ..., entries: _Optional[_Iterable[_Union[PatchEntry, _Mapping]]] = ..., blake3_hex: _Optional[str] = ...) -> None: ...
+
+class ExportChangesRequest(_message.Message):
+    __slots__ = ("target_frame_id", "base_frame_id", "owner", "directory", "exclude")
+    TARGET_FRAME_ID_FIELD_NUMBER: _ClassVar[int]
+    BASE_FRAME_ID_FIELD_NUMBER: _ClassVar[int]
+    OWNER_FIELD_NUMBER: _ClassVar[int]
+    DIRECTORY_FIELD_NUMBER: _ClassVar[int]
+    EXCLUDE_FIELD_NUMBER: _ClassVar[int]
+    target_frame_id: str
+    base_frame_id: str
+    owner: str
+    directory: str
+    exclude: _containers.RepeatedScalarFieldContainer[str]
+    def __init__(self, target_frame_id: _Optional[str] = ..., base_frame_id: _Optional[str] = ..., owner: _Optional[str] = ..., directory: _Optional[str] = ..., exclude: _Optional[_Iterable[str]] = ...) -> None: ...
+
+class ExportChangesResponse(_message.Message):
+    __slots__ = ("begin", "change", "data", "left_out", "end")
+    BEGIN_FIELD_NUMBER: _ClassVar[int]
+    CHANGE_FIELD_NUMBER: _ClassVar[int]
+    DATA_FIELD_NUMBER: _ClassVar[int]
+    LEFT_OUT_FIELD_NUMBER: _ClassVar[int]
+    END_FIELD_NUMBER: _ClassVar[int]
+    begin: ExportBegin
+    change: FrameChange
+    data: bytes
+    left_out: LeftOut
+    end: ExportEnd
+    def __init__(self, begin: _Optional[_Union[ExportBegin, _Mapping]] = ..., change: _Optional[_Union[FrameChange, _Mapping]] = ..., data: _Optional[bytes] = ..., left_out: _Optional[_Union[LeftOut, _Mapping]] = ..., end: _Optional[_Union[ExportEnd, _Mapping]] = ...) -> None: ...
+
+class ExportBegin(_message.Message):
+    __slots__ = ("base_frame_id", "target_frame_id")
+    BASE_FRAME_ID_FIELD_NUMBER: _ClassVar[int]
+    TARGET_FRAME_ID_FIELD_NUMBER: _ClassVar[int]
+    base_frame_id: str
+    target_frame_id: str
+    def __init__(self, base_frame_id: _Optional[str] = ..., target_frame_id: _Optional[str] = ...) -> None: ...
+
+class FrameChange(_message.Message):
+    __slots__ = ("path", "kind", "file_kind", "executable", "size", "symlink_target")
+    PATH_FIELD_NUMBER: _ClassVar[int]
+    KIND_FIELD_NUMBER: _ClassVar[int]
+    FILE_KIND_FIELD_NUMBER: _ClassVar[int]
+    EXECUTABLE_FIELD_NUMBER: _ClassVar[int]
+    SIZE_FIELD_NUMBER: _ClassVar[int]
+    SYMLINK_TARGET_FIELD_NUMBER: _ClassVar[int]
+    path: str
+    kind: ChangeKind
+    file_kind: FileKind
+    executable: bool
+    size: int
+    symlink_target: str
+    def __init__(self, path: _Optional[str] = ..., kind: _Optional[_Union[ChangeKind, str]] = ..., file_kind: _Optional[_Union[FileKind, str]] = ..., executable: _Optional[bool] = ..., size: _Optional[int] = ..., symlink_target: _Optional[str] = ...) -> None: ...
+
+class LeftOut(_message.Message):
+    __slots__ = ("paths",)
+    PATHS_FIELD_NUMBER: _ClassVar[int]
+    paths: _containers.RepeatedScalarFieldContainer[str]
+    def __init__(self, paths: _Optional[_Iterable[str]] = ...) -> None: ...
+
+class ExportEnd(_message.Message):
+    __slots__ = ("changes", "bytes", "excluded")
+    CHANGES_FIELD_NUMBER: _ClassVar[int]
+    BYTES_FIELD_NUMBER: _ClassVar[int]
+    EXCLUDED_FIELD_NUMBER: _ClassVar[int]
+    changes: int
+    bytes: int
+    excluded: _containers.RepeatedCompositeFieldContainer[ExcludeCount]
+    def __init__(self, changes: _Optional[int] = ..., bytes: _Optional[int] = ..., excluded: _Optional[_Iterable[_Union[ExcludeCount, _Mapping]]] = ...) -> None: ...
+
+class ExcludeCount(_message.Message):
+    __slots__ = ("rule", "left_out")
+    RULE_FIELD_NUMBER: _ClassVar[int]
+    LEFT_OUT_FIELD_NUMBER: _ClassVar[int]
+    rule: str
+    left_out: int
+    def __init__(self, rule: _Optional[str] = ..., left_out: _Optional[int] = ...) -> None: ...
 
 class CreateWorldRequest(_message.Message):
     __slots__ = ("owner", "base_frame_id", "driver", "labels", "lease_ttl_ms", "idempotency_key", "egress", "tls_routes", "tcp_routes", "disk_limit_bytes")

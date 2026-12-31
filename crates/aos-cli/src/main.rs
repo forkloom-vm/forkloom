@@ -31,6 +31,7 @@ use aos_cli::proto::{
 };
 use aos_cli::{DEFAULT_SOCKET_PATH, SUPPORTED_API_MAJOR};
 
+mod changes;
 mod files;
 
 #[derive(Parser, Debug)]
@@ -208,6 +209,8 @@ enum FrameCmd {
         #[arg(long, default_value = "")]
         base: String,
     },
+    /// List what changed between frames, in a directory and without what is excluded.
+    Changes(changes::Changes),
 }
 
 #[derive(Subcommand, Debug)]
@@ -526,7 +529,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             }
         }
         Cmd::Frame { sub } => {
-            let mut c = FrameServiceClient::new(channel);
+            let mut c = FrameServiceClient::new(channel.clone());
             match sub {
                 FrameCmd::Import {
                     tar_path,
@@ -934,6 +937,10 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     } else {
                         std::io::stdout().write_all(&resp.unified_diff)?;
                     }
+                }
+                FrameCmd::Changes(args) => {
+                    require_api_minor(channel.clone(), 12, "frame changes").await?;
+                    changes::run(channel, cli.owner, args, cli.json).await?;
                 }
             }
         }
@@ -1381,7 +1388,24 @@ mod tests {
             &["aos", "frame", "renew-pin", "00000000000000000000000000", "--pin-id", "keep"],
             &["aos", "frame", "delete", "00000000000000000000000000"],
             &["aos", "frame", "patch", "00000000000000000000000000"],
-            &["aos", "timeline", "advance", "main", "--head", "00000000000000000000000000"],
+            &[
+                "aos",
+                "frame",
+                "changes",
+                "x",
+                "--exclude",
+                ".git",
+                "--exclude",
+                "/a",
+            ],
+            &[
+                "aos",
+                "timeline",
+                "advance",
+                "main",
+                "--head",
+                "00000000000000000000000000",
+            ],
             &["aos", "timeline", "delete", "main"],
             &[
                 "aos",

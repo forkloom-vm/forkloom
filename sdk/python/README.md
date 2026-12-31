@@ -114,6 +114,44 @@ to three times, but cannot notice everything: stop what writes the file first, o
 `max_bytes` (64 MiB) and `max_entries` (100,000) are there because the world decides how much it
 sends. A path in `/proc` is refused; use Exec.
 
+## What changed in a directory
+
+`export_changes` returns what differs between two frames, with exact contents, so that it can be
+applied elsewhere. `export_patch` is for people to read.
+
+```python
+from forkloom_vm import ChangeKind
+
+changes = client.export_changes(
+    ckpt.frame.frame_id,
+    "alice",
+    base_frame_id=base.frame.frame_id,
+    directory="/workspace/repo",
+    exclude=[".git", "node_modules", "/build/out"],
+)
+for change in changes.changes:
+    print(ChangeKind.Name(change.kind), change.path, len(change.contents))
+print("not looked at:", changes.left_out)
+```
+
+It needs `api_minor` 12 and frames with `disk_clean`. A name in `exclude` is left out at any depth, a
+path that begins with `/` only there, relative to `directory`. A name like `build` may well be
+source code somewhere: use a path for that. Nobody has looked at what was left out, and what is in
+`left_out` or matched no rule (`left_out_by_rule`) is for you to check.
+
+It is everything or nothing. The call fails with `UnsafePatchError` if a change could do harm
+elsewhere: a changed file in `.git`, a new symlink that is absolute, leads out of the directory or to
+something that was left out, a name that Windows does not have. The error names the path; exclude it,
+or fix it in the world. Contents may be 64 MiB in all.
+
+To apply the changes to a copy of the directory as it is in the base frame, go through them in order
+and never follow a symlink:
+
+1. `DELETE`: remove the file or symlink, and then every directory above it that is empty now.
+2. `ADD`, `MODIFY`: make the directories above it. Remove the file or symlink that is there. Remove
+   a directory that is there if it holds nothing but directories; if it holds anything else, that is
+   something that was left out: stop.
+
 ## Disk space
 
 `get_pool_status()` says how much space there is; while `accepts_worlds` is false, new worlds and

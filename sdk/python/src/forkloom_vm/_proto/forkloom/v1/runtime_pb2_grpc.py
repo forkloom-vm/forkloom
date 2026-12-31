@@ -217,6 +217,11 @@ class FrameServiceStub:
                 request_serializer=forkloom_dot_v1_dot_runtime__pb2.ExportPatchRequest.SerializeToString,
                 response_deserializer=forkloom_dot_v1_dot_runtime__pb2.ExportPatchResponse.FromString,
                 _registered_method=True)
+        self.ExportChanges = channel.unary_stream(
+                '/forkloom.v1.FrameService/ExportChanges',
+                request_serializer=forkloom_dot_v1_dot_runtime__pb2.ExportChangesRequest.SerializeToString,
+                response_deserializer=forkloom_dot_v1_dot_runtime__pb2.ExportChangesResponse.FromString,
+                _registered_method=True)
         self.ImportOci = channel.stream_unary(
                 '/forkloom.v1.FrameService/ImportOci',
                 request_serializer=forkloom_dot_v1_dot_runtime__pb2.ImportOciRequest.SerializeToString,
@@ -287,6 +292,31 @@ class FrameServiceServicer:
 
     def ExportPatch(self, request, context):
         """Export a validated patch bundle between two committed frames (PatchPathValidator + DiskClean).
+        unified_diff is for people to read. It cannot be applied, and it loses what a text cannot hold:
+        for the changes themselves use ExportChanges.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def ExportChanges(self, request, context):
+        """What changed between two committed tree frames, in a directory and without what is excluded,
+        with exact contents. Since api_minor 12; disk image frames get DRIVER_UNAVAILABLE.
+
+        The changes were checked together: paths and new symlinks stay inside the directory, names work
+        on Linux, macOS and Windows, nothing is in .git. If one of them does not, the call fails with
+        UNSAFE_PATCH, and the error names it: exclude it, or choose another directory.
+
+        To apply them to a copy of the directory as it is in the base frame, go through them in the
+        order they come, never following a symlink:
+        1. DELETE: remove the file or symlink, and then every directory above it that is empty now.
+        2. ADD, MODIFY: make the directories above it. If there is a file or symlink, remove it first;
+        if there is a directory that holds nothing but directories, remove that. If the directory
+        holds anything else, that is something that was left out here: a conflict.
+        The result has the files and symlinks of the target frame, except for what was left out.
+        Empty directories, owners, times, and permissions other than `executable` are not reported.
+
+        It is complete only if `end` came. An owner's client has 60 seconds to read it.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -358,6 +388,11 @@ def add_FrameServiceServicer_to_server(servicer, server):
                     servicer.ExportPatch,
                     request_deserializer=forkloom_dot_v1_dot_runtime__pb2.ExportPatchRequest.FromString,
                     response_serializer=forkloom_dot_v1_dot_runtime__pb2.ExportPatchResponse.SerializeToString,
+            ),
+            'ExportChanges': grpc.unary_stream_rpc_method_handler(
+                    servicer.ExportChanges,
+                    request_deserializer=forkloom_dot_v1_dot_runtime__pb2.ExportChangesRequest.FromString,
+                    response_serializer=forkloom_dot_v1_dot_runtime__pb2.ExportChangesResponse.SerializeToString,
             ),
             'ImportOci': grpc.stream_unary_rpc_method_handler(
                     servicer.ImportOci,
@@ -617,6 +652,33 @@ class FrameService:
             '/forkloom.v1.FrameService/ExportPatch',
             forkloom_dot_v1_dot_runtime__pb2.ExportPatchRequest.SerializeToString,
             forkloom_dot_v1_dot_runtime__pb2.ExportPatchResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ExportChanges(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_stream(
+            request,
+            target,
+            '/forkloom.v1.FrameService/ExportChanges',
+            forkloom_dot_v1_dot_runtime__pb2.ExportChangesRequest.SerializeToString,
+            forkloom_dot_v1_dot_runtime__pb2.ExportChangesResponse.FromString,
             options,
             channel_credentials,
             insecure,

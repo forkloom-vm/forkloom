@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import uuid
+from dataclasses import dataclass
 from typing import TypeAlias
 
 from ._proto.forkloom.v1 import runtime_pb2 as pb
@@ -36,6 +37,36 @@ TlsRoute = pb.TlsRoute
 OutputStreamKind = pb.OutputStreamKind
 ErrorCode = pb.ErrorCode
 FileKind = pb.FileKind
+ChangeKind = pb.ChangeKind
+
+
+@dataclass(frozen=True)
+class FrameChange:
+    """A file or symlink that differs, as `ExportChanges` reports it."""
+
+    #: Relative to the directory that was compared.
+    path: str
+    #: A `ChangeKind`.
+    kind: int
+    #: A `FileKind`: FILE or SYMLINK, or UNSPECIFIED if it was deleted.
+    file_kind: int
+    executable: bool
+    contents: bytes
+    symlink_target: str
+
+
+@dataclass(frozen=True)
+class FrameChanges:
+    """Everything that `ExportChanges` reports."""
+
+    base_frame_id: str
+    target_frame_id: str
+    #: In the order in which to apply them: what was deleted comes first.
+    changes: list[FrameChange]
+    #: To look at, not to use as paths: nothing has checked these names.
+    left_out: list[str]
+    #: For each of ``exclude``, in the same order, how many paths it left out.
+    left_out_by_rule: list[tuple[str, int]]
 
 _URI_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
 _HOST_PORT_RE = re.compile(r"^(?:\[[^\]]+\]|[a-zA-Z0-9.-]+):\d+$")

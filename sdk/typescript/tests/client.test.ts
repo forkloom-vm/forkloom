@@ -6,6 +6,7 @@ import { after, before, describe, it } from "node:test";
 import * as grpc from "@grpc/grpc-js";
 import {
   CLIENT_VERSION,
+  ChangeKind,
   DEFAULT_SOCKET_PATH,
   DEFAULT_TARGET,
   DiskNotCleanError,
@@ -67,6 +68,8 @@ interface MockState {
   recordedCalls: string[];
   readFile?: (req: any) => any;
   listDirectory?: (req: any) => any;
+  changes?: any[];
+  lastChanges?: any;
   /** The messages of the last upload, if it came to its end. */
   upload?: any[];
 }
@@ -280,6 +283,13 @@ function createMockServer(): Promise<{
       const err = popError();
       if (err) return cb(err);
       cb(null, { releasedHeadFrameId: "frm_01" });
+    },
+    ExportChanges(call: any) {
+      state.lastChanges = call.request;
+      for (const m of state.changes!) call.write(m);
+      const err = popError();
+      if (err) call.emit("error", err);
+      else call.end();
     },
     ExportPatch(call: any, cb: any) {
       state.recordedCalls.push("ExportPatch");
@@ -712,6 +722,113 @@ describe("@forkloom-vm/sdk", () => {
       }
     } finally {
       client.close();
+    }
+  });
+
+  it("takes the changes of a Frame only if they arrived whole", async () => {
+    const { target, state, close } = await createMockServer();
+    const client = new ForkloomClient({ target });
+    const at = { targetFrameId: "frm_2", owner: "alice" };
+    state.apiMinor = 11;
+    try {
+      await assert.rejects(client.exportChanges(at), /apiMinor >= 12/);
+      state.apiMinor = 12;
+      await client.negotiateVersion();
+
+      const begin = { begin: { baseFrameId: "frm_1", targetFrameId: "frm_2" } };
+      const gone = { change: { path: "old", kind: "CHANGE_KIND_DELETE" } };
+      const link = {
+        change: {
+          path: "link",
+          kind: "CHANGE_KIND_MODIFY",
+          fileKind: "FILE_KIND_SYMLINK",
+          symlinkTarget: "a",
+        },
+      };
+      const file = {
+        change: {
+          path: "run",
+          kind: "CHANGE_KIND_ADD",
+          fileKind: "FILE_KIND_FILE",
+          executable: true,
+          size: "5",
+        },
+      };
+      const data = [{ data: Buffer.from("\0\xff\r", "latin1") }, { data: Buffer.from("\na") }];
+      const left = [[".git", "x/.git"], ["z"]].map((paths) => ({ leftOut: { paths } }));
+      const excluded = [{ rule: ".git", leftOut: "2" }, { rule: "/z", leftOut: "1" }, { rule: "typo" }];
+      const end = { end: { changes: "3", bytes: "5", excluded } };
+      const whole = [begin, gone, file, ...data, link, ...left, end];
+      const exclude = [".git", "/z", "typo"];
+      const run = (messages: object[]) => {
+        state.changes = messages;
+        return client.exportChanges({ ...at, baseFrameId: "frm_1", directory: "/w", exclude });
+      };
+
+      const got = await run(whole);
+      assert.deepEqual(
+        { ...state.lastChanges },
+        { ...at, baseFrameId: "frm_1", directory: "/w", exclude },
+      );
+      assert.deepEqual(got, {
+        baseFrameId: "frm_1",
+        targetFrameId: "frm_2",
+        changes: [
+          {
+            path: "old",
+            kind: ChangeKind.DELETE,
+            fileKind: FileKind.UNSPECIFIED,
+            executable: false,
+            contents: Buffer.alloc(0),
+            symlinkTarget: "",
+          },
+          {
+            path: "run",
+            kind: ChangeKind.ADD,
+            fileKind: FileKind.FILE,
+            executable: true,
+            contents: Buffer.from("\0\xff\r\na", "latin1"),
+            symlinkTarget: "",
+          },
+          {
+            path: "link",
+            kind: ChangeKind.MODIFY,
+            fileKind: FileKind.SYMLINK,
+            executable: false,
+            contents: Buffer.alloc(0),
+            symlinkTarget: "a",
+          },
+        ],
+        leftOut: [".git", "x/.git", "z"],
+        leftOutByRule: [
+          { rule: ".git", leftOut: 2n },
+          { rule: "/z", leftOut: 1n },
+          { rule: "typo", leftOut: 0n },
+        ],
+      });
+
+      const otherFile = { change: { path: "b" } };
+      for (const broken of [
+        [],
+        whole.slice(0, -1),
+        whole.filter((m) => m !== data[1]),
+        whole.filter((m) => m !== link),
+        [begin, ...data, gone, file, link, end],
+        // The right number of bytes, in the wrong file.
+        [begin, file, data[0]!, otherFile, data[1]!, link, end],
+      ]) {
+        await assert.rejects(run(broken), /did not arrive whole/);
+      }
+      state.nextError = {
+        grpcCode: grpc.status.FAILED_PRECONDITION,
+        detail: { code: ErrorCode.UNSAFE_PATCH, message: "no" },
+        includeBin: true,
+        includeAscii: true,
+      };
+      await assert.rejects(run(whole), UnsafePatchError);
+    } finally {
+      client.close();
+      await close();
     }
   });
 

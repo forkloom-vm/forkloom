@@ -401,6 +401,19 @@ describe("TypeScript SDK Live agentd E2E", { skip: !isLiveE2e || !isLinux }, () 
       assert.match(diffText, /ts-out\.txt/);
       assert.equal(patch.blake3Hex.length, 64);
 
+      const changes = await client.exportChanges({
+        targetFrameId: ckpt.frame.frameId,
+        baseFrameId: baseFid,
+        owner: "ts-live",
+        directory: "/workspace",
+        exclude: [".git"],
+      });
+      assert.deepEqual(
+        changes.changes.map((c) => [c.path, c.contents.toString()]),
+        [["ts-out.txt", "ts-mutation-ok\n"]],
+      );
+      assert.deepEqual(changes.leftOutByRule, [{ rule: ".git", leftOut: 0n }]);
+
       // 7. destroyWorld
       const dw = await client.destroyWorld({
         worldId: wid,

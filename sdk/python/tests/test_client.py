@@ -20,14 +20,18 @@ from forkloom_vm import (
     ERROR_CODE_ASCII_KEY,
     ERROR_DETAIL_BIN_KEY,
     SUPPORTED_API_MAJOR,
+    ChangeKind,
     DiskNotCleanError,
     DriverKind,
     EgressRoute,
     ErrorCode,
     FencedOutError,
+    FileKind,
     FileRefusedError,
     ForkloomClient,
     ForkloomError,
+    FrameChange,
+    FrameChanges,
     FrameDurability,
     FrameNotFoundError,
     FrameStateKind,
@@ -91,6 +95,8 @@ class MockState:
     recorded_calls: list[str] = field(default_factory=list)
     read_file: Callable[[pb.ReadFileRequest], pb.ReadFileResponse] | None = None
     list_directory: Callable[[pb.ListDirectoryRequest], pb.ListDirectoryResponse] | None = None
+    changes: list[pb.ExportChangesResponse] = field(default_factory=list)
+    last_changes: pb.ExportChangesRequest | None = None
     #: The messages of the last upload, if it came to its end.
     upload: list[object] | None = None
 
@@ -142,6 +148,13 @@ class MockAgentd(
             fencing_token=pb.FencingToken(value=1),
             origin_epoch=self.state.daemon_epoch,
         )
+
+    def ExportChanges(
+        self, request: pb.ExportChangesRequest, context: grpc.ServicerContext
+    ) -> Iterator[pb.ExportChangesResponse]:
+        self.state.last_changes = request
+        yield from self.state.changes
+        self._maybe_fail(context)
 
     # Files
     def ReadFile(
@@ -1044,6 +1057,113 @@ def test_list_directory_reads_every_page_but_not_for_ever(
         size = 0
         with pytest.raises(ForkloomError, match="does not go on"):
             client.list_directory("w", "alice", "/")
+
+
+def test_export_changes_takes_only_what_arrived_whole(
+    mock_server: tuple[str, MockState],
+) -> None:
+    target, state = mock_server
+    state.api_minor = 11
+    with ForkloomClient.connect(target) as client:
+        with pytest.raises(ForkloomError, match="api_minor >= 12"):
+            client.export_changes("frm_2", "alice")
+
+    state.api_minor = 12
+    reply = pb.ExportChangesResponse
+    begin = reply(begin=pb.ExportBegin(base_frame_id="frm_1", target_frame_id="frm_2"))
+    gone = reply(change=pb.FrameChange(path="old", kind=ChangeKind.CHANGE_KIND_DELETE))
+    link = reply(
+        change=pb.FrameChange(
+            path="link",
+            kind=ChangeKind.CHANGE_KIND_MODIFY,
+            file_kind=FileKind.FILE_KIND_SYMLINK,
+            symlink_target="a",
+        )
+    )
+    file = reply(
+        change=pb.FrameChange(
+            path="run",
+            kind=ChangeKind.CHANGE_KIND_ADD,
+            file_kind=FileKind.FILE_KIND_FILE,
+            executable=True,
+            size=5,
+        )
+    )
+    data = [reply(data=b"\0\xff\r"), reply(data=b"\na")]
+    left = [reply(left_out=pb.LeftOut(paths=p)) for p in ([".git", "x/.git"], ["z"])]
+    end = reply(
+        end=pb.ExportEnd(
+            changes=3,
+            bytes=5,
+            excluded=[
+                pb.ExcludeCount(rule=".git", left_out=2),
+                pb.ExcludeCount(rule="/z", left_out=1),
+                pb.ExcludeCount(rule="typo"),
+            ],
+        )
+    )
+    whole = [begin, gone, file, *data, link, *left, end]
+    with ForkloomClient.connect(target) as client:
+
+        def export(messages: list[pb.ExportChangesResponse]) -> FrameChanges:
+            state.changes = messages
+            return client.export_changes(
+                "frm_2",
+                "alice",
+                base_frame_id="frm_1",
+                directory="/w",
+                exclude=(r for r in (".git", "/z", "typo")),
+            )
+
+        got = export(whole)
+        assert state.last_changes == pb.ExportChangesRequest(
+            target_frame_id="frm_2",
+            base_frame_id="frm_1",
+            owner="alice",
+            directory="/w",
+            exclude=[".git", "/z", "typo"],
+        )
+        assert (got.base_frame_id, got.target_frame_id) == ("frm_1", "frm_2")
+        assert got.changes == [
+            FrameChange("old", ChangeKind.CHANGE_KIND_DELETE, 0, False, b"", ""),
+            FrameChange(
+                "run",
+                ChangeKind.CHANGE_KIND_ADD,
+                FileKind.FILE_KIND_FILE,
+                True,
+                b"\0\xff\r\na",
+                "",
+            ),
+            FrameChange(
+                "link",
+                ChangeKind.CHANGE_KIND_MODIFY,
+                FileKind.FILE_KIND_SYMLINK,
+                False,
+                b"",
+                "a",
+            ),
+        ]
+        assert got.left_out == [".git", "x/.git", "z"]
+        assert got.left_out_by_rule == [(".git", 2), ("/z", 1), ("typo", 0)]
+
+        other_file = reply(change=pb.FrameChange(path="b"))
+        for broken in (
+            [],
+            whole[:-1],
+            [m for m in whole if m is not data[1]],
+            [m for m in whole if m is not link],
+            [begin, *data, gone, file, link, end],
+            # The right number of bytes, in the wrong file.
+            [begin, file, data[0], other_file, data[1], link, end],
+        ):
+            with pytest.raises(ForkloomError, match="did not arrive whole"):
+                export(broken)
+        detail = pb.ErrorDetail(code=ErrorCode.ERROR_CODE_UNSAFE_PATCH, message="no")
+        state.next_error = (grpc.StatusCode.FAILED_PRECONDITION, detail, True, True)
+        with pytest.raises(UnsafePatchError):
+            export(whole)
+        with pytest.raises(TypeError):
+            client.export_changes("frm_2", "alice", exclude=".git")
 
 
 def test_an_upload_whose_data_cannot_be_read_does_not_end(

@@ -53,6 +53,7 @@ export {
 } from "./proto.js";
 export {
   CLIENT_VERSION,
+  ChangeKind,
   DEFAULT_CLIENT_NAME,
   DEFAULT_SOCKET_PATH,
   DEFAULT_TARGET,
@@ -91,10 +92,13 @@ export {
   type ExecOutputChunk,
   type ExecRequest,
   type ExecResult,
+  type ExportChangesRequest,
   type ExportPatchRequest,
   type ExportPatchResponse,
   type FencingToken,
   type FencingTokenInput,
+  type FrameChange,
+  type FrameChanges,
   type FrameInfo,
   type GetFrameResponse,
   type GetWorldResponse,

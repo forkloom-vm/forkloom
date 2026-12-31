@@ -120,7 +120,7 @@ async fn send_all<T>(
 }
 
 /// `text` without what would steer a terminal.
-fn printable(text: &str) -> String {
+pub fn printable(text: &str) -> String {
     let mut out = String::new();
     for c in text.chars() {
         if c.is_control() {

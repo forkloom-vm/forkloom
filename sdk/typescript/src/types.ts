@@ -64,6 +64,13 @@ export enum FileKind {
   OTHER = "FILE_KIND_OTHER",
 }
 
+export enum ChangeKind {
+  UNSPECIFIED = "CHANGE_KIND_UNSPECIFIED",
+  ADD = "CHANGE_KIND_ADD",
+  MODIFY = "CHANGE_KIND_MODIFY",
+  DELETE = "CHANGE_KIND_DELETE",
+}
+
 export enum ErrorCode {
   UNSPECIFIED = 0,
   WORLD_LOST = 1,
@@ -355,6 +362,42 @@ export interface ExportPatchResponse {
   unifiedDiff: Uint8Array;
   entries: PatchEntry[];
   blake3Hex: string;
+}
+
+export interface ExportChangesRequest {
+  targetFrameId: string;
+  owner: string;
+  baseFrameId?: string;
+  /** The absolute path to compare; by default everything. */
+  directory?: string;
+  /**
+   * What to leave out: names at any depth, like `.git`, and paths relative to `directory` that
+   * begin with `/`. There are no wildcards.
+   */
+  exclude?: string[];
+}
+
+/** A file or symlink that differs. */
+export interface FrameChange {
+  /** Relative to the directory that was compared. */
+  path: string;
+  kind: ChangeKind;
+  /** FILE or SYMLINK; UNSPECIFIED if it was deleted. */
+  fileKind: FileKind;
+  executable: boolean;
+  contents: Buffer;
+  symlinkTarget: string;
+}
+
+export interface FrameChanges {
+  baseFrameId: string;
+  targetFrameId: string;
+  /** In the order in which to apply them: what was deleted comes first. */
+  changes: FrameChange[];
+  /** To look at, not to use as paths: nothing has checked these names. */
+  leftOut: string[];
+  /** For each of `exclude`, in the same order, how many paths it left out. */
+  leftOutByRule: { rule: string; leftOut: bigint }[];
 }
 
 export interface CreateWorldRequest {
