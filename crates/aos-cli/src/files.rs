@@ -300,13 +300,8 @@ mod tests {
             assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
         }
         let (tx, mut rx) = mpsc::channel(1);
-        feed(
-            Some(file!().trim_start_matches("crates/aos-cli/").into()),
-            tx,
-            |d| d,
-        )
-        .await
-        .unwrap();
+        let this = concat!(env!("CARGO_MANIFEST_DIR"), "/src/files.rs");
+        feed(Some(this.into()), tx, |d| d).await.unwrap();
         assert_eq!(rx.recv().await.unwrap(), include_bytes!("files.rs"));
         assert_eq!(rx.recv().await, None);
     }
