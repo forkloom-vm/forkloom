@@ -1147,6 +1147,7 @@ def test_export_changes_takes_only_what_arrived_whole(
         assert got.left_out_by_rule == [(".git", 2), ("/z", 1), ("typo", 0)]
 
         other_file = reply(change=pb.FrameChange(path="b"))
+        other_end = reply(end=pb.ExportEnd(changes=3, bytes=6))
         for broken in (
             [],
             whole[:-1],
@@ -1155,6 +1156,7 @@ def test_export_changes_takes_only_what_arrived_whole(
             [begin, *data, gone, file, link, end],
             # The right number of bytes, in the wrong file.
             [begin, file, data[0], other_file, data[1], link, end],
+            [*whole[:-1], other_end],
         ):
             with pytest.raises(ForkloomError, match="did not arrive whole"):
                 export(broken)

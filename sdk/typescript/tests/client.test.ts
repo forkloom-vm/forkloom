@@ -816,6 +816,7 @@ describe("@forkloom-vm/sdk", () => {
         [begin, ...data, gone, file, link, end],
         // The right number of bytes, in the wrong file.
         [begin, file, data[0]!, otherFile, data[1]!, link, end],
+        [...whole.slice(0, -1), { end: { changes: "3", bytes: "6" } }],
       ]) {
         await assert.rejects(run(broken), /did not arrive whole/);
       }
