@@ -197,6 +197,7 @@ pub struct Ephemeral<T> { inner: T, boot_id: u128 }
 1. **双驱动同构客体代理（`aos-guest` over `socketpair` / `vsock`）**
    - `Exec` 与沙箱内文件读写**严禁由宿主侧直接操作 `TreeStore` 子卷**（防符号链接竞态穿越与 `userns` UID 错位；亦与 `FirecrackerDriver` 宿主零挂载不可信块镜像红线同构）。两种驱动统一由沙箱内常驻静态 `aos-guest` 执行：`NamespaceDriver` 经 `socketpair`，`FirecrackerDriver` 经 `vsock`。
    - 每次前台 `Exec` 置入**独立子 cgroup**，超时或结束时执行 `cgroup.kill`，杜绝双 fork 逃逸残留进程。
+   - 文件读写、列目录与解包已由 `aos-guest` 自己实现（R-049 设计，R-050 实现，`api_minor = 11`），镜像里不需要 shell 或 `tar`。它对路径的理解与 World 里的命令相同，但不经过 `/proc`：那里的链接通向 `aos-guest` 自己。读文件是分段的请求而不是流：读得慢的客户端不能占着 World 的锁。宿主按"World 已被攻破"对待每个回答，与所问不符就断开连接。
    - 需要跨 `Exec` 存活的后台服务须显式以 `detached` 启动：立即返回、丢弃输出、不设超时，与 World 共用资源限额，随 World 一同冻结与销毁。
    - 输出采用**流式 `bytes`** 并对 stdout/stderr 分流，超限做**头尾截断**并标注；宿主/`aos-guest` 持续排空管道，防止子进程因写阻塞挂死。
 

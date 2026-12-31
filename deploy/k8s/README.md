@@ -79,6 +79,10 @@ Twice, because the files of worlds that have ended may still be there. When `age
 
 On Btrfs nothing limits a single world.
 
+### Files that are uploaded to worlds
+
+`aos world write` and `aos world unpack` (`write_file` and `unpack_tar` in the SDKs) take what `--max-import-mib` allows, 256 MiB by default. More than 512 KiB waits in the pool until the world has it, so an upload needs its size once more for a while, and is refused when the pool is down to its reserve. Each owner can have two such uploads at a time, all owners together 32.
+
 ### Why the systemd setting
 
 The kernel ends a process of a sandbox that uses more memory than it may, and nothing else. But recent versions of runc (seen with 1.6.0; the change is also in 1.4.4 and 1.5.2) with systemd 253 to 258 (Ubuntu 24.04 has 255) then have systemd stop the whole container: one sandbox would end `agentd` and every other sandbox on the node. This is [a known bug](https://github.com/opencontainers/cgroups/issues/112).

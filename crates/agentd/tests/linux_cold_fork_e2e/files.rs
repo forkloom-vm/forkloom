@@ -26,6 +26,7 @@ impl World {
     fn header(&self, path: &str) -> WriteFileHeader {
         WriteFileHeader {
             world_id: self.w.world_id.clone(),
+            owner: self.w.owner.clone(),
             fencing_token: self.w.fencing_token,
             path: path.into(),
             ..Default::default()
@@ -51,6 +52,7 @@ impl World {
         use unpack_tar_request::Chunk;
         let header = UnpackTarHeader {
             world_id: self.w.world_id.clone(),
+            owner: self.w.owner.clone(),
             fencing_token: self.w.fencing_token,
             directory: directory.into(),
             ..Default::default()
@@ -69,6 +71,7 @@ impl World {
         loop {
             let req = ReadFileRequest {
                 world_id: self.w.world_id.clone(),
+                owner: self.w.owner.clone(),
                 path: path.into(),
                 offset: all.len() as u64,
                 ..Default::default()
@@ -84,6 +87,7 @@ impl World {
     async fn names(&self, path: &str) -> Result<Vec<String>, Status> {
         let req = ListDirectoryRequest {
             world_id: self.w.world_id.clone(),
+            owner: self.w.owner.clone(),
             path: path.into(),
             ..Default::default()
         };
@@ -296,6 +300,94 @@ async fn live_files_go_in_and_out_of_worlds_on_xfs() {
 #[tokio::test(flavor = "multi_thread")]
 async fn live_files_go_in_and_out_of_worlds_on_ext4() {
     files("ext4").await;
+}
+
+/// Files of a virtual machine come over another connection, and from another file system.
+#[tokio::test(flavor = "multi_thread")]
+async fn live_firecracker_files_go_in_and_out() {
+    let Some(flags) = firecracker_flags() else {
+        return;
+    };
+    let Some(mut h) = E2eHarness::new() else {
+        return;
+    };
+    let (aos, _, block) = start_with_block_frame(&mut h, &flags);
+    let (world_id, fence) = create_fc_world(&aos, &h, &block, "600000");
+    let w = World {
+        c: connect(h.sock_path.clone()).await,
+        w: ExecRequest {
+            world_id,
+            owner: "e2e".into(),
+            fencing_token: Some(FencingToken {
+                value: fence.parse().unwrap(),
+            }),
+            ..Default::default()
+        },
+    };
+    let big = noise(20_000_000);
+    assert_eq!(w.write("/root/big", &big).await.unwrap(), 20_000_000);
+    assert!(w.read("/root/big").await.unwrap() == big);
+    let dir = h.base_dir.join("tree");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("f"), "unpacked").unwrap();
+    let r = w.unpack("/srv", &tar_of(&dir, &[])).await.unwrap();
+    assert_eq!((r.entries, r.bytes), (2, 8));
+    assert_eq!(w.names("/srv").await.unwrap(), ["f"]);
+    assert_eq!(
+        code(w.read("/proc/1/environ").await),
+        ErrorCode::FileRefused
+    );
+    // The connection is as it was.
+    assert_eq!(w.read("/srv/f").await.unwrap(), b"unpacked");
+}
+
+/// Ending a world does not wait for what is written into it.
+#[tokio::test(flavor = "multi_thread")]
+async fn live_a_world_ends_while_it_is_written_to() {
+    let Some(mut h) = E2eHarness::new() else {
+        return;
+    };
+    let agentd = PathBuf::from(env!("CARGO_BIN_EXE_agentd"));
+    start_with(&mut h, &agentd, &["alice"], &[]);
+    let c = connect(socket_of(&h, "alice")).await;
+    let base = import(&c, fs::read(prepare_clean_rootfs_tar(&h.base_dir)).unwrap()).await;
+    let w = World {
+        w: world(&c, &base).await,
+        c,
+    };
+    // More than is written before the world is gone.
+    let (big, mut other) = (noise(200 * MIB), w.client());
+    let destroy = DestroyWorldRequest {
+        world_id: w.w.world_id.clone(),
+        fencing_token: w.w.fencing_token,
+        ..Default::default()
+    };
+    let end = async {
+        // Once the guest has some of it.
+        let dir = h
+            .pool_dir
+            .join("worlds")
+            .join(format!("w-{}", w.w.world_id));
+        let begun = || {
+            let names = fs::read_dir(&dir).unwrap().map(|e| e.unwrap());
+            names
+                .filter(|e| e.file_name().to_string_lossy().starts_with(".aos-"))
+                .count()
+                > 0
+        };
+        while !begun() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        other.destroy_world(destroy).await.unwrap();
+    };
+    let (written, ()) = tokio::join!(w.write("/big", &big), end);
+    written.unwrap_err();
+    // agentd goes on.
+    let next = World {
+        w: world(&w.c, &base).await,
+        c: w.c.clone(),
+    };
+    next.write("/f", b"1").await.unwrap();
 }
 
 /// With `aos`, whose worlds here are made by the admin.

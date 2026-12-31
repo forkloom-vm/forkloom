@@ -547,16 +547,111 @@ async fn live_owners_at_every_limit_fit_into_the_memory_kept_for_agentd() {
     tokio::time::sleep(Duration::from_secs(3)).await;
 
     // All 192 are in progress, and agentd is there.
-    let e = SystemServiceClient::new(conns["d"][0].clone())
-        .negotiate_version(NegotiateVersionRequest::default())
-        .await
-        .unwrap_err();
+    let admin = connect(h.sock_path.clone()).await;
+    let ask = |c: &Channel| {
+        let mut c = SystemServiceClient::new(c.clone());
+        async move {
+            c.negotiate_version(NegotiateVersionRequest::default())
+                .await
+        }
+    };
+    let d = conns["d"][0].clone();
+    let e = ask(&d).await.unwrap_err();
     assert_eq!(e.code(), tonic::Code::ResourceExhausted, "{e:?}");
-    SystemServiceClient::new(connect(h.sock_path.clone()).await)
-        .negotiate_version(NegotiateVersionRequest::default())
-        .await
-        .unwrap();
+    ask(&admin).await.unwrap();
     assert!(held.try_join_next().is_none());
+    drop((patch, unread, held));
+
+    // The same with files, while the output is still remembered.
+    const FILE: usize = 512 * 1024;
+    let more = ["a", "b", "c"].map(|o| (o, w.clone()));
+    let mut files = std::collections::BTreeMap::from(more);
+    let destroy = |o: &str, w: &ExecRequest| {
+        let req = DestroyWorldRequest {
+            world_id: w.world_id.clone(),
+            owner: o.into(),
+            fencing_token: w.fencing_token,
+            ..Default::default()
+        };
+        let mut c = WorldServiceClient::new(admin.clone());
+        async move { c.destroy_world(req).await.unwrap() }
+    };
+    destroy("a", &worlds["a"]).await;
+    let all_free = || async {
+        for _ in 0..200 {
+            if let Ok(r) = ask(&d).await {
+                drop(r);
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the requests do not end");
+    };
+    all_free().await;
+    for (o, w) in &mut files {
+        let c = &conns[o][0];
+        *w = world(c, &import(c, small.clone()).await).await;
+        done(
+            c,
+            sh(w, &format!("/bin/busybox head -c {FILE} /dev/zero > /f")),
+        )
+        .await;
+    }
+    // Contents that nobody takes.
+    let mut unread = Vec::new();
+    for (o, w) in &files {
+        for i in 0..MAX_REQUESTS_PER_OWNER {
+            let mut grpc = tonic::client::Grpc::new(conns[o][i % 16].clone());
+            let req = ReadFileRequest {
+                world_id: w.world_id.clone(),
+                path: "/f".into(),
+                ..Default::default()
+            };
+            grpc.ready().await.unwrap();
+            let reply = grpc.server_streaming(
+                tonic::Request::new(req),
+                "/forkloom.v1.WorldService/ReadFile".parse().unwrap(),
+                tonic::codec::ProstCodec::<ReadFileRequest, ReadFileResponse>::default(),
+            );
+            unread.push(reply.await.unwrap());
+        }
+    }
+    let e = ask(&d).await.unwrap_err();
+    assert_eq!(e.code(), tonic::Code::ResourceExhausted, "{e:?}");
+    drop(unread);
+    all_free().await;
+    // Contents that wait for their turn.
+    let mut unread = Vec::new();
+    let mut held = tokio::task::JoinSet::new();
+    for (o, w) in &files {
+        unread.push(exec(&conns[o][0], sh(w, "/bin/busybox sleep 600")).await);
+        for i in 1..MAX_REQUESTS_PER_OWNER {
+            use write_file_request::Chunk;
+            let header = Chunk::Header(WriteFileHeader {
+                world_id: w.world_id.clone(),
+                fencing_token: w.fencing_token,
+                path: format!("/{i}"),
+                ..Default::default()
+            });
+            let msgs =
+                [header, Chunk::Data(vec![1; FILE])].map(|c| WriteFileRequest { chunk: Some(c) });
+            let mut c = WorldServiceClient::new(conns[o][i % 16].clone());
+            held.spawn(async move { c.write_file(tokio_stream::iter(msgs)).await });
+        }
+    }
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let e = ask(&d).await.unwrap_err();
+    assert_eq!(e.code(), tonic::Code::ResourceExhausted, "{e:?}");
+    ask(&admin).await.unwrap();
+    assert!(held.try_join_next().is_none());
+    // Without their worlds they come to an end.
+    for (o, w) in &files {
+        destroy(o, w).await;
+    }
+    while let Some(r) = held.join_next().await {
+        r.unwrap().unwrap_err();
+    }
     let events = fs::read_to_string(reserve.0.join("memory.events")).unwrap();
     assert!(events.contains("oom_kill 0"), "{events}");
 
@@ -569,5 +664,4 @@ async fn live_owners_at_every_limit_fit_into_the_memory_kept_for_agentd() {
             peak.1
         );
     }
-    drop((patch, unread, held));
 }

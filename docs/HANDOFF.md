@@ -500,6 +500,17 @@ python3 -m venv ~/work/forkloom-vm/venv
    - **修正**：磁盘较慢时，导入大于内存上限的镜像可能因内存不足失败，现在会等待写回；池没有挂上时，`agentd` 在建任何目录之前就拒绝启动。
    - **验证**：`aos-store` 的 `layered` 单元测试（含在每一步被杀）与 `disk_limits` 测试；`aos-unpack` 的 `layer_jobs` 测试；`linux_cold_fork_e2e` 的 `layers`、`disk` 与 `merge` 模块，并用 `FORKLOOM_E2E_POOL` 在 XFS 与 ext4 上重跑全部端到端测试。
 
+21. **文件进出运行中的 World（R-049 设计，R-050 实现，`api_minor = 11`）**：
+   - **四个接口**：`WorldService.ReadFile`、`WriteFile`、`ListDirectory`、`UnpackTar`；命令行 `aos world read | write | ls | unpack`；Python SDK `read_file`、`write_file`、`list_directory`、`unpack_tar`，TypeScript SDK 是同名的驼峰写法。由 `aos-guest` 执行，镜像里不需要 shell 或 `tar`，两种 World 都可用。
+   - **写文件**：先写在旁边，再一次换上去，失败时原来的文件不变。`mode` 为 0 时沿用原文件的权限，新文件为 0644；末尾的符号链接会保留，写到它指向的地方。单次至多 `--max-import-mib`（256 MiB）。
+   - **解包**：只接受未压缩的 tar，所有路径不能离开目标目录；忽略属主、设备与 setuid 位；目录的权限最后恢复，中途出错也会恢复，但已解包的内容会留下。
+   - **读文件**：每次至多 512 KiB，SDK 与命令行自动接续，发现文件变了就重读（命令行直接报错）。这是尽力而为：要一致的内容，先停下写它的程序，或者先存档。
+   - **先收齐，再等 World**：上传慢的客户端不占用 World。512 KiB 以内放在内存里，更大的暂存在池中，每个属主同时 2 个，合计 32 个。轮到它时重新核对租约与令牌：等待期间 World 若已被接管，就不再执行。`Exec` 现在也这样核对。
+   - **`/proc` 下的路径一律拒绝**，包括经链接到达的，请用 `Exec`。
+   - **需要新的 `aos-guest`**：镜像或 initramfs 里的较旧时返回 `DRIVER_UNAVAILABLE`，World 不受影响。Firecracker 须重建 initramfs。
+   - **修正**：客户端取消请求时，gRPC 库告诉服务端的是"数据已经发完"。上传、`ImportTar` 与 `ImportOci` 现在不会再把只收到一半的数据当成完整的。
+   - **验证**：`aos-guest` 与 `aos-sandbox` 的单元测试；`agentd` 的 `files`、`caller` 与 `disk` 测试；`linux_cold_fork_e2e` 的 `files` 模块（三种池、Firecracker、命令行）与 `owners` 里的内存测试；两个 SDK 的测试。
+
 ## 三、下一阶段任务清单（Next：Phase 2 — Firecracker Live Hot-Fork Engine `v0.5`）
 
 1. **`crates/aos-store` `BlockStore` 与 `Inspector VM` 块级补丁提取（`Forge` 负责）**：
