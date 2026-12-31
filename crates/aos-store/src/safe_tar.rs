@@ -6,10 +6,9 @@
 //! `openat2(RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS)` /
 //! `RESOLVE_BENEATH` (failing closed on `ENOSYS`/`EPERM`).
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
-#[cfg(not(target_os = "linux"))]
-use std::io;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::path::Path;
 
 use aos_types::{PatchEntry, PatchPathValidator, PatchSet, PathPolicy, Untrusted};
@@ -217,8 +216,26 @@ type UnpackRoot<'a> = &'a std::os::fd::OwnedFd;
 #[cfg(not(target_os = "linux"))]
 type UnpackRoot<'a> = &'a Path;
 
+/// Notes whether the last read met the end of `reader`.
+struct SeesEnd<'a, R> {
+    reader: R,
+    at_end: &'a Cell<bool>,
+}
+
+impl<R: Read> Read for SeesEnd<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.reader.read(buf)?;
+        self.at_end.set(n == 0 && !buf.is_empty());
+        Ok(n)
+    }
+}
+
 fn unpack_impl<R: Read>(root: UnpackRoot<'_>, reader: R, opts: &TarImportOptions) -> Result<()> {
-    let mut archive = Archive::new(reader);
+    let at_end = Cell::new(false);
+    let mut archive = Archive::new(SeesEnd {
+        reader,
+        at_end: &at_end,
+    });
     let entries = archive
         .entries()
         .map_err(|e| StoreError::io("reading tar archive entries", e))?;
@@ -484,6 +501,15 @@ fn unpack_impl<R: Read>(root: UnpackRoot<'_>, reader: R, opts: &TarImportOptions
                 });
             }
         }
+    }
+
+    // A tar that was cut off between two entries looks like a whole one, except for the zeros that
+    // end every tar.
+    if at_end.get() {
+        return Err(StoreError::UnsafeTarEntry {
+            path: "<archive>".into(),
+            reason: "the mark at the end of a tar is missing: it was cut off".into(),
+        });
     }
 
     // Whole-archive validation pass: catches reverse-order symlink chains and Unicode-NFD /

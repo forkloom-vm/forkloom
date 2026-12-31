@@ -31,6 +31,7 @@ fn write_msgs(header: WriteFileHeader, data: &[u8]) -> Vec<WriteFileRequest> {
     use write_file_request::Chunk;
     let data = data.chunks(256 * 1024).map(|c| Chunk::Data(c.to_vec()));
     let all = std::iter::once(Chunk::Header(header)).chain(data);
+    let all = all.chain([Chunk::End(true)]);
     all.map(|c| WriteFileRequest { chunk: Some(c) }).collect()
 }
 
@@ -129,8 +130,8 @@ impl Env {
 
     async fn unpack(&self, header: UnpackTarHeader, tar: Vec<u8>) -> Result<(u64, u64), Status> {
         use unpack_tar_request::Chunk;
-        let msgs =
-            [Chunk::Header(header), Chunk::Data(tar)].map(|c| UnpackTarRequest { chunk: Some(c) });
+        let msgs = [Chunk::Header(header), Chunk::Data(tar), Chunk::End(true)]
+            .map(|c| UnpackTarRequest { chunk: Some(c) });
         let mut client = self.client.clone();
         let r = client.unpack_tar(tokio_stream::iter(msgs)).await?;
         let r = r.into_inner();
@@ -209,7 +210,7 @@ type Started = (
 /// An upload of which the header was sent, and what goes on with it.
 fn start(mut client: WorldServiceClient<Channel>, header: WriteFileHeader) -> Started {
     let (tx, rx) = mpsc::channel(4);
-    let [header] = write_msgs(header, b"").try_into().unwrap();
+    let header = write_msgs(header, b"").remove(0);
     tx.try_send(header).unwrap();
     let call = tokio::spawn(async move {
         let r = client.write_file(ReceiverStream::new(rx)).await;
@@ -220,6 +221,11 @@ fn start(mut client: WorldServiceClient<Channel>, header: WriteFileHeader) -> St
 
 async fn data(to: &mpsc::Sender<WriteFileRequest>, data: Vec<u8>) {
     let chunk = Some(write_file_request::Chunk::Data(data));
+    to.send(WriteFileRequest { chunk }).await.unwrap();
+}
+
+async fn end(to: mpsc::Sender<WriteFileRequest>) {
+    let chunk = Some(write_file_request::Chunk::End(true));
     to.send(WriteFileRequest { chunk }).await.unwrap();
 }
 
@@ -445,7 +451,8 @@ async fn an_upload_is_done_once_per_key() {
     for (tx, _) in [&first, &second] {
         data(tx, b"x".to_vec()).await;
     }
-    drop((first.0, second.0));
+    end(first.0).await;
+    end(second.0).await;
     env.waits(1).await;
     env.sandbox.release();
     assert_eq!(first.1.await.unwrap().unwrap().bytes_written, 1);
@@ -508,7 +515,7 @@ async fn a_request_that_waited_is_looked_at_again() {
                     what.check(r.unwrap().unwrap(), op);
                     continue;
                 }
-                drop(tx);
+                end(tx).await;
                 what.check(call.await.unwrap(), op);
             } else {
                 let e = env.clone();
@@ -596,6 +603,46 @@ async fn an_upload_that_does_not_end_writes_nothing() {
     assert_eq!(code(&e), ErrorCode::FileNotFound);
 }
 
+/// The stream comes to its end, but nobody said that this was all: so it looks if a client that
+/// uses Node cancels the call.
+#[tokio::test]
+async fn an_upload_without_an_end_does_nothing() {
+    let env = Env::new().await;
+    env.write("/f", b"old").await.unwrap();
+    let files = env.sandbox.files.load(Ordering::SeqCst);
+    let whole = write_msgs(env.header("/f"), b"new");
+    let mut more = whole.clone();
+    more.push(whole[1].clone());
+    let not_the_end = WriteFileRequest {
+        chunk: Some(write_file_request::Chunk::End(false)),
+    };
+    let without = [&whole[..2], &[not_the_end]].concat();
+    for msgs in [&whole[..1], &whole[..2], &more, &without] {
+        let msgs = tokio_stream::iter(msgs.to_vec());
+        let e = env.client.clone().write_file(msgs).await.unwrap_err();
+        assert_eq!(code(&e), ErrorCode::InvalidArgument, "{e:?}");
+    }
+    use unpack_tar_request::Chunk;
+    let header = UnpackTarHeader {
+        world_id: env.world.clone(),
+        fencing_token: env.token,
+        directory: "/".into(),
+        ..Default::default()
+    };
+    let tar = build_ustar_archive(&[("f", b"new".as_slice())]);
+    let msgs = [Chunk::Header(header), Chunk::Data(tar)];
+    let msgs = msgs.map(|c| UnpackTarRequest { chunk: Some(c) });
+    let r = env
+        .client
+        .clone()
+        .unpack_tar(tokio_stream::iter(msgs))
+        .await;
+    let e = r.unwrap_err();
+    assert_eq!(code(&e), ErrorCode::InvalidArgument, "{e:?}");
+    assert_eq!(env.sandbox.files.load(Ordering::SeqCst), files);
+    assert_eq!(env.read("/f").await, b"old");
+}
+
 /// Nor does an import of which everything was sent, but not that this was all.
 #[tokio::test]
 async fn an_import_that_is_cancelled_makes_no_frame() {
@@ -641,7 +688,7 @@ async fn uploads_on_disk_are_counted() {
     assert_eq!(code(&refused), ErrorCode::ResourceExhausted, "{refused:?}");
     env.write("/small", &vec![1; KIB_512]).await.unwrap();
     for (tx, call) in open {
-        drop(tx);
+        end(tx).await;
         let r = call.await.unwrap().unwrap();
         assert_eq!(r.bytes_written, KIB_512 as u64 + 1);
     }

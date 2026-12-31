@@ -955,6 +955,7 @@ class ForkloomClient:
             self._worlds.WriteFile,
             pb.WriteFileRequest(header=header),
             (pb.WriteFileRequest(data=c) for c in _iter_tar_chunks(data, chunk_size)),
+            pb.WriteFileRequest(end=True),
             timeout,
         )
 
@@ -989,10 +990,11 @@ class ForkloomClient:
             self._worlds.UnpackTar,
             pb.UnpackTarRequest(header=header),
             (pb.UnpackTarRequest(data=c) for c in _iter_tar_chunks(tar_data, chunk_size)),
+            pb.UnpackTarRequest(end=True),
             timeout,
         )
 
-    def _upload(self, call, header, pieces, timeout):  # type: ignore[no-untyped-def]
+    def _upload(self, call, header, pieces, end, timeout):  # type: ignore[no-untyped-def]
         # grpc cancels the call if reading the data fails, and does not say why.
         failed: list[Exception] = []
 
@@ -1003,6 +1005,7 @@ class ForkloomClient:
             except Exception as exc:
                 failed.append(exc)
                 raise
+            yield end
 
         try:
             return call(_request_stream(), timeout=self._effective_timeout(timeout))

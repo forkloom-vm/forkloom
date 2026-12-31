@@ -1126,8 +1126,9 @@ export class ForkloomClient {
           await Promise.race([new Promise<void>((res) => stream.once("drain", res)), done]);
         }
       }
+      // Node ends the stream of a call that is cancelled, too: only this says that it was all.
+      if (!answered) stream.write({ end: true });
     } catch (err) {
-      // Not `end`: that would make a whole of what was sent.
       stream.cancel();
       throw err;
     }

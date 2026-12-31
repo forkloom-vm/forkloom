@@ -86,8 +86,12 @@ async fn import_oci(svc: &AgentdService, header: ImportOciHeader) -> Result<(), 
 
 async fn write_file(svc: &AgentdService, header: WriteFileHeader) -> Result<(), Status> {
     use write_file_request::Chunk;
-    let msgs = [Chunk::Header(header), Chunk::Data(b"x".to_vec())]
-        .map(|c| WriteFileRequest { chunk: Some(c) });
+    let msgs = [
+        Chunk::Header(header),
+        Chunk::Data(b"x".to_vec()),
+        Chunk::End(true),
+    ]
+    .map(|c| WriteFileRequest { chunk: Some(c) });
     world_client(svc)
         .await
         .write_file(tokio_stream::iter(msgs))
@@ -98,8 +102,8 @@ async fn write_file(svc: &AgentdService, header: WriteFileHeader) -> Result<(), 
 async fn unpack_tar(svc: &AgentdService, header: UnpackTarHeader) -> Result<(), Status> {
     use unpack_tar_request::Chunk;
     let tar = build_ustar_archive(&[("stolen", b"x".as_slice())]);
-    let msgs =
-        [Chunk::Header(header), Chunk::Data(tar)].map(|c| UnpackTarRequest { chunk: Some(c) });
+    let msgs = [Chunk::Header(header), Chunk::Data(tar), Chunk::End(true)]
+        .map(|c| UnpackTarRequest { chunk: Some(c) });
     world_client(svc)
         .await
         .unpack_tar(tokio_stream::iter(msgs))

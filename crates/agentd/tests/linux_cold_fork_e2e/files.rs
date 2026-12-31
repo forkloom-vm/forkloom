@@ -40,6 +40,7 @@ impl World {
         let data = data.chunks(256 * 1024).map(|c| Chunk::Data(c.to_vec()));
         let msgs: Vec<_> = std::iter::once(Chunk::Header(header))
             .chain(data)
+            .chain([Chunk::End(true)])
             .map(|c| WriteFileRequest { chunk: Some(c) })
             .collect();
         let r = self.client().write_file(tokio_stream::iter(msgs)).await?;
@@ -62,6 +63,7 @@ impl World {
         let data = tar.chunks(100_000).map(|c| Chunk::Data(c.to_vec()));
         let msgs: Vec<_> = std::iter::once(Chunk::Header(header))
             .chain(data)
+            .chain([Chunk::End(true)])
             .map(|c| UnpackTarRequest { chunk: Some(c) })
             .collect();
         let r = self.client().unpack_tar(tokio_stream::iter(msgs)).await?;

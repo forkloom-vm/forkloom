@@ -5,7 +5,6 @@ from __future__ import annotations
 import io
 import os
 import tempfile
-import threading
 from concurrent import futures
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -57,17 +56,6 @@ from forkloom_vm import (
     pin_spec,
 )
 from forkloom_vm._proto.forkloom.v1 import runtime_pb2_grpc as pb_grpc
-
-
-def _whole(request_iterator: Iterator[object], context: grpc.ServicerContext) -> list[object] | None:
-    """All messages, or nothing if the client cancelled the call.
-
-    For a moment, grpc shows a call that was cancelled as one that came to its end.
-    """
-    cancelled = threading.Event()
-    context.add_callback(cancelled.set)
-    messages = list(request_iterator)
-    return None if cancelled.wait(0.2) else messages
 
 
 def _abort_with_detail(
@@ -185,17 +173,16 @@ class MockAgentd(
     def WriteFile(
         self, request_iterator: Iterator[pb.WriteFileRequest], context: grpc.ServicerContext
     ) -> pb.WriteFileResponse:
-        messages = _whole(request_iterator, context)
-        if messages is None:
-            return pb.WriteFileResponse()
-        self.state.upload = messages
+        messages = list(request_iterator)
+        if messages[-1].end:
+            self.state.upload = messages
         return pb.WriteFileResponse(bytes_written=sum(len(m.data) for m in messages))
 
     def UnpackTar(
         self, request_iterator: Iterator[pb.UnpackTarRequest], context: grpc.ServicerContext
     ) -> pb.UnpackTarResponse:
-        messages = _whole(request_iterator, context)
-        if messages is not None:
+        messages = list(request_iterator)
+        if messages[-1].end:
             self.state.upload = messages
         return pb.UnpackTarResponse(entries=1)
 
@@ -1213,9 +1200,10 @@ def test_an_upload_whose_data_cannot_be_read_does_not_end(
             ),
             pb.WriteFileRequest(data=b"ab"),
             pb.WriteFileRequest(data=b"c"),
+            pb.WriteFileRequest(end=True),
         ]
         assert client.unpack_tar("w", "alice", 7, "/d", b"tar").entries == 1
-        assert state.upload is not None and len(state.upload) == 2
+        assert state.upload is not None and len(state.upload) == 3
         for upload in (client.write_file, client.unpack_tar):
             state.upload = None
             with pytest.raises(OSError, match="the disk is gone"):

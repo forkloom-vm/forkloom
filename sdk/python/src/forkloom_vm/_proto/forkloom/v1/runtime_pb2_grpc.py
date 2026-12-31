@@ -243,6 +243,7 @@ class FrameServiceServicer:
 
     def ImportTar(self, request_iterator, context):
         """Stream a tar archive into a new immutable Base Frame (T1 Preparing -> unpack+fsync -> T2 Committed).
+        The tar must have the mark that ends every tar: without it, it is refused as cut off.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -888,18 +889,18 @@ class WorldServiceServicer:
         raise NotImplementedError('Method not implemented!')
 
     def WriteFile(self, request_iterator, context):
-        """Write a whole file: a header, then its contents. The World sees the old file or the new one,
+        """Write a whole file: a header, then its contents, then `end`. The World sees the old file or the new one,
         never a part. It is a new file at the same path, owned by the World's root: other hard links
-        keep the old contents. Nothing happens if the stream does not come to its end.
+        keep the old contents. Nothing happens without `end`.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
     def UnpackTar(self, request_iterator, context):
-        """Unpack a tar, not compressed, into a directory: a header, then the tar. Nothing is written
-        outside the directory; owners are not restored. NOT atomic: after an error, what was unpacked
-        before it stays.
+        """Unpack a tar, not compressed, into a directory: a header, then the tar, then `end`, without
+        which nothing happens. Nothing is written outside the directory; owners are not restored. NOT
+        atomic: after an error, what was unpacked before it stays.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')

@@ -320,10 +320,9 @@ function createMockServer(): Promise<{
         }),
       );
     });
-    call.on("end", async () => {
-      // grpc-js reports the end of a cancelled call too, before it says that it was cancelled.
-      await new Promise((res) => setTimeout(res, 20));
-      if (call.cancelled) return;
+    call.on("end", () => {
+      // A call that was cancelled ends, too.
+      if (!msgs.at(-1)?.end) return;
       state.upload = msgs;
       const bytes = msgs.reduce((n, m) => n + (m.data?.length ?? 0), 0);
       cb(null, { bytesWritten: String(bytes), ...reply });
@@ -1085,10 +1084,10 @@ describe("@forkloom-vm/sdk", () => {
           idempotencyKey: null,
         },
       );
-      assert.deepEqual(rest.map((m) => m.data.toString()), ["ab", "c"]);
+      assert.deepEqual(rest.map((m) => m.end ?? m.data.toString()), ["ab", "c", true]);
       const tar = { ...put, directory: "/d", tarData: Buffer.from("tar") };
       assert.deepEqual(await client.unpackTar(tar), { entries: 1n, bytes: 0n });
-      assert.equal(state.upload!.length, 2);
+      assert.equal(state.upload!.length, 3);
 
       // Data that cannot be read does not end the upload.
       for (const call of [
@@ -1100,6 +1099,14 @@ describe("@forkloom-vm/sdk", () => {
         await new Promise((res) => setTimeout(res, 50));
         assert.equal(state.upload, undefined);
       }
+      // Nor do data that come too late.
+      async function* late() {
+        yield Buffer.from("some");
+        await new Promise((res) => setTimeout(res, 300));
+      }
+      await assert.rejects(() => client.writeFile({ ...put, data: late(), timeoutMs: 100 }));
+      await new Promise((res) => setTimeout(res, 50));
+      assert.equal(state.upload, undefined);
       // One that is refused does not wait for its data.
       let closed = false;
       async function* endless() {

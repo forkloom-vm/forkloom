@@ -329,6 +329,38 @@ fn import_local_dir_streams_workspace_through_safe_tar() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// Also if that was between two entries.
+#[test]
+fn import_tar_refuses_a_tar_that_was_cut_off() {
+    let root = scratch_dir("cut-tar");
+    let store = TreeStore::open(TreeStoreConfig::for_testing(root.join("pool"))).unwrap();
+    let import = |tar: &[u8]| {
+        let frame = FrameId::random();
+        store.import_tar(
+            frame,
+            Cursor::new(tar.to_vec()),
+            &TarImportOptions::default(),
+        )
+    };
+    let tar = build_tar(|b| {
+        append_regular(b, "a", &[1; 512], 0o644);
+        append_regular(b, "b", b"", 0o644);
+    });
+    // Two headers and one block of contents, then two blocks of zeros. One will do.
+    assert_eq!(tar.len(), 5 * 512);
+    for blocks in [4, 5] {
+        import(&tar[..blocks * 512]).unwrap();
+    }
+    for len in [0, 100, 512, 1000, 1024, 1500, 1536] {
+        let e = import(&tar[..len]).unwrap_err();
+        assert!(
+            matches!(e, StoreError::UnsafeTarEntry { .. }),
+            "{len}: {e:?}"
+        );
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 #[test]
 fn import_tar_rejects_all_malicious_payloads_and_leaves_no_partial_subvolume() {
     let root = scratch_dir("malicious-tar");

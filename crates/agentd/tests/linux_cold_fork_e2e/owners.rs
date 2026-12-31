@@ -682,8 +682,8 @@ async fn live_owners_at_every_limit_fit_into_the_memory_kept_for_agentd() {
                 path: format!("/{i}"),
                 ..Default::default()
             });
-            let msgs =
-                [header, Chunk::Data(vec![1; FILE])].map(|c| WriteFileRequest { chunk: Some(c) });
+            let msgs = [header, Chunk::Data(vec![1; FILE]), Chunk::End(true)]
+                .map(|c| WriteFileRequest { chunk: Some(c) });
             let mut c = WorldServiceClient::new(conns[o][i % 16].clone());
             held.spawn(async move { c.write_file(tokio_stream::iter(msgs)).await });
         }

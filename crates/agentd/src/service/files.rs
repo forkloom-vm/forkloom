@@ -9,7 +9,7 @@ use aos_sandbox::{FileOp, FileReply};
 use aos_store::is_enospc;
 use tokio_stream::Stream;
 
-use super::limits::{MAX_UPLOAD_IN_MEMORY, not_cancelled, remember};
+use super::limits::{MAX_UPLOAD_IN_MEMORY, remember};
 use super::*;
 use crate::backend::ImportInput;
 use crate::proto::{DirectoryEntry, FileKind, UnpackTarHeader, WriteFileHeader};
@@ -61,6 +61,12 @@ fn up_to(field: &str, asked: u32, max: usize) -> Result<usize, Status> {
 /// The backend answered with another kind of reply.
 fn mixed_up() -> Status {
     Status::internal("the sandbox backend mixed up its replies")
+}
+
+/// What follows the header of an upload.
+enum Piece {
+    Data(Vec<u8>),
+    End,
 }
 
 /// An upload whose header was looked at.
@@ -277,9 +283,10 @@ impl AgentdService {
             create_parents,
         };
         let data = stream.map(|m| match m?.chunk {
-            Some(Chunk::Data(data)) => Ok(data),
+            Some(Chunk::Data(data)) => Ok(Piece::Data(data)),
+            Some(Chunk::End(true)) => Ok(Piece::End),
             Some(Chunk::Header(_)) => Err(invalid("duplicate WriteFile header")),
-            None => Ok(Vec::new()),
+            Some(Chunk::End(false)) | None => Err(invalid("a WriteFile message without contents")),
         });
         match self.upload(upload, data).await? {
             Reply::Written(r) => Ok(Response::new(r)),
@@ -320,9 +327,10 @@ impl AgentdService {
             create_parents,
         };
         let data = stream.map(|m| match m?.chunk {
-            Some(Chunk::Data(data)) => Ok(data),
+            Some(Chunk::Data(data)) => Ok(Piece::Data(data)),
+            Some(Chunk::End(true)) => Ok(Piece::End),
             Some(Chunk::Header(_)) => Err(invalid("duplicate UnpackTar header")),
-            None => Ok(Vec::new()),
+            Some(Chunk::End(false)) | None => Err(invalid("a UnpackTar message without contents")),
         });
         match self.upload(upload, data).await? {
             Reply::Unpacked(r) => Ok(Response::new(r)),
@@ -333,7 +341,7 @@ impl AgentdService {
     async fn upload(
         &self,
         upload: Upload,
-        data: impl Stream<Item = Result<Vec<u8>, Status>> + Unpin,
+        data: impl Stream<Item = Result<Piece, Status>> + Unpin,
     ) -> Result<Reply, Status> {
         let world = upload.world;
         let running = {
@@ -359,7 +367,7 @@ impl AgentdService {
         &self,
         rpc: &'static str,
         world: WorldId,
-        mut data: impl Stream<Item = Result<Vec<u8>, Status>> + Unpin,
+        mut data: impl Stream<Item = Result<Piece, Status>> + Unpin,
     ) -> Result<Received, Status> {
         let gone = || Status::from(BackendError::WorldNotRunning(world));
         let ended = {
@@ -371,6 +379,7 @@ impl AgentdService {
             hasher: blake3::Hasher::new(),
             _slot: None,
         };
+        let mut whole = false;
         self.receive_import(async {
             loop {
                 if ended.load(Ordering::Relaxed) {
@@ -379,13 +388,18 @@ impl AgentdService {
                 let Ok(next) = tokio::time::timeout(CANCEL_POLL, data.next()).await else {
                     continue;
                 };
-                let Some(piece) = next.transpose()? else {
-                    not_cancelled().await;
-                    break;
-                };
-                self.keep(rpc, &mut received, piece).await?;
+                match next.transpose()? {
+                    Some(_) if whole => {
+                        return Err(invalid("something follows the end of the upload"));
+                    }
+                    Some(Piece::Data(data)) => self.keep(rpc, &mut received, data).await?,
+                    Some(Piece::End) => whole = true,
+                    None if whole => return Ok(()),
+                    // Not only a client that forgot it. That the stream came to its end says
+                    // nothing: Node ends it before it cancels a call.
+                    None => return Err(invalid(format!("{rpc} without `end`: it was cut off"))),
+                }
             }
-            Ok(())
         })
         .await?;
         if let ImportInput::Memory(v) = &mut received.input {

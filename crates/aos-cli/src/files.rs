@@ -81,24 +81,12 @@ fn failed(s: tonic::Status) -> anyhow::Error {
     anyhow!("{}", format_status(&s))
 }
 
-/// Send `from`. After an error `tx` is never closed, not even while this process ends: the upload
-/// would be complete as far as agentd can tell, and take the place of the file that is there.
+/// Send `from`, and `end` if that was all of it.
 async fn feed<T>(
     from: Option<PathBuf>,
-    tx: mpsc::Sender<T>,
+    to: mpsc::Sender<T>,
     to_msg: impl Fn(Vec<u8>) -> T,
-) -> Result<()> {
-    let r = send_all(from, &tx, to_msg).await;
-    if r.is_err() {
-        std::mem::forget(tx);
-    }
-    r
-}
-
-async fn send_all<T>(
-    from: Option<PathBuf>,
-    to: &mpsc::Sender<T>,
-    to_msg: impl Fn(Vec<u8>) -> T,
+    end: T,
 ) -> Result<()> {
     let mut file: Box<dyn AsyncRead + Unpin> = match &from {
         Some(p) => Box::new(
@@ -112,8 +100,13 @@ async fn send_all<T>(
         let mut piece = Vec::with_capacity(CHUNK);
         let mut part = (&mut file).take(CHUNK as u64);
         let n = part.read_to_end(&mut piece).await;
+        let whole = n.context("reading what is to be sent")? == 0;
         // If nobody takes it, agentd has refused the rest, and says why.
-        if n.context("reading what is to be sent")? == 0 || to.send(to_msg(piece)).await.is_err() {
+        if whole {
+            let _ = to.send(end).await;
+            return Ok(());
+        }
+        if to.send(to_msg(piece)).await.is_err() {
             return Ok(());
         }
     }
@@ -212,7 +205,12 @@ pub async fn run(channel: Channel, owner: &str, json: bool, cmd: FilesCmd) -> Re
             let all = tokio_stream::once(msg(Chunk::Header(header))).chain(ReceiverStream::new(rx));
             let (r, ()) = tokio::try_join!(
                 async { c.write_file(all).await.map_err(failed) },
-                feed(upload.from, tx, |d| msg(Chunk::Data(d)))
+                feed(
+                    upload.from,
+                    tx,
+                    |d| msg(Chunk::Data(d)),
+                    msg(Chunk::End(true))
+                )
             )?;
             let n = r.into_inner().bytes_written;
             if json {
@@ -238,7 +236,12 @@ pub async fn run(channel: Channel, owner: &str, json: bool, cmd: FilesCmd) -> Re
             let all = tokio_stream::once(msg(Chunk::Header(header))).chain(ReceiverStream::new(rx));
             let (r, ()) = tokio::try_join!(
                 async { c.unpack_tar(all).await.map_err(failed) },
-                feed(upload.from, tx, |d| msg(Chunk::Data(d)))
+                feed(
+                    upload.from,
+                    tx,
+                    |d| msg(Chunk::Data(d)),
+                    msg(Chunk::End(true))
+                )
             )?;
             let r = r.into_inner();
             if json {
@@ -315,13 +318,20 @@ mod tests {
         // A directory can be opened on some systems, but not read.
         for from in ["/no/such/file", "."] {
             let (tx, mut rx) = mpsc::channel(1);
-            feed(Some(from.into()), tx, |d| d).await.unwrap_err();
-            assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+            feed(Some(from.into()), tx, Some, None).await.unwrap_err();
+            assert_eq!(rx.recv().await, None);
         }
         let (tx, mut rx) = mpsc::channel(1);
         let this = concat!(env!("CARGO_MANIFEST_DIR"), "/src/files.rs");
-        feed(Some(this.into()), tx, |d| d).await.unwrap();
-        assert_eq!(rx.recv().await.unwrap(), include_bytes!("files.rs"));
+        let sent = feed(Some(this.into()), tx, Some, None);
+        let read = async {
+            assert_eq!(
+                rx.recv().await.unwrap().unwrap(),
+                include_bytes!("files.rs")
+            );
+            assert_eq!(rx.recv().await, Some(None));
+        };
+        tokio::join!(sent, read).0.unwrap();
         assert_eq!(rx.recv().await, None);
     }
 

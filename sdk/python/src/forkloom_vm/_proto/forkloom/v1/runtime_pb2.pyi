@@ -1001,12 +1001,14 @@ class WriteFileHeader(_message.Message):
     def __init__(self, world_id: _Optional[str] = ..., owner: _Optional[str] = ..., fencing_token: _Optional[_Union[FencingToken, _Mapping]] = ..., path: _Optional[str] = ..., mode: _Optional[int] = ..., create_parents: _Optional[bool] = ..., idempotency_key: _Optional[_Union[IdempotencyKey, _Mapping]] = ...) -> None: ...
 
 class WriteFileRequest(_message.Message):
-    __slots__ = ("header", "data")
+    __slots__ = ("header", "data", "end")
     HEADER_FIELD_NUMBER: _ClassVar[int]
     DATA_FIELD_NUMBER: _ClassVar[int]
+    END_FIELD_NUMBER: _ClassVar[int]
     header: WriteFileHeader
     data: bytes
-    def __init__(self, header: _Optional[_Union[WriteFileHeader, _Mapping]] = ..., data: _Optional[bytes] = ...) -> None: ...
+    end: bool
+    def __init__(self, header: _Optional[_Union[WriteFileHeader, _Mapping]] = ..., data: _Optional[bytes] = ..., end: _Optional[bool] = ...) -> None: ...
 
 class WriteFileResponse(_message.Message):
     __slots__ = ("bytes_written",)
@@ -1031,12 +1033,14 @@ class UnpackTarHeader(_message.Message):
     def __init__(self, world_id: _Optional[str] = ..., owner: _Optional[str] = ..., fencing_token: _Optional[_Union[FencingToken, _Mapping]] = ..., directory: _Optional[str] = ..., create_parents: _Optional[bool] = ..., idempotency_key: _Optional[_Union[IdempotencyKey, _Mapping]] = ...) -> None: ...
 
 class UnpackTarRequest(_message.Message):
-    __slots__ = ("header", "data")
+    __slots__ = ("header", "data", "end")
     HEADER_FIELD_NUMBER: _ClassVar[int]
     DATA_FIELD_NUMBER: _ClassVar[int]
+    END_FIELD_NUMBER: _ClassVar[int]
     header: UnpackTarHeader
     data: bytes
-    def __init__(self, header: _Optional[_Union[UnpackTarHeader, _Mapping]] = ..., data: _Optional[bytes] = ...) -> None: ...
+    end: bool
+    def __init__(self, header: _Optional[_Union[UnpackTarHeader, _Mapping]] = ..., data: _Optional[bytes] = ..., end: _Optional[bool] = ...) -> None: ...
 
 class UnpackTarResponse(_message.Message):
     __slots__ = ("entries", "bytes")

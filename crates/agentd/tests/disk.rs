@@ -353,7 +353,11 @@ async fn a_full_pool_still_lets_small_files_in() {
             path: "/f".into(),
             ..Default::default()
         };
-        let msgs = [Chunk::Header(header), Chunk::Data(vec![0; len])];
+        let msgs = [
+            Chunk::Header(header),
+            Chunk::Data(vec![0; len]),
+            Chunk::End(true),
+        ];
         let msgs = msgs.map(|c| WriteFileRequest { chunk: Some(c) });
         let r = client.write_file(tokio_stream::iter(msgs)).await;
         match r {

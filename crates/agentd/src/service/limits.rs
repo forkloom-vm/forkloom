@@ -151,9 +151,11 @@ pub(super) fn exhausted(why: impl Into<String>) -> Status {
     )
 }
 
-/// To be waited for at the end of the stream of an import or upload: tonic reports a request that was
-/// cancelled as one that has ended, and what came of it would be taken for the whole. The handler of
-/// such a request is dropped as soon as it waits for anything.
+/// To be waited for at the end of the stream of an import: tonic reports a request that was cancelled
+/// as one that has ended. The handler of such a request is dropped as soon as it waits for anything.
+/// This does not notice a client that uses Node, which ends the stream before it cancels the call, so
+/// what came must show by itself that it is whole: a tar by the mark at its end, an OCI image by its
+/// digests. `WriteFile` and `UnpackTar` have `end`.
 pub(super) async fn not_cancelled() {
     tokio::task::yield_now().await;
 }

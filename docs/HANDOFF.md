@@ -508,7 +508,7 @@ python3 -m venv ~/work/forkloom-vm/venv
    - **先收齐，再等 World**：上传慢的客户端不占用 World。512 KiB 以内放在内存里，更大的暂存在池中，每个属主同时 2 个，合计 32 个。轮到它时重新核对租约与令牌：等待期间 World 若已被接管，就不再执行。`Exec` 现在也这样核对。
    - **`/proc` 下的路径一律拒绝**，包括经链接到达的，请用 `Exec`。
    - **需要新的 `aos-guest`**：镜像或 initramfs 里的较旧时返回 `DRIVER_UNAVAILABLE`，World 不受影响。Firecracker 须重建 initramfs。
-   - **修正**：客户端取消请求时，gRPC 库告诉服务端的是"数据已经发完"。上传、`ImportTar` 与 `ImportOci` 现在不会再把只收到一半的数据当成完整的。
+   - **半途而废的上传**：客户端取消请求时，服务端看到的可能是"数据已经发完"：tonic 如此转述，Node 的 HTTP/2 更是先正常结束数据流，再取消。所以完整与否由内容说明：`WriteFile` 与 `UnpackTar` 发完数据后必须再发 `end`，否则什么也不做；`ImportTar` 的 tar 必须有结尾的零块，否则拒绝（v0.2.0 及以前没有这项检查，取消的导入可能得到缺文件的帧）；`ImportOci` 逐层核对摘要，一直如此。
    - **验证**：`aos-guest` 与 `aos-sandbox` 的单元测试；`agentd` 的 `files`、`caller` 与 `disk` 测试；`linux_cold_fork_e2e` 的 `files` 模块（三种池、Firecracker、命令行）与 `owners` 里的内存测试；两个 SDK 的测试。
 
 22. **两帧之间可以应用的改动（R-049 设计，R-051 实现，`api_minor = 12`）**：
