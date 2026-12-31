@@ -1,6 +1,8 @@
 //! Files in and out of real worlds (R-049 design, part A): what only the kernel, a world without
 //! privileges and the disk limits can show.
 
+#![allow(clippy::result_large_err)]
+
 use agentd::error::decode_error_detail;
 use agentd::proto::world_service_client::WorldServiceClient;
 use agentd::proto::*;

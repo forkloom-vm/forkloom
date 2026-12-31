@@ -1104,7 +1104,7 @@ pub fn is_on_procfs(fd: &OwnedFd) -> io::Result<bool> {
     let mut st: libc::statfs = unsafe { mem::zeroed() };
     // SAFETY: valid fd, writable `st`.
     done(unsafe { libc::fstatfs(fd.as_raw_fd(), &mut st) })?;
-    Ok(st.f_type as i64 == libc::PROC_SUPER_MAGIC as i64)
+    Ok(st.f_type as i64 == libc::PROC_SUPER_MAGIC)
 }
 
 /// Sixteen random hexadecimal digits.
