@@ -5,6 +5,7 @@
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
 use aos_guest::{DirEntry, FileChunk, FileKind, Listing};
@@ -81,7 +82,9 @@ pub(crate) fn run(root: &Path, op: FileOp<'_>) -> Result<FileReply, BackendError
             } else {
                 mode
             };
-            let temp = to.with_file_name(".aos-upload.tmp");
+            static UPLOADS: AtomicU64 = AtomicU64::new(0);
+            let nth = UPLOADS.fetch_add(1, Ordering::Relaxed);
+            let temp = to.with_file_name(format!(".aos-upload-{nth}.tmp"));
             let written = fs::File::create(&temp).and_then(|mut f| {
                 let n = io::copy(data, &mut f)?;
                 #[cfg(unix)]
@@ -165,4 +168,42 @@ fn list(root: &Path, path: &str, after: &[u8], max: usize) -> Result<FileReply, 
     let has_more = entries.len() > max;
     entries.truncate(max);
     Ok(FileReply::List(Listing { entries, has_more }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Writes `path` while it is being read.
+    struct Meanwhile<'a>(&'a Path, bool);
+
+    impl Read for Meanwhile<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if std::mem::replace(&mut self.1, true) {
+                return Ok(0);
+            }
+            write(self.0, "/b", &mut &b"second"[..]);
+            buf[..5].copy_from_slice(b"first");
+            Ok(5)
+        }
+    }
+
+    fn write(root: &Path, path: &str, data: &mut (dyn Read + Send)) {
+        let op = FileOp::Write {
+            path: path.to_owned(),
+            mode: 0,
+            create_parents: false,
+            data,
+        };
+        run(root, op).unwrap();
+    }
+
+    #[test]
+    fn two_writes_in_a_directory_do_not_mix() {
+        let root = tempfile::tempdir().unwrap();
+        write(root.path(), "/a", &mut Meanwhile(root.path(), false));
+        let read = |name| fs::read(root.path().join(name)).unwrap();
+        assert_eq!((read("a"), read("b")), (b"first".into(), b"second".into()));
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 2);
+    }
 }

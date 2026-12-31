@@ -419,6 +419,41 @@ fn default_pids_limit_contains_a_fork_bomb() {
     world.destroy().unwrap();
 }
 
+/// Not even for a guest that does not answer.
+#[test]
+fn a_ping_does_not_wait_forever() {
+    let Some(scratch) = Scratch::new("ping") else {
+        return;
+    };
+    let mut spec = scratch.spec();
+    spec.handshake_timeout = Duration::from_secs(3);
+    let mut world = NamespaceDriver::new().spawn_world(spec).unwrap();
+    let pid = world.info().host_pid.unwrap().to_string();
+    let signal = |name: &str| {
+        let sent = Command::new("kill").args([name, &pid]).status().unwrap();
+        assert!(sent.success());
+    };
+    signal("-STOP");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let asked = std::thread::spawn(move || {
+        tx.send(world.ping(1).map(|_| ())).unwrap();
+        world
+    });
+    let r = rx.recv_timeout(Duration::from_secs(20));
+    signal("-CONT");
+    let mut world = asked.join().unwrap();
+    assert!(
+        matches!(r, Ok(Err(SandboxError::Codec(_) | SandboxError::Io(_)))),
+        "{r:?}"
+    );
+    // The late answer would be taken for the next one.
+    assert!(matches!(
+        world.ping(2),
+        Err(SandboxError::ProtocolViolation(_))
+    ));
+    world.destroy().unwrap();
+}
+
 #[test]
 fn exec_without_room_for_drain_threads_fails_and_keeps_the_world() {
     let Some(scratch) = Scratch::new("pids-tight") else {

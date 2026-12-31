@@ -173,6 +173,7 @@ pub(crate) mod linux_impl {
         conn: GuestConn,
         running: Running,
         rootfs_dir: PathBuf,
+        ping_timeout: Duration,
         frozen: bool,
         frozen_disk_clean: bool,
         poisoned: bool,
@@ -229,7 +230,8 @@ pub(crate) mod linux_impl {
                     features: 0,
                 });
             }
-            let r = self.conn.client.ping(nonce);
+            let at = Instant::now() + self.ping_timeout;
+            let r = self.conn.until(Some(at), |c| c.ping(nonce));
             self.poison_on_transport_error(r)
         }
 
@@ -574,6 +576,7 @@ pub(crate) mod linux_impl {
             conn,
             running,
             rootfs_dir: spec.rootfs_dir,
+            ping_timeout: spec.handshake_timeout,
             frozen: false,
             frozen_disk_clean: false,
             poisoned: false,

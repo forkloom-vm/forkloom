@@ -8,8 +8,9 @@ use anyhow::{Context, Result, anyhow};
 use aos_cli::client::format_status;
 use aos_cli::proto::world_service_client::WorldServiceClient;
 use aos_cli::proto::{
-    FencingToken, FileKind, IdempotencyKey, ListDirectoryRequest, ReadFileRequest, UnpackTarHeader,
-    UnpackTarRequest, WriteFileHeader, WriteFileRequest, unpack_tar_request, write_file_request,
+    FencingToken, FileKind, IdempotencyKey, ListDirectoryRequest, ReadFileRequest,
+    ReadFileResponse, UnpackTarHeader, UnpackTarRequest, WriteFileHeader, WriteFileRequest,
+    unpack_tar_request, write_file_request,
 };
 use clap::{Args, Subcommand};
 use serde_json::json;
@@ -131,6 +132,33 @@ fn printable(text: &str) -> String {
     out
 }
 
+/// What `aos world read` has of a file.
+#[derive(Default)]
+struct SoFar {
+    len: u64,
+    /// Size and `ctime_ns` of the first piece.
+    first: Option<(u64, i64)>,
+}
+
+impl SoFar {
+    /// Whether `piece` can be the next one.
+    fn add(&mut self, piece: &ReadFileResponse) -> bool {
+        self.len += piece.data.len() as u64;
+        let is_first = self.first.is_none();
+        let now = (piece.size, piece.ctime_ns);
+        let first = *self.first.get_or_insert(now);
+        // Files of /sys, for example, do not know their size: one piece needs no check.
+        if is_first && piece.eof {
+            return true;
+        }
+        // One without data that is not the end would be asked for again and again.
+        now == first
+            && self.len <= first.0
+            && (self.len == first.0 || !piece.eof)
+            && (piece.eof || !piece.data.is_empty())
+    }
+}
+
 pub async fn run(channel: Channel, owner: &str, json: bool, cmd: FilesCmd) -> Result<ExitCode> {
     let mut c = WorldServiceClient::new(channel);
     let owner = owner.to_owned();
@@ -146,26 +174,17 @@ pub async fn run(channel: Channel, owner: &str, json: bool, cmd: FilesCmd) -> Re
     };
     match cmd {
         FilesCmd::Read { world_id, path } => {
-            let mut offset = 0;
-            let mut first = None;
+            let mut so_far = SoFar::default();
             loop {
                 let req = ReadFileRequest {
                     world_id: world_id.clone(),
                     owner: owner.clone(),
                     path: path.clone(),
-                    offset,
+                    offset: so_far.len,
                     length: 0,
                 };
                 let r = c.read_file(req).await.map_err(failed)?.into_inner();
-                offset += r.data.len() as u64;
-                let is_first = first.is_none();
-                let (size, ctime) = *first.get_or_insert((r.size, r.ctime_ns));
-                // Files of /sys, for example, do not know their size: one piece needs no check.
-                if !(is_first && r.eof)
-                    && ((r.size, r.ctime_ns) != (size, ctime)
-                        || offset > size
-                        || (r.eof && offset != size))
-                {
+                if !so_far.add(&r) {
                     return Err(anyhow!("{path} changed while it was read; read it again"));
                 }
                 std::io::stdout().write_all(&r.data)?;
@@ -304,6 +323,33 @@ mod tests {
         feed(Some(this.into()), tx, |d| d).await.unwrap();
         assert_eq!(rx.recv().await.unwrap(), include_bytes!("files.rs"));
         assert_eq!(rx.recv().await, None);
+    }
+
+    #[test]
+    fn pieces_that_do_not_fit_together_are_refused() {
+        let piece = |len: usize, size, ctime_ns, eof| ReadFileResponse {
+            data: vec![0; len],
+            size,
+            mode: 0o644,
+            ctime_ns,
+            eof,
+        };
+        let read = |pieces: &[ReadFileResponse]| {
+            let mut so_far = SoFar::default();
+            pieces.iter().all(|p| so_far.add(p))
+        };
+        assert!(read(&[piece(5, 7, 1, false), piece(2, 7, 1, true)]));
+        assert!(read(&[piece(0, 4096, 1, true)]));
+        for bad in [
+            piece(2, 8, 1, true),
+            piece(2, 7, 2, true),
+            piece(3, 7, 1, true),
+            piece(1, 7, 1, true),
+            piece(0, 7, 1, false),
+        ] {
+            assert!(!read(&[piece(5, 7, 1, false), bad.clone()]), "{bad:?}");
+        }
+        assert!(!read(&[piece(0, 7, 1, false)]));
     }
 
     #[test]
