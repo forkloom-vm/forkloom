@@ -47,6 +47,14 @@ pub enum SandboxError {
     #[error("guest returned error ({code:?}): {message}")]
     GuestError { code: ErrorCode, message: String },
 
+    /// The host gave up an upload, and the guest knows; the World is as usable as before.
+    #[error("the upload was given up: {0}")]
+    UploadFailed(String),
+
+    /// As [`Self::UploadFailed`], because it took too long.
+    #[error("the upload was given up: it took longer than {0:?}")]
+    UploadTooSlow(std::time::Duration),
+
     #[error("sandbox I/O error: {0}")]
     Io(#[from] io::Error),
 }

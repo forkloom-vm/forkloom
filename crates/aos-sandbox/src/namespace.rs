@@ -50,7 +50,7 @@ pub(crate) mod linux_impl {
     use std::ffi::{CString, OsStr};
     use std::fs::{self, File, OpenOptions};
     use std::io::{self, Write};
-    use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+    use std::os::fd::{AsRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
     use std::collections::BTreeSet;
     use std::path::{Path, PathBuf};
@@ -62,12 +62,13 @@ pub(crate) mod linux_impl {
     use aos_guest::{AgentState, CgroupV2Controller, ErrorCode};
 
     use crate::cgroup_wait::remove_cgroup_tree;
-    use crate::client::GuestRpcClient;
+    use crate::client::{FileOp, FileReply};
     use crate::config::{
         DEFAULT_USERNS_HOST_BASE, DEFAULT_USERNS_ID_COUNT, DEV_NODES, dev_tmpfs_agent_name, ExecOutputChunk, ExecReply, ExecRequest, FreezeOptions, FreezeReply, GuestAgentSource,
         IdMapRange, NetnsMode, PingReply, ResourceLimits, SeccompPolicy, SpawnWorldSpec,
         USERNS_HOST_RANGES, WorldInfo,
     };
+    use crate::conn::GuestConn;
     use crate::driver::{WorldBackend, WorldHandle};
     use crate::egress::EgressGuard;
     use crate::error::SandboxError;
@@ -169,8 +170,7 @@ pub(crate) mod linux_impl {
 
     struct NamespaceWorldBackend {
         info: WorldInfo,
-        client: GuestRpcClient<File, File>,
-        sock_raw_fd: RawFd,
+        conn: GuestConn,
         running: Running,
         rootfs_dir: PathBuf,
         frozen: bool,
@@ -190,6 +190,21 @@ pub(crate) mod linux_impl {
                 ));
             }
             Ok(())
+        }
+
+        /// The connection is out of step after such an error: a late frame of the guest would be
+        /// taken for the answer to the next request.
+        fn poison_on_transport_error<T>(
+            &mut self,
+            r: Result<T, SandboxError>,
+        ) -> Result<T, SandboxError> {
+            self.poisoned |= matches!(
+                r,
+                Err(SandboxError::Codec(_)
+                    | SandboxError::Io(_)
+                    | SandboxError::ProtocolViolation(_))
+            );
+            r
         }
     }
 
@@ -211,16 +226,11 @@ pub(crate) mod linux_impl {
                     uptime_ms: 0,
                     pid: 1,
                     epoch_generation: 0,
+                    features: 0,
                 });
             }
-            match self.client.ping(nonce) {
-                Ok(reply) => Ok(reply),
-                Err(err @ (SandboxError::Codec(_) | SandboxError::Io(_))) => {
-                    self.poisoned = true;
-                    Err(err)
-                }
-                Err(err) => Err(err),
-            }
+            let r = self.conn.client.ping(nonce);
+            self.poison_on_transport_error(r)
         }
 
         fn exec_streaming(
@@ -236,15 +246,11 @@ pub(crate) mod linux_impl {
                 });
             }
 
-            if let Some(t) = req.timeout {
-                let sock_timeout = t.saturating_add(EXEC_SOCKET_TIMEOUT_GRACE);
-                linux_sys::set_socket_timeout(self.sock_raw_fd, Some(sock_timeout))?;
-            }
-
-            let res = self.client.exec_streaming(req, on_chunk);
-
-            // Always reset host socket timeout afterward.
-            let _ = linux_sys::set_socket_timeout(self.sock_raw_fd, None);
+            // The whole Exec, not each read, ends by timeout + grace.
+            let at = req
+                .timeout
+                .map(|t| Instant::now() + t.saturating_add(EXEC_SOCKET_TIMEOUT_GRACE));
+            let res = self.conn.until(at, |c| c.exec_streaming(req, on_chunk));
 
             // Host-enforced §7.1: nothing of this Exec survives it, whatever aos-guest did.
             let killed = match &self.running.cgroup {
@@ -258,19 +264,21 @@ pub(crate) mod linux_impl {
                 None => false,
             };
 
-            match res {
-                Ok(mut reply) => {
-                    reply.cgroup_killed |= killed;
-                    Ok(reply)
-                }
-                Err(err @ (SandboxError::Codec(_) | SandboxError::Io(_))) => {
-                    // Poison transport so a late frame from a timed-out guest cannot
-                    // desynchronize subsequent req_ids.
-                    self.poisoned = true;
-                    Err(err)
-                }
-                Err(err) => Err(err),
+            let mut reply = self.poison_on_transport_error(res)?;
+            reply.cgroup_killed |= killed;
+            Ok(reply)
+        }
+
+        fn files(&mut self, op: FileOp<'_>) -> Result<FileReply, SandboxError> {
+            self.check_usable()?;
+            if self.frozen {
+                return Err(SandboxError::GuestError {
+                    code: ErrorCode::AgentFrozen,
+                    message: "the world is frozen".to_owned(),
+                });
             }
+            let r = self.conn.files(op);
+            self.poison_on_transport_error(r)
         }
 
         fn freeze_and_sync(&mut self, opts: FreezeOptions) -> Result<FreezeReply, SandboxError> {
@@ -538,28 +546,17 @@ pub(crate) mod linux_impl {
         child_error(&err_buf)?;
 
         // 8. Perform initial framed v1 `Ping -> Pong` handshake with bounded timeout.
-        linux_sys::set_socket_timeout(host_sock.as_raw_fd(), Some(spec.handshake_timeout))
-            .map_err(|e| {
-                SandboxError::HandshakeFailed(format!("failed to set handshake timeout: {e}"))
-            })?;
-
-        let (reader, writer) = linux_sys::split_owned_fd(host_sock)?;
-        let sock_raw_fd = reader.as_raw_fd();
-        let mut client = GuestRpcClient::new(reader, writer);
-
-        let pong = client
-            .ping(HANDSHAKE_NONCE)
+        let mut conn = GuestConn::with_cancel(host_sock.into(), None)?;
+        let at = Instant::now() + spec.handshake_timeout;
+        let pong = conn
+            .until(Some(at), |c| c.ping(HANDSHAKE_NONCE))
             .map_err(|e| SandboxError::HandshakeFailed(e.to_string()))?;
         if pong.state != AgentState::Ready {
-            drop(client);
             return Err(SandboxError::HandshakeFailed(format!(
                 "expected guest Ready state on spawn, got {:?}",
                 pong.state
             )));
         }
-
-        // Clear handshake timeout; per-Exec timeouts are applied dynamically in `exec_streaming`.
-        let _ = linux_sys::set_socket_timeout(sock_raw_fd, None);
 
         let info = WorldInfo {
             world_id: spec.world_id,
@@ -574,8 +571,7 @@ pub(crate) mod linux_impl {
 
         let backend = NamespaceWorldBackend {
             info,
-            client,
-            sock_raw_fd,
+            conn,
             running,
             rootfs_dir: spec.rootfs_dir,
             frozen: false,

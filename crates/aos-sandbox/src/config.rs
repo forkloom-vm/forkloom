@@ -424,6 +424,8 @@ pub struct PingReply {
     pub uptime_ms: u64,
     pub pid: u32,
     pub epoch_generation: u64,
+    /// `aos_guest::GUEST_FEATURES` of the agent; 0 for one from before there were any.
+    pub features: u32,
 }
 
 /// A Firecracker snapshot taken by `WorldBackend::checkpoint_vm`: the sizes its objects were

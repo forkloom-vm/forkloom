@@ -389,8 +389,8 @@ mod linux_impl {
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
     use std::process::Command;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex, PoisonError};
     use std::thread;
     use std::time::{Duration, Instant, SystemTime};
 
@@ -401,11 +401,12 @@ mod linux_impl {
 
     use super::*;
     use crate::cgroup_wait::{cgroup_populated, kill_cgroup_and_wait, remove_cgroup_tree};
-    use crate::client::GuestRpcClient;
+    use crate::client::{FileOp, FileReply};
     use crate::config::{
         ExecOutputChunk, ExecReply, ExecRequest, FreezeOptions, FreezeReply, InspectRequest,
         PingReply, ResourceLimits, VmCheckpoint, WorldInfo,
     };
+    use crate::conn::{CANCEL_SLICE, Deadline, DeadlineStream, GuestConn, cancelled};
     use crate::driver::{WorldBackend, WorldHandle};
     use crate::egress::{
         EGRESS_VSOCK_PORT, EgressGuard, EgressLauncher, EgressListeners, NetListeners,
@@ -870,7 +871,7 @@ mod linux_impl {
             initrd: &str,
             disks: [&Path; 2],
             abort: &Abort,
-        ) -> Result<(VsockConn, (u64, u64)), SandboxError> {
+        ) -> Result<(GuestConn, (u64, u64)), SandboxError> {
             let cfg = &self.cfg;
             let avail = linux_sys::statvfs_available(&cfg.jail_root)?;
             if avail < self.world_jail_bytes {
@@ -1012,7 +1013,7 @@ mod linux_impl {
             files: &WorldFiles,
             egress: Option<&dyn EgressLauncher>,
             restore: Option<Restore<'_>>,
-        ) -> Result<VsockConn, SandboxError> {
+        ) -> Result<GuestConn, SandboxError> {
             let disk = files.disk.as_path();
             let cfg = &self.cfg;
             let avail = linux_sys::statvfs_available(&cfg.jail_root)?;
@@ -1495,7 +1496,7 @@ mod linux_impl {
         deadline: Instant,
         kill_external_tcp: bool,
         world_id: Option<String>,
-    ) -> Result<VsockConn, SandboxError> {
+    ) -> Result<GuestConn, SandboxError> {
         let (mut conn, pong) = connect_guest(world, root_fd, h, deadline)?;
         if !matches!(pong.state, AgentState::Frozen { .. }) {
             return Err(SandboxError::HandshakeFailed(format!(
@@ -1524,7 +1525,7 @@ mod linux_impl {
         root_fd: &OwnedFd,
         h: u32,
         deadline: Instant,
-    ) -> Result<(VsockConn, PingReply), SandboxError> {
+    ) -> Result<(GuestConn, PingReply), SandboxError> {
         connect_guest_with(world, root_fd, h, deadline, None)
     }
 
@@ -1536,7 +1537,7 @@ mod linux_impl {
         h: u32,
         deadline: Instant,
         cancel: Option<&Arc<AtomicBool>>,
-    ) -> Result<(VsockConn, PingReply), SandboxError> {
+    ) -> Result<(GuestConn, PingReply), SandboxError> {
         let cancelled = || cancel.is_some_and(|c| c.load(Ordering::SeqCst));
         let mut last = String::from("no attempt");
         loop {
@@ -1560,7 +1561,7 @@ mod linux_impl {
             let attempt = Instant::now() + left.min(VSOCK_ATTEMPT_TIMEOUT);
             match vsock_connect(root_fd, h, attempt, cancel) {
                 Ok(sock) => {
-                    let mut conn = VsockConn::with_cancel(sock, cancel)?;
+                    let mut conn = GuestConn::with_cancel(sock, cancel)?;
                     // The first Ping gets what is left of the handshake (R-013-C6).
                     match conn.until(Some(deadline), |c| c.ping(HANDSHAKE_NONCE)) {
                         Ok(pong) => return Ok((conn, pong)),
@@ -1855,30 +1856,6 @@ mod linux_impl {
         }
     }
 
-    /// A wall-clock deadline shared by the reader and the writer of one connection.
-    #[derive(Clone, Default)]
-    struct Deadline(Arc<Mutex<Option<Instant>>>);
-
-    impl Deadline {
-        fn set(&self, at: Option<Instant>) {
-            *self.0.lock().unwrap_or_else(PoisonError::into_inner) = at;
-        }
-
-        fn get(&self) -> Option<Instant> {
-            *self.0.lock().unwrap_or_else(PoisonError::into_inner)
-        }
-    }
-
-    /// Longest single wait of a cancellable operation before it checks its cancel flag and
-    /// overall deadline again (R-020 design D16).
-    const CANCEL_SLICE: Duration = Duration::from_millis(250);
-
-    /// The error a cancelled operation returns. Not `Interrupted`, which `read_exact`,
-    /// `io::copy` and [`DeadlineStream::io`] retry.
-    fn cancelled() -> io::Error {
-        io::Error::new(io::ErrorKind::ConnectionAborted, "cancelled")
-    }
-
     /// The overall deadline and cancel flag of an Inspector (R-020 design D16). World
     /// operations use [`Abort::default`]: no deadline, no flag.
     #[derive(Debug, Clone, Default)]
@@ -1914,130 +1891,11 @@ mod linux_impl {
         }
     }
 
-    /// A `UnixStream` whose reads and writes all end at its [`Deadline`] (R-013-N2): before
-    /// each one the socket timeout is set to the time left, so a peer that dribbles bytes
-    /// cannot stretch the wait. An expired deadline is `TimedOut`; `EINTR` is retried. With a
-    /// cancel flag, each wait lasts at most [`CANCEL_SLICE`]; a slice that ends without data is
-    /// retried here (never returned) after checking the flag, and a set flag ends the operation
-    /// with [`cancelled`].
-    struct DeadlineStream {
-        sock: UnixStream,
-        deadline: Deadline,
-        cancel: Option<Arc<AtomicBool>>,
-    }
-
-    impl DeadlineStream {
-        fn io<T>(
-            &mut self,
-            read: bool,
-            mut op: impl FnMut(&mut UnixStream) -> io::Result<T>,
-        ) -> io::Result<T> {
-            let timed_out = || io::Error::new(io::ErrorKind::TimedOut, "the deadline passed");
-            loop {
-                if self
-                    .cancel
-                    .as_ref()
-                    .is_some_and(|c| c.load(Ordering::SeqCst))
-                {
-                    return Err(cancelled());
-                }
-                let left = match self.deadline.get() {
-                    None => None,
-                    Some(at) => {
-                        let left = at.saturating_duration_since(Instant::now());
-                        if left.is_zero() {
-                            return Err(timed_out());
-                        }
-                        Some(left)
-                    }
-                };
-                let wait = match (&self.cancel, left) {
-                    (None, left) => left,
-                    (Some(_), left) => Some(left.map_or(CANCEL_SLICE, |l| l.min(CANCEL_SLICE))),
-                };
-                if read {
-                    self.sock.set_read_timeout(wait)?;
-                } else {
-                    self.sock.set_write_timeout(wait)?;
-                }
-                match op(&mut self.sock) {
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                        ) =>
-                    {
-                        // Nothing was transferred: a slice ended (check again) or, without a
-                        // flag, the deadline passed.
-                        if self.cancel.is_none() {
-                            return Err(timed_out());
-                        }
-                    }
-                    r => return r,
-                }
-            }
-        }
-    }
-
-    impl io::Read for DeadlineStream {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            self.io(true, |s| s.read(buf))
-        }
-    }
-
-    impl Write for DeadlineStream {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            self.io(false, |s| s.write(buf))
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            self.sock.flush()
-        }
-    }
-
-    /// The `v.sock` connection to `aos-guest`; every call on `client` ends at `deadline`.
-    struct VsockConn {
-        client: GuestRpcClient<DeadlineStream, DeadlineStream>,
-        sock: UnixStream,
-        deadline: Deadline,
-    }
-
-    impl VsockConn {
-        /// A connection whose every wait also ends once `cancel` is set.
-        fn with_cancel(sock: UnixStream, cancel: Option<&Arc<AtomicBool>>) -> io::Result<Self> {
-            let deadline = Deadline::default();
-            let stream = |s: UnixStream| DeadlineStream {
-                sock: s,
-                deadline: deadline.clone(),
-                cancel: cancel.cloned(),
-            };
-            let client = GuestRpcClient::new(stream(sock.try_clone()?), stream(sock.try_clone()?));
-            Ok(Self {
-                client,
-                sock,
-                deadline,
-            })
-        }
-
-        /// Run `f` with every read and write ending by `at` (none: no limit).
-        fn until<T>(
-            &mut self,
-            at: Option<Instant>,
-            f: impl FnOnce(&mut GuestRpcClient<DeadlineStream, DeadlineStream>) -> T,
-        ) -> T {
-            self.deadline.set(at);
-            let r = f(&mut self.client);
-            self.deadline.set(None);
-            r
-        }
-    }
-
     /// The reply frames of one `Inspect` (R-020 design §四 step 6), read through a connection
     /// whose every wait ends at the request's deadline or once its cancel flag is set. Owns the
     /// Inspector VM: [`Self::finish`] or dropping it tears the VM down (step 7).
     pub struct InspectStream {
-        conn: VsockConn,
+        conn: GuestConn,
         req_id: u64,
         device_bytes: (u64, u64),
         /// `None` over a plain socket ([`Self::over_socket`]) or once torn down.
@@ -2066,7 +1924,7 @@ mod linux_impl {
             deadline: Instant,
             cancel: Arc<AtomicBool>,
         ) -> Result<Self, SandboxError> {
-            let mut conn = VsockConn::with_cancel(sock, Some(&cancel))?;
+            let mut conn = GuestConn::with_cancel(sock, Some(&cancel))?;
             conn.deadline.set(Some(deadline));
             let req_id = conn.client.send_inspect(req)?;
             Ok(Self {
@@ -2129,7 +1987,7 @@ mod linux_impl {
     struct FirecrackerWorldBackend {
         info: WorldInfo,
         /// `None` once a snapshot closed it and no reseed opened a new one.
-        conn: Option<VsockConn>,
+        conn: Option<GuestConn>,
         world: WorldPaths,
         host_ids: Option<HostIdRange>,
         /// The World's host id `H`.
@@ -2147,7 +2005,7 @@ mod linux_impl {
         #[allow(clippy::too_many_arguments)]
         fn new(
             info: WorldInfo,
-            conn: VsockConn,
+            conn: GuestConn,
             world: WorldPaths,
             host_ids: Option<HostIdRange>,
             h: u32,
@@ -2197,7 +2055,7 @@ mod linux_impl {
             r
         }
 
-        fn conn(&mut self) -> Result<&mut VsockConn, SandboxError> {
+        fn conn(&mut self) -> Result<&mut GuestConn, SandboxError> {
             self.check_usable()?;
             Ok(self.conn.as_mut().expect("checked by check_usable"))
         }
@@ -2298,7 +2156,7 @@ mod linux_impl {
         fn reconnect_after_snapshot(
             &mut self,
             root_fd: &io::Result<OwnedFd>,
-        ) -> Result<VsockConn, SandboxError> {
+        ) -> Result<GuestConn, SandboxError> {
             let root_fd = root_fd.as_ref().map_err(|e| SandboxError::SnapshotFailed {
                 stage: "resume",
                 message: format!("opening the chroot: {e}"),
@@ -2345,6 +2203,11 @@ mod linux_impl {
                 .timeout
                 .map(|t| Instant::now() + t.saturating_add(EXEC_SOCKET_TIMEOUT_GRACE));
             let r = self.conn()?.until(at, |c| c.exec_streaming(req, on_chunk));
+            self.poison_on_transport_error(r)
+        }
+
+        fn files(&mut self, op: FileOp<'_>) -> Result<FileReply, SandboxError> {
+            let r = self.conn()?.files(op);
             self.poison_on_transport_error(r)
         }
 
@@ -2491,6 +2354,7 @@ mod linux_impl {
     #[cfg(test)]
     mod tests {
         use std::os::unix::fs::symlink;
+        use std::sync::Mutex;
 
         use super::*;
 
@@ -2743,7 +2607,7 @@ mod linux_impl {
             };
             FirecrackerWorldBackend::new(
                 info,
-                VsockConn::with_cancel(sock, None).unwrap(),
+                GuestConn::with_cancel(sock, None).unwrap(),
                 world,
                 None,
                 300_000,
@@ -3247,6 +3111,7 @@ mod linux_impl {
                         uptime_ms: 0,
                         pid: 1,
                         epoch_generation: 0,
+                        features: 0,
                     };
                     codec
                         .write_frame(&mut s, &ResponseEnvelope::new(req.req_id, pong))

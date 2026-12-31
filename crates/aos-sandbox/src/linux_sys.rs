@@ -376,43 +376,6 @@ pub fn syncfs_dir_nofollow(dir: &Path) -> io::Result<()> {
     }
 }
 
-/// Set or clear `SO_RCVTIMEO` and `SO_SNDTIMEO` on a socket fd.
-pub fn set_socket_timeout(fd: RawFd, timeout: Option<Duration>) -> io::Result<()> {
-    let tv = match timeout {
-        Some(d) => libc::timeval {
-            tv_sec: d.as_secs() as _,
-            tv_usec: d.subsec_micros() as _,
-        },
-        None => libc::timeval {
-            tv_sec: 0,
-            tv_usec: 0,
-        },
-    };
-    for opt in [libc::SO_RCVTIMEO, libc::SO_SNDTIMEO] {
-        // SAFETY: `fd` is an open socket and `&tv` is a properly initialized `libc::timeval`.
-        let rc = unsafe {
-            libc::setsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                opt,
-                (&tv as *const libc::timeval).cast::<libc::c_void>(),
-                mem::size_of::<libc::timeval>() as libc::socklen_t,
-            )
-        };
-        if rc != 0 {
-            return Err(io::Error::last_os_error());
-        }
-    }
-    Ok(())
-}
-
-/// Convert an [`OwnedFd`] into a pair of `(reader, writer)` [`File`] handles sharing the fd.
-pub fn split_owned_fd(fd: OwnedFd) -> io::Result<(File, File)> {
-    let reader = File::from(fd);
-    let writer = reader.try_clone()?;
-    Ok((reader, writer))
-}
-
 /// Duplicate `fd` (`FD_CLOEXEC`) to a number the child's 0..=3 rewiring cannot collide with.
 pub fn dup_above_control_fd(fd: RawFd) -> io::Result<OwnedFd> {
     // SAFETY: `fcntl` takes no pointers here.

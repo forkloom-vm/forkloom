@@ -6,12 +6,13 @@
 #![forbid(unsafe_code)]
 
 use std::io::{Read, Write};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aos_guest::protocol::{DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_STREAM_CHUNK_BYTES};
 use aos_guest::{
-    BytesPayload, CodecError, ErrorCode, FrameCodec, GuestRequest, GuestResponse, PROTOCOL_VERSION,
-    RESEED_ENTROPY_LEN, RequestEnvelope, ResponseEnvelope,
+    BytesPayload, CodecError, ErrorCode, FileChunk, FrameCodec, GuestRequest, GuestResponse,
+    Listing, MAX_FILE_CHUNK_BYTES, PROTOCOL_VERSION, RESEED_ENTROPY_LEN, RequestEnvelope,
+    ResponseEnvelope, Unpacked,
 };
 
 use crate::config::{
@@ -26,6 +27,58 @@ const MAX_PLAIN_REPLY_BYTES: usize = 64 * 1024;
 const MAX_REPLY_VALUES: usize = 256;
 /// `PATH_MAX`. No longer name can be executed, and the guest would repeat it in its error.
 const MAX_PROGRAM_BYTES: usize = 4096;
+
+/// What one entry of a `Listing` takes at most: its name in Base64, and the rest; its values.
+const MAX_ENTRY_BYTES: usize = 512;
+const MAX_ENTRY_VALUES: usize = 16;
+const NAME_MAX: usize = 255;
+
+/// Something to do with the files of a World. What is written is read from `data` to its end;
+/// if that fails, the World is told, and gives the operation up.
+pub enum FileOp<'a> {
+    Read {
+        path: String,
+        offset: u64,
+        /// `1..=`[`MAX_FILE_CHUNK_BYTES`]
+        length: usize,
+    },
+    List {
+        path: String,
+        after: Vec<u8>,
+        /// `1..=`[`aos_guest::MAX_LIST_ENTRIES`]
+        max_entries: usize,
+    },
+    Write {
+        path: String,
+        mode: u32,
+        create_parents: bool,
+        data: &'a mut (dyn Read + Send),
+    },
+    Unpack {
+        directory: String,
+        create_parents: bool,
+        data: &'a mut (dyn Read + Send),
+    },
+}
+
+/// The outcome of a [`FileOp`] of the same kind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileReply {
+    Read(FileChunk),
+    List(Listing),
+    /// Bytes written.
+    Written(u64),
+    Unpacked(Unpacked),
+}
+
+/// What the guest was sent last during an upload.
+enum Sent {
+    /// The request, or a piece.
+    More,
+    End,
+    /// `Abort`, for this reason.
+    Abort(SandboxError),
+}
 
 /// Longest reply to an `Exec`: its output in Base64 (four pieces, each with padding).
 fn max_exec_reply(req: &ExecRequest) -> usize {
@@ -51,6 +104,35 @@ fn count_values(json: &[u8]) -> usize {
         }
     }
     n
+}
+
+/// The error for a reply that is none to `what`: the guest's own, or a violation.
+fn unexpected(what: &str, reply: GuestResponse) -> SandboxError {
+    match reply {
+        GuestResponse::Error { code, message } => SandboxError::GuestError { code, message },
+        other => {
+            SandboxError::ProtocolViolation(format!("unexpected response during {what}: {other:?}"))
+        }
+    }
+}
+
+fn check_listing(l: &Listing, after: &[u8], max: usize) -> Result<(), SandboxError> {
+    let bad = |why: &str| Err(SandboxError::ProtocolViolation(format!("a listing {why}")));
+    if l.entries.len() > max || (l.has_more && l.entries.len() < max) {
+        return bad("of a wrong length");
+    }
+    let mut last = after;
+    for e in &l.entries {
+        let name = e.name.as_slice();
+        if name.is_empty() || name.len() > NAME_MAX || name.iter().any(|b| matches!(b, 0 | b'/')) {
+            return bad("with a name that is none");
+        }
+        if name <= last || name == b"." || name == b".." {
+            return bad("with names out of order, or not of entries");
+        }
+        last = name;
+    }
+    Ok(())
 }
 
 /// Synchronous host-to-guest RPC client speaking `aos-guest` protocol v1.
@@ -94,13 +176,22 @@ impl<R: Read, W: Write> GuestRpcClient<R, W> {
         expected_req_id: u64,
         max_bytes: usize,
     ) -> Result<GuestResponse, SandboxError> {
+        self.read_response_of(expected_req_id, max_bytes, MAX_REPLY_VALUES)
+    }
+
+    fn read_response_of(
+        &mut self,
+        expected_req_id: u64,
+        max_bytes: usize,
+        max_values: usize,
+    ) -> Result<GuestResponse, SandboxError> {
         let codec = FrameCodec::new(max_bytes.min(self.codec.max_frame_bytes()));
         let payload = codec.read_payload(&mut self.reader)?;
         // A tagged enum is parsed into a tree of all its values first, each far larger than the
         // two bytes it may be in the text.
-        if payload.as_deref().map_or(0, count_values) > MAX_REPLY_VALUES {
+        if payload.as_deref().map_or(0, count_values) > max_values {
             return Err(SandboxError::ProtocolViolation(format!(
-                "a guest reply of more than {MAX_REPLY_VALUES} values"
+                "a guest reply of more than {max_values} values"
             )));
         }
         let env = payload.map(|p| serde_json::from_slice(&p).map_err(CodecError::from));
@@ -144,6 +235,7 @@ impl<R: Read, W: Write> GuestRpcClient<R, W> {
                 uptime_ms,
                 pid,
                 epoch_generation,
+                features,
             } => {
                 if got_nonce != nonce {
                     return Err(SandboxError::ProtocolViolation(format!(
@@ -156,6 +248,7 @@ impl<R: Read, W: Write> GuestRpcClient<R, W> {
                     uptime_ms,
                     pid,
                     epoch_generation,
+                    features,
                 })
             }
             GuestResponse::Error { code, message } => {
@@ -295,6 +388,162 @@ impl<R: Read, W: Write> GuestRpcClient<R, W> {
     pub fn exec(&mut self, mut req: ExecRequest) -> Result<ExecReply, SandboxError> {
         req.stream = false;
         self.exec_streaming(req, |_| {})
+    }
+
+    /// Run `op`. `new_round` is called before each request that the guest is to answer. An upload
+    /// that goes on after `until` is given up. The guest is held to R-049 design D4: any other
+    /// answer than those allowed is a [`SandboxError::ProtocolViolation`].
+    pub fn file_op(
+        &mut self,
+        op: FileOp<'_>,
+        until: (Instant, Duration),
+        new_round: &mut dyn FnMut(),
+    ) -> Result<FileReply, SandboxError> {
+        match op {
+            FileOp::Read {
+                path,
+                offset,
+                length,
+            } => {
+                let req = GuestRequest::ReadFile {
+                    path,
+                    offset,
+                    length,
+                };
+                new_round();
+                let req_id = self.alloc_req_id();
+                self.send_request(req_id, req)?;
+                let max = (length / 3 + 1) * 4 + MAX_PLAIN_REPLY_BYTES;
+                match self.read_response(req_id, max)? {
+                    GuestResponse::FileChunk {
+                        data,
+                        size,
+                        mode,
+                        ctime_ns,
+                        eof,
+                    } if data.len() == length || (data.len() < length && eof) => {
+                        Ok(FileReply::Read(FileChunk {
+                            data: data.into_vec(),
+                            size,
+                            mode,
+                            ctime_ns,
+                            eof,
+                        }))
+                    }
+                    other => Err(unexpected("ReadFile", other)),
+                }
+            }
+            FileOp::List {
+                path,
+                after,
+                max_entries,
+            } => {
+                let req = GuestRequest::ListDirectory {
+                    path,
+                    after: BytesPayload::from(after.as_slice()),
+                    max_entries,
+                };
+                new_round();
+                let req_id = self.alloc_req_id();
+                self.send_request(req_id, req)?;
+                let bytes = max_entries * MAX_ENTRY_BYTES + MAX_PLAIN_REPLY_BYTES;
+                let values = max_entries * MAX_ENTRY_VALUES + MAX_REPLY_VALUES;
+                match self.read_response_of(req_id, bytes, values)? {
+                    GuestResponse::Listing { entries, has_more } => {
+                        let listing = Listing { entries, has_more };
+                        check_listing(&listing, &after, max_entries)?;
+                        Ok(FileReply::List(listing))
+                    }
+                    other => Err(unexpected("ListDirectory", other)),
+                }
+            }
+            FileOp::Write {
+                path,
+                mode,
+                create_parents,
+                data,
+            } => {
+                let req = GuestRequest::WriteFile {
+                    path,
+                    mode,
+                    create_parents,
+                };
+                match self.upload(req, data, until, new_round)? {
+                    (GuestResponse::Written { bytes }, sent) if bytes == sent => {
+                        Ok(FileReply::Written(bytes))
+                    }
+                    (other, _) => Err(unexpected("WriteFile", other)),
+                }
+            }
+            FileOp::Unpack {
+                directory,
+                create_parents,
+                data,
+            } => {
+                let req = GuestRequest::UnpackTar {
+                    directory,
+                    create_parents,
+                };
+                match self.upload(req, data, until, new_round)? {
+                    (GuestResponse::Unpacked { entries, bytes }, _) => {
+                        Ok(FileReply::Unpacked(Unpacked { entries, bytes }))
+                    }
+                    (other, _) => Err(unexpected("UnpackTar", other)),
+                }
+            }
+        }
+    }
+
+    /// Send `req` and as much of `data` as the guest asks for. Returns its last word, which is
+    /// neither `Need` nor an error and came after all of `data`, and the bytes sent.
+    fn upload(
+        &mut self,
+        req: GuestRequest,
+        data: &mut (dyn Read + Send),
+        (until, limit): (Instant, Duration),
+        new_round: &mut dyn FnMut(),
+    ) -> Result<(GuestResponse, u64), SandboxError> {
+        let req_id = self.alloc_req_id();
+        let (mut sent, mut last) = (0, Sent::More);
+        new_round();
+        self.send_request(req_id, req)?;
+        loop {
+            let reply = self.read_response(req_id, MAX_PLAIN_REPLY_BYTES)?;
+            match (reply, last) {
+                (GuestResponse::Error { .. }, Sent::Abort(why)) => return Err(why),
+                (GuestResponse::Need, Sent::More) => {
+                    let (next, now) = if Instant::now() >= until {
+                        let why = SandboxError::UploadTooSlow(limit);
+                        (GuestRequest::Abort, Sent::Abort(why))
+                    } else {
+                        let mut piece = Vec::with_capacity(MAX_FILE_CHUNK_BYTES);
+                        let most = MAX_FILE_CHUNK_BYTES as u64;
+                        match data.take(most).read_to_end(&mut piece) {
+                            Err(e) => {
+                                let why = SandboxError::UploadFailed(e.to_string());
+                                (GuestRequest::Abort, Sent::Abort(why))
+                            }
+                            Ok(0) => (GuestRequest::End, Sent::End),
+                            Ok(n) => {
+                                sent += n as u64;
+                                let data = BytesPayload::new(piece);
+                                (GuestRequest::Data { data }, Sent::More)
+                            }
+                        }
+                    };
+                    last = now;
+                    new_round();
+                    self.send_request(req_id, next)?;
+                }
+                (
+                    r @ (GuestResponse::Written { .. } | GuestResponse::Unpacked { .. }),
+                    Sent::End,
+                ) => {
+                    return Ok((r, sent));
+                }
+                (other, _) => return Err(unexpected("an upload", other)),
+            }
+        }
     }
 
     /// Request `FreezeAndSync` from `aos-guest`.
@@ -580,6 +829,7 @@ mod tests {
                 uptime_ms: 0,
                 pid: 1,
                 epoch_generation: 0,
+                features: 0,
             },
             |c| c.post_fork_reseed([0; RESEED_ENTROPY_LEN], SystemTime::now(), false, None),
         );

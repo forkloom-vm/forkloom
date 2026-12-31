@@ -18,6 +18,8 @@
 pub mod cgroup_wait;
 pub mod client;
 pub mod config;
+#[cfg(target_os = "linux")]
+mod conn;
 pub mod driver;
 pub mod error;
 pub mod firecracker;
@@ -38,7 +40,7 @@ pub mod linux_sys;
 #[cfg(target_os = "linux")]
 pub mod world_net;
 
-pub use client::GuestRpcClient;
+pub use client::{FileOp, FileReply, GuestRpcClient};
 pub use config::{
     DEFAULT_CGROUP_SLICE_ROOT, DEFAULT_DEV_TMPFS_AGENT_PATH, DEFAULT_FC_JAIL_ROOT,
     DEFAULT_HANDSHAKE_TIMEOUT,

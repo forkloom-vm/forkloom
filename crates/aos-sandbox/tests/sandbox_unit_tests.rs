@@ -872,6 +872,7 @@ impl WorldBackend for StatefulFreezeMockBackend {
             uptime_ms: 10,
             pid: 1,
             epoch_generation: 0,
+            features: 0,
         })
     }
 

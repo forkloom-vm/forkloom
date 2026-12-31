@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use aos_guest::ErrorCode;
 
+use crate::client::{FileOp, FileReply};
 #[cfg(target_os = "linux")]
 use crate::config::VmCheckpoint;
 use crate::config::{
@@ -37,6 +38,13 @@ pub trait WorldBackend: Send {
         req: ExecRequest,
         on_chunk: &mut dyn FnMut(ExecOutputChunk),
     ) -> Result<ExecReply, SandboxError>;
+
+    /// Read or write files of the World (R-049 design, D1).
+    fn files(&mut self, _op: FileOp<'_>) -> Result<FileReply, SandboxError> {
+        Err(SandboxError::UnsupportedPlatform(
+            "this driver has no file operations",
+        ))
+    }
 
     fn freeze_and_sync(&mut self, opts: FreezeOptions) -> Result<FreezeReply, SandboxError>;
 
@@ -153,6 +161,12 @@ impl WorldHandle {
         self.ensure_alive()?;
         req.stream = true;
         self.backend.exec_streaming(req, &mut on_chunk)
+    }
+
+    /// See [`WorldBackend::files`].
+    pub fn files(&mut self, op: FileOp<'_>) -> Result<FileReply, SandboxError> {
+        self.ensure_alive()?;
+        self.backend.files(op)
     }
 
     pub fn freeze_and_sync(&mut self, opts: FreezeOptions) -> Result<FreezeReply, SandboxError> {
