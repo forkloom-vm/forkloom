@@ -16,13 +16,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use aos_guest::OutputStream;
+use aos_guest::{ErrorCode as GuestErrorCode, OutputStream, Unpacked};
 use aos_meta::{ManagedObject, RecoveryHooks};
 use aos_sandbox::{
-    ExecRequest as SbxExecRequest, FreezeOptions, GuestAgentSource, NamespaceDriver, NetnsMode,
-    ResourceLimits, SandboxDriver, SandboxError, SeccompPolicy,
-    SpawnWorldSpec as DriverSpawnSpec, WorldHandle, DEFAULT_CGROUP_SLICE_ROOT,
-    DEFAULT_HANDSHAKE_TIMEOUT,
+    DEFAULT_CGROUP_SLICE_ROOT, DEFAULT_HANDSHAKE_TIMEOUT, ExecRequest as SbxExecRequest, FileOp,
+    FileReply, FreezeOptions, GuestAgentSource, NamespaceDriver, NetnsMode, ResourceLimits,
+    SandboxDriver, SandboxError, SeccompPolicy, SpawnWorldSpec as DriverSpawnSpec, WorldHandle,
 };
 use aos_store::layered::{KeptUntilDeleted, WorldLayers};
 use aos_store::quota::{DEFAULT_WORLD_DISK_BYTES, DiskUse, MIN_WORLD_DISK_BYTES};
@@ -35,7 +34,9 @@ use aos_types::patch_path::{BaseKind, BaseTree, PatchEntry, PatchPathValidator, 
 use aos_types::{EpochId, FrameId, PersistProof, Untrusted, WorldId};
 use tokio::sync::{mpsc, watch};
 
+use crate::dev_files;
 use crate::error::BackendError;
+use crate::inspect::sanitize_guest_message;
 use crate::materialize::MaterializeSettings;
 use crate::proto::{BoundedOutput, DriverKind, OutputStreamKind};
 use crate::space::{DEFAULT_RESERVE_PERCENT, Floor, PoolSpace, PoolStatus};
@@ -123,6 +124,17 @@ impl ImportInput {
             }
         }
         Ok(())
+    }
+
+    /// The bytes received, from the first one on.
+    pub fn reader(&mut self) -> io::Result<Box<dyn io::Read + Send + '_>> {
+        match self {
+            Self::Memory(v) => Ok(Box::new(v.as_slice())),
+            Self::File { file, .. } | Self::Spool { file, .. } => {
+                io::Seek::rewind(file)?;
+                Ok(Box::new(file))
+            }
+        }
     }
 
     /// The stream ended: make a `memfd` immutable from here on.
@@ -476,6 +488,36 @@ pub struct SnapshotFiles {
     pub vmstate: Arc<std::fs::File>,
 }
 
+/// Asked when it is the turn of a request, after which nothing else is done in the world until it
+/// ends: whether it may still act on the world. A request can wait for long, and its world get a
+/// new holder meanwhile.
+#[derive(Clone)]
+pub struct Admission(Arc<dyn Fn() -> Result<(), BackendError> + Send + Sync>);
+
+impl Admission {
+    /// One that asks `check`, which must not wait for a world.
+    pub fn new(check: impl Fn() -> Result<(), BackendError> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(check))
+    }
+
+    /// One that never refuses.
+    #[must_use]
+    pub fn always() -> Self {
+        Self::new(|| Ok(()))
+    }
+
+    /// Ask.
+    pub fn check(&self) -> Result<(), BackendError> {
+        (self.0)()
+    }
+}
+
+impl std::fmt::Debug for Admission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Admission")
+    }
+}
+
 /// Command request handed to [`SandboxBackend::exec`].
 #[derive(Debug, Clone)]
 pub struct SandboxExecRequest {
@@ -495,6 +537,8 @@ pub struct SandboxExecRequest {
     pub stream: bool,
     /// Start in the background; `timeout_ms` then bounds only the start.
     pub detached: bool,
+    /// To be asked before the command starts.
+    pub admission: Admission,
 }
 
 /// One streamed stdout/stderr chunk from `aos-guest`.
@@ -544,6 +588,19 @@ pub trait SandboxBackend: Send + Sync {
         req: SandboxExecRequest,
         chunk_tx: mpsc::Sender<SandboxOutputChunk>,
     ) -> Result<SandboxExecResult, BackendError>;
+
+    /// Read or write files inside `world_id` via `aos-guest`, once `admission` agrees.
+    fn files(
+        &self,
+        world_id: WorldId,
+        op: FileOp<'_>,
+        admission: &Admission,
+    ) -> Result<FileReply, BackendError> {
+        let _ = (world_id, op, admission);
+        Err(BackendError::DriverUnavailable(
+            "this sandbox backend has no file operations".to_owned(),
+        ))
+    }
 
     /// Freeze workload cgroup and optionally flush dirty filesystem pages (`syncfs`).
     /// Returns `disk_clean` (`true` iff `perform_syncfs` was requested and succeeded).
@@ -691,7 +748,10 @@ impl LocalDevTreeBackend {
 
 /// Minimal USTAR tar extractor supporting regular files (`0` / `\0`) and directories (`5`).
 /// Rejects symlinks, hardlinks, devices, FIFOs, PAX global escape tricks, and unsafe paths.
-fn extract_ustar_safely(target_dir: &Path, tar_bytes: &[u8]) -> Result<(), BackendError> {
+pub(crate) fn extract_ustar_safely(
+    target_dir: &Path,
+    tar_bytes: &[u8],
+) -> Result<Unpacked, BackendError> {
     if tar_bytes.is_empty() {
         return Err(BackendError::InvalidArgument("empty tar stream".into()));
     }
@@ -769,6 +829,10 @@ fn extract_ustar_safely(target_dir: &Path, tar_bytes: &[u8]) -> Result<(), Backe
         .validate(&validator)
         .map_err(|e| BackendError::UnsafePatch(e.to_string()))?;
 
+    let unpacked = Unpacked {
+        entries: (parsed_dirs.len() + parsed_files.len()) as u64,
+        bytes: parsed_files.iter().map(|(_, data)| data.len() as u64).sum(),
+    };
     for d in parsed_dirs {
         fs::create_dir_all(target_dir.join(&d))
             .map_err(|e| BackendError::Internal(format!("mkdir {d}: {e}")))?;
@@ -782,7 +846,7 @@ fn extract_ustar_safely(target_dir: &Path, tar_bytes: &[u8]) -> Result<(), Backe
         fs::write(&dest, &data)
             .map_err(|e| BackendError::Internal(format!("write {rel}: {e}")))?;
     }
-    Ok(())
+    Ok(unpacked)
 }
 
 fn read_cstr(slice: &[u8]) -> String {
@@ -1119,6 +1183,8 @@ struct LiveWorld {
 /// * `write-file <rel_path> <content>` -> writes a file inside `rootfs_path` (for Checkpoint/ExportPatch tests!)
 /// * `fail <exit_code>` -> emits stderr and exits non-zero
 /// * any other argv -> echoes `exec: <argv>` on stdout
+///
+/// The file operations are those of a world without links, see [`crate::dev_files`].
 #[derive(Debug, Default)]
 pub struct InMemorySandboxBackend {
     worlds: Mutex<BTreeMap<WorldId, LiveWorld>>,
@@ -1174,6 +1240,7 @@ impl SandboxBackend for InMemorySandboxBackend {
         if req.argv.is_empty() {
             return Err(BackendError::InvalidArgument("argv must not be empty".into()));
         }
+        req.admission.check()?;
 
         if req.detached {
             return Ok(SandboxExecResult {
@@ -1284,6 +1351,23 @@ impl SandboxBackend for InMemorySandboxBackend {
         })
     }
 
+    fn files(
+        &self,
+        world_id: WorldId,
+        op: FileOp<'_>,
+        admission: &Admission,
+    ) -> Result<FileReply, BackendError> {
+        let rootfs = {
+            let worlds = self.worlds.lock().unwrap();
+            let w = worlds.get(&world_id);
+            w.ok_or(BackendError::WorldNotRunning(world_id))?
+                .rootfs_path
+                .clone()
+        };
+        admission.check()?;
+        dev_files::run(&rootfs, op)
+    }
+
     fn freeze_and_sync(&self, world_id: WorldId, perform_syncfs: bool) -> Result<bool, BackendError> {
         let mut worlds = self.worlds.lock().unwrap();
         let w = worlds
@@ -1349,6 +1433,24 @@ pub fn map_sandbox_error(world_id: WorldId, err: SandboxError) -> BackendError {
         SandboxError::InvalidConfig(msg) => BackendError::InvalidArgument(msg),
         SandboxError::WorldDestroyed => BackendError::WorldNotRunning(world_id),
         SandboxError::ResourceExhausted(msg) => BackendError::ResourceExhausted(msg),
+        SandboxError::UploadTooSlow(_) => BackendError::DeadlineExceeded(err.to_string()),
+        SandboxError::GuestError { code, message }
+            if matches!(
+                code,
+                GuestErrorCode::FileNotFound
+                    | GuestErrorCode::FileRefused
+                    | GuestErrorCode::NoSpace
+                    | GuestErrorCode::InvalidArchive
+            ) =>
+        {
+            let message = sanitize_guest_message(&message);
+            match code {
+                GuestErrorCode::FileNotFound => BackendError::FileNotFound(message),
+                GuestErrorCode::FileRefused => BackendError::FileRefused(message),
+                GuestErrorCode::NoSpace => BackendError::ResourceExhausted(message),
+                _ => BackendError::InvalidArgument(message),
+            }
+        }
         SandboxError::SpawnFailed { .. }
         | SandboxError::SnapshotFailed { .. }
         | SandboxError::Cgroup { .. }
@@ -1356,6 +1458,7 @@ pub fn map_sandbox_error(world_id: WorldId, err: SandboxError) -> BackendError {
         | SandboxError::ProtocolViolation(_)
         | SandboxError::GuestError { .. }
         | SandboxError::Codec(_)
+        | SandboxError::UploadFailed(_)
         | SandboxError::Io(_) => BackendError::Internal(err.to_string()),
     }
 }
@@ -2334,6 +2437,7 @@ impl SandboxBackend for NamespaceSandboxBackend {
     ) -> Result<SandboxExecResult, BackendError> {
         let world_arc = self.get_world(world_id)?;
         let mut handle = world_arc.lock().unwrap();
+        req.admission.check()?;
 
         let mut sbx_req = SbxExecRequest::new(req.exec_id.clone(), req.argv);
         sbx_req.env = req.env;
@@ -2384,6 +2488,18 @@ impl SandboxBackend for NamespaceSandboxBackend {
             stdout: map_bounded(reply.stdout),
             stderr: map_bounded(reply.stderr),
         })
+    }
+
+    fn files(
+        &self,
+        world_id: WorldId,
+        op: FileOp<'_>,
+        admission: &Admission,
+    ) -> Result<FileReply, BackendError> {
+        let world_arc = self.get_world(world_id)?;
+        let mut handle = world_arc.lock().unwrap();
+        admission.check()?;
+        handle.files(op).map_err(|e| map_sandbox_error(world_id, e))
     }
 
     fn freeze_and_sync(&self, world_id: WorldId, perform_syncfs: bool) -> Result<bool, BackendError> {

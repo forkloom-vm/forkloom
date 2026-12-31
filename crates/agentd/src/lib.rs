@@ -10,6 +10,7 @@
 pub mod backend;
 #[cfg(target_os = "linux")]
 pub mod container;
+mod dev_files;
 #[cfg(target_os = "linux")]
 pub mod egress;
 pub mod error;
@@ -35,4 +36,4 @@ pub mod proto {
 /// Current daemon API major version (`forkloom.v1`).
 pub const API_MAJOR: u32 = 1;
 /// Current daemon API minor version.
-pub const API_MINOR: u32 = 10;
+pub const API_MINOR: u32 = 11;

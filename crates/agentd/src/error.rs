@@ -226,6 +226,15 @@ pub enum BackendError {
     /// A snapshot frame this host cannot restore (R-014 design §三.2).
     #[error("snapshot incompatible: {0}")]
     SnapshotIncompatible(String),
+    /// Nothing is at the path of a file operation.
+    #[error("no such file: {0}")]
+    FileNotFound(String),
+    /// What is at the path of a file operation cannot be used for it.
+    #[error("file refused: {0}")]
+    FileRefused(String),
+    /// Refused by an [`crate::backend::Admission`], for this reason.
+    #[error("{}", .0.message())]
+    NotAdmitted(Box<Status>),
     /// Underlying I/O or internal backend failure.
     #[error("backend error: {0}")]
     Internal(String),
@@ -262,6 +271,13 @@ impl From<BackendError> for Status {
                 msg,
                 "",
             ),
+            BackendError::FileNotFound(_) => {
+                simple_status(Code::NotFound, ErrorCode::FileNotFound, msg, "")
+            }
+            BackendError::FileRefused(_) => {
+                simple_status(Code::FailedPrecondition, ErrorCode::FileRefused, msg, "")
+            }
+            BackendError::NotAdmitted(status) => *status,
             BackendError::Internal(_) => {
                 simple_status(Code::Internal, ErrorCode::Internal, msg, "")
             }

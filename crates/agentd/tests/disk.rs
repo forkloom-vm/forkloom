@@ -6,13 +6,13 @@
 mod common;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use agentd::backend::{
-    ImportInput, InMemorySandboxBackend, LocalDevTreeBackend, PatchLimits, SandboxBackend,
-    SandboxExecRequest, SandboxExecResult, SandboxOutputChunk, SpawnWorldSpec, TreeBackend,
-    ValidatedPatchBundle,
+    Admission, ImportInput, InMemorySandboxBackend, LocalDevTreeBackend, MergeResult, PatchLimits,
+    SandboxBackend, SandboxExecRequest, SandboxExecResult, SandboxOutputChunk, SpawnWorldSpec,
+    TreeBackend, ValidatedPatchBundle,
 };
 use agentd::error::BackendError;
 use agentd::proto::frame_service_server::FrameService;
@@ -23,10 +23,11 @@ use agentd::service::AgentdService;
 use agentd::space::{Floor, PoolStatus};
 use aos_meta::{CommitFrameRequest, CommitProofBundle, MetaEngine};
 use aos_meta::{FrameDurability as Durability, ManualClock, ObjectKind, PrepareFrameRequest};
+use aos_sandbox::{FileOp, FileReply};
 use aos_store::layered::KeptUntilDeleted;
 use aos_store::quota::DiskUse;
 use aos_types::{PersistProof, Persisted, WorldId};
-use common::{code, key};
+use common::{code, connect, key};
 use tokio::sync::mpsc;
 use tonic::{Request, Status};
 
@@ -39,6 +40,8 @@ struct Pool {
     /// Worlds that nobody deletes yet.
     trash: Mutex<Vec<Option<KeptUntilDeleted>>>,
     limits: Mutex<Vec<Option<u64>>>,
+    /// How often layers were to be merged.
+    merges: AtomicUsize,
 }
 
 impl TreeBackend for Pool {
@@ -47,6 +50,10 @@ impl TreeBackend for Pool {
             (Some(Floor::Reserve), _) | (Some(Floor::Quarter), Floor::Quarter) => Ok(()),
             _ => Err(BackendError::ResourceExhausted("the pool is full".into())),
         }
+    }
+    fn merge_layers(&self, _: &Path, _: &str) -> Result<Option<MergeResult>, BackendError> {
+        self.merges.fetch_add(1, Ordering::Relaxed);
+        Ok(None)
     }
     fn pool_status(&self) -> Result<PoolStatus, BackendError> {
         Ok(PoolStatus {
@@ -134,6 +141,14 @@ impl SandboxBackend for Sandbox {
     ) -> Result<SandboxExecResult, BackendError> {
         self.inner.exec(world, req, chunks)
     }
+    fn files(
+        &self,
+        world: WorldId,
+        op: FileOp<'_>,
+        admission: &Admission,
+    ) -> Result<FileReply, BackendError> {
+        self.inner.files(world, op, admission)
+    }
     fn freeze_and_sync(&self, world: WorldId, sync: bool) -> Result<bool, BackendError> {
         self.inner.freeze_and_sync(world, sync)
     }
@@ -192,6 +207,7 @@ impl Env {
             left: Mutex::new(Some(Floor::Reserve)),
             trash: Mutex::default(),
             limits: Mutex::default(),
+            merges: AtomicUsize::new(0),
         });
         let sandbox = Arc::<Sandbox>::default();
         let clock = Arc::new(ManualClock::new(1_760_000_000_000));
@@ -287,6 +303,8 @@ async fn a_full_pool_takes_no_new_worlds_and_then_no_checkpoints() {
     let e = create(&alice, &env.base[0], "w2", 0).await.unwrap_err();
     assert_eq!(code(&e), ErrorCode::ResourceExhausted);
     assert_eq!(env.pool.limits.lock().unwrap().len(), 1, "it was begun");
+    let merges = env.pool.merges.load(Ordering::Relaxed);
+    assert_eq!(merges, 1, "it waited for layers to be merged");
     // The world there is, and what is known already.
     let again = create(&alice, &env.base[0], "w", 0).await.unwrap();
     assert_eq!(again, w);
@@ -303,6 +321,31 @@ async fn a_full_pool_takes_no_new_worlds_and_then_no_checkpoints() {
     env.left(Some(Floor::Reserve));
     checkpoint(&alice, &w, "two").await.unwrap();
     create(&alice, &env.base[0], "w2", 0).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_full_pool_still_lets_small_files_in() {
+    use write_file_request::Chunk;
+    let env = Env::new();
+    let alice = env.svc.bound_to("alice");
+    let w = create(&alice, &env.base[0], "w", 0).await.unwrap();
+    let mut client = world_service_client::WorldServiceClient::new(connect(&alice).await);
+    env.left(None);
+    for (len, fits) in [(512 * 1024, true), (512 * 1024 + 1, false)] {
+        let header = WriteFileHeader {
+            world_id: w.world_id.clone(),
+            fencing_token: w.fencing_token,
+            path: "/f".into(),
+            ..Default::default()
+        };
+        let msgs = [Chunk::Header(header), Chunk::Data(vec![0; len])];
+        let msgs = msgs.map(|c| WriteFileRequest { chunk: Some(c) });
+        let r = client.write_file(tokio_stream::iter(msgs)).await;
+        match r {
+            Ok(r) => assert!(fits && r.into_inner().bytes_written == len as u64),
+            Err(e) => assert!(!fits && code(&e) == ErrorCode::ResourceExhausted, "{e:?}"),
+        }
+    }
 }
 
 #[tokio::test]

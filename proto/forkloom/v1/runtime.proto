@@ -116,6 +116,11 @@ enum ErrorCode {
   // A snapshot frame cannot be restored on this host as configured (Firecracker version,
   // kernel, initramfs, vCPUs, memory or CPU differ), or is not a whole snapshot.
   ERROR_CODE_SNAPSHOT_INCOMPATIBLE = 21;
+  // Nothing is at the path of ReadFile, ListDirectory, WriteFile or UnpackTar. Since api_minor 11.
+  ERROR_CODE_FILE_NOT_FOUND = 22;
+  // What is there is not of the right kind, or the World's own user may not touch it. Since
+  // api_minor 11.
+  ERROR_CODE_FILE_REFUSED = 23;
 }
 
 message ErrorDetail {
@@ -418,7 +423,33 @@ service WorldService {
   rpc AcquireFence(AcquireFenceRequest) returns (AcquireFenceResponse);
   rpc RenewWorldLease(RenewWorldLeaseRequest) returns (RenewWorldLeaseResponse);
   // Execute a command inside the World via aos-guest (streaming OutputChunk + terminal ExecResult).
+  // A caller that reads the stream slowly misses chunks: a gap in seq is the only sign of it. The
+  // result still has the beginning and the end of the output. For all of it, have the command
+  // write to a file, and read that with ReadFile.
   rpc Exec(ExecRequest) returns (stream ExecEvent);
+
+  // Files in and out of a running World, without a program for it in the image. Since api_minor
+  // 11; a World made by an older aos-guest answers DRIVER_UNAVAILABLE.
+  //
+  // Paths are absolute, resolved inside the World, with the rights that Exec has there. Symlinks
+  // are followed and do not leave the World; /proc is refused. A World does one thing at a time:
+  // these calls wait for a foreground Exec, for as long as that takes, and so does an Exec for
+  // them. Start what runs for long with ExecRequest.detached.
+
+  // Read a piece of a regular file. Pieces of a file that changes in the meantime do not fit
+  // together: compare size and ctime_ns of each with the first one's. That does not show every
+  // change made in the same instant; stop the writer, or read from a Checkpoint, to be sure.
+  rpc ReadFile(ReadFileRequest) returns (ReadFileResponse);
+  // The names in a directory, in byte order, as many as asked for and not more than 1000.
+  rpc ListDirectory(ListDirectoryRequest) returns (ListDirectoryResponse);
+  // Write a whole file: a header, then its contents. The World sees the old file or the new one,
+  // never a part. It is a new file at the same path, owned by the World's root: other hard links
+  // keep the old contents. Nothing happens if the stream does not come to its end.
+  rpc WriteFile(stream WriteFileRequest) returns (WriteFileResponse);
+  // Unpack a tar, not compressed, into a directory: a header, then the tar. Nothing is written
+  // outside the directory; owners are not restored. NOT atomic: after an error, what was unpacked
+  // before it stays.
+  rpc UnpackTar(stream UnpackTarRequest) returns (UnpackTarResponse);
   // Capture the World into a new immutable Frame (Preparing -> freeze+snapshot -> Committed).
   rpc Checkpoint(CheckpointRequest) returns (CheckpointResponse);
 }
@@ -570,6 +601,106 @@ message ExecEvent {
     ExecOutputChunk chunk = 1;
     ExecResult result = 2;
   }
+}
+
+message ReadFileRequest {
+  string world_id = 1;
+  string owner = 2;
+  string path = 3;
+  uint64 offset = 4;
+  // 0 = 512 KiB, which is also the most.
+  uint32 length = 5;
+}
+
+message ReadFileResponse {
+  bytes data = 1;
+  // Of the whole file. Those of /sys do not know theirs.
+  uint64 size = 2;
+  // Permission bits.
+  uint32 mode = 3;
+  int64 ctime_ns = 4;
+  // This is the end of the file. Until then a piece is as long as was asked for.
+  bool eof = 5;
+}
+
+message ListDirectoryRequest {
+  string world_id = 1;
+  string owner = 2;
+  string path = 3;
+  // Only names after this one: empty, or `next` of the last reply.
+  bytes after = 4;
+  // 0 = 1000, which is also the most.
+  uint32 max_entries = 5;
+}
+
+enum FileKind {
+  // It was gone before it could be looked at.
+  FILE_KIND_UNSPECIFIED = 0;
+  FILE_KIND_FILE = 1;
+  FILE_KIND_DIRECTORY = 2;
+  FILE_KIND_SYMLINK = 3;
+  FILE_KIND_OTHER = 4;
+}
+
+message DirectoryEntry {
+  string name = 1;
+  // The name has other bytes than those of UTF-8, replaced in `name`: it is not a path.
+  bool not_utf8 = 2;
+  FileKind kind = 3;
+  uint64 size = 4;
+  uint32 mode = 5;
+}
+
+message ListDirectoryResponse {
+  repeated DirectoryEntry entries = 1;
+  // Where the next page starts; empty after the last one.
+  bytes next = 2;
+}
+
+message WriteFileHeader {
+  string world_id = 1;
+  string owner = 2;
+  FencingToken fencing_token = 3;
+  string path = 4;
+  // Permission bits, at most 0777; 0 = those of the file that is replaced, 0644 for a new one.
+  uint32 mode = 5;
+  // Make the missing directories of `path`, which then must not have `..`.
+  bool create_parents = 6;
+  IdempotencyKey idempotency_key = 7;
+}
+
+message WriteFileRequest {
+  oneof chunk {
+    WriteFileHeader header = 1;
+    bytes data = 2;
+  }
+}
+
+message WriteFileResponse {
+  uint64 bytes_written = 1;
+}
+
+message UnpackTarHeader {
+  string world_id = 1;
+  string owner = 2;
+  FencingToken fencing_token = 3;
+  string directory = 4;
+  // Make the missing directories of `directory`, and itself. It must not have `..` then.
+  bool create_parents = 5;
+  IdempotencyKey idempotency_key = 6;
+}
+
+message UnpackTarRequest {
+  oneof chunk {
+    UnpackTarHeader header = 1;
+    bytes data = 2;
+  }
+}
+
+message UnpackTarResponse {
+  uint64 entries = 1;
+  // Contents of the files.
+  uint64 bytes = 2;
 }
 
 message CheckpointRequest {

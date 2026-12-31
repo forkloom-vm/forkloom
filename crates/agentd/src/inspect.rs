@@ -989,6 +989,7 @@ mod tests {
                     uptime_ms: 0,
                     pid: 1,
                     epoch_generation: 0,
+                    features: 0,
                 },
             ]),
             "unexpected a non-Inspect response",

@@ -10,18 +10,18 @@ use std::path::PathBuf;
 
 use agentd::backend::{InMemorySandboxBackend, build_ustar_archive};
 use agentd::proto::frame_service_client::FrameServiceClient;
-use agentd::proto::frame_service_server::{FrameService, FrameServiceServer};
+use agentd::proto::frame_service_server::FrameService;
 use agentd::proto::system_service_server::SystemService;
+use agentd::proto::world_service_client::WorldServiceClient;
 use agentd::proto::world_service_server::WorldService;
 use agentd::proto::*;
 use agentd::service::AgentdService;
 use agentd::service::limits::*;
 use aos_meta::{FrameDurability as Durability, MetaEngine, ObjectKind, PrepareFrameRequest};
 use aos_types::{FrameId, WorldId};
-use common::{code, key, open, open_seeded};
-use hyper_util::rt::TokioIo;
+use common::{code, connect, key, open, open_seeded};
 use prost::Message as _;
-use tonic::transport::{Channel, Endpoint, Server, Uri};
+use tonic::transport::Channel;
 use tonic::{Request, Status};
 
 const MISMATCH: ErrorCode = ErrorCode::OwnerMismatch;
@@ -39,26 +39,12 @@ impl Env {
     }
 }
 
-/// A client of `svc`: the import calls stream, so they need a real transport.
 async fn frames(svc: &AgentdService) -> FrameServiceClient<Channel> {
-    let (client, server) = tokio::io::duplex(256 * 1024);
-    let svc = FrameServiceServer::new(svc.clone());
-    tokio::spawn(async move {
-        Server::builder()
-            .add_service(svc)
-            .serve_with_incoming(tokio_stream::once(Ok::<_, std::io::Error>(server)))
-            .await
-    });
-    let mut client = Some(TokioIo::new(client));
-    let channel = Endpoint::try_from("http://[::]:1")
-        .unwrap()
-        .connect_with_connector(tower::service_fn(move |_: Uri| {
-            let c = client.take();
-            async move { c.ok_or_else(|| std::io::Error::other("one connection only")) }
-        }))
-        .await
-        .unwrap();
-    FrameServiceClient::new(channel)
+    FrameServiceClient::new(connect(svc).await)
+}
+
+async fn world_client(svc: &AgentdService) -> WorldServiceClient<Channel> {
+    WorldServiceClient::new(connect(svc).await)
 }
 
 /// Refused by the socket itself, before the request took any lock or looked anything up.
@@ -94,6 +80,29 @@ async fn import_oci(svc: &AgentdService, header: ImportOciHeader) -> Result<(), 
     frames(svc)
         .await
         .import_oci(tokio_stream::once(msg))
+        .await
+        .map(|_| ())
+}
+
+async fn write_file(svc: &AgentdService, header: WriteFileHeader) -> Result<(), Status> {
+    use write_file_request::Chunk;
+    let msgs = [Chunk::Header(header), Chunk::Data(b"x".to_vec())]
+        .map(|c| WriteFileRequest { chunk: Some(c) });
+    world_client(svc)
+        .await
+        .write_file(tokio_stream::iter(msgs))
+        .await
+        .map(|_| ())
+}
+
+async fn unpack_tar(svc: &AgentdService, header: UnpackTarHeader) -> Result<(), Status> {
+    use unpack_tar_request::Chunk;
+    let tar = build_ustar_archive(&[("stolen", b"x".as_slice())]);
+    let msgs =
+        [Chunk::Header(header), Chunk::Data(tar)].map(|c| UnpackTarRequest { chunk: Some(c) });
+    world_client(svc)
+        .await
+        .unpack_tar(tokio_stream::iter(msgs))
         .await
         .map(|_| ())
 }
@@ -384,6 +393,50 @@ async fn as_bob(rpc: &str, bob: &AgentdService, a: &Alice, named: &str) -> Vec<S
             idempotency_key = key("alice", "k"),
             pin = pin("alice")
         ),
+        "WorldService/ReadFile" => call!(
+            read_file,
+            ReadFileRequest {
+                world_id: a.world.clone(),
+                owner,
+                path: "/etc/hostname".into(),
+                ..Default::default()
+            }
+        ),
+        "WorldService/ListDirectory" => call!(
+            list_directory,
+            ListDirectoryRequest {
+                world_id: a.world.clone(),
+                owner,
+                path: "/".into(),
+                ..Default::default()
+            }
+        ),
+        "WorldService/WriteFile" => {
+            let header = |owner: &str, key| WriteFileHeader {
+                world_id: a.world.clone(),
+                owner: owner.into(),
+                fencing_token: a.fence,
+                path: "/stolen".into(),
+                idempotency_key: key,
+                ..Default::default()
+            };
+            let e = write_file(bob, header("", key("alice", "k"))).await;
+            assert_refused_at_the_door(&e.unwrap_err(), rpc);
+            out.push(write_file(bob, header(named, None)).await.unwrap_err());
+        }
+        "WorldService/UnpackTar" => {
+            let header = |owner: &str, key| UnpackTarHeader {
+                world_id: a.world.clone(),
+                owner: owner.into(),
+                fencing_token: a.fence,
+                directory: "/".into(),
+                idempotency_key: key,
+                ..Default::default()
+            };
+            let e = unpack_tar(bob, header("", key("alice", "k"))).await;
+            assert_refused_at_the_door(&e.unwrap_err(), rpc);
+            out.push(unpack_tar(bob, header(named, None)).await.unwrap_err());
+        }
         other => panic!("{other} has no case here: add one that shows owners cannot cross it"),
     }
     out

@@ -216,10 +216,17 @@ fn with_files(h: &E2eHarness, small: &Path, files: usize) -> Vec<u8> {
 }
 
 /// Start `agentd` for `owners`, and wait for the socket of the last one.
-fn start(h: &mut E2eHarness, agentd: &Path, owners: &[&str]) {
+pub(super) fn start(h: &mut E2eHarness, agentd: &Path, owners: &[&str]) {
+    start_with(h, agentd, owners, &[]);
+}
+
+pub(super) fn start_with(h: &mut E2eHarness, agentd: &Path, owners: &[&str], more: &[&str]) {
     let file = h.base_dir.join("owners.json");
     fs::write(&file, serde_json::json!({ "owners": owners }).to_string()).unwrap();
-    h.start_agentd_with(agentd, &["--owners-file", file.to_str().unwrap()]);
+    h.start_agentd_with(
+        agentd,
+        &[&["--owners-file", file.to_str().unwrap()], more].concat(),
+    );
     let last = socket_of(h, owners.last().unwrap());
     // A killed agentd leaves its sockets behind.
     wait_until("the sockets", 10, || {

@@ -360,6 +360,25 @@ impl MetaEngine {
         self.live_lease(world, owner, token).map(|_| ())
     }
 
+    /// Check that a request that was let in may still act on the world: nobody has taken the
+    /// world over or ended it since. A lease that ran out does not matter, the caller keeps the
+    /// world from being reaped. Pure memory.
+    pub fn check_world_holder(
+        &self,
+        world: WorldId,
+        owner: &str,
+        token: FencingToken,
+    ) -> Result<()> {
+        self.lease(world, owner, token, |_| true).map(|_| ())
+    }
+
+    /// Check that `owner` may look into a running world, whose lease has not run out. Pure memory.
+    pub fn check_world_access(&self, world: WorldId, owner: &str) -> Result<()> {
+        let lease = self.world_leases.get(&world);
+        let token = lease.map_or(FencingToken::FIRST, |l| l.token);
+        self.live_lease(world, owner, token).map(|_| ())
+    }
+
     /// Extend a world lease on the monotonic clock. Pure memory: **no `redb` access**.
     pub fn renew_world_lease(
         &mut self,

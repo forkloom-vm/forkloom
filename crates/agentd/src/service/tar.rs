@@ -10,6 +10,7 @@ use std::sync::atomic::AtomicBool;
 
 use aos_store::is_enospc;
 
+use super::limits::not_cancelled;
 use super::oci::{CancelOnDrop, SpoolMsg, reject_reserved_labels};
 use super::*;
 use crate::backend::ImportInput;
@@ -133,6 +134,7 @@ impl AgentdService {
                     None => {}
                 }
             }
+            not_cancelled().await;
             let _ = tx.send(SpoolMsg::End).await;
             Ok(())
         };

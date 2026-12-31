@@ -31,6 +31,8 @@ use aos_cli::proto::{
 };
 use aos_cli::{DEFAULT_SOCKET_PATH, SUPPORTED_API_MAJOR};
 
+mod files;
+
 #[derive(Parser, Debug)]
 #[command(
     name = "aos",
@@ -295,6 +297,8 @@ enum WorldCmd {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         argv: Vec<String>,
     },
+    #[command(flatten)]
+    Files(files::FilesCmd),
     /// Capture a live World into a new immutable Frame.
     Checkpoint {
         world_id: String,
@@ -1264,6 +1268,10 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     } else {
                         ExitCode::from(u8::try_from(final_exit.clamp(1, 255)).unwrap_or(1))
                     });
+                }
+                WorldCmd::Files(cmd) => {
+                    require_api_minor(channel.clone(), 11, "reading and writing files").await?;
+                    return files::run(channel, &cli.owner, cli.json, cmd).await;
                 }
                 WorldCmd::Checkpoint {
                     world_id,

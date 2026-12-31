@@ -35,6 +35,8 @@ mod container;
 mod disk;
 #[path = "linux_cold_fork_e2e/egress.rs"]
 mod egress;
+#[path = "linux_cold_fork_e2e/files.rs"]
+mod files;
 #[path = "linux_cold_fork_e2e/layers.rs"]
 mod layers;
 #[path = "linux_cold_fork_e2e/merge.rs"]

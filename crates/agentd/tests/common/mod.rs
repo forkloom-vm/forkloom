@@ -6,16 +6,22 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use agentd::backend::{
-    InMemorySandboxBackend, LocalDevTreeBackend, SandboxBackend, SandboxExecRequest,
+    Admission, InMemorySandboxBackend, LocalDevTreeBackend, SandboxBackend, SandboxExecRequest,
     SandboxExecResult, SandboxOutputChunk, SpawnWorldSpec, TreeBackend,
 };
 use agentd::error::{BackendError, decode_error_detail};
+use agentd::proto::frame_service_server::FrameServiceServer;
+use agentd::proto::world_service_server::WorldServiceServer;
 use agentd::proto::{ErrorCode, IdempotencyKey};
 use agentd::service::AgentdService;
 use aos_meta::{FsArtifactBackend, ManualClock, MetaConfig, MetaEngine};
+use aos_sandbox::{FileOp, FileReply};
 use aos_types::{BootId, WorldId};
+use hyper_util::rt::TokioIo;
+use tokio::io::DuplexStream;
 use tokio::sync::mpsc;
 use tonic::Status;
+use tonic::transport::{Channel, Endpoint, Server, Uri};
 
 /// The dev backend on `root`.
 pub fn open(root: &Path) -> AgentdService {
@@ -44,6 +50,14 @@ pub fn open_on(
     clock: Arc<ManualClock>,
     seed: impl FnOnce(&mut MetaEngine),
 ) -> AgentdService {
+    AgentdService::new(recover(root, clock, seed), tree, sandbox)
+}
+
+pub fn recover(
+    root: &Path,
+    clock: Arc<ManualClock>,
+    seed: impl FnOnce(&mut MetaEngine),
+) -> MetaEngine {
     let tmpfs = root.join("tmpfs");
     std::fs::create_dir_all(&tmpfs).unwrap();
     let mut cfg = MetaConfig::new(root.join("meta"), root.join("pool"));
@@ -56,7 +70,35 @@ pub fn open_on(
     )
     .unwrap();
     seed(&mut engine);
-    AgentdService::new(engine, tree, sandbox)
+    engine
+}
+
+/// A client of `svc`: calls that stream need a real transport.
+pub async fn connect(svc: &AgentdService) -> Channel {
+    let (client, server) = tokio::io::duplex(256 * 1024);
+    connect_over(svc, client, server).await
+}
+
+/// Like [`connect`], over the two ends of something else.
+pub async fn connect_over(
+    svc: &AgentdService,
+    client: DuplexStream,
+    server: DuplexStream,
+) -> Channel {
+    let server = Server::builder()
+        .add_service(FrameServiceServer::new(svc.clone()))
+        .add_service(WorldServiceServer::new(svc.clone()))
+        .serve_with_incoming(tokio_stream::once(Ok::<_, std::io::Error>(server)));
+    tokio::spawn(server);
+    let mut client = Some(TokioIo::new(client));
+    Endpoint::try_from("http://[::]:1")
+        .unwrap()
+        .connect_with_connector(tower::service_fn(move |_: Uri| {
+            let c = client.take();
+            async move { c.ok_or_else(|| std::io::Error::other("one connection only")) }
+        }))
+        .await
+        .unwrap()
 }
 
 pub fn code(e: &Status) -> ErrorCode {
@@ -74,11 +116,14 @@ pub fn key(owner: &str, id: &str) -> Option<IdempotencyKey> {
 
 /// The dev sandbox with a guest that does not keep to what it was asked:
 /// * `flood` returns 1 MiB of each stream, whatever the limit;
-/// * `wait` runs until [`Unruly::release`], whatever the timeout.
+/// * `wait` runs until [`Unruly::release`], whatever the timeout;
+/// * so does what is done with a file or directory of that name, before it starts.
 #[derive(Default)]
 pub struct Unruly {
     inner: InMemorySandboxBackend,
     waiting: AtomicUsize,
+    /// Operations on files that were started.
+    pub files: AtomicUsize,
     released: (Mutex<bool>, Condvar),
 }
 
@@ -86,6 +131,13 @@ impl Unruly {
     pub fn release(&self) {
         *self.released.0.lock().unwrap() = true;
         self.released.1.notify_all();
+    }
+
+    fn wait(&self) {
+        self.waiting.fetch_add(1, Ordering::SeqCst);
+        let open = self.released.0.lock().unwrap();
+        drop(self.released.1.wait_while(open, |open| !*open).unwrap());
+        self.waiting.fetch_sub(1, Ordering::SeqCst);
     }
 
     pub fn waiting(&self) -> usize {
@@ -110,10 +162,7 @@ impl SandboxBackend for Unruly {
     ) -> Result<SandboxExecResult, BackendError> {
         let command = req.argv[0].clone();
         if command == "wait" {
-            self.waiting.fetch_add(1, Ordering::SeqCst);
-            let open = self.released.0.lock().unwrap();
-            drop(self.released.1.wait_while(open, |open| !*open).unwrap());
-            self.waiting.fetch_sub(1, Ordering::SeqCst);
+            self.wait();
         }
         if command == "flood" {
             req.argv = vec!["echo".into()];
@@ -124,6 +173,25 @@ impl SandboxBackend for Unruly {
             r.stderr.tail = vec![b'x'; 1024 * 1024];
         }
         Ok(r)
+    }
+
+    fn files(
+        &self,
+        world: WorldId,
+        op: FileOp<'_>,
+        admission: &Admission,
+    ) -> Result<FileReply, BackendError> {
+        self.files.fetch_add(1, Ordering::SeqCst);
+        let (FileOp::Read { path, .. }
+        | FileOp::List { path, .. }
+        | FileOp::Write { path, .. }
+        | FileOp::Unpack {
+            directory: path, ..
+        }) = &op;
+        if path.ends_with("/wait") {
+            self.wait();
+        }
+        self.inner.files(world, op, admission)
     }
 
     fn freeze_and_sync(&self, world: WorldId, sync: bool) -> Result<bool, BackendError> {

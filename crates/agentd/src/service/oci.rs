@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use aos_store::{OciPlanSummary, OciPlatform, is_enospc};
 
+use super::limits::not_cancelled;
 use super::*;
 use crate::proto::{ImportOciHeader, ImportOciRequest, ImportOciResponse, OciImageConfig};
 use crate::space::Floor;
@@ -201,6 +202,7 @@ impl AgentdService {
                     None => {}
                 }
             }
+            not_cancelled().await;
             let _ = tx.send(SpoolMsg::End).await;
             Ok(())
         };

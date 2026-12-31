@@ -26,8 +26,8 @@ use tokio_stream::StreamExt;
 use tonic::{Code, Request, Response, Status, Streaming};
 
 use crate::backend::{
-    SandboxBackend, SandboxExecRequest, SandboxExecResult, SandboxOutputChunk, SnapshotFiles,
-    SpawnWorldSpec, TreeBackend, ValidatedPatchBundle,
+    Admission, SandboxBackend, SandboxExecRequest, SandboxExecResult, SandboxOutputChunk,
+    SnapshotFiles, SpawnWorldSpec, TreeBackend, ValidatedPatchBundle,
 };
 #[cfg(target_os = "linux")]
 use crate::egress::{Egress, EgressError, EgressStatus};
@@ -44,15 +44,18 @@ use crate::proto::{
     ExportPatchRequest, ExportPatchResponse, FrameDurability, FrameInfo, FrameStateKind,
     GetFrameRequest, GetFrameResponse, GetPoolStatusRequest, GetPoolStatusResponse,
     GetWorldRequest, GetWorldResponse, HoldInfo, ImportTarRequest, ImportTarResponse,
-    ListFramesRequest, ListFramesResponse, NegotiateVersionRequest, NegotiateVersionResponse,
-    PatchEntry, PinFrameRequest, PinFrameResponse, RenewPinRequest, RenewPinResponse,
-    RenewWorldLeaseRequest, RenewWorldLeaseResponse, TcpRoute, TimelineInfo, TlsRoute, WorldInfo,
-    WorldStateKind,
+    ListDirectoryRequest, ListDirectoryResponse, ListFramesRequest, ListFramesResponse,
+    NegotiateVersionRequest, NegotiateVersionResponse, PatchEntry, PinFrameRequest,
+    PinFrameResponse, ReadFileRequest, ReadFileResponse, RenewPinRequest, RenewPinResponse,
+    RenewWorldLeaseRequest, RenewWorldLeaseResponse, TcpRoute, TimelineInfo, TlsRoute,
+    UnpackTarRequest, UnpackTarResponse, WorldInfo, WorldStateKind, WriteFileRequest,
+    WriteFileResponse,
 };
 use crate::space::Floor;
 use crate::{API_MAJOR, API_MINOR};
 
 mod caller;
+mod files;
 #[cfg(target_os = "linux")]
 mod inspect;
 pub mod limits;
@@ -66,7 +69,7 @@ pub const DEFAULT_MAX_CONCURRENT_INSPECTIONS: usize = 2;
 const MAX_CONCURRENT_TREE_EXPORTS: usize = 4;
 pub use caller::Caller;
 pub(crate) use limits::{ExportPermit, Slot};
-use limits::{ExecCache, IdemDigests, Slots, WorldSlot};
+use limits::{ExecCache, IdemDigests, Reply, Slots, WorldSlot};
 pub use oci::{DEFAULT_MAX_OCI_SPOOL_BYTES, LABEL_CONFIG_DIGEST, LABEL_MANIFEST_DIGEST};
 pub use tar::DEFAULT_MAX_CONCURRENT_TAR_IMPORTS;
 
@@ -142,6 +145,8 @@ struct AgentdInner {
     /// The same for the owners' sockets.
     owner_oci_slots: Slots,
     owner_tar_slots: Slots,
+    /// Uploads to worlds that are on disk.
+    owner_upload_slots: Slots,
     owner_import_deadline: Duration,
     /// `ListFrames` of the owners.
     owner_lists: Slots,
@@ -278,6 +283,11 @@ impl AgentdService {
                     limits::MAX_OCI_IMPORTS,
                 ),
                 owner_tar_slots: owner_tar_slots(DEFAULT_MAX_CONCURRENT_TAR_IMPORTS),
+                owner_upload_slots: Slots::new(
+                    "uploads of more than 512 KiB in progress",
+                    limits::MAX_SPOOLED_UPLOADS_PER_OWNER,
+                    limits::MAX_SPOOLED_UPLOADS,
+                ),
                 owner_import_deadline: limits::IMPORT_RECEIVE_DEADLINE,
                 owner_lists: Slots::new("ListFrames requests in progress", 1, 1),
                 owner_worlds: owner_worlds(limits::DEFAULT_MAX_WORLDS_PER_OWNER),
@@ -1914,8 +1924,11 @@ impl WorldService for AgentdService {
         }
         let disk_limit = self.inner.tree.world_disk_limit(req.disk_limit_bytes)?;
         // It can take minutes: what follows may have changed by then, and the lease of the world is
-        // not to begin before.
+        // not to begin before. What is refused now need not wait for it.
         if driver == DriverKind::Namespace {
+            self.inner.tree.room(Floor::Reserve)?;
+            #[cfg(target_os = "linux")]
+            self.approve_egress(driver, &req.egress, &req.tls_routes, &req.tcp_routes)?;
             self.merge_layers(base_frame, &req.owner).await?;
         }
         self.inner.tree.room(Floor::Reserve)?;
@@ -2247,53 +2260,18 @@ impl WorldService for AgentdService {
 
         let digest = exec_request_digest(&req);
         let idem_guard = self.lock_idem(idem.as_ref()).await;
-        if let Some(ref k) = idem {
-            if k.owner != req.owner {
-                return Err(simple_status(
-                    Code::PermissionDenied,
-                    ErrorCode::OwnerMismatch,
-                    "idempotency key owner does not match Exec owner",
-                    wid.to_string(),
-                ));
-            }
-            let cached = {
-                let cache = self.inner.exec_cache.lock().unwrap();
-                let cached = cache.get(wid, k).cloned();
-                if cached.is_none() && bounded {
-                    cache.room_for(&k.owner).map_err(limits::exhausted)?;
-                }
-                cached
-            };
-            if let Some(cached) = cached {
-                if cached.request_digest != digest {
-                    return Err(simple_status(
-                        Code::AlreadyExists,
-                        ErrorCode::IdempotencyConflict,
-                        format!("Exec request_id {:?} reused with different payload", k.request_id),
-                        k.request_id.clone(),
-                    ));
-                }
-                let Some(mut replayed) = cached.result else {
-                    return Err(simple_status(
-                        Code::FailedPrecondition,
-                        ErrorCode::OutcomeUnknown,
-                        format!(
-                            "Exec request_id {:?} ran, but its result is no longer kept; it will \
-                             not run again",
-                            k.request_id
-                        ),
-                        k.request_id.clone(),
-                    ));
-                };
-                replayed.replayed_from_cache = true;
-                let (tx, rx) = mpsc::channel(2);
-                let _ = tx
-                    .send(Ok(ExecEvent {
-                        event: Some(proto::exec_event::Event::Result(replayed)),
-                    }))
-                    .await;
-                return Ok(Response::new(ReceiverStream::new(rx)));
-            }
+        if let Some(ref k) = idem
+            && let Some(Reply::Exec(mut replayed)) =
+                self.answered("Exec", wid, &req.owner, k, digest)?
+        {
+            replayed.replayed_from_cache = true;
+            let (tx, rx) = mpsc::channel(2);
+            let _ = tx
+                .send(Ok(ExecEvent {
+                    event: Some(proto::exec_event::Event::Result(replayed)),
+                }))
+                .await;
+            return Ok(Response::new(ReceiverStream::new(rx)));
         }
 
         let seq = self.inner.exec_seq.fetch_add(1, Ordering::Relaxed);
@@ -2313,6 +2291,7 @@ impl WorldService for AgentdService {
             max_output_bytes,
             stream: req.stream && !req.detached,
             detached: req.detached,
+            admission: self.admission(wid, req.owner, token),
         };
 
         let (tx, rx) = mpsc::channel::<Result<ExecEvent, Status>>(32);
@@ -2354,18 +2333,8 @@ impl WorldService for AgentdService {
                     }
                     let proto_res = sandbox_exec_to_proto(res);
                     if let Some(k) = idem {
-                        // Checked under the cache lock: teardown drops the world from
-                        // `live_worlds` before it clears the world's cache entries.
-                        let mut cache = inner.exec_cache.lock().unwrap();
-                        if inner.live_worlds.lock().unwrap().contains_key(&wid) {
-                            cache.insert(
-                                wid,
-                                &k,
-                                digest,
-                                proto_res.clone(),
-                                bounded,
-                            );
-                        }
+                        let reply = Reply::Exec(proto_res.clone());
+                        limits::remember(&inner, wid, &k, digest, reply, bounded);
                     }
                     let _ = tx
                         .send(Ok(ExecEvent {
@@ -2385,6 +2354,34 @@ impl WorldService for AgentdService {
         });
 
         Ok(Response::new(ReceiverStream::new(rx)))
+    }
+
+    async fn read_file(
+        &self,
+        request: Request<ReadFileRequest>,
+    ) -> Result<Response<ReadFileResponse>, Status> {
+        self.read_world_file(request.into_inner()).await
+    }
+
+    async fn list_directory(
+        &self,
+        request: Request<ListDirectoryRequest>,
+    ) -> Result<Response<ListDirectoryResponse>, Status> {
+        self.list_world_directory(request.into_inner()).await
+    }
+
+    async fn write_file(
+        &self,
+        request: Request<Streaming<WriteFileRequest>>,
+    ) -> Result<Response<WriteFileResponse>, Status> {
+        self.write_world_file(request.into_inner()).await
+    }
+
+    async fn unpack_tar(
+        &self,
+        request: Request<Streaming<UnpackTarRequest>>,
+    ) -> Result<Response<UnpackTarResponse>, Status> {
+        self.unpack_into_world(request.into_inner()).await
     }
 
     async fn checkpoint(

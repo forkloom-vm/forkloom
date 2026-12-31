@@ -17,6 +17,12 @@ pub const MAX_REQUESTS: usize = 192;
 pub const MAX_OCI_IMPORTS_PER_OWNER: usize = 1;
 /// `ImportOci`s of all owners together.
 pub const MAX_OCI_IMPORTS: usize = 2;
+/// Longest upload to a file or directory of a world that stays in memory.
+pub const MAX_UPLOAD_IN_MEMORY: u64 = 512 * 1024;
+/// Longer ones of one owner at a time, which are in the pool until the world has them.
+pub const MAX_SPOOLED_UPLOADS_PER_OWNER: usize = 2;
+/// Those of all owners together.
+pub const MAX_SPOOLED_UPLOADS: usize = 32;
 /// How long an owner may take to send an import.
 pub const IMPORT_RECEIVE_DEADLINE: Duration = Duration::from_secs(600);
 /// Running worlds of one owner, unless `agentd` is told otherwise.
@@ -145,6 +151,13 @@ pub(super) fn exhausted(why: impl Into<String>) -> Status {
     )
 }
 
+/// To be waited for at the end of the stream of an import or upload: tonic reports a request that was
+/// cancelled as one that has ended, and what came of it would be taken for the whole. The handler of
+/// such a request is dropped as soon as it waits for anything.
+pub(super) async fn not_cancelled() {
+    tokio::task::yield_now().await;
+}
+
 impl AgentdService {
     /// The service for one request of an owner, which counts until the last clone is gone.
     pub(crate) fn admit(&self) -> Result<Self, Status> {
@@ -178,8 +191,8 @@ impl AgentdService {
         .map_err(|_| exhausted(busy))
     }
 
-    /// Run `receive`, which takes in the stream of an import. An owner must be done in time: the
-    /// import holds a permit of all owners. What is slow after that has a limit of its own.
+    /// Run `receive`, which takes in the stream of an import or upload. An owner must be done in
+    /// time: it holds a permit of all owners. What is slow after that has a limit of its own.
     pub(super) async fn receive_import(
         &self,
         receive: impl Future<Output = Result<(), Status>>,
@@ -191,7 +204,7 @@ impl AgentdService {
         match tokio::time::timeout(limit, receive).await {
             Ok(r) => r,
             Err(_) => Err(BackendError::DeadlineExceeded(format!(
-                "the import was not sent within {} s",
+                "the data was not sent within {} s",
                 limit.as_secs()
             ))
             .into()),
@@ -346,16 +359,25 @@ fn key_hash(key: &MetaIdempotencyKey) -> KeyHash {
 
 type ExecKey = (WorldId, KeyHash);
 
+/// What a request that changed a world is answered with when it comes again.
+#[derive(Debug, Clone)]
+pub(super) enum Reply {
+    Exec(ExecResult),
+    Written(WriteFileResponse),
+    Unpacked(UnpackTarResponse),
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct CachedExec {
     pub(super) request_digest: [u8; 32],
     /// `None` once its output had to make room: the command ran, and must not run again.
-    pub(super) result: Option<ExecResult>,
+    pub(super) result: Option<Reply>,
     /// Whose limits it counts against; `None` if it came through the admin socket.
     owner: Option<Arc<str>>,
 }
 
-/// Results of `Exec`s with a request id, for the life of their world (ARCHITECTURE_V2 §7.2).
+/// Results of `Exec`s, and of writes to files, with a request id, for the life of their world
+/// (ARCHITECTURE_V2 §7.2).
 #[derive(Debug, Default)]
 pub(super) struct ExecCache {
     entries: HashMap<ExecKey, CachedExec>,
@@ -373,7 +395,10 @@ struct Usage {
     with_output: VecDeque<ExecKey>,
 }
 
-fn output_bytes(r: &ExecResult) -> usize {
+fn output_bytes(r: &Reply) -> usize {
+    let Reply::Exec(r) = r else {
+        return 0;
+    };
     [&r.stdout, &r.stderr]
         .into_iter()
         .flatten()
@@ -413,7 +438,7 @@ impl ExecCache {
         world: WorldId,
         key: &MetaIdempotencyKey,
         request_digest: [u8; 32],
-        result: ExecResult,
+        result: Reply,
         bounded: bool,
     ) {
         let bytes = output_bytes(&result);
@@ -568,7 +593,72 @@ impl Drop for IdemTicket {
     }
 }
 
+/// Keep what a request was answered with, as long as its world is there.
+pub(super) fn remember(
+    inner: &AgentdInner,
+    world: WorldId,
+    key: &MetaIdempotencyKey,
+    digest: [u8; 32],
+    reply: Reply,
+    bounded: bool,
+) {
+    // Checked under the cache lock: teardown drops the world from `live_worlds` before it clears
+    // the world's cache entries.
+    let mut cache = inner.exec_cache.lock().unwrap();
+    if inner.live_worlds.lock().unwrap().contains_key(&world) {
+        cache.insert(world, key, digest, reply, bounded);
+    }
+}
+
 impl AgentdService {
+    /// What the request `key` was answered with before, if it was this one (`digest`, of the RPC
+    /// `rpc`). Under the lock of [`Self::lock_idem`].
+    pub(super) fn answered(
+        &self,
+        rpc: &str,
+        world: WorldId,
+        owner: &str,
+        key: &MetaIdempotencyKey,
+        digest: [u8; 32],
+    ) -> Result<Option<Reply>, Status> {
+        if key.owner != owner {
+            return Err(simple_status(
+                Code::PermissionDenied,
+                ErrorCode::OwnerMismatch,
+                format!("idempotency key owner does not match {rpc} owner"),
+                world.to_string(),
+            ));
+        }
+        let id = &key.request_id;
+        let cache = self.inner.exec_cache.lock().unwrap();
+        let Some(cached) = cache.get(world, key) else {
+            if self.bound().is_some() {
+                cache.room_for(&key.owner).map_err(exhausted)?;
+            }
+            return Ok(None);
+        };
+        if cached.request_digest != digest {
+            return Err(simple_status(
+                Code::AlreadyExists,
+                ErrorCode::IdempotencyConflict,
+                format!("{rpc} request_id {id:?} reused with different payload"),
+                id.clone(),
+            ));
+        }
+        match &cached.result {
+            Some(reply) => Ok(Some(reply.clone())),
+            None => Err(simple_status(
+                Code::FailedPrecondition,
+                ErrorCode::OutcomeUnknown,
+                format!(
+                    "{rpc} request_id {id:?} ran, but its result is no longer kept; it will not \
+                     run again"
+                ),
+                id.clone(),
+            )),
+        }
+    }
+
     pub(super) async fn lock_idem(&self, idem: Option<&MetaIdempotencyKey>) -> Option<IdemGuard> {
         let k = idem?;
         let key = (k.owner.clone(), k.request_id.clone());
@@ -606,14 +696,14 @@ mod tests {
         }
     }
 
-    fn result(bytes: usize) -> ExecResult {
-        ExecResult {
+    fn result(bytes: usize) -> Reply {
+        Reply::Exec(ExecResult {
             stdout: Some(proto::BoundedOutput {
                 head: vec![b'x'; bytes],
                 ..Default::default()
             }),
             ..Default::default()
-        }
+        })
     }
 
     /// The counters say what the entries hold.
