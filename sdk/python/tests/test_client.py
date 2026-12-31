@@ -1209,3 +1209,18 @@ def test_an_upload_whose_data_cannot_be_read_does_not_end(
             with pytest.raises(OSError, match="the disk is gone"):
                 upload("w", "alice", 7, "/f", broken())
             assert state.upload is None
+
+        # Not even for a moment, which the server may not see.
+        sent = []
+
+        def call(requests: Iterator[bytes], timeout: float) -> None:
+            sent.extend([next(requests), next(requests)])
+            for request in requests:
+                sent.append(request)
+
+        with pytest.raises(OSError, match="the disk is gone"):
+            client._upload(call, b"header", broken(), b"end", None)
+        assert sent == [b"header", b"some"]
+        sent.clear()
+        client._upload(call, b"header", iter([b"some"]), b"end", None)
+        assert sent == [b"header", b"some", b"end"]
