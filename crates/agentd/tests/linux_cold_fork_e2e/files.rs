@@ -15,9 +15,9 @@ use super::*;
 const MIB: usize = 1 << 20;
 
 /// A world, and the socket of its owner.
-struct World {
-    c: Channel,
-    w: ExecRequest,
+pub(super) struct World {
+    pub(super) c: Channel,
+    pub(super) w: ExecRequest,
 }
 
 impl World {
@@ -68,7 +68,7 @@ impl World {
         Ok(r.into_inner())
     }
 
-    async fn read(&self, path: &str) -> Result<Vec<u8>, Status> {
+    pub(super) async fn read(&self, path: &str) -> Result<Vec<u8>, Status> {
         let mut all = Vec::new();
         loop {
             let req = ReadFileRequest {
@@ -97,7 +97,7 @@ impl World {
         Ok(r.entries.into_iter().map(|e| e.name).collect())
     }
 
-    async fn sh(&self, script: &str) {
+    pub(super) async fn sh(&self, script: &str) {
         done(&self.c, sh(&self.w, script)).await;
     }
 }

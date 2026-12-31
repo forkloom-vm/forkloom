@@ -506,6 +506,28 @@ async fn live_owners_at_every_limit_fit_into_the_memory_kept_for_agentd() {
     done(c, sh(&w, &write)).await;
     let target = checkpoint(c, &w).await;
 
+    // Those of the changes. As much is left out as two trees can hold, and nothing twice: each
+    // directory has files with all the names that a request can exclude.
+    let w = world(c, &import(c, small.clone()).await).await;
+    let names: Vec<_> = (0..256).map(|i| format!("{}{i}", "n".repeat(80))).collect();
+    let deep = format!(
+        "i=0; while [ $i -lt {} ]; do /bin/mkdir -p /a/x/$i; j=0; while [ $j -lt 256 ]; do \
+         : > /a/x/$i/{}$j; j=$((j+1)); done; i=$((i+1)); done",
+        MAX_PATCH_TREE_ENTRIES / 258,
+        "n".repeat(80)
+    );
+    done(c, sh(&w, &deep)).await;
+    let changes_base = checkpoint(c, &w).await;
+    done(
+        c,
+        sh(
+            &w,
+            &format!("/bin/busybox mv /a/x /a/y; {write}; /bin/busybox mv /big /a/big"),
+        ),
+    )
+    .await;
+    let changes_target = checkpoint(c, &w).await;
+
     // a: commands that wait for their turn, each with a request of almost the largest size.
     let mut held = tokio::task::JoinSet::new();
     let exec = |c: &Channel, req: ExecRequest| {
@@ -545,6 +567,34 @@ async fn live_owners_at_every_limit_fit_into_the_memory_kept_for_agentd() {
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_secs(3)).await;
+    // The same with the changes in its place.
+    drop(patch);
+    let mut changes = None;
+    for _ in 0..200 {
+        grpc.ready().await.unwrap();
+        let req = ExportChangesRequest {
+            base_frame_id: changes_base.clone(),
+            target_frame_id: changes_target.clone(),
+            directory: "/a".into(),
+            exclude: names.clone(),
+            ..Default::default()
+        };
+        let reply = grpc.server_streaming(
+            tonic::Request::new(req),
+            "/forkloom.v1.FrameService/ExportChanges".parse().unwrap(),
+            tonic::codec::ProstCodec::<ExportChangesRequest, ExportChangesResponse>::default(),
+        );
+        match reply.await {
+            Ok(r) => {
+                changes = Some(r);
+                break;
+            }
+            Err(e) => assert_eq!(e.code(), tonic::Code::ResourceExhausted, "{e:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let changes = changes.expect("the place of the patch");
+    tokio::time::sleep(Duration::from_secs(3)).await;
 
     // All 192 are in progress, and agentd is there.
     let admin = connect(h.sock_path.clone()).await;
@@ -560,7 +610,7 @@ async fn live_owners_at_every_limit_fit_into_the_memory_kept_for_agentd() {
     assert_eq!(e.code(), tonic::Code::ResourceExhausted, "{e:?}");
     ask(&admin).await.unwrap();
     assert!(held.try_join_next().is_none());
-    drop((patch, unread, held));
+    drop((changes, unread, held));
 
     // The same with files, while the output is still remembered.
     const FILE: usize = 512 * 1024;

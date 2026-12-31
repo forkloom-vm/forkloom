@@ -29,6 +29,8 @@
 #![cfg(target_os = "linux")]
 #![forbid(unsafe_code)]
 
+#[path = "linux_cold_fork_e2e/changes.rs"]
+mod changes;
 #[path = "linux_cold_fork_e2e/container.rs"]
 mod container;
 #[path = "linux_cold_fork_e2e/disk.rs"]
