@@ -366,10 +366,13 @@ async fn live_a_world_ends_while_it_is_written_to() {
     };
     let end = async {
         // Once the guest has some of it.
-        let dir = h
+        let world = h
             .pool_dir
             .join("worlds")
             .join(format!("w-{}", w.w.world_id));
+        // On a pool of layers, what the world changed is in a directory of its own.
+        let up = world.join("up");
+        let dir = if up.is_dir() { up } else { world };
         let begun = || {
             let names = fs::read_dir(&dir).unwrap().map(|e| e.unwrap());
             names
