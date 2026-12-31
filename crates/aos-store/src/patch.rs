@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use aos_types::{
-    BaseKind, BaseTree, PatchEntry, PatchPathError, PatchPathValidator, PatchSet, PathPolicy,
+    BaseKind, BaseTree, ExcludeRules, ExportScope, PatchEntry, PatchPathError, PatchPathValidator, PatchSet, PathPolicy,
     Untrusted, Validator,
 };
 use serde::{Deserialize, Serialize};
@@ -222,10 +222,92 @@ pub fn export_patch_cancellable(
     opts: &ExportPatchOptions,
     cancel: &AtomicBool,
 ) -> Result<PatchBundle> {
-    let base_map = scan_tree(base_root, opts, cancel)?;
-    let target_map = scan_tree(target_root, opts, cancel)?;
+    let Compared {
+        changes, base_tree, ..
+    } = compare(base_root, target_root, opts, &ExportScope::default(), cancel)?;
+    validate_raw_bundle(
+        changes,
+        patch_path_validator(opts)
+            .with_symlink_work_budget(MAX_PATCH_SYMLINK_WORK)
+            .with_base_tree(base_tree),
+    )
+}
 
-    // Build trusted `BaseTree` for base-collision and base-symlink checks.
+/// The result of [`export_changes`]. All paths are relative to the directory of the export.
+#[derive(Debug)]
+pub struct ExportedChanges {
+    /// Everything to remove, then everything to put, each by path. Applied in this order.
+    pub changes: PatchBundle,
+    /// What was left out, in one of the trees or both, by path. Whether it differs is not known.
+    /// NOT validated: the names are as the sandbox chose them.
+    pub left_out: Vec<String>,
+    /// How many of `left_out` are due to each rule.
+    pub left_out_by_rule: Vec<u64>,
+}
+
+/// Compare the directory of `scope` in two trees, except for what it leaves out, which is not
+/// looked at. The result can be applied to a copy of that directory in the base, one that may have
+/// anything where something was left out: validated as in [`export_patch_between_roots`], and
+/// against that.
+pub fn export_changes(
+    base_root: &Path,
+    target_root: &Path,
+    opts: &ExportPatchOptions,
+    scope: &ExportScope,
+    cancel: &AtomicBool,
+) -> Result<ExportedChanges> {
+    let found = compare(base_root, target_root, opts, scope, cancel)?;
+    let validator = patch_path_validator(opts)
+        .with_symlink_work_budget(MAX_PATCH_SYMLINK_WORK)
+        .with_base_tree(found.base_tree)
+        .removes_before_puts()
+        .leaving_out(scope.exclude());
+    let raw = RawPatchBundle {
+        changes: found.changes,
+    };
+    let changes = Untrusted::new(raw).validate(&PatchBundleValidator::new(validator))?;
+    let mut left_out_by_rule = vec![0; scope.exclude().rules().len()];
+    for rule in found.left_out.values() {
+        left_out_by_rule[*rule] += 1;
+    }
+    Ok(ExportedChanges {
+        changes,
+        left_out: found.left_out.into_keys().collect(),
+        left_out_by_rule,
+    })
+}
+
+struct Compared {
+    /// Not validated yet. Removals come first, then the rest, each by path.
+    changes: Vec<PatchFileChange>,
+    /// For base-collision and base-symlink checks.
+    base_tree: BaseTree,
+    /// To the index of the rule.
+    left_out: BTreeMap<String, usize>,
+}
+
+fn compare(
+    base_root: &Path,
+    target_root: &Path,
+    opts: &ExportPatchOptions,
+    scope: &ExportScope,
+    cancel: &AtomicBool,
+) -> Result<Compared> {
+    let base_dir = open_tree(base_root, scope.directory())?;
+    let target_dir = open_tree(target_root, scope.directory())?;
+    if base_dir.is_none() && target_dir.is_none() {
+        return Err(StoreError::NoSuchDirectory {
+            directory: scope.directory().to_owned(),
+        });
+    }
+    let mut left_out = BTreeMap::new();
+    let mut scan = |dir: &Option<TreeRoot>| match dir {
+        Some(dir) => scan_tree(dir, opts, scope.exclude(), &mut left_out, cancel),
+        None => Ok(BTreeMap::new()),
+    };
+    let base_map = scan(&base_dir)?;
+    let target_map = scan(&target_dir)?;
+
     let mut base_tree = BaseTree::new();
     for (path, leaf) in &base_map {
         let kind = match leaf {
@@ -255,10 +337,6 @@ pub fn export_patch_cancellable(
     }
 
     // 2. Additions and modifications: leaves present in target.
-    #[cfg(target_os = "linux")]
-    let target_root_fd = crate::openat2::linux_impl::open_root_dir(target_root)
-        .map_err(|e| StoreError::io(format!("opening target tree {}", target_root.display()), e))?;
-
     for (path, t_leaf) in &target_map {
         check_cancel(cancel)?;
         let base_leaf = base_map.get(path);
@@ -289,15 +367,8 @@ pub fn export_patch_cancellable(
                     });
                 }
                 let budget = opts.max_patch_bytes - total_bytes;
-                let contents = read_file_bytes_safe(
-                    #[cfg(target_os = "linux")]
-                    &target_root_fd,
-                    #[cfg(not(target_os = "linux"))]
-                    target_root,
-                    path,
-                    budget,
-                    cancel,
-                )?;
+                let dir = target_dir.as_ref().expect("it has a file");
+                let contents = read_file_bytes_safe(dir, path, budget, cancel)?;
                 total_bytes = total_bytes.saturating_add(contents.len() as u64);
                 changes.push(PatchFileChange::PutFile {
                     path: path.clone(),
@@ -319,12 +390,11 @@ pub fn export_patch_cancellable(
     // Not needed any more: free them before validation, which has large tables of its own.
     drop(base_map);
     drop(target_map);
-    validate_raw_bundle(
+    Ok(Compared {
         changes,
-        patch_path_validator(opts)
-            .with_symlink_work_budget(MAX_PATCH_SYMLINK_WORK)
-            .with_base_tree(base_tree),
-    )
+        base_tree,
+        left_out,
+    })
 }
 
 /// The [`PatchPathValidator`] for `opts` (policy and allowed gitlinks), without a base tree.
@@ -428,24 +498,84 @@ impl<'a> TreeBudget<'a> {
     }
 }
 
-/// The leaves of the tree under `root`. Its depth is up to whoever wrote it, so this walks with an
-/// explicit stack of relative directory paths and keeps one directory open at a time.
+/// What went wrong with `path`: the sandbox may have made something that this process cannot read.
+fn failed(what: &str, path: &str, source: std::io::Error) -> StoreError {
+    if source.kind() == std::io::ErrorKind::PermissionDenied {
+        return StoreError::Unreadable {
+            path: path.to_owned(),
+            source,
+        };
+    }
+    StoreError::io(format!("{what} {path:?}"), source)
+}
+
+/// The directory that is compared, open.
 #[cfg(target_os = "linux")]
-fn scan_tree(
-    root: &Path,
-    opts: &ExportPatchOptions,
-    cancel: &AtomicBool,
-) -> Result<BTreeMap<String, TreeLeaf>> {
+type TreeRoot = std::os::fd::OwnedFd;
+#[cfg(not(target_os = "linux"))]
+type TreeRoot = std::path::PathBuf;
+
+/// `directory` of the tree at `root`, which nothing but directories may lead to; `None` if there is
+/// nothing.
+#[cfg(target_os = "linux")]
+fn open_tree(root: &Path, directory: &str) -> Result<Option<TreeRoot>> {
     use crate::openat2::linux_impl;
 
     let root_fd = linux_impl::open_root_dir(root)
         .map_err(|e| StoreError::io(format!("opening tree root {}", root.display()), e))?;
+    if directory.is_empty() {
+        return Ok(Some(root_fd));
+    }
+    match linux_impl::open_dir_in_root(&root_fd, directory) {
+        Ok(fd) => Ok(Some(fd)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTDIR | libc::ELOOP)) => {
+            Err(StoreError::NotADirectory {
+                directory: directory.to_owned(),
+            })
+        }
+        Err(e) => Err(failed("openat2 dir", directory, e)),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn open_tree(root: &Path, directory: &str) -> Result<Option<TreeRoot>> {
+    let mut at = root.to_path_buf();
+    for name in directory.split('/').filter(|n| !n.is_empty()) {
+        at.push(name);
+        match std::fs::symlink_metadata(&at) {
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => {
+                return Err(StoreError::NotADirectory {
+                    directory: directory.to_owned(),
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(failed("lstat", directory, e)),
+        }
+    }
+    Ok(Some(at))
+}
+
+/// The leaves of the tree under `root_fd`, except for what `exclude` leaves out: that is not even
+/// looked at, and only listed in `left_out`, with the index of the rule. The depth of the tree is up to whoever wrote it, so this walks with an
+/// explicit stack of relative directory paths and keeps one directory open at a time.
+#[cfg(target_os = "linux")]
+fn scan_tree(
+    root_fd: &TreeRoot,
+    opts: &ExportPatchOptions,
+    exclude: &ExcludeRules,
+    left_out: &mut BTreeMap<String, usize>,
+    cancel: &AtomicBool,
+) -> Result<BTreeMap<String, TreeLeaf>> {
+    use crate::openat2::linux_impl;
+
     let mut out = BTreeMap::new();
     let mut budget = TreeBudget::new(opts);
     let mut stack = vec![String::new()];
     while let Some(dir) = stack.pop() {
-        let dir_fd = linux_impl::open_dir_in_root(&root_fd, &dir)
-            .map_err(|e| StoreError::io(format!("openat2 dir {dir:?}"), e))?;
+        let dir_fd = linux_impl::open_dir_in_root(root_fd, &dir)
+            .map_err(|e| failed("openat2 dir", &dir, e))?;
         // Charged while listing: one directory may hold more names than fit in memory.
         let mut names = Vec::new();
         let mut refused = None;
@@ -477,6 +607,10 @@ fn scan_tree(
                 reason: "non-UTF-8 filename in tree".into(),
             })?;
             let rel = join(name);
+            if let Some(rule) = exclude.find(&rel) {
+                left_out.insert(rel, rule);
+                continue;
+            }
             if rel.len() > MAX_SCAN_PATH_BYTES {
                 return Err(StoreError::DiffError {
                     path: rel,
@@ -484,12 +618,12 @@ fn scan_tree(
                 });
             }
             let st = linux_impl::lstat_in_dir(&dir_fd, &raw_name)
-                .map_err(|e| StoreError::io(format!("lstat {rel:?}"), e))?;
+                .map_err(|e| failed("lstat", &rel, e))?;
             match st.st_mode & libc::S_IFMT {
                 libc::S_IFDIR => stack.push(rel),
                 libc::S_IFREG => {
                     let mut f = linux_impl::open_child_file_readonly(&dir_fd, name)
-                        .map_err(|e| StoreError::io(format!("openat2 file {rel:?}"), e))?;
+                        .map_err(|e| failed("openat2 file", &rel, e))?;
                     let (size, blake3) = hash_file_reader(&mut f, &rel, cancel)?;
                     let executable = (st.st_mode & 0o111) != 0;
                     out.insert(
@@ -527,12 +661,22 @@ fn scan_tree(
 
 #[cfg(not(target_os = "linux"))]
 fn scan_tree(
-    root: &Path,
+    root: &TreeRoot,
     opts: &ExportPatchOptions,
+    exclude: &ExcludeRules,
+    left_out: &mut BTreeMap<String, usize>,
     cancel: &AtomicBool,
 ) -> Result<BTreeMap<String, TreeLeaf>> {
     let mut out = BTreeMap::new();
-    scan_dir_portable(root, "", &mut TreeBudget::new(opts), cancel, &mut out)?;
+    let mut leave_out = |rel: &str| {
+        let rule = exclude.find(rel);
+        if let Some(rule) = rule {
+            left_out.insert(rel.to_owned(), rule);
+        }
+        rule.is_some()
+    };
+    let budget = &mut TreeBudget::new(opts);
+    scan_dir_portable(root, "", budget, &mut leave_out, cancel, &mut out)?;
     Ok(out)
 }
 
@@ -541,6 +685,7 @@ fn scan_dir_portable(
     dir: &Path,
     prefix: &str,
     budget: &mut TreeBudget<'_>,
+    leave_out: &mut dyn FnMut(&str) -> bool,
     cancel: &AtomicBool,
     out: &mut BTreeMap<String, TreeLeaf>,
 ) -> Result<()> {
@@ -567,6 +712,9 @@ fn scan_dir_portable(
         } else {
             format!("{prefix}/{name}")
         };
+        if leave_out(&rel) {
+            continue;
+        }
         let child_path = ent.path();
         let md = std::fs::symlink_metadata(&child_path)
             .map_err(|e| StoreError::io(format!("lstat {}", child_path.display()), e))?;
@@ -584,7 +732,7 @@ fn scan_dir_portable(
             budget.charge_bytes(&rel, target.len())?;
             out.insert(rel, TreeLeaf::Symlink { target });
         } else if ft.is_dir() {
-            scan_dir_portable(&child_path, &rel, budget, cancel, out)?;
+            scan_dir_portable(&child_path, &rel, budget, leave_out, cancel, out)?;
         } else if ft.is_file() {
             let mut f = std::fs::File::open(&child_path)
                 .map_err(|e| StoreError::io(format!("opening {}", child_path.display()), e))?;
@@ -616,7 +764,7 @@ fn scan_dir_portable(
 
 #[cfg(target_os = "linux")]
 fn read_file_bytes_safe(
-    root_fd: &std::os::fd::OwnedFd,
+    root_fd: &TreeRoot,
     rel_path: &str,
     limit: u64,
     cancel: &AtomicBool,
@@ -628,12 +776,12 @@ fn read_file_bytes_safe(
 
 #[cfg(not(target_os = "linux"))]
 fn read_file_bytes_safe(
-    root: &Path,
+    root: &TreeRoot,
     rel_path: &str,
     limit: u64,
     cancel: &AtomicBool,
 ) -> Result<Vec<u8>> {
-    let mut p = root.to_path_buf();
+    let mut p = root.clone();
     for seg in rel_path.split('/') {
         p.push(seg);
     }

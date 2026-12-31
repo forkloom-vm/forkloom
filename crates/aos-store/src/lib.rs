@@ -71,8 +71,8 @@ pub use oci::write_plan_into;
 #[cfg(target_os = "linux")]
 pub use safe_tar::unpack_tar_into;
 pub use patch::{
-    DEFAULT_MAX_PATCH_BYTES, DEFAULT_MAX_PATCH_ENTRIES, ExportPatchOptions, PatchBundle,
-    PatchBundleValidator, PatchFileChange, RawPatchBundle, export_patch_cancellable,
+    DEFAULT_MAX_PATCH_BYTES, DEFAULT_MAX_PATCH_ENTRIES, ExportPatchOptions, ExportedChanges, PatchBundle,
+    PatchBundleValidator, PatchFileChange, RawPatchBundle, export_changes, export_patch_cancellable,
     patch_path_validator, validate_raw_bundle,
 };
 pub use safe_tar::{

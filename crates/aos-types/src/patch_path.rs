@@ -24,6 +24,7 @@ use std::ops::Bound;
 use thiserror::Error;
 use unicode_normalization::UnicodeNormalization;
 
+use crate::export_scope::ExcludeRules;
 use crate::untrusted::Validator;
 
 /// Maximum accepted total path length in bytes (`PATH_MAX`).
@@ -271,7 +272,7 @@ pub enum BaseTreeError {
 /// Canonical relative path: non-empty, at most [`MAX_PATH_BYTES`], no NUL, no empty, `.` or `..`
 /// component (so no leading, trailing or doubled `/`), components at most
 /// [`MAX_COMPONENT_BYTES`]. No cross-platform naming rules: base trees may contain `.git`.
-fn check_canonical_base_path(path: &str) -> Result<(), BaseTreeError> {
+pub(crate) fn check_canonical_base_path(path: &str) -> Result<(), BaseTreeError> {
     let bad = |r| Err(BaseTreeError::NonCanonical(r));
     if path.is_empty() {
         return bad("empty");
@@ -399,6 +400,26 @@ pub enum PatchPathViolation {
         /// The colliding path.
         other: String,
     },
+    /// The path is another spelling of something that is left out.
+    #[error("on some systems the same as what {rule:?} leaves out")]
+    SpelledAsExcluded {
+        /// The rule.
+        rule: String,
+    },
+    /// The symlink leads to something that is left out, so nobody knows where it ends.
+    #[error("symlink target {target:?} leads to what {rule:?} leaves out; leave out the symlink too")]
+    SymlinkToExcluded {
+        /// The target.
+        target: String,
+        /// The rule.
+        rule: String,
+    },
+    /// Something is left out, and Windows may know it by this name too.
+    #[error("{component:?} can be a second name on Windows for something that is left out")]
+    MaybeExcluded {
+        /// The component.
+        component: String,
+    },
     /// An entry collides with an existing, untouched base-tree path.
     #[error("case/Unicode-fold collision with existing base path {existing:?}")]
     BaseCollision {
@@ -486,6 +507,35 @@ fn fold_component(component: &str) -> String {
     lowered.nfd().collect()
 }
 
+/// Whether Windows may take `component` for another name: `x.`, `x `, `x:stream`, or the short
+/// `LONGNA~1.EXT` that a name can have besides its own.
+fn may_be_second_name(component: &str) -> bool {
+    let c: String = component.chars().filter(|c| !is_hfs_ignorable(*c)).collect();
+    let (stem, ext) = c.split_once('.').unwrap_or((&c, ""));
+    let short = stem.chars().count() <= 8
+        && ext.chars().count() <= 3
+        && !ext.contains('.')
+        && stem
+            .rsplit_once('~')
+            .is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    short || c.contains(':') || c.ends_with(['.', ' '])
+}
+
+/// The [`ExcludeRules`] of an export by what they are folded to; to the rule as it was given.
+#[derive(Debug, Clone)]
+struct Excluded {
+    paths: HashMap<String, String>,
+    names: HashMap<String, String>,
+}
+
+impl Excluded {
+    /// The rule for exactly this folded path.
+    fn rule(&self, key: &str) -> Option<&String> {
+        let name = || key.rsplit('/').next().unwrap_or(key);
+        self.paths.get(key).or_else(|| self.names.get(name()))
+    }
+}
+
 #[derive(Debug, Clone)]
 struct BaseIndex {
     tree: BaseTree,
@@ -500,6 +550,8 @@ pub struct PatchPathValidator {
     allowed_gitlinks: BTreeSet<String>,
     base: Option<BaseIndex>,
     symlink_work_budget: Option<u64>,
+    removes_before_puts: bool,
+    excluded: Option<Excluded>,
 }
 
 /// Upper bound on the work of expanding one symlink target across all its hops. Work is
@@ -600,6 +652,8 @@ impl PatchPathValidator {
             allowed_gitlinks: BTreeSet::new(),
             base: None,
             symlink_work_budget: None,
+            removes_before_puts: false,
+            excluded: None,
         }
     }
 
@@ -666,6 +720,31 @@ impl PatchPathValidator {
         self
     }
 
+    /// The patch will be applied with everything it removes first, and only then what it puts. So
+    /// `a/y` can be removed and `a` become a symlink.
+    #[must_use]
+    pub fn removes_before_puts(mut self) -> Self {
+        self.removes_before_puts = true;
+        self
+    }
+
+    /// The patch does not have what `rules` leave out, and nobody has looked at it. Refuse whatever
+    /// could meet it where the patch is applied: another spelling of it, and symlinks that lead to
+    /// it, since it could be a symlink to anywhere. Policy must already be final.
+    #[must_use]
+    pub fn leaving_out(mut self, rules: &ExcludeRules) -> Self {
+        let (mut paths, mut names) = (HashMap::new(), HashMap::new());
+        for rule in rules.rules() {
+            let (map, what) = match rule.strip_prefix('/') {
+                Some(path) => (&mut paths, path),
+                None => (&mut names, rule.as_str()),
+            };
+            map.insert(self.fold_path(what), rule.clone());
+        }
+        self.excluded = (!rules.rules().is_empty()).then_some(Excluded { paths, names });
+        self
+    }
+
     /// Active policy.
     #[must_use]
     pub fn policy(&self) -> PathPolicy {
@@ -694,7 +773,7 @@ impl PatchPathValidator {
         }
     }
 
-    fn is_dotgit(&self, component: &str) -> bool {
+    pub(crate) fn is_dotgit(&self, component: &str) -> bool {
         if self.cross() {
             let n = alias_normalize(component);
             n == ".git" || is_short_name(&n, "git~")
@@ -853,8 +932,8 @@ impl PatchPathValidator {
         Ok(())
     }
 
-    /// The base symlinks this patch leaves in place, by folded path (the first spelling of each).
-    fn active_base_symlinks(&self, ops: &HashMap<&str, &PatchOp>) -> HashMap<&str, &str> {
+    /// The base symlinks except those to `skip`, by folded path (the first spelling of each).
+    fn base_symlinks(&self, skip: impl Fn(&str) -> bool) -> HashMap<&str, &str> {
         let mut active = HashMap::new();
         let Some(base) = &self.base else {
             return active;
@@ -864,7 +943,7 @@ impl PatchPathValidator {
                 count_base_visit();
                 if !is_dir
                     && base.tree.leaf(q) == Some(BaseKind::Symlink)
-                    && !ops.contains_key(q.as_str())
+                    && !skip(q)
                 {
                     active.insert(key.as_str(), q.as_str());
                     break;
@@ -872,6 +951,34 @@ impl PatchPathValidator {
             }
         }
         active
+    }
+
+    fn check_second_name(&self, path: &str, component: &str) -> Result<(), PatchPathError> {
+        if self.cross() && may_be_second_name(component) {
+            let component = component.to_owned();
+            return Err(err(path, PatchPathViolation::MaybeExcluded { component }));
+        }
+        Ok(())
+    }
+
+    /// No entry is another spelling of something that is left out, or below one.
+    fn check_not_excluded(&self, parsed: &[(&PatchEntry, String)]) -> Result<(), PatchPathError> {
+        let Some(excluded) = &self.excluded else {
+            return Ok(());
+        };
+        let mut dirs = CheckedDirs::default();
+        for (e, key) in parsed {
+            for at in dirs.unchecked(key).into_iter().chain([key.as_str()]) {
+                if let Some(rule) = excluded.rule(at) {
+                    let rule = rule.clone();
+                    return Err(err(&e.path, PatchPathViolation::SpelledAsExcluded { rule }));
+                }
+            }
+            for component in e.path.split('/') {
+                self.check_second_name(&e.path, component)?;
+            }
+        }
+        Ok(())
     }
 
     fn check_symlink_chain(
@@ -977,6 +1084,18 @@ impl PatchPathValidator {
                         ));
                     }
                     stack.push(&folded);
+                    if let Some(excluded) = &self.excluded {
+                        if let Some(rule) = excluded.rule(&stack.key) {
+                            return Err(err(
+                                origin_path,
+                                PatchPathViolation::SymlinkToExcluded {
+                                    target: origin_target.to_owned(),
+                                    rule: rule.clone(),
+                                },
+                            ));
+                        }
+                        self.check_second_name(origin_path, other)?;
+                    }
                     if let Some((link_path, link_target)) = patch_symlinks.get(stack.key.as_str()) {
                         let key = stack.key.clone();
                         if first_traversed.is_none() {
@@ -1044,6 +1163,8 @@ impl PatchPathValidator {
             .map(|(e, _)| e.path.as_str())
             .collect();
 
+        self.check_not_excluded(&parsed)?;
+
         // 2. no path (or symlink target) may traverse a symlink (created by this patch, or
         //    existing in the base)
         let mut patch_symlinks: HashMap<&str, (&str, &str)> = HashMap::new();
@@ -1052,12 +1173,27 @@ impl PatchPathValidator {
                 patch_symlinks.insert(key, (e.path.as_str(), target.as_str()));
             }
         }
-        let base_symlinks = self.active_base_symlinks(&ops);
+        let base_symlinks = self.base_symlinks(|q| ops.contains_key(q));
+        // What is removed first meets every symlink of the base, also those that the patch removes
+        // or replaces, and none of its own.
+        let at_first = self.removes_before_puts.then(|| self.base_symlinks(|_| false));
         let mut dirs = CheckedDirs::default();
+        let mut remove_dirs = CheckedDirs::default();
         for (e, key) in &parsed {
-            for dir in dirs.unchecked(key) {
-                let link = patch_symlinks.get(dir).map(|(link, _)| link);
-                if let Some(link) = link.or_else(|| base_symlinks.get(dir)) {
+            let early = at_first.as_ref().filter(|_| e.op == PatchOp::Remove);
+            let seen = match early {
+                Some(_) => &mut remove_dirs,
+                None => &mut dirs,
+            };
+            for dir in seen.unchecked(key) {
+                let link = match early {
+                    Some(links) => links.get(dir),
+                    None => patch_symlinks
+                        .get(dir)
+                        .map(|(link, _)| link)
+                        .or_else(|| base_symlinks.get(dir)),
+                };
+                if let Some(link) = link {
                     return Err(err(
                         &e.path,
                         PatchPathViolation::PathThroughSymlink { symlink: (*link).to_owned() },
@@ -2105,5 +2241,120 @@ mod tests {
         assert!(v.validate_entries(&files).is_ok());
         let visits = base_visits() - before;
         assert!(visits <= 4 * N as u64, "{visits} base entries looked at");
+    }
+
+    /// The base has the directory `a`, which becomes a symlink. That works if what was in it is
+    /// removed first.
+    #[test]
+    fn t31_a_directory_becomes_a_symlink_if_removals_come_first() {
+        let base = || BaseTree::from_entries([("a/y", BaseKind::File)]);
+        let first = || cross().with_base_tree(base()).removes_before_puts();
+        let swap = [PatchEntry::remove("a/y"), PatchEntry::symlink("a", "t")];
+        assert_eq!(first().validate_entries(&swap), Ok(()));
+        let through = |k| matches!(k, Some(V::PathThroughSymlink { .. }));
+        assert!(through(kind_of(&cross().with_base_tree(base()), &swap)));
+        // Nothing is put below the new symlink, in whatever order the entries come.
+        let mut below = swap.to_vec();
+        below.push(PatchEntry::file("a/z"));
+        for _ in 0..3 {
+            below.rotate_left(1);
+            assert!(through(kind_of(&first(), &below)), "{below:?}");
+        }
+        // Something else is still in the directory.
+        let two = BaseTree::from_entries([("a/y", BaseKind::File), ("a/x", BaseKind::File)]);
+        let v = cross().with_base_tree(two).removes_before_puts();
+        assert!(v.validate_entries(&swap).is_err());
+    }
+
+    /// Removals come before the patch replaces or removes a symlink of the base, so they must not
+    /// go through it.
+    #[test]
+    fn t32_early_removals_do_not_go_through_any_base_symlink() {
+        let link = BaseTree::from_entries([("a", BaseKind::Symlink)]);
+        let v = cross().with_base_tree(link).removes_before_puts();
+        let through = |k| matches!(k, Some(V::PathThroughSymlink { .. }));
+        for a in [PatchEntry::file("a"), PatchEntry::remove("a")] {
+            assert!(through(kind_of(&v, &[PatchEntry::remove("a/y"), a])));
+        }
+        // On a system where case does not matter `A/y` is behind `a`.
+        let base = BaseTree::from_entries([("a", BaseKind::Symlink), ("A/y", BaseKind::File)]);
+        let v = cross().with_base_tree(base).removes_before_puts();
+        for a in [PatchEntry::file("a"), PatchEntry::remove("a")] {
+            assert!(through(kind_of(&v, &[PatchEntry::remove("A/y"), a])));
+        }
+        // A symlink becomes a directory.
+        let link = BaseTree::from_entries([("a", BaseKind::Symlink)]);
+        let v = cross().with_base_tree(link).removes_before_puts();
+        let dir = [PatchEntry::remove("a"), PatchEntry::file("a/y")];
+        assert_eq!(v.validate_entries(&dir), Ok(()));
+    }
+
+    fn without(rules: &[&str]) -> PatchPathValidator {
+        let rules = rules.iter().map(|r| (*r).to_owned()).collect();
+        let scope = crate::ExportScope::new("", rules).unwrap();
+        cross().leaving_out(scope.exclude())
+    }
+
+    #[test]
+    fn t33_symlinks_do_not_lead_to_what_is_left_out() {
+        let v = without(&["node_modules", "/build/out", "Caf\u{e9}"]);
+        for (link, to, rule) in [
+            ("l", "node_modules", "node_modules"),
+            ("l", "node_modules/.bin/tsc", "node_modules"),
+            ("bin/l", "../node_modules/x", "node_modules"),
+            ("l", "a/b/node_modules", "node_modules"),
+            ("l", "node_modules/../src", "node_modules"),
+            ("l", "Node_Modules/x", "node_modules"),
+            ("l", "build/out", "/build/out"),
+            ("l", "./build//out/x", "/build/out"),
+            ("build/l", "out/x", "/build/out"),
+            ("l", "x/../BUILD/out", "/build/out"),
+            ("l", "cafe\u{301}/x", "Caf\u{e9}"),
+        ] {
+            let (target, rule) = (to.to_owned(), rule.to_owned());
+            assert_eq!(
+                kind_of(&v, &[PatchEntry::symlink(link, to)]),
+                Some(V::SymlinkToExcluded { target, rule }),
+                "{link} -> {to}"
+            );
+        }
+        for to in [
+            "node_modules.", "node_modules /x", "a/node_modules::$INDEX_ALLOCATION",
+            "NODE_M~1/x", "NO1A2B~1.X", "build./out", "a/.. /x",
+        ] {
+            let k = kind_of(&v, &[PatchEntry::symlink("l", to)]);
+            assert!(matches!(k, Some(V::MaybeExcluded { .. })), "{to}: {k:?}");
+        }
+        for (link, to) in [
+            ("l", "build"), ("l", "out"), ("build/l", "x"), ("l", "a/build/out"),
+            ("l", "node_modules2/x"), ("l", "longer_name~1"), ("l", "x~1.html.erb"),
+            ("l", ".x.~1~"), ("a/b/l", "../../src"),
+        ] {
+            assert_eq!(kind_of(&v, &[PatchEntry::symlink(link, to)]), None, "{link} -> {to}");
+        }
+        assert_eq!(kind_of(&v, &[PatchEntry::remove("l")]), None);
+        // Without rules everything is as it was.
+        for v in [cross(), without(&[])] {
+            assert_eq!(kind_of(&v, &[PatchEntry::symlink("l", "NODE_M~1/x.")]), None);
+        }
+    }
+
+    #[test]
+    fn t34_other_spellings_of_what_is_left_out_are_refused() {
+        let v = without(&["build", "/a/b"]);
+        for (path, rule) in [
+            ("Build", "build"), ("BUILD/x", "build"), ("x/Build/y", "build"),
+            ("A/b", "/a/b"), ("a/B/c/d", "/a/b"),
+        ] {
+            let kind = Some(V::SpelledAsExcluded { rule: rule.to_owned() });
+            for e in [PatchEntry::file(path), PatchEntry::remove(path), PatchEntry::symlink(path, "x")] {
+                assert_eq!(kind_of(&v, &[PatchEntry::file("a/z"), e]), kind, "{path}");
+            }
+        }
+        for path in ["x/BUIL~1", "x~2.txt/y"] {
+            let k = kind_of(&v, &files(&[path]));
+            assert!(matches!(k, Some(V::MaybeExcluded { .. })), "{path}: {k:?}");
+        }
+        assert_eq!(kind_of(&v, &files(&["a/c", "x/a/b", "builds", "a.b", "b"])), None);
     }
 }

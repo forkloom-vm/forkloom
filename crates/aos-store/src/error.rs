@@ -159,6 +159,30 @@ pub enum StoreError {
         reason: String,
     },
 
+    /// The directory to export is in neither tree.
+    #[error("/{directory} is in neither of the two trees")]
+    NoSuchDirectory {
+        /// Relative to the root of the trees.
+        directory: String,
+    },
+
+    /// Something else is where the directory to export should be, or above it.
+    #[error("/{directory} is not a directory in both trees, or is behind a symlink: export one above it")]
+    NotADirectory {
+        /// Relative to the root of the trees.
+        directory: String,
+    },
+
+    /// This process may not read something of a tree.
+    #[error("{path:?} cannot be read here ({source}): export a directory without it, or leave it out")]
+    Unreadable {
+        /// Relative path.
+        path: String,
+        /// Underlying OS error.
+        #[source]
+        source: io::Error,
+    },
+
     /// A tree or the patch between two trees is larger than `ExportPatchOptions` allows.
     #[error("patch limit at {path:?}: {reason}")]
     PatchTooLarge {
