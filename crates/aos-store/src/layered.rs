@@ -178,7 +178,7 @@ impl Layered {
         if let Some(projects) = &self.projects {
             for dir in [WORLDS_DIR, TRASH_DIR] {
                 for path in entries(&self.dir(dir))? {
-                    if path.is_dir() {
+                    if path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
                         projects.note(&path).map_err(|e| {
                             StoreError::io(format!("project of {}", path.display()), e)
                         })?;
@@ -196,7 +196,7 @@ impl Layered {
         }
         let mut frames = entries(&self.dir(OBJECTS_DIR))?;
         for epoch in entries(&self.dir(QUARANTINE_DIR))? {
-            if epoch.is_dir() {
+            if epoch.symlink_metadata().is_ok_and(|m| m.is_dir()) {
                 frames.extend(entries(&epoch)?);
             }
         }

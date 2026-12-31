@@ -285,8 +285,9 @@ mod linux {
 
         fn out_of_memory(&self) -> BackendError {
             BackendError::ResourceExhausted(format!(
-                "the unpack worker ran out of memory (memory.max {} bytes)",
-                self.memory_max
+                "the unpack worker ran out of memory: it may use {} bytes, three quarters of its \
+                 memory.max",
+                self.memory_max / 4 * 3
             ))
         }
 
