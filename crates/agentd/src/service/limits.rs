@@ -57,7 +57,7 @@ pub const MAX_PATCH_TREE_ENTRIES: u64 = 300_000;
 /// Bytes of their paths, per tree.
 pub const MAX_PATCH_TREE_PATH_BYTES: u64 = 32 * 1024 * 1024;
 
-/// The right to be the one `ExportPatch` of an owner. It goes with the reply, as an extension,
+/// The right to be the one `ExportPatch` or `ExportChanges` of an owner. It goes with the reply, as an extension,
 /// to whoever sends that.
 #[derive(Debug, Clone)]
 pub(crate) struct ExportPermit(#[allow(dead_code)] Arc<OwnedSemaphorePermit>);
@@ -217,7 +217,8 @@ impl AgentdService {
             return Ok(None);
         }
         let permit = self.inner.owner_export_permits.clone().try_acquire_owned();
-        let permit = permit.map_err(|_| exhausted("another ExportPatch is in progress"))?;
+        let permit =
+            permit.map_err(|_| exhausted("another ExportPatch or ExportChanges is in progress"))?;
         Ok(Some(ExportPermit::new(permit)))
     }
 

@@ -25,6 +25,7 @@ use tokio::net::UnixStream;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_stream::wrappers::ReceiverStream;
+use tonic::Status;
 use tonic::transport::{Channel, Endpoint, Uri};
 
 const RELOAD: Duration = Duration::from_millis(20);
@@ -701,6 +702,17 @@ async fn an_owner_has_so_many_worlds_at_a_time() {
     a.create_world(create("too many")).await.unwrap_err();
 }
 
+/// The reply of `export` as soon as it gets the permit.
+async fn once_free<T>(mut export: impl AsyncFnMut() -> Result<tonic::Response<T>, Status>) -> T {
+    for _ in 0..200 {
+        if let Ok(r) = export().await {
+            return r.into_inner();
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the permit did not come back");
+}
+
 #[tokio::test]
 async fn one_patch_at_a_time_until_it_was_read() {
     let d = Daemon::start(r#"{"owners":["a","b"]}"#, |_| {}).await;
@@ -739,28 +751,39 @@ async fn one_patch_at_a_time_until_it_was_read() {
         }))
         .await
         .unwrap();
+    let mut b = FrameServiceClient::new(connect(d.socket("b")).await.unwrap());
+    let changes = |r: &ExportPatchRequest| ExportChangesRequest {
+        target_frame_id: r.target_frame_id.clone(),
+        ..Default::default()
+    };
+    // `ExportChanges` takes the same permit, and also until it was read.
+    let mut a = FrameServiceClient::new(c.clone());
+    let unread = a.export_changes(changes(&exports[0])).await.unwrap();
+    let e = b.export_patch(exports[1].clone()).await.unwrap_err();
+    assert_eq!(code(&e), ErrorCode::ResourceExhausted);
+    let e = b.export_changes(changes(&exports[1])).await.unwrap_err();
+    assert_eq!(code(&e), ErrorCode::ResourceExhausted);
+    drop(unread);
+    let mut read = once_free(async || b.export_changes(changes(&exports[1])).await).await;
+    while read.message().await.unwrap().is_some() {}
+    once_free(async || b.export_patch(exports[1].clone()).await).await;
+
     let mut grpc = tonic::client::Grpc::new(c);
-    grpc.ready().await.unwrap();
-    let unread = grpc
-        .server_streaming(
+    let unread = once_free(async || {
+        grpc.ready().await.unwrap();
+        grpc.server_streaming(
             tonic::Request::new(exports[0].clone()),
             "/forkloom.v1.FrameService/ExportPatch".parse().unwrap(),
             tonic::codec::ProstCodec::<ExportPatchRequest, ExportPatchResponse>::default(),
         )
         .await
-        .unwrap();
+    })
+    .await;
 
-    let mut b = FrameServiceClient::new(connect(d.socket("b")).await.unwrap());
     let e = b.export_patch(exports[1].clone()).await.unwrap_err();
     assert_eq!(code(&e), ErrorCode::ResourceExhausted);
     let mut admin = FrameServiceClient::new(connect(d.admin()).await.unwrap());
     admin.export_patch(exports[1].clone()).await.unwrap();
     drop((unread, grpc));
-    for _ in 0..200 {
-        if b.export_patch(exports[1].clone()).await.is_ok() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("the permit did not come back");
+    once_free(async || b.export_patch(exports[1].clone()).await).await;
 }

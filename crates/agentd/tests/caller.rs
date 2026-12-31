@@ -322,6 +322,15 @@ async fn as_bob(rpc: &str, bob: &AgentdService, a: &Alice, named: &str) -> Vec<S
                 owner,
             }
         ),
+        "FrameService/ExportChanges" => call!(
+            export_changes,
+            ExportChangesRequest {
+                target_frame_id: a.frame.clone(),
+                base_frame_id: a.base.clone(),
+                owner,
+                ..Default::default()
+            }
+        ),
         "WorldService/CreateWorld" => call!(
             create_world,
             CreateWorldRequest {

@@ -26,12 +26,12 @@ use aos_sandbox::{
 use aos_store::layered::{KeptUntilDeleted, WorldLayers};
 use aos_store::quota::{DEFAULT_WORLD_DISK_BYTES, DiskUse, MIN_WORLD_DISK_BYTES};
 use aos_store::{
-    ExportPatchOptions, OciImportOptions, OciPlanSummary, OciPlatform, PatchFileChange, StoreError,
-    TarImportOptions, TreeStore, TreeStoreRecoveryHooks,
+    ExportPatchOptions, ExportedChanges, OciImportOptions, OciPlanSummary, OciPlatform,
+    PatchFileChange, StoreError, TarImportOptions, TreeStore, TreeStoreRecoveryHooks,
 };
 use std::sync::atomic::AtomicBool;
 use aos_types::patch_path::{BaseKind, BaseTree, PatchEntry, PatchPathValidator, PatchSet};
-use aos_types::{EpochId, FrameId, PersistProof, Untrusted, WorldId};
+use aos_types::{EpochId, ExportScope, FrameId, PersistProof, Untrusted, WorldId};
 use tokio::sync::{mpsc, watch};
 
 use crate::dev_files;
@@ -336,6 +336,20 @@ pub trait TreeBackend: Send + Sync {
         limits: &PatchLimits,
         cancel: &AtomicBool,
     ) -> Result<ValidatedPatchBundle, BackendError>;
+
+    /// Compare the directory of `scope` in two trees, with `options` as [`Self::patch_options`] or
+    /// lower. May give up once `cancel` is set.
+    fn export_changes(
+        &self,
+        base_path: &Path,
+        target_path: &Path,
+        options: &ExportPatchOptions,
+        scope: &ExportScope,
+        cancel: &AtomicBool,
+    ) -> Result<ExportedChanges, BackendError> {
+        aos_store::export_changes(base_path, target_path, options, scope, cancel)
+            .map_err(map_store_error)
+    }
 
     /// The path policy and patch limits for [`Self::export_patch`], which the Inspector path
     /// applies too (R-020 design D9). The caller may lower the limits.
@@ -1405,6 +1419,10 @@ pub fn map_store_error(err: StoreError) -> BackendError {
         StoreError::InvalidName { .. }
         | StoreError::NotReadOnly { .. }
         | StoreError::InvalidImage { .. } => BackendError::InvalidArgument(err.to_string()),
+        StoreError::NoSuchDirectory { .. } => BackendError::FileNotFound(err.to_string()),
+        StoreError::NotADirectory { .. } | StoreError::Unreadable { .. } => {
+            BackendError::FileRefused(err.to_string())
+        }
         // Only reached once the client has gone away, so nobody reads the status.
         StoreError::Cancelled => BackendError::Internal(err.to_string()),
         StoreError::ForbiddenPoolRoot { .. }
@@ -1515,6 +1533,26 @@ impl TreeStoreBackend {
             #[cfg(target_os = "linux")]
             merges: None,
         }
+    }
+
+    /// Run `compare` on the trees of two frames.
+    fn with_frames<T: Send>(
+        &self,
+        base: &Path,
+        target: &Path,
+        compare: impl FnOnce(&Path, &Path) -> Result<T, StoreError> + Send,
+    ) -> Result<T, BackendError> {
+        let open = |path| self.store.open_subvolume(path).map_err(map_store_error);
+        let (base, target) = (open(base)?, open(target)?);
+        #[cfg(target_os = "linux")]
+        if self.store.layered().is_some() {
+            let hold = |f| self.store.frame_layers(f).map_err(map_store_error);
+            let (base, target) = (hold(&base)?, hold(&target)?);
+            return aos_sandbox::layers::with_trees([&base, &target], compare)
+                .map_err(|e| BackendError::Internal(format!("mounting the frames: {e}")))?
+                .map_err(map_store_error);
+        }
+        compare(base.path(), target.path()).map_err(map_store_error)
     }
 
     /// Run imports through the isolated unpack worker configured by `settings`.
@@ -1890,28 +1928,23 @@ impl TreeBackend for TreeStoreBackend {
         limits: &PatchLimits,
         cancel: &AtomicBool,
     ) -> Result<ValidatedPatchBundle, BackendError> {
-        let base = self.store.open_subvolume(base_path).map_err(map_store_error)?;
-        let target = self
-            .store
-            .open_subvolume(target_path)
-            .map_err(map_store_error)?;
-        #[cfg(target_os = "linux")]
-        if self.store.layered().is_some() {
-            let hold = |f| self.store.frame_layers(f).map_err(map_store_error);
-            let (base, target) = (hold(&base)?, hold(&target)?);
-            let compare = |base: &Path, target: &Path| {
-                aos_store::export_patch_cancellable(base, target, &limits.options, cancel)
-            };
-            let bundle = aos_sandbox::layers::with_trees([&base, &target], compare)
-                .map_err(|e| BackendError::Internal(format!("mounting the frames: {e}")))?
-                .map_err(map_store_error)?;
-            return render_patch(bundle, limits.max_diff_bytes);
-        }
-        let bundle = self
-            .store
-            .export_patch_cancellable(&base, &target, &limits.options, cancel)
-            .map_err(map_store_error)?;
+        let bundle = self.with_frames(base_path, target_path, |base, target| {
+            aos_store::export_patch_cancellable(base, target, &limits.options, cancel)
+        })?;
         render_patch(bundle, limits.max_diff_bytes)
+    }
+
+    fn export_changes(
+        &self,
+        base_path: &Path,
+        target_path: &Path,
+        options: &ExportPatchOptions,
+        scope: &ExportScope,
+        cancel: &AtomicBool,
+    ) -> Result<ExportedChanges, BackendError> {
+        self.with_frames(base_path, target_path, |base, target| {
+            aos_store::export_changes(base, target, options, scope, cancel)
+        })
     }
 
     fn patch_options(&self) -> ExportPatchOptions {

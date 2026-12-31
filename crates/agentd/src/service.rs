@@ -27,7 +27,7 @@ use tonic::{Code, Request, Response, Status, Streaming};
 
 use crate::backend::{
     Admission, SandboxBackend, SandboxExecRequest, SandboxExecResult, SandboxOutputChunk,
-    SnapshotFiles, SpawnWorldSpec, TreeBackend, ValidatedPatchBundle,
+    SnapshotFiles, SpawnWorldSpec, TreeBackend,
 };
 #[cfg(target_os = "linux")]
 use crate::egress::{Egress, EgressError, EgressStatus};
@@ -41,8 +41,8 @@ use crate::proto::{
     CreateWorldResponse, DeleteFrameRequest, DeleteFrameResponse, DeleteTimelineRequest,
     DeleteTimelineResponse, DestroyWorldRequest, DestroyWorldResponse, DriverKind, EgressRoute,
     EgressState, ErrorCode, ExecEvent, ExecOutputChunk, ExecRequest, ExecResult,
-    ExportPatchRequest, ExportPatchResponse, FrameDurability, FrameInfo, FrameStateKind,
-    GetFrameRequest, GetFrameResponse, GetPoolStatusRequest, GetPoolStatusResponse,
+    ExportChangesRequest, ExportPatchRequest, ExportPatchResponse, FrameDurability, FrameInfo,
+    FrameStateKind, GetFrameRequest, GetFrameResponse, GetPoolStatusRequest, GetPoolStatusResponse,
     GetWorldRequest, GetWorldResponse, HoldInfo, ImportTarRequest, ImportTarResponse,
     ListDirectoryRequest, ListDirectoryResponse, ListFramesRequest, ListFramesResponse,
     NegotiateVersionRequest, NegotiateVersionResponse, PatchEntry, PinFrameRequest,
@@ -55,6 +55,7 @@ use crate::space::Floor;
 use crate::{API_MAJOR, API_MINOR};
 
 mod caller;
+mod changes;
 mod files;
 #[cfg(target_os = "linux")]
 mod inspect;
@@ -1084,6 +1085,154 @@ fn frame_kind(objects: &[ManagedObject]) -> FrameKind {
     }
 }
 
+/// Two committed frames of one owner, and what they hold.
+struct FramePair {
+    base_id: FrameId,
+    target_id: FrameId,
+    base: Vec<ManagedObject>,
+    target: Vec<ManagedObject>,
+    base_clean: bool,
+}
+
+impl FramePair {
+    /// The frames that an export compares: without `base_id` the parent of the target.
+    fn find(
+        meta: &MetaEngine,
+        owner: &str,
+        target_id: FrameId,
+        base_id: Option<FrameId>,
+    ) -> Result<Self, Status> {
+        let target_rec = meta
+            .frame(target_id)
+            .map_err(map_meta_error)?
+            .ok_or_else(|| map_meta_error(aos_meta::MetaError::FrameNotFound(target_id)))?;
+        let (target_owner, target_parent, target_objs, disk_clean) = match &target_rec.state {
+            FrameState::Committed {
+                owner,
+                parent,
+                objects,
+                disk_clean,
+                ..
+            } => (owner.as_str(), *parent, objects.as_slice(), *disk_clean),
+            other => {
+                return Err(simple_status(
+                    Code::FailedPrecondition,
+                    ErrorCode::InvalidArgument,
+                    format!(
+                        "target frame {target_id} is {}, expected Committed",
+                        other.name()
+                    ),
+                    target_id.to_string(),
+                ));
+            }
+        };
+        if !owner.is_empty() && owner != target_owner {
+            return Err(simple_status(
+                Code::PermissionDenied,
+                ErrorCode::OwnerMismatch,
+                format!("frame {target_id} is not owned by {:?}", owner),
+                target_id.to_string(),
+            ));
+        }
+        // ARCHITECTURE_V2 §3.4 A6b: refuse patch extraction on frames not captured DiskClean.
+        if !disk_clean {
+            return Err(simple_status(
+                Code::FailedPrecondition,
+                ErrorCode::DiskNotClean,
+                format!("frame {target_id} was not captured with disk_clean=true"),
+                target_id.to_string(),
+            ));
+        }
+
+        let base_id = base_id.or(target_parent).ok_or_else(|| {
+            simple_status(
+                Code::InvalidArgument,
+                ErrorCode::InvalidArgument,
+                "base_frame_id is required when target frame has no lineage parent",
+                target_id.to_string(),
+            )
+        })?;
+        let base_rec = meta
+            .frame(base_id)
+            .map_err(map_meta_error)?
+            .ok_or_else(|| map_meta_error(aos_meta::MetaError::FrameNotFound(base_id)))?;
+        let (base_owner, base_objs, base_clean) = match &base_rec.state {
+            FrameState::Committed {
+                owner,
+                objects,
+                disk_clean,
+                ..
+            } => (owner.as_str(), objects.as_slice(), *disk_clean),
+            other => {
+                return Err(simple_status(
+                    Code::FailedPrecondition,
+                    ErrorCode::InvalidArgument,
+                    format!(
+                        "base frame {base_id} is {}, expected Committed",
+                        other.name()
+                    ),
+                    base_id.to_string(),
+                ));
+            }
+        };
+        if !owner.is_empty() && owner != base_owner {
+            return Err(simple_status(
+                Code::PermissionDenied,
+                ErrorCode::OwnerMismatch,
+                format!("base frame {base_id} is not owned by {:?}", owner),
+                base_id.to_string(),
+            ));
+        }
+
+        // R-020 design D13: one owner, whether or not the request names it.
+        if base_owner != target_owner {
+            return Err(simple_status(
+                Code::PermissionDenied,
+                ErrorCode::OwnerMismatch,
+                format!("base frame {base_id} and target frame {target_id} have different owners"),
+                base_id.to_string(),
+            ));
+        }
+        Ok(Self {
+            base_id,
+            target_id,
+            base: base_objs.to_vec(),
+            target: target_objs.to_vec(),
+            base_clean,
+        })
+    }
+
+    /// Where the trees of both are.
+    fn trees(&self, meta: &MetaEngine) -> Result<(PathBuf, PathBuf), Status> {
+        let base_subvol = self
+            .base
+            .iter()
+            .find(|o| o.kind == ObjectKind::TreeSubvol)
+            .ok_or_else(|| {
+                simple_status(
+                    Code::FailedPrecondition,
+                    ErrorCode::DriverUnavailable,
+                    "base frame has no TreeSubvol",
+                    self.base_id.to_string(),
+                )
+            })?;
+        let target_subvol = self
+            .target
+            .iter()
+            .find(|o| o.kind == ObjectKind::TreeSubvol)
+            .ok_or_else(|| {
+                simple_status(
+                    Code::FailedPrecondition,
+                    ErrorCode::DriverUnavailable,
+                    "target frame has no TreeSubvol",
+                    self.target_id.to_string(),
+                )
+            })?;
+        let dir = meta.config().objects_dir();
+        Ok((dir.join(base_subvol.name()), dir.join(target_subvol.name())))
+    }
+}
+
 /// What `ExportPatch` compares.
 enum PatchSource {
     /// Two sealed subvolumes.
@@ -1373,14 +1522,13 @@ impl SystemService for AgentdService {
 }
 
 impl AgentdService {
-    /// Compare two trees on a blocking thread, in turn; given up once the caller is gone. The
-    /// outer error is the task's, the inner one the comparison's.
-    async fn export_tree_patch(
+    /// Compare the trees of `pair` on a blocking thread, in turn; given up once the caller is gone.
+    async fn compare_trees<T: Send + 'static>(
         &self,
-        base: PathBuf,
-        target: PathBuf,
+        pair: &FramePair,
         reply_permit: Option<&ExportPermit>,
-    ) -> Result<Result<ValidatedPatchBundle, BackendError>, Status> {
+        compare: impl FnOnce(&dyn TreeBackend, &AtomicBool) -> Result<T, BackendError> + Send + 'static,
+    ) -> Result<T, Status> {
         let permit = self
             .inner
             .export_permits
@@ -1393,15 +1541,30 @@ impl AgentdService {
         // A caller that goes away frees its reply permit while the comparison may still run.
         let reply_permit = reply_permit.cloned();
         let tree = self.inner.tree.clone();
-        let limits = self.patch_limits();
         let slot = self.slot();
-        tokio::task::spawn_blocking(move || {
+        let found = tokio::task::spawn_blocking(move || {
             let _slot = slot;
             let _permits = (permit, reply_permit);
-            tree.export_patch(&base, &target, &limits, &cancel)
+            compare(&*tree, &cancel)
         })
         .await
-        .map_err(|e| Status::internal(format!("ExportPatch task failed: {e}")))
+        .map_err(|e| Status::internal(format!("the comparison failed: {e}")))?;
+        // The trees were read without a hold. Deletion is recorded before it starts, so
+        // if both frames are still committed neither was touched while the diff was
+        // computed.
+        {
+            let meta = self.inner.meta.lock().unwrap();
+            for id in [pair.base_id, pair.target_id] {
+                let intact = meta
+                    .frame(id)
+                    .map_err(map_meta_error)?
+                    .is_some_and(|f| matches!(f.state, FrameState::Committed { .. }));
+                if !intact {
+                    return Err(map_meta_error(aos_meta::MetaError::FrameNotFound(id)));
+                }
+            }
+        }
+        Ok(found?)
     }
 }
 
@@ -1636,101 +1799,16 @@ impl FrameService for AgentdService {
         let explicit_base = parse_opt_frame_id(&req.base_frame_id, "base_frame_id")?;
         let reply_permit = self.export_permit()?;
 
-        let (base_id, source) = {
+        let (pair, source) = {
             let meta = self.inner.meta.lock().unwrap();
-            let target_rec = meta
-                .frame(target_id)
-                .map_err(map_meta_error)?
-                .ok_or_else(|| map_meta_error(aos_meta::MetaError::FrameNotFound(target_id)))?;
-            let (target_owner, target_parent, target_objs, disk_clean) = match &target_rec.state {
-                FrameState::Committed {
-                    owner,
-                    parent,
-                    objects,
-                    disk_clean,
-                    ..
-                } => (owner.as_str(), *parent, objects.as_slice(), *disk_clean),
-                other => {
-                    return Err(simple_status(
-                        Code::FailedPrecondition,
-                        ErrorCode::InvalidArgument,
-                        format!("target frame {target_id} is {}, expected Committed", other.name()),
-                        target_id.to_string(),
-                    ));
-                }
-            };
-            if !req.owner.is_empty() && req.owner != target_owner {
-                return Err(simple_status(
-                    Code::PermissionDenied,
-                    ErrorCode::OwnerMismatch,
-                    format!("frame {target_id} is not owned by {:?}", req.owner),
-                    target_id.to_string(),
-                ));
-            }
-            // ARCHITECTURE_V2 §3.4 A6b: refuse patch extraction on frames not captured DiskClean.
-            if !disk_clean {
-                return Err(simple_status(
-                    Code::FailedPrecondition,
-                    ErrorCode::DiskNotClean,
-                    format!("frame {target_id} was not captured with disk_clean=true"),
-                    target_id.to_string(),
-                ));
-            }
-
-            let base_id = explicit_base.or(target_parent).ok_or_else(|| {
-                simple_status(
-                    Code::InvalidArgument,
-                    ErrorCode::InvalidArgument,
-                    "base_frame_id is required when target frame has no lineage parent",
-                    target_id.to_string(),
-                )
-            })?;
-            let base_rec = meta
-                .frame(base_id)
-                .map_err(map_meta_error)?
-                .ok_or_else(|| map_meta_error(aos_meta::MetaError::FrameNotFound(base_id)))?;
-            let (base_owner, base_objs, base_clean) = match &base_rec.state {
-                FrameState::Committed {
-                    owner,
-                    objects,
-                    disk_clean,
-                    ..
-                } => (owner.as_str(), objects.as_slice(), *disk_clean),
-                other => {
-                    return Err(simple_status(
-                        Code::FailedPrecondition,
-                        ErrorCode::InvalidArgument,
-                        format!("base frame {base_id} is {}, expected Committed", other.name()),
-                        base_id.to_string(),
-                    ));
-                }
-            };
-            if !req.owner.is_empty() && req.owner != base_owner {
-                return Err(simple_status(
-                    Code::PermissionDenied,
-                    ErrorCode::OwnerMismatch,
-                    format!("base frame {base_id} is not owned by {:?}", req.owner),
-                    base_id.to_string(),
-                ));
-            }
-
-            // R-020 design D13: one owner, whether or not the request names it.
-            if base_owner != target_owner {
-                return Err(simple_status(
-                    Code::PermissionDenied,
-                    ErrorCode::OwnerMismatch,
-                    format!(
-                        "base frame {base_id} and target frame {target_id} have different owners"
-                    ),
-                    base_id.to_string(),
-                ));
-            }
+            let pair = FramePair::find(&meta, &req.owner, target_id, explicit_base)?;
+            let base_id = pair.base_id;
 
             // R-020 design D3: trees with trees, disk images with disk images.
-            let source = match (frame_kind(base_objs), frame_kind(target_objs)) {
+            let source = match (frame_kind(&pair.base), frame_kind(&pair.target)) {
                 (FrameKind::Disk, FrameKind::Disk) => {
                     // D4: the base's journal must hold everything too.
-                    if !base_clean {
+                    if !pair.base_clean {
                         return Err(simple_status(
                             Code::FailedPrecondition,
                             ErrorCode::DiskNotClean,
@@ -1752,56 +1830,20 @@ impl FrameService for AgentdService {
                     ));
                 }
                 _ => {
-                    let base_subvol = base_objs
-                        .iter()
-                        .find(|o| o.kind == ObjectKind::TreeSubvol)
-                        .ok_or_else(|| {
-                            simple_status(
-                                Code::FailedPrecondition,
-                                ErrorCode::DriverUnavailable,
-                                "base frame has no TreeSubvol",
-                                base_id.to_string(),
-                            )
-                        })?;
-                    let target_subvol = target_objs
-                        .iter()
-                        .find(|o| o.kind == ObjectKind::TreeSubvol)
-                        .ok_or_else(|| {
-                            simple_status(
-                                Code::FailedPrecondition,
-                                ErrorCode::DriverUnavailable,
-                                "target frame has no TreeSubvol",
-                                target_id.to_string(),
-                            )
-                        })?;
-                    let dir = meta.config().objects_dir();
-                    PatchSource::Trees(dir.join(base_subvol.name()), dir.join(target_subvol.name()))
+                    let (base, target) = pair.trees(&meta)?;
+                    PatchSource::Trees(base, target)
                 }
             };
-            (base_id, source)
+            (pair, source)
         };
 
         let bundle = match source {
             PatchSource::Trees(base_path, target_path) => {
-                let bundle = self
-                    .export_tree_patch(base_path, target_path, reply_permit.as_ref())
-                    .await?;
-                // The trees were read without a hold. Deletion is recorded before it starts, so
-                // if both frames are still committed neither was touched while the diff was
-                // computed.
-                {
-                    let meta = self.inner.meta.lock().unwrap();
-                    for id in [base_id, target_id] {
-                        let intact = meta
-                            .frame(id)
-                            .map_err(map_meta_error)?
-                            .is_some_and(|f| matches!(f.state, FrameState::Committed { .. }));
-                        if !intact {
-                            return Err(map_meta_error(aos_meta::MetaError::FrameNotFound(id)));
-                        }
-                    }
-                }
-                bundle?
+                let limits = self.patch_limits();
+                self.compare_trees(&pair, reply_permit.as_ref(), move |tree, cancel| {
+                    tree.export_patch(&base_path, &target_path, &limits, cancel)
+                })
+                .await?
             }
             // The objects were opened under the lock; a later deletion only unlinks them, so
             // the copies are of the committed images (D6).
@@ -1821,7 +1863,7 @@ impl FrameService for AgentdService {
             })
             .collect();
         let mut reply = Response::new(ExportPatchResponse {
-            base_frame_id: base_id.to_string(),
+            base_frame_id: pair.base_id.to_string(),
             target_frame_id: target_id.to_string(),
             unified_diff: bundle.unified_diff,
             entries,
@@ -1831,6 +1873,15 @@ impl FrameService for AgentdService {
             reply.extensions_mut().insert(permit);
         }
         Ok(reply)
+    }
+
+    type ExportChangesStream = changes::ChangesStream;
+
+    async fn export_changes(
+        &self,
+        request: Request<ExportChangesRequest>,
+    ) -> Result<Response<Self::ExportChangesStream>, Status> {
+        self.export_frame_changes(request.into_inner()).await
     }
 }
 

@@ -2379,7 +2379,7 @@ async fn negotiate_version_reports_the_api_version() {
         .await
         .unwrap()
         .into_inner();
-    assert_eq!((resp.api_major, resp.api_minor), (1, 11));
+    assert_eq!((resp.api_major, resp.api_minor), (1, 12));
 }
 
 // ---- Firecracker worlds on the dev backend (R-012 §4.1, §4.5, C9) ----
@@ -2642,6 +2642,17 @@ async fn export_patch_pairs_trees_with_trees_and_disk_images_with_disk_images() 
         );
         assert_eq!(error_code(&err), ErrorCode::InvalidArgument as i32);
         assert_eq!(decode_error_detail(&err).unwrap().resource_id, target);
+    }
+    // `ExportChanges` compares only trees (R-049 design D15).
+    for (base, target) in [(&tree, &disk), (&disk, &tree), (&disk, &disk2)] {
+        let req = proto::ExportChangesRequest {
+            base_frame_id: base.clone(),
+            target_frame_id: target.clone(),
+            ..Default::default()
+        };
+        let err = svc.export_changes(Request::new(req)).await.err().unwrap();
+        assert_eq!(err.code(), tonic::Code::Unimplemented);
+        assert_eq!(error_code(&err), ErrorCode::DriverUnavailable as i32);
     }
     // Two disk images need the Inspector, which the dev backends do not have.
     let err = export("bob", &disk, &disk2).await.unwrap_err();

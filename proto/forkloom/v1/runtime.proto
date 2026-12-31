@@ -116,10 +116,11 @@ enum ErrorCode {
   // A snapshot frame cannot be restored on this host as configured (Firecracker version,
   // kernel, initramfs, vCPUs, memory or CPU differ), or is not a whole snapshot.
   ERROR_CODE_SNAPSHOT_INCOMPATIBLE = 21;
-  // Nothing is at the path of ReadFile, ListDirectory, WriteFile or UnpackTar. Since api_minor 11.
+  // Nothing is at the path of ReadFile, ListDirectory, WriteFile or UnpackTar, or at the directory
+  // of ExportChanges in either frame. Since api_minor 11.
   ERROR_CODE_FILE_NOT_FOUND = 22;
-  // What is there is not of the right kind, or the World's own user may not touch it. Since
-  // api_minor 11.
+  // What is there is not of the right kind, or the World's own user may not touch it. From
+  // ExportPatch and ExportChanges: agentd may not read a file of a frame. Since api_minor 11.
   ERROR_CODE_FILE_REFUSED = 23;
 }
 
@@ -220,7 +221,27 @@ service FrameService {
   rpc AdvanceTimeline(AdvanceTimelineRequest) returns (AdvanceTimelineResponse);
   rpc DeleteTimeline(DeleteTimelineRequest) returns (DeleteTimelineResponse);
   // Export a validated patch bundle between two committed frames (PatchPathValidator + DiskClean).
+  // unified_diff is for people to read. It cannot be applied, and it loses what a text cannot hold:
+  // for the changes themselves use ExportChanges.
   rpc ExportPatch(ExportPatchRequest) returns (ExportPatchResponse);
+  // What changed between two committed tree frames, in a directory and without what is excluded,
+  // with exact contents. Since api_minor 12; disk image frames get DRIVER_UNAVAILABLE.
+  //
+  // The changes were checked together: paths and new symlinks stay inside the directory, names work
+  // on Linux, macOS and Windows, nothing is in .git. If one of them does not, the call fails with
+  // UNSAFE_PATCH, and the error names it: exclude it, or choose another directory.
+  //
+  // To apply them to a copy of the directory as it is in the base frame, go through them in the
+  // order they come, never following a symlink:
+  //   1. DELETE: remove the file or symlink, and then every directory above it that is empty now.
+  //   2. ADD, MODIFY: make the directories above it. If there is a file or symlink, remove it first;
+  //      if there is a directory that holds nothing but directories, remove that. If the directory
+  //      holds anything else, that is something that was left out here: a conflict.
+  // The result has the files and symlinks of the target frame, except for what was left out.
+  // Empty directories, owners, times, and permissions other than `executable` are not reported.
+  //
+  // It is complete only if `end` came. An owner's client has 60 seconds to read it.
+  rpc ExportChanges(ExportChangesRequest) returns (stream ExportChangesResponse);
   // Stream an OCI image-layout tar into a new immutable Base Frame. Every check and the layer
   // merge run before T1 Preparing; only the merged result is unpacked before T2 Committed.
   // One import runs at a time; a second gets RESOURCE_EXHAUSTED.
@@ -410,6 +431,78 @@ message ExportPatchResponse {
   bytes unified_diff = 3;
   repeated PatchEntry entries = 4;
   string blake3_hex = 5;
+}
+
+message ExportChangesRequest {
+  string target_frame_id = 1;
+  // Optional explicit base frame; defaults to target's lineage parent.
+  string base_frame_id = 2;
+  string owner = 3;
+  // Absolute; empty or "/" is everything. What is outside is neither looked at nor counted. If only
+  // one of the frames has it, everything in it was added or deleted. No symlink may lead to it.
+  string directory = 4;
+  // What to leave out, with all that is below it; at most 256. One that begins with "/" is a path
+  // relative to `directory`, like "/build/out"; any other is a name at any depth, like ".git".
+  // There are no wildcards, and case matters. A new or changed symlink that leads to something left
+  // out makes the call fail: nobody has looked at what is there.
+  repeated string exclude = 5;
+}
+
+// First `begin`; then each change, a file followed by its contents; then what was left out; `end`.
+message ExportChangesResponse {
+  oneof event {
+    ExportBegin begin = 1;
+    FrameChange change = 2;
+    // The next bytes of the file whose change came last, `size` in all.
+    bytes data = 3;
+    LeftOut left_out = 4;
+    ExportEnd end = 5;
+  }
+}
+
+message ExportBegin {
+  string base_frame_id = 1;
+  string target_frame_id = 2;
+}
+
+enum ChangeKind {
+  CHANGE_KIND_UNSPECIFIED = 0;
+  CHANGE_KIND_ADD = 1;
+  // Its contents, whether it is executable, its symlink target, or whether it is a symlink.
+  CHANGE_KIND_MODIFY = 2;
+  CHANGE_KIND_DELETE = 3;
+}
+
+message FrameChange {
+  // Relative to the directory of the request.
+  string path = 1;
+  ChangeKind kind = 2;
+  // FILE or SYMLINK; UNSPECIFIED for DELETE.
+  FileKind file_kind = 3;
+  bool executable = 4;
+  uint64 size = 5;
+  string symlink_target = 6;
+}
+
+// To look at, not to use as paths: nothing has checked these names. Whether what is there changed
+// is not known.
+message LeftOut {
+  repeated string paths = 1;
+}
+
+message ExportEnd {
+  uint64 changes = 1;
+  // Of the contents of files.
+  uint64 bytes = 2;
+  // One for each of `exclude`, in the same order, also for those that nothing matched.
+  repeated ExcludeCount excluded = 3;
+}
+
+message ExcludeCount {
+  string rule = 1;
+  // Paths that it left out. One that is in both frames counts once; one that a path and a name
+  // match counts for the path.
+  uint64 left_out = 2;
 }
 
 // ============================================================================
