@@ -37,8 +37,8 @@ use aos_guest::protocol::{
     PROTOCOL_VERSION, RESEED_ENTROPY_LEN, RequestEnvelope, ResponseEnvelope,
 };
 use aos_guest::server::{
-    AgentServer, BackendError, ExecOutcome, ExecSpec, GuestBackend, SocketKillReport, SyncOutcome,
-    max_allowed_output_bytes, max_allowed_stream_chunk_bytes,
+    AgentServer, BackendError, ExecOutcome, ExecSpec, GuestBackend, Pieces, SocketKillReport,
+    SyncOutcome, Unpacked, max_allowed_output_bytes, max_allowed_stream_chunk_bytes,
 };
 use aos_guest::state::{AgentStateMachine, StateError};
 use aos_guest::truncation::{HeadTailBuffer, drain_stream};
@@ -785,6 +785,40 @@ impl GuestBackend for MockBackend {
         }
         Ok(st.socket_report)
     }
+
+    fn write_file(
+        &self,
+        path: &str,
+        mode: u32,
+        create_parents: bool,
+        data: &mut Pieces<'_>,
+    ) -> Result<u64, BackendError> {
+        let mut all = Vec::new();
+        while let Some(piece) =
+            data().map_err(|e| BackendError::new(ErrorCode::Internal, e.to_string()))?
+        {
+            all.extend(piece);
+        }
+        let call = format!("write:{path}:{mode:o}:{create_parents}:{}", all.len());
+        self.inner.lock().unwrap().calls.push(call);
+        Ok(all.len() as u64)
+    }
+
+    /// Looks at the first piece alone.
+    fn unpack_tar(
+        &self,
+        _directory: &str,
+        _create_parents: bool,
+        data: &mut Pieces<'_>,
+    ) -> Result<Unpacked, BackendError> {
+        match data() {
+            Ok(Some(piece)) if piece == b"good" => Ok(Unpacked {
+                entries: 1,
+                bytes: 4,
+            }),
+            _ => Err(BackendError::new(ErrorCode::InvalidArchive, "bad")),
+        }
+    }
 }
 
 fn run_batch(
@@ -875,6 +909,7 @@ fn full_hot_fork_lifecycle_across_vsock_transport_reset() {
             nonce: 1001,
             state: AgentState::Ready,
             epoch_generation: 0,
+            features: aos_guest::GUEST_FEATURES,
             ..
         }
     ));
@@ -980,6 +1015,7 @@ fn full_hot_fork_lifecycle_across_vsock_transport_reset() {
             nonce: 2002,
             state: AgentState::Frozen { disk_clean: true },
             epoch_generation: 0,
+            features: aos_guest::GUEST_FEATURES,
             ..
         }
     ));
@@ -1008,6 +1044,7 @@ fn full_hot_fork_lifecycle_across_vsock_transport_reset() {
             nonce: 3003,
             state: AgentState::Ready,
             epoch_generation: 1,
+            features: aos_guest::GUEST_FEATURES,
             ..
         }
     ));
@@ -1422,4 +1459,174 @@ fn a_world_agent_refuses_inspect() {
             ..
         }
     ));
+}
+
+fn unpack_request() -> GuestRequest {
+    GuestRequest::UnpackTar {
+        directory: "/d".into(),
+        create_parents: false,
+    }
+}
+
+fn piece(data: &[u8]) -> GuestRequest {
+    GuestRequest::Data { data: data.into() }
+}
+
+/// What the agent answers to `requests`, all of one upload but the last one, a `Ping`.
+fn upload(server: &mut AgentServer<MockBackend>, requests: &[GuestRequest]) -> Vec<GuestResponse> {
+    let codec = FrameCodec::default();
+    let mut wire = Vec::new();
+    for r in requests {
+        codec
+            .write_frame(&mut wire, &RequestEnvelope::new(7, r.clone()))
+            .unwrap();
+    }
+    let ping = RequestEnvelope::new(8, GuestRequest::Ping { nonce: 1 });
+    codec.write_frame(&mut wire, &ping).unwrap();
+    let mut answers = Vec::new();
+    server
+        .serve_connection(&mut Cursor::new(wire), &mut answers)
+        .unwrap();
+    let mut answers = Cursor::new(answers);
+    let mut out = Vec::new();
+    while let Some(r) = codec
+        .read_frame::<_, ResponseEnvelope>(&mut answers)
+        .unwrap()
+    {
+        out.push(r);
+    }
+    // Both sides are where they were before.
+    let last = out.pop().unwrap();
+    assert!(matches!(
+        last.payload,
+        GuestResponse::Pong { features: 1, .. }
+    ));
+    assert_eq!(last.req_id, 8);
+    assert!(out.iter().all(|r| r.req_id == 7));
+    out.into_iter().map(|r| r.payload).collect()
+}
+
+#[test]
+fn contents_are_sent_as_they_are_asked_for() {
+    let backend = MockBackend::new();
+    let mut server = AgentServer::new(backend.clone());
+    let write = GuestRequest::WriteFile {
+        path: "/f".into(),
+        mode: 0o600,
+        create_parents: true,
+    };
+    let need = || GuestResponse::Need;
+    let most = vec![7; aos_guest::MAX_FILE_CHUNK_BYTES];
+    let sent = [write.clone(), piece(&most), piece(b"x"), GuestRequest::End];
+    let bytes = most.len() as u64 + 1;
+    assert_eq!(
+        upload(&mut server, &sent),
+        [need(), need(), need(), GuestResponse::Written { bytes }]
+    );
+    let r = upload(&mut server, &[write.clone(), GuestRequest::End]);
+    assert_eq!(r, [need(), GuestResponse::Written { bytes: 0 }]);
+    let calls = |b: &MockBackend| std::mem::take(&mut b.inner.lock().unwrap().calls);
+    let expected = [
+        format!("write:/f:600:true:{bytes}"),
+        "write:/f:600:true:0".into(),
+    ];
+    assert_eq!(calls(&backend), expected);
+
+    let r = upload(
+        &mut server,
+        &[write.clone(), piece(b"x"), GuestRequest::Abort],
+    );
+    assert!(matches!(
+        &r[..],
+        [
+            GuestResponse::Need,
+            GuestResponse::Need,
+            GuestResponse::Error { .. }
+        ]
+    ));
+    assert_eq!(calls(&backend), [""; 0]);
+
+    // What the host has left is taken, although nobody looks at it.
+    let sent = [
+        unpack_request(),
+        piece(b"good"),
+        piece(b"zeros"),
+        GuestRequest::End,
+    ];
+    let done = GuestResponse::Unpacked {
+        entries: 1,
+        bytes: 4,
+    };
+    assert_eq!(upload(&mut server, &sent), [need(), need(), need(), done]);
+    let sent = [unpack_request(), piece(b"good"), GuestRequest::Abort];
+    let r = upload(&mut server, &sent);
+    assert!(matches!(&r[..], [_, _, GuestResponse::Error { .. }]));
+    // An error comes at once.
+    let r = upload(&mut server, &[unpack_request(), piece(b"bad")]);
+    let is = |r: &GuestResponse, is| matches!(r, GuestResponse::Error { code, .. } if *code == is);
+    assert!(r[0] == need() && is(&r[1], ErrorCode::InvalidArchive) && r.len() == 2);
+
+    // Outside of an upload, or for an agent without files, these are only refused.
+    for stray in [piece(b"x"), GuestRequest::End, GuestRequest::Abort] {
+        assert!(is(
+            &upload(&mut server, &[stray])[0],
+            ErrorCode::InvalidRequest
+        ));
+    }
+    let read = |length| GuestRequest::ReadFile {
+        path: "/f".into(),
+        offset: 0,
+        length,
+    };
+    for r in [read(0), read(aos_guest::MAX_FILE_CHUNK_BYTES + 1), read(1)] {
+        assert!(is(&upload(&mut server, &[r])[0], ErrorCode::InvalidRequest));
+    }
+
+    let freeze = GuestRequest::FreezeAndSync {
+        pre_freeze_hook: None,
+        freeze_timeout_ms: None,
+        sync_paths: vec![],
+        perform_syncfs: false,
+    };
+    run_batch(&mut server, &[RequestEnvelope::new(1, freeze)]);
+    for r in [write, unpack_request(), read(1)] {
+        let r = upload(&mut server, &[r]);
+        assert!(is(&r[0], ErrorCode::AgentFrozen) && r.len() == 1, "{r:?}");
+    }
+}
+
+#[test]
+fn what_does_not_belong_into_an_upload_ends_the_connection() {
+    let codec = FrameCodec::default();
+    for (id, bad) in [
+        (7, GuestRequest::Ping { nonce: 1 }),
+        (8, GuestRequest::End),
+        (7, piece(b"")),
+        (7, piece(&vec![0; aos_guest::MAX_FILE_CHUNK_BYTES + 1])),
+        (7, unpack_request()),
+    ] {
+        let mut wire = Vec::new();
+        for r in [
+            (7, unpack_request()),
+            (7, piece(b"good")),
+            (id, bad),
+            (9, GuestRequest::End),
+        ] {
+            codec
+                .write_frame(&mut wire, &RequestEnvelope::new(r.0, r.1))
+                .unwrap();
+        }
+        let mut server = AgentServer::new(MockBackend::new());
+        server
+            .serve_connection(&mut Cursor::new(wire), &mut Vec::new())
+            .unwrap_err();
+    }
+    // The host went away.
+    let mut wire = Vec::new();
+    codec
+        .write_frame(&mut wire, &RequestEnvelope::new(7, unpack_request()))
+        .unwrap();
+    AgentServer::new(MockBackend::new())
+        .serve_connection(&mut Cursor::new(wire), &mut Vec::new())
+        .unwrap_err();
 }

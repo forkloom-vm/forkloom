@@ -24,6 +24,16 @@ pub const DEFAULT_STREAM_CHUNK_BYTES: usize = 8 * 1024;
 /// Default timeout (ms) waiting for `cgroup.events` to reach `frozen 1` / `frozen 0`.
 pub const DEFAULT_FREEZE_TIMEOUT_MS: u64 = 5_000;
 
+/// What an agent can do beyond the first version of the protocol, as its `Pong` says: 1 is the
+/// file operations. An agent ends its world on a request that it does not know.
+pub const GUEST_FEATURES: u32 = 1;
+
+/// Longest piece of a file in one frame.
+pub const MAX_FILE_CHUNK_BYTES: usize = 512 * 1024;
+
+/// Most entries in one [`GuestResponse::Listing`].
+pub const MAX_LIST_ENTRIES: usize = 1000;
+
 /// Arbitrary binary payload serialized compactly as RFC 4648 Base64 in JSON.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct BytesPayload(pub Vec<u8>);
@@ -249,6 +259,44 @@ pub enum GuestRequest {
         /// Raw bytes per [`GuestResponse::InspectData`], `1..=`[`MAX_INSPECT_CHUNK_BYTES`].
         chunk_bytes: u64,
     },
+
+    /// Read `length` bytes (at most [`MAX_FILE_CHUNK_BYTES`]) of a regular file.
+    ReadFile {
+        path: String,
+        offset: u64,
+        length: usize,
+    },
+
+    /// The `max_entries` names of a directory that come next after `after`, in byte order.
+    ListDirectory {
+        path: String,
+        after: BytesPayload,
+        max_entries: usize,
+    },
+
+    /// Replace a file as a whole. The agent asks for the contents with
+    /// [`GuestResponse::Need`].
+    WriteFile {
+        path: String,
+        /// Permission bits; 0 keeps those of the file that is replaced.
+        mode: u32,
+        create_parents: bool,
+    },
+
+    /// Unpack a tar into a directory. The agent asks for it as for the contents of a file.
+    UnpackTar {
+        directory: String,
+        create_parents: bool,
+    },
+
+    /// Answers [`GuestResponse::Need`] with the next `1..=`[`MAX_FILE_CHUNK_BYTES`] bytes.
+    Data { data: BytesPayload },
+
+    /// Answers [`GuestResponse::Need`]: that was all.
+    End,
+
+    /// Answers [`GuestResponse::Need`]: there will be no more. The operation fails.
+    Abort,
 }
 
 /// Largest `chunk_bytes` of [`GuestRequest::Inspect`] (2 MiB; ~2.7 MiB once base64-encoded).
@@ -307,6 +355,36 @@ pub enum ErrorCode {
     SocketKillFailed,
     UnfreezeFailed,
     Internal,
+    /// There is nothing at the path of a file operation.
+    FileNotFound,
+    /// What is there is not of the right kind, or is not to be touched.
+    FileRefused,
+    /// Not a tar that the agent unpacks.
+    InvalidArchive,
+    /// No space, or no more files, for this world.
+    NoSpace,
+}
+
+/// What a name in a directory is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileKind {
+    File,
+    Directory,
+    Symlink,
+    Other,
+    /// It was gone before the agent could look at it.
+    Gone,
+}
+
+/// One name in a directory. The name is whatever bytes the file system has.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirEntry {
+    pub name: BytesPayload,
+    pub kind: FileKind,
+    pub size: u64,
+    /// Permission bits.
+    pub mode: u32,
 }
 
 /// Guest-to-host RPC responses and streaming events.
@@ -319,6 +397,9 @@ pub enum GuestResponse {
         uptime_ms: u64,
         pid: u32,
         epoch_generation: u64,
+        /// See [`GUEST_FEATURES`].
+        #[serde(default)]
+        features: u32,
     },
 
     /// Intermediate streaming output frame emitted during `Exec` when `stream == true`.
@@ -387,4 +468,29 @@ pub enum GuestResponse {
         errno: Option<i32>,
         message: String,
     },
+
+    /// Answers `ReadFile`. Fewer bytes than were asked for come with `eof`.
+    FileChunk {
+        data: BytesPayload,
+        /// Of the whole file, as is `ctime_ns`: both tell a reader that the file changed.
+        size: u64,
+        mode: u32,
+        ctime_ns: i64,
+        eof: bool,
+    },
+
+    /// Answers `ListDirectory`. With `has_more` there are as many entries as were asked for.
+    Listing {
+        entries: Vec<DirEntry>,
+        has_more: bool,
+    },
+
+    /// During `WriteFile` and `UnpackTar`: the host sends `Data`, `End` or `Abort`.
+    Need,
+
+    /// `WriteFile` is done; it comes after `End`.
+    Written { bytes: u64 },
+
+    /// `UnpackTar` is done; it comes after `End`.
+    Unpacked { entries: u64, bytes: u64 },
 }

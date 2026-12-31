@@ -18,6 +18,7 @@ use crate::protocol::{
     DEFAULT_STREAM_CHUNK_BYTES, ErrorCode, GuestRequest, GuestResponse, OutputStream,
     PROTOCOL_VERSION, RESEED_ENTROPY_LEN, RequestEnvelope, ResponseEnvelope,
 };
+use crate::protocol::{DirEntry, GUEST_FEATURES, MAX_FILE_CHUNK_BYTES, MAX_LIST_ENTRIES};
 use crate::state::AgentStateMachine;
 
 /// Validated parameters handed to [`GuestBackend::run_exec`].
@@ -100,6 +101,41 @@ pub fn max_allowed_output_bytes(max_frame_bytes: usize) -> usize {
     (b64_budget_per_stream / 4) * 3
 }
 
+/// Outcome returned by [`GuestBackend::read_file`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileChunk {
+    pub data: Vec<u8>,
+    pub size: u64,
+    pub mode: u32,
+    pub ctime_ns: i64,
+    pub eof: bool,
+}
+
+/// Outcome returned by [`GuestBackend::list_directory`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listing {
+    pub entries: Vec<DirEntry>,
+    pub has_more: bool,
+}
+
+/// Outcome returned by [`GuestBackend::unpack_tar`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Unpacked {
+    pub entries: u64,
+    pub bytes: u64,
+}
+
+/// Where the contents of an upload come from: the next piece, or `None` at the end. After an
+/// error there is nothing more.
+pub type Pieces<'a> = dyn FnMut() -> io::Result<Option<Vec<u8>>> + 'a;
+
+fn no_files<T>() -> Result<T, BackendError> {
+    Err(BackendError::new(
+        ErrorCode::InvalidRequest,
+        "this agent has no file operations",
+    ))
+}
+
 /// Platform abstraction implemented by `LinuxGuestBackend` on Linux and mock/test
 /// backends in cross-platform unit tests.
 pub trait GuestBackend {
@@ -122,6 +158,44 @@ pub trait GuestBackend {
     fn sync_clock_realtime(&self, secs: i64, nanos: u32) -> Result<(), BackendError>;
 
     fn kill_external_tcp(&self) -> Result<SocketKillReport, BackendError>;
+
+    fn read_file(&self, _path: &str, _offset: u64, _len: usize) -> Result<FileChunk, BackendError> {
+        no_files()
+    }
+
+    fn list_directory(
+        &self,
+        _path: &str,
+        _after: &[u8],
+        _max_entries: usize,
+    ) -> Result<Listing, BackendError> {
+        no_files()
+    }
+
+    /// Takes everything `data` has before the file is there.
+    fn write_file(
+        &self,
+        _path: &str,
+        _mode: u32,
+        _create_parents: bool,
+        _data: &mut Pieces<'_>,
+    ) -> Result<u64, BackendError> {
+        no_files()
+    }
+
+    /// May return before `data` is at its end.
+    fn unpack_tar(
+        &self,
+        _directory: &str,
+        _create_parents: bool,
+        _data: &mut Pieces<'_>,
+    ) -> Result<Unpacked, BackendError> {
+        no_files()
+    }
+}
+
+fn invalid(why: &str) -> BackendError {
+    BackendError::new(ErrorCode::InvalidRequest, why)
 }
 
 /// Summary returned when a transport connection closes cleanly.
@@ -174,7 +248,7 @@ impl<B: GuestBackend> AgentServer<B> {
     ) -> Result<ConnectionStats, CodecError> {
         let mut handled = 0u64;
         while let Some(req) = self.codec.read_frame::<R, RequestEnvelope>(reader)? {
-            self.handle_request(req, writer)?;
+            self.handle_request(req, reader, writer)?;
             handled += 1;
         }
         Ok(ConnectionStats {
@@ -183,9 +257,11 @@ impl<B: GuestBackend> AgentServer<B> {
     }
 
     /// Dispatch one decoded [`RequestEnvelope`] and write all resulting response frames.
-    pub fn handle_request<W: Write>(
+    /// Those with contents to send read them from `reader`.
+    pub fn handle_request<R: Read, W: Write>(
         &mut self,
         req: RequestEnvelope,
+        reader: &mut R,
         writer: &mut W,
     ) -> Result<(), CodecError> {
         let req_id = req.req_id;
@@ -210,6 +286,7 @@ impl<B: GuestBackend> AgentServer<B> {
                     uptime_ms: self.started_at.elapsed().as_millis() as u64,
                     pid: self.pid,
                     epoch_generation: self.state.epoch_generation(),
+                    features: GUEST_FEATURES,
                 };
                 self.codec
                     .write_frame(writer, &ResponseEnvelope::new(req_id, resp))
@@ -541,6 +618,176 @@ impl<B: GuestBackend> AgentServer<B> {
                 ErrorCode::InvalidRequest,
                 "Inspect is served only by an Inspector VM (--inspect)".to_owned(),
             ),
+
+            GuestRequest::ReadFile {
+                path,
+                offset,
+                length,
+            } => {
+                let r = self
+                    .ready_for_files()
+                    .and_then(|()| match length {
+                        1..=MAX_FILE_CHUNK_BYTES => self.backend.read_file(&path, offset, length),
+                        _ => Err(invalid("length is out of range")),
+                    })
+                    .map(|c| GuestResponse::FileChunk {
+                        data: BytesPayload::new(c.data),
+                        size: c.size,
+                        mode: c.mode,
+                        ctime_ns: c.ctime_ns,
+                        eof: c.eof,
+                    });
+                self.write_result(writer, req_id, r)
+            }
+
+            GuestRequest::ListDirectory {
+                path,
+                after,
+                max_entries,
+            } => {
+                let r = self
+                    .ready_for_files()
+                    .and_then(|()| match max_entries {
+                        1..=MAX_LIST_ENTRIES => {
+                            self.backend
+                                .list_directory(&path, after.as_slice(), max_entries)
+                        }
+                        _ => Err(invalid("max_entries is out of range")),
+                    })
+                    .map(|l| GuestResponse::Listing {
+                        entries: l.entries,
+                        has_more: l.has_more,
+                    });
+                self.write_result(writer, req_id, r)
+            }
+
+            GuestRequest::WriteFile {
+                path,
+                mode,
+                create_parents,
+            } => {
+                let r = self.receive(req_id, reader, writer, |backend, data| {
+                    backend
+                        .write_file(&path, mode, create_parents, data)
+                        .map(|bytes| GuestResponse::Written { bytes })
+                })?;
+                self.write_result(writer, req_id, r)
+            }
+
+            GuestRequest::UnpackTar {
+                directory,
+                create_parents,
+            } => {
+                let r = self.receive(req_id, reader, writer, |backend, data| {
+                    backend
+                        .unpack_tar(&directory, create_parents, data)
+                        .map(|u| GuestResponse::Unpacked {
+                            entries: u.entries,
+                            bytes: u.bytes,
+                        })
+                })?;
+                self.write_result(writer, req_id, r)
+            }
+
+            GuestRequest::Data { .. } | GuestRequest::End | GuestRequest::Abort => self
+                .write_error(
+                    writer,
+                    req_id,
+                    ErrorCode::InvalidRequest,
+                    "nothing was asked for".to_owned(),
+                ),
+        }
+    }
+
+    fn ready_for_files(&self) -> Result<(), BackendError> {
+        self.state
+            .ensure_exec_allowed()
+            .map_err(|e| BackendError::new(e.error_code(), e.to_string()))
+    }
+
+    /// Run `f`, which gets what the host sends for it. Whether `f` succeeds or fails, it is this
+    /// agent's turn to speak afterwards. `Err` is a broken connection.
+    fn receive<R: Read, W: Write>(
+        &self,
+        req_id: u64,
+        reader: &mut R,
+        writer: &mut W,
+        f: impl FnOnce(&B, &mut Pieces<'_>) -> Result<GuestResponse, BackendError>,
+    ) -> Result<Result<GuestResponse, BackendError>, CodecError> {
+        if let Err(e) = self.ready_for_files() {
+            return Ok(Err(e));
+        }
+        let mut broken = None;
+        // What every further call gets: the end, or an error.
+        let mut over: Option<Result<(), &str>> = None;
+        let mut next = || -> io::Result<Option<Vec<u8>>> {
+            if over.is_none() {
+                match self.next_piece(req_id, reader, writer) {
+                    Ok(GuestRequest::Data { data }) => return Ok(Some(data.into_vec())),
+                    Ok(GuestRequest::End) => over = Some(Ok(())),
+                    Ok(_) => over = Some(Err("the host gave the operation up")),
+                    Err(e) => {
+                        broken = Some(e);
+                        over = Some(Err("the connection to the host broke"));
+                    }
+                }
+            }
+            match over {
+                Some(Err(why)) => Err(io::Error::other(why)),
+                _ => Ok(None),
+            }
+        };
+        let mut r = f(&self.backend, &mut next);
+        while r.is_ok() {
+            match next() {
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(e) => r = Err(BackendError::new(ErrorCode::Internal, e.to_string())),
+            }
+        }
+        broken.map_or(Ok(r), Err)
+    }
+
+    /// Say `Need` and read the answer: `Data`, `End` or `Abort`.
+    fn next_piece<R: Read, W: Write>(
+        &self,
+        req_id: u64,
+        reader: &mut R,
+        writer: &mut W,
+    ) -> Result<GuestRequest, CodecError> {
+        self.codec
+            .write_frame(writer, &ResponseEnvelope::new(req_id, GuestResponse::Need))?;
+        let broken = |kind, why| Err(CodecError::Io(io::Error::new(kind, why)));
+        match self.codec.read_frame::<R, RequestEnvelope>(reader)? {
+            None => broken(io::ErrorKind::UnexpectedEof, "the host is gone"),
+            Some(env) if env.req_id == req_id && env.protocol_version == PROTOCOL_VERSION => {
+                match env.payload {
+                    GuestRequest::Data { data }
+                        if data.is_empty() || data.len() > MAX_FILE_CHUNK_BYTES =>
+                    {
+                        broken(io::ErrorKind::InvalidData, "a piece of a wrong size")
+                    }
+                    p @ (GuestRequest::Data { .. } | GuestRequest::End | GuestRequest::Abort) => {
+                        Ok(p)
+                    }
+                    _ => broken(io::ErrorKind::InvalidData, "a request during another"),
+                }
+            }
+            Some(_) => broken(io::ErrorKind::InvalidData, "a request during another"),
+        }
+    }
+
+    fn write_result<W: Write>(
+        &self,
+        writer: &mut W,
+        req_id: u64,
+        r: Result<GuestResponse, BackendError>,
+    ) -> Result<(), CodecError> {
+        match r {
+            Ok(resp) => self
+                .codec
+                .write_frame(writer, &ResponseEnvelope::new(req_id, resp)),
+            Err(e) => self.write_error(writer, req_id, e.code, e.message),
         }
     }
 

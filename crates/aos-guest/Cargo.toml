@@ -15,3 +15,4 @@ thiserror.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
+tar = { version = "0.4", default-features = false }

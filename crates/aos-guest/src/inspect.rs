@@ -519,6 +519,7 @@ pub fn serve_inspect_connection<R: Read, W: Write>(
         }
         match req.payload {
             GuestRequest::Ping { nonce } => reply(GuestResponse::Pong {
+                features: 0,
                 nonce,
                 state: AgentState::Ready,
                 uptime_ms: u64::try_from(session.started_at.elapsed().as_millis())

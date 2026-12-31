@@ -147,6 +147,7 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "tar",
  "thiserror",
 ]
 

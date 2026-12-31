@@ -932,9 +932,9 @@ pub fn mount_ext4_readonly(dev: &str, target: &str) -> io::Result<()> {
 }
 
 const SYS_OPENAT2: libc::c_long = 437;
-const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
+pub const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
 const RESOLVE_NO_SYMLINKS: u64 = 0x04;
-const RESOLVE_BENEATH: u64 = 0x08;
+pub const RESOLVE_BENEATH: u64 = 0x08;
 
 /// Linux `struct open_how`.
 #[repr(C)]
@@ -965,17 +965,35 @@ pub fn open_dir_nofollow(path: &std::path::Path) -> io::Result<OwnedFd> {
 /// `openat2(dirfd, rel, flags | O_NOFOLLOW | O_CLOEXEC, RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS |
 /// RESOLVE_NO_MAGICLINKS)`: no component of `rel` may be a symlink or leave `dirfd`.
 pub fn openat2_beneath(dirfd: &OwnedFd, rel: &str, flags: libc::c_int) -> io::Result<OwnedFd> {
-    let c = CString::new(rel).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    openat2(
+        Some(dirfd),
+        rel.as_bytes(),
+        flags | libc::O_NOFOLLOW,
+        0,
+        RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS,
+    )
+}
+
+/// `openat2(dirfd, path, flags | O_CLOEXEC, mode, resolve)`; without `dirfd`, `path` is to be
+/// absolute.
+pub fn openat2(
+    dirfd: Option<&OwnedFd>,
+    path: &[u8],
+    flags: libc::c_int,
+    mode: u32,
+    resolve: u64,
+) -> io::Result<OwnedFd> {
+    let c = CString::new(path).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let how = OpenHow {
-        flags: (flags | libc::O_NOFOLLOW | libc::O_CLOEXEC) as u64,
-        mode: 0,
-        resolve: RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS,
+        flags: (flags | libc::O_CLOEXEC) as u64,
+        mode: u64::from(mode),
+        resolve,
     };
     // SAFETY: `c` is NUL-terminated and `how` is a valid `struct open_how` of the given size.
     let fd = unsafe {
         libc::syscall(
             SYS_OPENAT2,
-            dirfd.as_raw_fd(),
+            dirfd.map_or(libc::AT_FDCWD, AsRawFd::as_raw_fd),
             c.as_ptr(),
             ptr::from_ref(&how),
             mem::size_of::<OpenHow>(),
@@ -1032,9 +1050,90 @@ pub fn readlink_at(dirfd: &OwnedFd, name: &std::ffi::OsStr, cap: usize) -> io::R
     Ok(buf)
 }
 
+fn c_name(name: &[u8]) -> io::Result<CString> {
+    CString::new(name).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
+}
+
+fn done(rc: libc::c_int) -> io::Result<()> {
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// `mkdirat(dirfd, name, mode)`; the umask applies.
+pub fn mkdir_at(dirfd: &OwnedFd, name: &[u8], mode: u32) -> io::Result<()> {
+    let c = c_name(name)?;
+    // SAFETY: valid fd, NUL-terminated name.
+    done(unsafe { libc::mkdirat(dirfd.as_raw_fd(), c.as_ptr(), mode) })
+}
+
+/// `unlinkat(dirfd, name, 0)`: anything but a directory.
+pub fn unlink_at(dirfd: &OwnedFd, name: &[u8]) -> io::Result<()> {
+    let c = c_name(name)?;
+    // SAFETY: valid fd, NUL-terminated name.
+    done(unsafe { libc::unlinkat(dirfd.as_raw_fd(), c.as_ptr(), 0) })
+}
+
+/// `renameat(dirfd, from, dirfd, to)`.
+pub fn rename_at(dirfd: &OwnedFd, from: &[u8], to: &[u8]) -> io::Result<()> {
+    let (from, to, fd) = (c_name(from)?, c_name(to)?, dirfd.as_raw_fd());
+    // SAFETY: valid fd, NUL-terminated names.
+    done(unsafe { libc::renameat(fd, from.as_ptr(), fd, to.as_ptr()) })
+}
+
+/// `symlinkat(target, dirfd, name)`.
+pub fn symlink_at(target: &[u8], dirfd: &OwnedFd, name: &[u8]) -> io::Result<()> {
+    let (target, name) = (c_name(target)?, c_name(name)?);
+    // SAFETY: valid fd, NUL-terminated strings.
+    done(unsafe { libc::symlinkat(target.as_ptr(), dirfd.as_raw_fd(), name.as_ptr()) })
+}
+
+/// `linkat(from.0, from.1, to.0, to.1, 0)`: a symlink itself is linked, not what it names.
+pub fn link_at(from: (&OwnedFd, &[u8]), to: (&OwnedFd, &[u8])) -> io::Result<()> {
+    let (old, new) = (c_name(from.1)?, c_name(to.1)?);
+    let (old_dir, new_dir) = (from.0.as_raw_fd(), to.0.as_raw_fd());
+    // SAFETY: valid fds, NUL-terminated names.
+    done(unsafe { libc::linkat(old_dir, old.as_ptr(), new_dir, new.as_ptr(), 0) })
+}
+
+/// Whether `fd` is in a procfs.
+pub fn is_on_procfs(fd: &OwnedFd) -> io::Result<bool> {
+    // SAFETY: a zeroed `statfs` is a valid out-parameter.
+    let mut st: libc::statfs = unsafe { mem::zeroed() };
+    // SAFETY: valid fd, writable `st`.
+    done(unsafe { libc::fstatfs(fd.as_raw_fd(), &mut st) })?;
+    Ok(st.f_type as i64 == libc::PROC_SUPER_MAGIC as i64)
+}
+
+/// Sixteen random hexadecimal digits.
+pub fn random_hex() -> io::Result<String> {
+    let mut b = [0u8; 8];
+    // SAFETY: `b` is writable for its length; so few bytes come whole.
+    let n = unsafe { libc::getrandom(b.as_mut_ptr().cast(), b.len(), 0) };
+    if n != b.len() as isize {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(format!("{:016x}", u64::from_ne_bytes(b)))
+}
+
 /// Names in directory `dirfd` (without `.` and `..`), read through a duplicate of the fd.
 pub fn read_dir_names(dirfd: &OwnedFd) -> io::Result<Vec<std::ffi::OsString>> {
     use std::os::unix::ffi::OsStringExt;
+    let mut names = Vec::new();
+    for_each_dir_name(dirfd, |name| {
+        names.push(std::ffi::OsString::from_vec(name.to_vec()));
+        Ok(())
+    })?;
+    Ok(names)
+}
+
+/// [`read_dir_names`] one at a time, until `f` fails.
+pub fn for_each_dir_name(
+    dirfd: &OwnedFd,
+    mut f: impl FnMut(&[u8]) -> io::Result<()>,
+) -> io::Result<()> {
     let dup = dirfd.try_clone()?;
     // SAFETY: `fdopendir` takes ownership of the duplicated fd.
     let dirp = unsafe { libc::fdopendir(std::os::fd::IntoRawFd::into_raw_fd(dup)) };
@@ -1051,7 +1150,6 @@ pub fn read_dir_names(dirfd: &OwnedFd) -> io::Result<Vec<std::ffi::OsString>> {
     let guard = DirGuard(dirp);
     // SAFETY: valid `DIR*`; the duplicate shares the offset, so start from the beginning.
     unsafe { libc::rewinddir(guard.0) };
-    let mut names = Vec::new();
     loop {
         // SAFETY: the thread's errno location is always valid.
         unsafe { *libc::__errno_location() = 0 };
@@ -1062,13 +1160,13 @@ pub fn read_dir_names(dirfd: &OwnedFd) -> io::Result<Vec<std::ffi::OsString>> {
             if err.raw_os_error().unwrap_or(0) != 0 {
                 return Err(err);
             }
-            return Ok(names);
+            return Ok(());
         }
         // SAFETY: `d_name` of a returned entry is a NUL-terminated string.
         let name = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) };
         let bytes = name.to_bytes();
         if bytes != b"." && bytes != b".." {
-            names.push(std::ffi::OsString::from_vec(bytes.to_vec()));
+            f(bytes)?;
         }
     }
 }

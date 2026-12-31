@@ -17,6 +17,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::cgroup::{CgroupV2Controller, DEFAULT_WORKLOAD_CGROUP};
+use crate::files;
 use crate::linux_sys;
 use crate::netlink_tcp::{
     AF_INET, AF_INET6, ParsedNetlinkMsg, SocketAction, build_tcp_destroy_request,
@@ -24,7 +25,8 @@ use crate::netlink_tcp::{
 };
 use crate::protocol::{BoundedOutput, ErrorCode, OutputStream, RESEED_ENTROPY_LEN};
 use crate::server::{
-    BackendError, ExecOutcome, ExecSpec, GuestBackend, SocketKillReport, SyncOutcome,
+    BackendError, ExecOutcome, ExecSpec, FileChunk, GuestBackend, Listing, Pieces,
+    SocketKillReport, SyncOutcome, Unpacked,
 };
 use crate::truncation::drain_stream;
 
@@ -364,6 +366,38 @@ impl LinuxGuestBackend {
 }
 
 impl GuestBackend for LinuxGuestBackend {
+    fn read_file(&self, path: &str, offset: u64, len: usize) -> Result<FileChunk, BackendError> {
+        files::read_file(path, offset, len)
+    }
+
+    fn list_directory(
+        &self,
+        path: &str,
+        after: &[u8],
+        max_entries: usize,
+    ) -> Result<Listing, BackendError> {
+        files::list_directory(path, after, max_entries)
+    }
+
+    fn write_file(
+        &self,
+        path: &str,
+        mode: u32,
+        create_parents: bool,
+        data: &mut Pieces<'_>,
+    ) -> Result<u64, BackendError> {
+        files::write_file(path, mode, create_parents, data)
+    }
+
+    fn unpack_tar(
+        &self,
+        directory: &str,
+        create_parents: bool,
+        data: &mut Pieces<'_>,
+    ) -> Result<Unpacked, BackendError> {
+        crate::untar::unpack_tar(directory, create_parents, data)
+    }
+
     fn run_exec(
         &self,
         spec: ExecSpec,
