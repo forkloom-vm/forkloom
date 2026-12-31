@@ -69,6 +69,16 @@ class ErrorCode(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     ERROR_CODE_PREPARED_FRAME_ABORTED: _ClassVar[ErrorCode]
     ERROR_CODE_INTERNAL: _ClassVar[ErrorCode]
     ERROR_CODE_SNAPSHOT_INCOMPATIBLE: _ClassVar[ErrorCode]
+    ERROR_CODE_FILE_NOT_FOUND: _ClassVar[ErrorCode]
+    ERROR_CODE_FILE_REFUSED: _ClassVar[ErrorCode]
+
+class FileKind(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    FILE_KIND_UNSPECIFIED: _ClassVar[FileKind]
+    FILE_KIND_FILE: _ClassVar[FileKind]
+    FILE_KIND_DIRECTORY: _ClassVar[FileKind]
+    FILE_KIND_SYMLINK: _ClassVar[FileKind]
+    FILE_KIND_OTHER: _ClassVar[FileKind]
 FRAME_DURABILITY_UNSPECIFIED: FrameDurability
 FRAME_DURABILITY_DURABLE: FrameDurability
 FRAME_DURABILITY_VOLATILE: FrameDurability
@@ -111,6 +121,13 @@ ERROR_CODE_FRAME_MARKED_FOR_DELETION: ErrorCode
 ERROR_CODE_PREPARED_FRAME_ABORTED: ErrorCode
 ERROR_CODE_INTERNAL: ErrorCode
 ERROR_CODE_SNAPSHOT_INCOMPATIBLE: ErrorCode
+ERROR_CODE_FILE_NOT_FOUND: ErrorCode
+ERROR_CODE_FILE_REFUSED: ErrorCode
+FILE_KIND_UNSPECIFIED: FileKind
+FILE_KIND_FILE: FileKind
+FILE_KIND_DIRECTORY: FileKind
+FILE_KIND_SYMLINK: FileKind
+FILE_KIND_OTHER: FileKind
 
 class NegotiateVersionRequest(_message.Message):
     __slots__ = ("client_name", "client_version", "supported_api_major")
@@ -813,6 +830,134 @@ class ExecEvent(_message.Message):
     chunk: ExecOutputChunk
     result: ExecResult
     def __init__(self, chunk: _Optional[_Union[ExecOutputChunk, _Mapping]] = ..., result: _Optional[_Union[ExecResult, _Mapping]] = ...) -> None: ...
+
+class ReadFileRequest(_message.Message):
+    __slots__ = ("world_id", "owner", "path", "offset", "length")
+    WORLD_ID_FIELD_NUMBER: _ClassVar[int]
+    OWNER_FIELD_NUMBER: _ClassVar[int]
+    PATH_FIELD_NUMBER: _ClassVar[int]
+    OFFSET_FIELD_NUMBER: _ClassVar[int]
+    LENGTH_FIELD_NUMBER: _ClassVar[int]
+    world_id: str
+    owner: str
+    path: str
+    offset: int
+    length: int
+    def __init__(self, world_id: _Optional[str] = ..., owner: _Optional[str] = ..., path: _Optional[str] = ..., offset: _Optional[int] = ..., length: _Optional[int] = ...) -> None: ...
+
+class ReadFileResponse(_message.Message):
+    __slots__ = ("data", "size", "mode", "ctime_ns", "eof")
+    DATA_FIELD_NUMBER: _ClassVar[int]
+    SIZE_FIELD_NUMBER: _ClassVar[int]
+    MODE_FIELD_NUMBER: _ClassVar[int]
+    CTIME_NS_FIELD_NUMBER: _ClassVar[int]
+    EOF_FIELD_NUMBER: _ClassVar[int]
+    data: bytes
+    size: int
+    mode: int
+    ctime_ns: int
+    eof: bool
+    def __init__(self, data: _Optional[bytes] = ..., size: _Optional[int] = ..., mode: _Optional[int] = ..., ctime_ns: _Optional[int] = ..., eof: _Optional[bool] = ...) -> None: ...
+
+class ListDirectoryRequest(_message.Message):
+    __slots__ = ("world_id", "owner", "path", "after", "max_entries")
+    WORLD_ID_FIELD_NUMBER: _ClassVar[int]
+    OWNER_FIELD_NUMBER: _ClassVar[int]
+    PATH_FIELD_NUMBER: _ClassVar[int]
+    AFTER_FIELD_NUMBER: _ClassVar[int]
+    MAX_ENTRIES_FIELD_NUMBER: _ClassVar[int]
+    world_id: str
+    owner: str
+    path: str
+    after: bytes
+    max_entries: int
+    def __init__(self, world_id: _Optional[str] = ..., owner: _Optional[str] = ..., path: _Optional[str] = ..., after: _Optional[bytes] = ..., max_entries: _Optional[int] = ...) -> None: ...
+
+class DirectoryEntry(_message.Message):
+    __slots__ = ("name", "not_utf8", "kind", "size", "mode")
+    NAME_FIELD_NUMBER: _ClassVar[int]
+    NOT_UTF8_FIELD_NUMBER: _ClassVar[int]
+    KIND_FIELD_NUMBER: _ClassVar[int]
+    SIZE_FIELD_NUMBER: _ClassVar[int]
+    MODE_FIELD_NUMBER: _ClassVar[int]
+    name: str
+    not_utf8: bool
+    kind: FileKind
+    size: int
+    mode: int
+    def __init__(self, name: _Optional[str] = ..., not_utf8: _Optional[bool] = ..., kind: _Optional[_Union[FileKind, str]] = ..., size: _Optional[int] = ..., mode: _Optional[int] = ...) -> None: ...
+
+class ListDirectoryResponse(_message.Message):
+    __slots__ = ("entries", "next")
+    ENTRIES_FIELD_NUMBER: _ClassVar[int]
+    NEXT_FIELD_NUMBER: _ClassVar[int]
+    entries: _containers.RepeatedCompositeFieldContainer[DirectoryEntry]
+    next: bytes
+    def __init__(self, entries: _Optional[_Iterable[_Union[DirectoryEntry, _Mapping]]] = ..., next: _Optional[bytes] = ...) -> None: ...
+
+class WriteFileHeader(_message.Message):
+    __slots__ = ("world_id", "owner", "fencing_token", "path", "mode", "create_parents", "idempotency_key")
+    WORLD_ID_FIELD_NUMBER: _ClassVar[int]
+    OWNER_FIELD_NUMBER: _ClassVar[int]
+    FENCING_TOKEN_FIELD_NUMBER: _ClassVar[int]
+    PATH_FIELD_NUMBER: _ClassVar[int]
+    MODE_FIELD_NUMBER: _ClassVar[int]
+    CREATE_PARENTS_FIELD_NUMBER: _ClassVar[int]
+    IDEMPOTENCY_KEY_FIELD_NUMBER: _ClassVar[int]
+    world_id: str
+    owner: str
+    fencing_token: FencingToken
+    path: str
+    mode: int
+    create_parents: bool
+    idempotency_key: IdempotencyKey
+    def __init__(self, world_id: _Optional[str] = ..., owner: _Optional[str] = ..., fencing_token: _Optional[_Union[FencingToken, _Mapping]] = ..., path: _Optional[str] = ..., mode: _Optional[int] = ..., create_parents: _Optional[bool] = ..., idempotency_key: _Optional[_Union[IdempotencyKey, _Mapping]] = ...) -> None: ...
+
+class WriteFileRequest(_message.Message):
+    __slots__ = ("header", "data")
+    HEADER_FIELD_NUMBER: _ClassVar[int]
+    DATA_FIELD_NUMBER: _ClassVar[int]
+    header: WriteFileHeader
+    data: bytes
+    def __init__(self, header: _Optional[_Union[WriteFileHeader, _Mapping]] = ..., data: _Optional[bytes] = ...) -> None: ...
+
+class WriteFileResponse(_message.Message):
+    __slots__ = ("bytes_written",)
+    BYTES_WRITTEN_FIELD_NUMBER: _ClassVar[int]
+    bytes_written: int
+    def __init__(self, bytes_written: _Optional[int] = ...) -> None: ...
+
+class UnpackTarHeader(_message.Message):
+    __slots__ = ("world_id", "owner", "fencing_token", "directory", "create_parents", "idempotency_key")
+    WORLD_ID_FIELD_NUMBER: _ClassVar[int]
+    OWNER_FIELD_NUMBER: _ClassVar[int]
+    FENCING_TOKEN_FIELD_NUMBER: _ClassVar[int]
+    DIRECTORY_FIELD_NUMBER: _ClassVar[int]
+    CREATE_PARENTS_FIELD_NUMBER: _ClassVar[int]
+    IDEMPOTENCY_KEY_FIELD_NUMBER: _ClassVar[int]
+    world_id: str
+    owner: str
+    fencing_token: FencingToken
+    directory: str
+    create_parents: bool
+    idempotency_key: IdempotencyKey
+    def __init__(self, world_id: _Optional[str] = ..., owner: _Optional[str] = ..., fencing_token: _Optional[_Union[FencingToken, _Mapping]] = ..., directory: _Optional[str] = ..., create_parents: _Optional[bool] = ..., idempotency_key: _Optional[_Union[IdempotencyKey, _Mapping]] = ...) -> None: ...
+
+class UnpackTarRequest(_message.Message):
+    __slots__ = ("header", "data")
+    HEADER_FIELD_NUMBER: _ClassVar[int]
+    DATA_FIELD_NUMBER: _ClassVar[int]
+    header: UnpackTarHeader
+    data: bytes
+    def __init__(self, header: _Optional[_Union[UnpackTarHeader, _Mapping]] = ..., data: _Optional[bytes] = ...) -> None: ...
+
+class UnpackTarResponse(_message.Message):
+    __slots__ = ("entries", "bytes")
+    ENTRIES_FIELD_NUMBER: _ClassVar[int]
+    BYTES_FIELD_NUMBER: _ClassVar[int]
+    entries: int
+    bytes: int
+    def __init__(self, entries: _Optional[int] = ..., bytes: _Optional[int] = ...) -> None: ...
 
 class CheckpointRequest(_message.Message):
     __slots__ = ("world_id", "owner", "fencing_token", "durability", "labels", "pin", "timeline_name", "expected_old_timeline_head", "perform_syncfs", "idempotency_key")

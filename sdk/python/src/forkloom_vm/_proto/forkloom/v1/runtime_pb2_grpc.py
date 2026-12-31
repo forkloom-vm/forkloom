@@ -725,6 +725,26 @@ class WorldServiceStub:
                 request_serializer=forkloom_dot_v1_dot_runtime__pb2.ExecRequest.SerializeToString,
                 response_deserializer=forkloom_dot_v1_dot_runtime__pb2.ExecEvent.FromString,
                 _registered_method=True)
+        self.ReadFile = channel.unary_unary(
+                '/forkloom.v1.WorldService/ReadFile',
+                request_serializer=forkloom_dot_v1_dot_runtime__pb2.ReadFileRequest.SerializeToString,
+                response_deserializer=forkloom_dot_v1_dot_runtime__pb2.ReadFileResponse.FromString,
+                _registered_method=True)
+        self.ListDirectory = channel.unary_unary(
+                '/forkloom.v1.WorldService/ListDirectory',
+                request_serializer=forkloom_dot_v1_dot_runtime__pb2.ListDirectoryRequest.SerializeToString,
+                response_deserializer=forkloom_dot_v1_dot_runtime__pb2.ListDirectoryResponse.FromString,
+                _registered_method=True)
+        self.WriteFile = channel.stream_unary(
+                '/forkloom.v1.WorldService/WriteFile',
+                request_serializer=forkloom_dot_v1_dot_runtime__pb2.WriteFileRequest.SerializeToString,
+                response_deserializer=forkloom_dot_v1_dot_runtime__pb2.WriteFileResponse.FromString,
+                _registered_method=True)
+        self.UnpackTar = channel.stream_unary(
+                '/forkloom.v1.WorldService/UnpackTar',
+                request_serializer=forkloom_dot_v1_dot_runtime__pb2.UnpackTarRequest.SerializeToString,
+                response_deserializer=forkloom_dot_v1_dot_runtime__pb2.UnpackTarResponse.FromString,
+                _registered_method=True)
         self.Checkpoint = channel.unary_unary(
                 '/forkloom.v1.WorldService/Checkpoint',
                 request_serializer=forkloom_dot_v1_dot_runtime__pb2.CheckpointRequest.SerializeToString,
@@ -771,6 +791,51 @@ class WorldServiceServicer:
 
     def Exec(self, request, context):
         """Execute a command inside the World via aos-guest (streaming OutputChunk + terminal ExecResult).
+        A caller that reads the stream slowly misses chunks: a gap in seq is the only sign of it. The
+        result still has the beginning and the end of the output. For all of it, have the command
+        write to a file, and read that with ReadFile.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def ReadFile(self, request, context):
+        """Files in and out of a running World, without a program for it in the image. Since api_minor
+        11; a World made by an older aos-guest answers DRIVER_UNAVAILABLE.
+
+        Paths are absolute, resolved inside the World, with the rights that Exec has there. Symlinks
+        are followed and do not leave the World; /proc is refused. A World does one thing at a time:
+        these calls wait for a foreground Exec, for as long as that takes, and so does an Exec for
+        them. Start what runs for long with ExecRequest.detached.
+
+        Read a piece of a regular file. Pieces of a file that changes in the meantime do not fit
+        together: compare size and ctime_ns of each with the first one's. That does not show every
+        change made in the same instant; stop the writer, or read from a Checkpoint, to be sure.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def ListDirectory(self, request, context):
+        """The names in a directory, in byte order, as many as asked for and not more than 1000.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def WriteFile(self, request_iterator, context):
+        """Write a whole file: a header, then its contents. The World sees the old file or the new one,
+        never a part. It is a new file at the same path, owned by the World's root: other hard links
+        keep the old contents. Nothing happens if the stream does not come to its end.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def UnpackTar(self, request_iterator, context):
+        """Unpack a tar, not compressed, into a directory: a header, then the tar. Nothing is written
+        outside the directory; owners are not restored. NOT atomic: after an error, what was unpacked
+        before it stays.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -815,6 +880,26 @@ def add_WorldServiceServicer_to_server(servicer, server):
                     servicer.Exec,
                     request_deserializer=forkloom_dot_v1_dot_runtime__pb2.ExecRequest.FromString,
                     response_serializer=forkloom_dot_v1_dot_runtime__pb2.ExecEvent.SerializeToString,
+            ),
+            'ReadFile': grpc.unary_unary_rpc_method_handler(
+                    servicer.ReadFile,
+                    request_deserializer=forkloom_dot_v1_dot_runtime__pb2.ReadFileRequest.FromString,
+                    response_serializer=forkloom_dot_v1_dot_runtime__pb2.ReadFileResponse.SerializeToString,
+            ),
+            'ListDirectory': grpc.unary_unary_rpc_method_handler(
+                    servicer.ListDirectory,
+                    request_deserializer=forkloom_dot_v1_dot_runtime__pb2.ListDirectoryRequest.FromString,
+                    response_serializer=forkloom_dot_v1_dot_runtime__pb2.ListDirectoryResponse.SerializeToString,
+            ),
+            'WriteFile': grpc.stream_unary_rpc_method_handler(
+                    servicer.WriteFile,
+                    request_deserializer=forkloom_dot_v1_dot_runtime__pb2.WriteFileRequest.FromString,
+                    response_serializer=forkloom_dot_v1_dot_runtime__pb2.WriteFileResponse.SerializeToString,
+            ),
+            'UnpackTar': grpc.stream_unary_rpc_method_handler(
+                    servicer.UnpackTar,
+                    request_deserializer=forkloom_dot_v1_dot_runtime__pb2.UnpackTarRequest.FromString,
+                    response_serializer=forkloom_dot_v1_dot_runtime__pb2.UnpackTarResponse.SerializeToString,
             ),
             'Checkpoint': grpc.unary_unary_rpc_method_handler(
                     servicer.Checkpoint,
@@ -988,6 +1073,114 @@ class WorldService:
             '/forkloom.v1.WorldService/Exec',
             forkloom_dot_v1_dot_runtime__pb2.ExecRequest.SerializeToString,
             forkloom_dot_v1_dot_runtime__pb2.ExecEvent.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ReadFile(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/forkloom.v1.WorldService/ReadFile',
+            forkloom_dot_v1_dot_runtime__pb2.ReadFileRequest.SerializeToString,
+            forkloom_dot_v1_dot_runtime__pb2.ReadFileResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ListDirectory(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/forkloom.v1.WorldService/ListDirectory',
+            forkloom_dot_v1_dot_runtime__pb2.ListDirectoryRequest.SerializeToString,
+            forkloom_dot_v1_dot_runtime__pb2.ListDirectoryResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def WriteFile(request_iterator,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.stream_unary(
+            request_iterator,
+            target,
+            '/forkloom.v1.WorldService/WriteFile',
+            forkloom_dot_v1_dot_runtime__pb2.WriteFileRequest.SerializeToString,
+            forkloom_dot_v1_dot_runtime__pb2.WriteFileResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def UnpackTar(request_iterator,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.stream_unary(
+            request_iterator,
+            target,
+            '/forkloom.v1.WorldService/UnpackTar',
+            forkloom_dot_v1_dot_runtime__pb2.UnpackTarRequest.SerializeToString,
+            forkloom_dot_v1_dot_runtime__pb2.UnpackTarResponse.FromString,
             options,
             channel_credentials,
             insecure,

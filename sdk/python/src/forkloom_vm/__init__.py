@@ -1,7 +1,12 @@
 """Thin Python gRPC SDK for the Forkloom stateful sandbox & VM forking runtime."""
 
 from ._proto.forkloom.v1 import runtime_pb2 as pb
-from .client import DEFAULT_IMPORT_CHUNK_SIZE, ForkloomClient
+from .client import (
+    DEFAULT_IMPORT_CHUNK_SIZE,
+    DEFAULT_MAX_ENTRIES,
+    DEFAULT_MAX_READ_BYTES,
+    ForkloomClient,
+)
 from .errors import (
     ERROR_CODE_ASCII_KEY,
     ERROR_CODE_CLASSES,
@@ -10,6 +15,7 @@ from .errors import (
     DriverUnavailableError,
     ErrorDetailInfo,
     FencedOutError,
+    FileRefusedError,
     ForkloomError,
     FrameMarkedForDeletionError,
     FrameNotFoundError,
@@ -28,6 +34,7 @@ from .errors import (
     UnsafePatchError,
     VersionSkewError,
     VolatileInTimelineForbiddenError,
+    WorldFileNotFoundError,
     WorldLostError,
     WorldNotFoundError,
     WorldNotRunningError,
@@ -45,6 +52,7 @@ from .types import (
     EgressRoute,
     EgressState,
     ErrorCode,
+    FileKind,
     FrameDurability,
     FrameStateKind,
     OutputStreamKind,
@@ -64,6 +72,8 @@ __all__ = [
     "CLIENT_VERSION",
     "DEFAULT_CLIENT_NAME",
     "DEFAULT_IMPORT_CHUNK_SIZE",
+    "DEFAULT_MAX_ENTRIES",
+    "DEFAULT_MAX_READ_BYTES",
     "DEFAULT_SOCKET_PATH",
     "DEFAULT_TARGET",
     "SOCKET_ENV_VAR",
@@ -76,6 +86,7 @@ __all__ = [
     "EgressRoute",
     "EgressState",
     "ErrorCode",
+    "FileKind",
     "FrameDurability",
     "FrameStateKind",
     "OutputStreamKind",
@@ -114,4 +125,6 @@ __all__ = [
     "PreparedFrameAbortedError",
     "InternalError",
     "SnapshotIncompatibleError",
+    "WorldFileNotFoundError",
+    "FileRefusedError",
 ]

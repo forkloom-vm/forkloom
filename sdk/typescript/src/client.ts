@@ -23,6 +23,7 @@ import {
   DestroyWorldRequest,
   DestroyWorldResponse,
   DriverKind,
+  DirectoryEntry,
   EgressState,
   ExecEvent,
   ExecOutputChunk,
@@ -30,6 +31,7 @@ import {
   ExecResult,
   ExportPatchRequest,
   ExportPatchResponse,
+  FileKind,
   FrameDurability,
   FrameInfo,
   FrameStateKind,
@@ -42,6 +44,7 @@ import {
   ImportOciResponse,
   ImportTarOptions,
   ImportTarResponse,
+  ListDirectoryRequest,
   ListFramesRequest,
   ListFramesResponse,
   MaterializeBlockRequest,
@@ -52,13 +55,18 @@ import {
   PatchEntry,
   PinFrameResponse,
   PinSpec,
+  ReadFileRequest,
   RenewPinResponse,
   RenewWorldLeaseRequest,
   RenewWorldLeaseResponse,
   SUPPORTED_API_MAJOR,
   TimelineInfo,
+  UnpackTarOptions,
+  UnpackTarResponse,
   WorldInfo,
   WorldStateKind,
+  WriteFileOptions,
+  WriteFileResponse,
   fencingToken,
   normalizeTarget,
   toBigInt,
@@ -66,6 +74,10 @@ import {
 } from "./types.js";
 
 export const DEFAULT_IMPORT_CHUNK_SIZE = 64 * 1024;
+/** What `readFile` takes in at most, and `listDirectory`. The World decides how much there is. */
+export const DEFAULT_MAX_READ_BYTES = 64 * 1024 * 1024;
+export const DEFAULT_MAX_ENTRIES = 100_000;
+const READ_ATTEMPTS = 3;
 
 export interface ForkloomClientOptions {
   /** Unix Domain Socket path or gRPC target URI. Defaults to `$FORKLOOM_SOCKET` or `unix:///run/forkloom/agentd.sock`. */
@@ -725,7 +737,7 @@ export class ForkloomClient {
   }
 
   // ==========================================================================
-  // WorldService (7 RPCs)
+  // WorldService (11 RPCs)
   // ==========================================================================
 
   async createWorld(
@@ -915,6 +927,175 @@ export class ForkloomClient {
       frame: mapFrame(raw?.frame),
       timeline: mapTimeline(raw?.timeline),
     };
+  }
+
+  private async needsFiles(opts?: CallOptions): Promise<void> {
+    await this.ensureNegotiated(opts);
+    if ((this.negotiatedInfo?.apiMinor ?? 0) < 11) {
+      throw new ForkloomError("files of a World require a daemon with apiMinor >= 11");
+    }
+  }
+
+  /** What is left of the timeout of an operation that takes several calls. */
+  private deadline(opts?: CallOptions): () => CallOptions {
+    const total = opts?.timeoutMs ?? this.defaultTimeoutMs;
+    if (total === undefined) return () => ({});
+    const end = performance.now() + total;
+    return () => ({ timeoutMs: Math.max(end - performance.now(), 0) });
+  }
+
+  /**
+   * Read a file of a running World. Needs a daemon with apiMinor >= 11.
+   *
+   * A file of more than 512 KiB comes in several calls. If it changes meanwhile, it is read again,
+   * up to three times. Some changes cannot be seen: for contents that are sure to belong together,
+   * stop what writes the file first. The timeout is for all of it.
+   */
+  async readFile(req: ReadFileRequest, opts?: CallOptions): Promise<Buffer> {
+    await this.needsFiles(opts);
+    const left = this.deadline(opts);
+    const maxBytes = req.maxBytes ?? DEFAULT_MAX_READ_BYTES;
+    for (let i = 0; i < READ_ATTEMPTS; i++) {
+      const parts: Buffer[] = [];
+      let got = 0;
+      let first: { size: bigint; ctimeNs: bigint } | undefined;
+      for (;;) {
+        const raw = await this.unary<any>(
+          this.worldClient,
+          "ReadFile",
+          { worldId: req.worldId, owner: req.owner, path: req.path, offset: String(got) },
+          left(),
+        );
+        const now = { size: toBigInt(raw.size), ctimeNs: toBigInt(raw.ctimeNs) };
+        // A file of /sys, for example, does not know its size; one piece is the whole.
+        const whole = !first && raw.eof;
+        first ??= now;
+        const data = Buffer.from(raw.data);
+        parts.push(data);
+        got += data.length;
+        if (got > maxBytes || (first.size > maxBytes && !whole)) {
+          throw new ForkloomError(`${req.path} has more than maxBytes (${maxBytes}) bytes`);
+        }
+        if (whole) return data;
+        const same = now.size === first.size && now.ctimeNs === first.ctimeNs;
+        if (!same || got > first.size || (!data.length && !raw.eof)) break;
+        if (raw.eof) {
+          if (BigInt(got) === first.size) return Buffer.concat(parts);
+          break;
+        }
+      }
+    }
+    throw new ForkloomError(`${req.path} changed while it was read, ${READ_ATTEMPTS} times`);
+  }
+
+  /**
+   * Write a file of a running World. Needs a daemon with apiMinor >= 11. The new file takes the
+   * place of an old one at once, or not at all.
+   */
+  async writeFile(options: WriteFileOptions): Promise<WriteFileResponse> {
+    const raw = await this.upload("WriteFile", options, options.data, {
+      path: options.path,
+      mode: options.mode ?? 0,
+    });
+    return { bytesWritten: toBigInt(raw?.bytesWritten) };
+  }
+
+  /**
+   * Unpack a tar, which is not compressed, into a directory of a running World. Needs a daemon
+   * with apiMinor >= 11. After an error, what was unpacked before it stays.
+   */
+  async unpackTar(options: UnpackTarOptions): Promise<UnpackTarResponse> {
+    const raw = await this.upload("UnpackTar", options, options.tarData, {
+      directory: options.directory,
+    });
+    return { entries: toBigInt(raw?.entries), bytes: toBigInt(raw?.bytes) };
+  }
+
+  private async upload(
+    method: "WriteFile" | "UnpackTar",
+    options: Omit<WriteFileOptions, "path" | "data" | "mode">,
+    data: WriteFileOptions["data"],
+    more: Record<string, unknown>,
+  ): Promise<any> {
+    const callOpts: CallOptions = { timeoutMs: options.timeoutMs };
+    await this.needsFiles(callOpts);
+    const header = {
+      worldId: options.worldId,
+      owner: options.owner,
+      fencingToken: { value: fencingToken(options.fencingToken).value.toString() },
+      createParents: options.createParents ?? false,
+      idempotencyKey: encodeIdem(options.idempotencyKey),
+      ...more,
+    };
+    const chunks = iterateChunks(data, options.chunkSize ?? DEFAULT_IMPORT_CHUNK_SIZE);
+    let stream!: grpc.ClientWritableStream<any>;
+    let answered = false;
+    const reply = new Promise<any>((resolve, reject) => {
+      stream = this.worldClient[method](
+        this.grpcCallOptions(callOpts),
+        (err: grpc.ServiceError | null, raw: any) => {
+          answered = true;
+          if (err) reject(fromGrpcError(err));
+          else resolve(raw);
+        },
+      );
+    });
+    // Not unhandled while the data is still being read.
+    const done = reply.then(
+      () => {},
+      () => {},
+    );
+    try {
+      stream.write({ header });
+      for await (const chunk of chunks) {
+        // The daemon may have refused the rest; the reply says why.
+        if (answered) break;
+        if (!stream.write({ data: chunk })) {
+          await Promise.race([new Promise<void>((res) => stream.once("drain", res)), done]);
+        }
+      }
+    } catch (err) {
+      // Not `end`: that would make a whole of what was sent.
+      stream.cancel();
+      throw err;
+    }
+    stream.end();
+    return reply;
+  }
+
+  /**
+   * List a directory of a running World, sorted by the bytes of the names. Needs a daemon with
+   * apiMinor >= 11. The timeout is for all of it.
+   */
+  async listDirectory(req: ListDirectoryRequest, opts?: CallOptions): Promise<DirectoryEntry[]> {
+    await this.needsFiles(opts);
+    const left = this.deadline(opts);
+    const maxEntries = req.maxEntries ?? DEFAULT_MAX_ENTRIES;
+    const entries: DirectoryEntry[] = [];
+    let after = Buffer.alloc(0);
+    for (;;) {
+      const raw = await this.unary<any>(
+        this.worldClient,
+        "ListDirectory",
+        { worldId: req.worldId, owner: req.owner, path: req.path, after },
+        left(),
+      );
+      for (const e of raw.entries) {
+        entries.push({
+          name: e.name,
+          notUtf8: e.notUtf8,
+          kind: e.kind as FileKind,
+          size: toBigInt(e.size),
+          mode: e.mode,
+        });
+      }
+      after = Buffer.from(raw.next);
+      if (entries.length > maxEntries || (after.length && entries.length === maxEntries)) {
+        throw new ForkloomError(`${req.path} has more than maxEntries (${maxEntries}) entries`);
+      }
+      if (!after.length) return entries;
+      if (!raw.entries.length) throw new ForkloomError(`the list of ${req.path} does not go on`);
+    }
   }
 }
 /* eslint-enable @typescript-eslint/no-explicit-any */

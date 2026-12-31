@@ -93,6 +93,27 @@ On the production backend, agentd must also run as root on x86_64 with cgroup v2
 and needs `aos-unpack` next to it (or `--unpack-worker-bin`); otherwise
 `ImportTar` and `ImportOci` fail with `FAILED_PRECONDITION`.
 
+## Files of a world
+
+```python
+client.write_file(world.world_id, "alice", token, "/workspace/data.bin", data, create_parents=True)
+data = client.read_file(world.world_id, "alice", "/workspace/data.bin")
+for entry in client.list_directory(world.world_id, "alice", "/workspace"):
+    print(entry.name, entry.size)
+with open("repo.tar", "rb") as fh:
+    client.unpack_tar(world.world_id, "alice", token, "/workspace", fh)
+```
+
+These need `api_minor` 11 and nothing in the image: neither a shell nor `tar`. Data can be bytes, a
+file or an iterable, up to 256 MiB unless agentd is told otherwise. A written file takes the place of
+the old one at once, or not at all; a tar that fails halfway leaves what was unpacked before. A tar
+must not be compressed, and owners, devices and setuid bits in it are ignored.
+
+Anything in the world may change a file while it is read. `read_file` starts again if it notices, up
+to three times, but cannot notice everything: stop what writes the file first, or take a checkpoint.
+`max_bytes` (64 MiB) and `max_entries` (100,000) are there because the world decides how much it
+sends. A path in `/proc` is refused; use Exec.
+
 ## Disk space
 
 `get_pool_status()` says how much space there is; while `accepts_worlds` is false, new worlds and

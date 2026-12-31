@@ -55,6 +55,15 @@ export enum OutputStreamKind {
   STDERR = "OUTPUT_STREAM_STDERR",
 }
 
+export enum FileKind {
+  /** It was gone before it could be looked at. */
+  UNSPECIFIED = "FILE_KIND_UNSPECIFIED",
+  FILE = "FILE_KIND_FILE",
+  DIRECTORY = "FILE_KIND_DIRECTORY",
+  SYMLINK = "FILE_KIND_SYMLINK",
+  OTHER = "FILE_KIND_OTHER",
+}
+
 export enum ErrorCode {
   UNSPECIFIED = 0,
   WORLD_LOST = 1,
@@ -78,6 +87,8 @@ export enum ErrorCode {
   PREPARED_FRAME_ABORTED = 19,
   INTERNAL = 20,
   SNAPSHOT_INCOMPATIBLE = 21,
+  FILE_NOT_FOUND = 22,
+  FILE_REFUSED = 23,
 }
 
 export interface IdempotencyKey {
@@ -437,6 +448,71 @@ export interface ExecResult {
 export type ExecEvent =
   | { kind: "chunk"; chunk: ExecOutputChunk }
   | { kind: "result"; result: ExecResult };
+
+export interface ReadFileRequest {
+  worldId: string;
+  owner: string;
+  /** Absolute path in the World. */
+  path: string;
+  /** Fail if there is more; by default 64 MiB. */
+  maxBytes?: number;
+}
+
+export interface WriteFileOptions {
+  worldId: string;
+  owner: string;
+  fencingToken: FencingTokenInput;
+  /** Absolute path in the World. */
+  path: string;
+  data: Uint8Array | AsyncIterable<Uint8Array> | Iterable<Uint8Array>;
+  /** Up to 0o777. By default the permissions of the file that is replaced, or 0644. */
+  mode?: number;
+  createParents?: boolean;
+  idempotencyKey?: IdempotencyKey;
+  chunkSize?: number;
+  timeoutMs?: number;
+}
+
+export interface WriteFileResponse {
+  bytesWritten: bigint;
+}
+
+export interface UnpackTarOptions {
+  worldId: string;
+  owner: string;
+  fencingToken: FencingTokenInput;
+  /** Absolute path in the World. */
+  directory: string;
+  /** Not compressed. */
+  tarData: Uint8Array | AsyncIterable<Uint8Array> | Iterable<Uint8Array>;
+  createParents?: boolean;
+  idempotencyKey?: IdempotencyKey;
+  chunkSize?: number;
+  timeoutMs?: number;
+}
+
+export interface UnpackTarResponse {
+  entries: bigint;
+  bytes: bigint;
+}
+
+export interface ListDirectoryRequest {
+  worldId: string;
+  owner: string;
+  /** Absolute path in the World. */
+  path: string;
+  /** Fail if there are more; by default 100 000. */
+  maxEntries?: number;
+}
+
+export interface DirectoryEntry {
+  name: string;
+  /** Some of the name could not be shown. */
+  notUtf8: boolean;
+  kind: FileKind;
+  size: bigint;
+  mode: number;
+}
 
 export interface CheckpointRequest {
   worldId: string;

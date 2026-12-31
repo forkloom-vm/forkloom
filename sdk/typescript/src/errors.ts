@@ -40,6 +40,8 @@ const CODE_TO_NAME: Record<ErrorCode, string> = {
   [ErrorCode.PREPARED_FRAME_ABORTED]: "ERROR_CODE_PREPARED_FRAME_ABORTED",
   [ErrorCode.INTERNAL]: "ERROR_CODE_INTERNAL",
   [ErrorCode.SNAPSHOT_INCOMPATIBLE]: "ERROR_CODE_SNAPSHOT_INCOMPATIBLE",
+  [ErrorCode.FILE_NOT_FOUND]: "ERROR_CODE_FILE_NOT_FOUND",
+  [ErrorCode.FILE_REFUSED]: "ERROR_CODE_FILE_REFUSED",
 };
 
 const NAME_TO_CODE = new Map<string, ErrorCode>();
@@ -305,6 +307,10 @@ export class FrameMarkedForDeletionError extends ForkloomError {}
 export class PreparedFrameAbortedError extends ForkloomError {}
 export class InternalError extends ForkloomError {}
 export class SnapshotIncompatibleError extends ForkloomError {}
+/** A file or directory that is not there, in a World. */
+export class WorldFileNotFoundError extends ForkloomError {}
+/** A file or directory of a World that the World does not let be read or written. */
+export class FileRefusedError extends ForkloomError {}
 
 type ErrorCtor = new (message: string, init?: ForkloomErrorInit) => ForkloomError;
 
@@ -330,6 +336,8 @@ export const ERROR_CODE_CLASSES: Partial<Record<ErrorCode, ErrorCtor>> = {
   [ErrorCode.PREPARED_FRAME_ABORTED]: PreparedFrameAbortedError,
   [ErrorCode.INTERNAL]: InternalError,
   [ErrorCode.SNAPSHOT_INCOMPATIBLE]: SnapshotIncompatibleError,
+  [ErrorCode.FILE_NOT_FOUND]: WorldFileNotFoundError,
+  [ErrorCode.FILE_REFUSED]: FileRefusedError,
 };
 
 /**

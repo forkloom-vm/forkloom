@@ -31,6 +31,8 @@ import {
   WorldLostError,
   WorldNotFoundError,
   WorldStateKind,
+  FileKind,
+  FileRefusedError,
   decodeErrorDetail,
   encodeErrorDetail,
   errorCodeName,
@@ -63,6 +65,10 @@ interface MockState {
   nextError: PendingError | undefined;
   execMidStreamError: PendingError | undefined;
   recordedCalls: string[];
+  readFile?: (req: any) => any;
+  listDirectory?: (req: any) => any;
+  /** The messages of the last upload, if it came to its end. */
+  upload?: any[];
 }
 
 function makeGrpcError(pending: PendingError): grpc.ServiceError {
@@ -289,7 +295,35 @@ function createMockServer(): Promise<{
     },
   });
 
+  const upload = (reply: object) => (call: any, cb: any) => {
+    const msgs: any[] = [];
+    call.on("data", (m: any) => {
+      msgs.push(m);
+      if (m.header?.path !== "/refused") return;
+      call.pause();
+      cb(
+        makeGrpcError({
+          grpcCode: grpc.status.FAILED_PRECONDITION,
+          detail: { code: ErrorCode.FILE_REFUSED, message: "no" },
+          includeBin: true,
+          includeAscii: true,
+        }),
+      );
+    });
+    call.on("end", async () => {
+      // grpc-js reports the end of a cancelled call too, before it says that it was cancelled.
+      await new Promise((res) => setTimeout(res, 20));
+      if (call.cancelled) return;
+      state.upload = msgs;
+      const bytes = msgs.reduce((n, m) => n + (m.data?.length ?? 0), 0);
+      cb(null, { bytesWritten: String(bytes), ...reply });
+    });
+  };
   server.addService(pkg.forkloom.v1.WorldService.service, {
+    ReadFile: (call: any, cb: any) => cb(null, state.readFile!(call.request)),
+    ListDirectory: (call: any, cb: any) => cb(null, state.listDirectory!(call.request)),
+    WriteFile: upload({}),
+    UnpackTar: upload({ entries: "1" }),
     CreateWorld(call: any, cb: any) {
       state.recordedCalls.push("CreateWorld");
       state.lastCreateWorld = call.request;
@@ -820,6 +854,148 @@ describe("@forkloom-vm/sdk", () => {
         reserveBytes: 10n,
         acceptsWorlds: true,
       });
+    } finally {
+      state.apiMinor = 0;
+      client.close();
+    }
+  });
+
+  it("reads files, writes them and lists directories", async () => {
+    const client = await ForkloomClient.connect({ target });
+    const at = { worldId: "w", owner: "alice", path: "/f" };
+    const put = { ...at, fencingToken: 7 };
+    async function* broken() {
+      yield Buffer.from("some");
+      throw new Error("the disk is gone");
+    }
+    try {
+      for (const call of [
+        () => client.readFile(at),
+        () => client.listDirectory(at),
+        () => client.writeFile({ ...put, data: Buffer.alloc(0) }),
+        () => client.unpackTar({ ...put, directory: "/", tarData: Buffer.alloc(0) }),
+      ]) {
+        await assert.rejects(call, /apiMinor >= 11/);
+      }
+      state.apiMinor = 11;
+      await client.negotiateVersion();
+
+      const reply = (data: string, size: string, more: object = {}) => ({
+        data: Buffer.from(data),
+        size,
+        ctimeNs: "1",
+        ...more,
+      });
+      const eof = { eof: true };
+      let offsets: string[] = [];
+      const read = async (replies: object[], maxBytes = 100) => {
+        offsets = [];
+        state.readFile = (req) => {
+          offsets.push(req.offset);
+          // The last one again and again.
+          return replies.length > 1 ? replies.shift() : replies[0];
+        };
+        return (await client.readFile({ ...at, maxBytes })).toString();
+      };
+      assert.equal(await read([reply("ab", "3"), reply("c", "3", eof)]), "abc");
+      assert.deepEqual(offsets, ["0", "2"]);
+      assert.equal(await read([reply("", "0", eof)]), "");
+      // The size of a file of /sys is not that of its contents.
+      assert.equal(await read([reply("on\n", "4096", eof)]), "on\n");
+      // Changed once: read again.
+      for (const changed of [
+        reply("c", "3", { ctimeNs: "2", ...eof }),
+        reply("c", "4", eof),
+        reply("", "3", eof),
+        reply("cd", "3", eof),
+        reply("", "3"),
+      ]) {
+        const second = [
+          reply("xy", "3", { ctimeNs: "2" }),
+          reply("z", "3", { ctimeNs: "2", ...eof }),
+        ];
+        assert.equal(await read([reply("ab", "3"), changed, ...second]), "xyz");
+        assert.deepEqual(offsets, ["0", "2", "0", "2"]);
+      }
+      // What never ends does not go on for ever.
+      await assert.rejects(() => read([reply("ab", "3")]), /changed while it was read/);
+      assert.equal(offsets.length, 6);
+      await assert.rejects(() => read([reply("ab", "4611686018427387904")]), /maxBytes/);
+      assert.deepEqual(offsets, ["0"]);
+      await assert.rejects(() => read([reply("abc", "3", eof)], 2), /maxBytes/);
+      assert.equal(await read([reply("abc", "3", eof)], 3), "abc");
+
+      let [last, size, calls] = [3, 2, [] as string[]];
+      state.listDirectory = (req) => {
+        const n = calls.push(req.after.toString());
+        const entry = { name: String(n), kind: "FILE_KIND_FILE", size: "5", mode: 0o644 };
+        return {
+          entries: Array(size).fill(entry),
+          next: n === last ? Buffer.alloc(0) : Buffer.from(String(n)),
+        };
+      };
+      const list = () => client.listDirectory({ ...at, maxEntries: 6 });
+      const entries = await list();
+      assert.deepEqual(entries.map((e) => e.name), ["1", "1", "2", "2", "3", "3"]);
+      assert.deepEqual(entries[0], {
+        name: "1",
+        notUtf8: false,
+        kind: FileKind.FILE,
+        size: 5n,
+        mode: 0o644,
+      });
+      assert.deepEqual(calls, ["", "1", "2"]);
+      [last, calls] = [0, []];
+      await assert.rejects(list, /maxEntries/);
+      assert.equal(calls.length, 3);
+      size = 0;
+      await assert.rejects(list, /does not go on/);
+
+      const data = [Buffer.from("abc"), Buffer.alloc(0)];
+      const r = await client.writeFile({ ...put, data, mode: 0o600, createParents: true, chunkSize: 2 });
+      assert.equal(r.bytesWritten, 3n);
+      const [first, ...rest] = state.upload!;
+      assert.deepEqual(
+        { ...first.header, fencingToken: { ...first.header.fencingToken } },
+        {
+          worldId: "w",
+          owner: "alice",
+          fencingToken: { value: "7" },
+          path: "/f",
+          mode: 0o600,
+          createParents: true,
+          idempotencyKey: null,
+        },
+      );
+      assert.deepEqual(rest.map((m) => m.data.toString()), ["ab", "c"]);
+      const tar = { ...put, directory: "/d", tarData: Buffer.from("tar") };
+      assert.deepEqual(await client.unpackTar(tar), { entries: 1n, bytes: 0n });
+      assert.equal(state.upload!.length, 2);
+
+      // Data that cannot be read does not end the upload.
+      for (const call of [
+        () => client.writeFile({ ...put, data: broken() }),
+        () => client.unpackTar({ ...tar, tarData: broken() }),
+      ]) {
+        state.upload = undefined;
+        await assert.rejects(call, /the disk is gone/);
+        await new Promise((res) => setTimeout(res, 50));
+        assert.equal(state.upload, undefined);
+      }
+      // One that is refused does not wait for its data.
+      let closed = false;
+      async function* endless() {
+        try {
+          for (;;) yield Buffer.alloc(64 * 1024);
+        } finally {
+          closed = true;
+        }
+      }
+      await assert.rejects(
+        () => client.writeFile({ ...put, path: "/refused", data: endless() }),
+        FileRefusedError,
+      );
+      assert.ok(closed);
     } finally {
       state.apiMinor = 0;
       client.close();

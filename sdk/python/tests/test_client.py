@@ -8,7 +8,7 @@ import tempfile
 from concurrent import futures
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterator
+from typing import Callable, Iterator
 
 import grpc
 import pytest
@@ -25,6 +25,7 @@ from forkloom_vm import (
     EgressRoute,
     ErrorCode,
     FencedOutError,
+    FileRefusedError,
     ForkloomClient,
     ForkloomError,
     FrameDurability,
@@ -40,6 +41,7 @@ from forkloom_vm import (
     TlsRoute,
     UnsafePatchError,
     VersionSkewError,
+    WorldFileNotFoundError,
     WorldLostError,
     WorldNotFoundError,
     WorldStateKind,
@@ -87,6 +89,10 @@ class MockState:
     next_error: tuple[grpc.StatusCode, pb.ErrorDetail, bool, bool] | None = None
     exec_stream_error_after_first_chunk: tuple[grpc.StatusCode, pb.ErrorDetail] | None = None
     recorded_calls: list[str] = field(default_factory=list)
+    read_file: Callable[[pb.ReadFileRequest], pb.ReadFileResponse] | None = None
+    list_directory: Callable[[pb.ListDirectoryRequest], pb.ListDirectoryResponse] | None = None
+    #: The messages of the last upload, if it came to its end.
+    upload: list[object] | None = None
 
 
 class MockAgentd(
@@ -136,6 +142,32 @@ class MockAgentd(
             fencing_token=pb.FencingToken(value=1),
             origin_epoch=self.state.daemon_epoch,
         )
+
+    # Files
+    def ReadFile(
+        self, request: pb.ReadFileRequest, context: grpc.ServicerContext
+    ) -> pb.ReadFileResponse:
+        self._maybe_fail(context)
+        assert self.state.read_file is not None
+        return self.state.read_file(request)
+
+    def ListDirectory(
+        self, request: pb.ListDirectoryRequest, context: grpc.ServicerContext
+    ) -> pb.ListDirectoryResponse:
+        assert self.state.list_directory is not None
+        return self.state.list_directory(request)
+
+    def WriteFile(
+        self, request_iterator: Iterator[pb.WriteFileRequest], context: grpc.ServicerContext
+    ) -> pb.WriteFileResponse:
+        self.state.upload = list(request_iterator)
+        return pb.WriteFileResponse(bytes_written=sum(len(m.data) for m in self.state.upload))
+
+    def UnpackTar(
+        self, request_iterator: Iterator[pb.UnpackTarRequest], context: grpc.ServicerContext
+    ) -> pb.UnpackTarResponse:
+        self.state.upload = list(request_iterator)
+        return pb.UnpackTarResponse(entries=1)
 
     # SystemService
     def NegotiateVersion(
@@ -907,3 +939,146 @@ def test_ascii_only_fallback_and_streaming_exec_error(
         assert received == [b"hello "]
         assert stream_exc.value.origin_epoch == 7
         assert stream_exc.value.lost_in_epoch == 8
+
+
+def _reply(data: bytes, size: int, *, ctime: int = 1, eof: bool = False) -> pb.ReadFileResponse:
+    return pb.ReadFileResponse(data=data, size=size, ctime_ns=ctime, eof=eof)
+
+
+def test_files_need_a_daemon_that_knows_them(mock_server: tuple[str, MockState]) -> None:
+    target, state = mock_server
+    state.api_minor = 10
+    with ForkloomClient.connect(target) as client:
+        for call in (
+            lambda: client.read_file("w", "alice", "/f"),
+            lambda: client.write_file("w", "alice", 1, "/f", b""),
+            lambda: client.list_directory("w", "alice", "/"),
+            lambda: client.unpack_tar("w", "alice", 1, "/", b""),
+        ):
+            with pytest.raises(ForkloomError, match="api_minor >= 11"):
+                call()
+
+
+def test_read_file_puts_the_pieces_of_one_file_together(
+    mock_server: tuple[str, MockState],
+) -> None:
+    target, state = mock_server
+    state.api_minor = 11
+    replies: list[pb.ReadFileResponse] = []
+    offsets: list[int] = []
+
+    def next_reply(req: pb.ReadFileRequest) -> pb.ReadFileResponse:
+        offsets.append(req.offset)
+        # The last one again and again.
+        return replies.pop(0) if len(replies) > 1 else replies[0]
+
+    state.read_file = next_reply
+    with ForkloomClient.connect(target) as client:
+
+        def read(*rs: pb.ReadFileResponse, max_bytes: int = 100) -> bytes:
+            replies[:] = rs
+            offsets.clear()
+            return client.read_file("w", "alice", "/f", max_bytes=max_bytes)
+
+        assert read(_reply(b"ab", 3), _reply(b"c", 3, eof=True)) == b"abc"
+        assert offsets == [0, 2]
+        assert read(_reply(b"", 0, eof=True)) == b""
+        # The size of a file of /sys is not that of its contents.
+        assert read(_reply(b"on\n", 4096, eof=True)) == b"on\n"
+        # Changed once: read again.
+        new = [_reply(b"xy", 3, ctime=2), _reply(b"z", 3, ctime=2, eof=True)]
+        for changed in (
+            _reply(b"c", 3, ctime=2, eof=True),
+            _reply(b"c", 4, eof=True),
+            _reply(b"", 3, eof=True),
+            _reply(b"cd", 3, eof=True),
+            _reply(b"", 3),
+        ):
+            assert read(_reply(b"ab", 3), changed, *new) == b"xyz"
+            assert offsets == [0, 2, 0, 2]
+        # What never ends does not go on for ever.
+        with pytest.raises(ForkloomError, match="changed while it was read"):
+            read(_reply(b"ab", 3))
+        assert len(offsets) == 6
+        with pytest.raises(ForkloomError, match="max_bytes"):
+            read(_reply(b"ab", 1 << 62))
+        assert offsets == [0]
+        with pytest.raises(ForkloomError, match="max_bytes"):
+            read(_reply(b"abc", 3, eof=True), max_bytes=2)
+        assert read(_reply(b"abc", 3, eof=True), max_bytes=3) == b"abc"
+
+        for code, grpc_code, cls in (
+            (ErrorCode.ERROR_CODE_FILE_NOT_FOUND, grpc.StatusCode.NOT_FOUND, WorldFileNotFoundError),
+            (ErrorCode.ERROR_CODE_FILE_REFUSED, grpc.StatusCode.FAILED_PRECONDITION, FileRefusedError),
+        ):
+            state.next_error = (grpc_code, pb.ErrorDetail(code=code, message="no"), True, True)
+            with pytest.raises(cls):
+                client.read_file("w", "alice", "/f")
+
+
+def test_list_directory_reads_every_page_but_not_for_ever(
+    mock_server: tuple[str, MockState],
+) -> None:
+    target, state = mock_server
+    state.api_minor = 11
+    calls: list[bytes] = []
+
+    def page(req: pb.ListDirectoryRequest) -> pb.ListDirectoryResponse:
+        calls.append(req.after)
+        n = len(calls)
+        more = b"" if n == last else b"%d" % n
+        entries = [pb.DirectoryEntry(name=str(n))] * size
+        return pb.ListDirectoryResponse(entries=entries, next=more)
+
+    state.list_directory = page
+    with ForkloomClient.connect(target) as client:
+        last, size = 3, 2
+        names = [e.name for e in client.list_directory("w", "alice", "/", max_entries=6)]
+        assert names == ["1", "1", "2", "2", "3", "3"]
+        assert calls == [b"", b"1", b"2"]
+        last = 0
+        calls.clear()
+        with pytest.raises(ForkloomError, match="max_entries"):
+            client.list_directory("w", "alice", "/", max_entries=6)
+        assert len(calls) == 3
+        size = 0
+        with pytest.raises(ForkloomError, match="does not go on"):
+            client.list_directory("w", "alice", "/")
+
+
+def test_an_upload_whose_data_cannot_be_read_does_not_end(
+    mock_server: tuple[str, MockState],
+) -> None:
+    target, state = mock_server
+    state.api_minor = 11
+
+    def broken() -> Iterator[bytes]:
+        yield b"some"
+        raise OSError("the disk is gone")
+
+    with ForkloomClient.connect(target) as client:
+        r = client.write_file(
+            "w", "alice", 7, "/f", io.BytesIO(b"abc"), mode=0o600, create_parents=True, chunk_size=2
+        )
+        assert r.bytes_written == 3
+        assert state.upload == [
+            pb.WriteFileRequest(
+                header=pb.WriteFileHeader(
+                    world_id="w",
+                    owner="alice",
+                    fencing_token=pb.FencingToken(value=7),
+                    path="/f",
+                    mode=0o600,
+                    create_parents=True,
+                )
+            ),
+            pb.WriteFileRequest(data=b"ab"),
+            pb.WriteFileRequest(data=b"c"),
+        ]
+        assert client.unpack_tar("w", "alice", 7, "/d", b"tar").entries == 1
+        assert state.upload is not None and len(state.upload) == 2
+        for upload in (client.write_file, client.unpack_tar):
+            state.upload = None
+            with pytest.raises(OSError, match="the disk is gone"):
+                upload("w", "alice", 7, "/f", broken())
+            assert state.upload is None

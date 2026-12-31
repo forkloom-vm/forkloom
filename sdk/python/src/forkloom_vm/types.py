@@ -35,6 +35,7 @@ TcpRoute = pb.TcpRoute
 TlsRoute = pb.TlsRoute
 OutputStreamKind = pb.OutputStreamKind
 ErrorCode = pb.ErrorCode
+FileKind = pb.FileKind
 
 _URI_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
 _HOST_PORT_RE = re.compile(r"^(?:\[[^\]]+\]|[a-zA-Z0-9.-]+):\d+$")

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import {
   closeSync,
@@ -348,6 +348,25 @@ describe("TypeScript SDK Live agentd E2E", { skip: !isLiveE2e || !isLinux }, () 
       });
       assert.equal(execRes.exitCode, 0);
       assert.match(Buffer.from(execRes.stdout.head).toString("utf8"), /ts-mutation-ok/);
+
+      // Files in and out.
+      const at = { worldId: wid, owner: "ts-live", path: "/workspace/a/big" };
+      const put = { ...at, fencingToken: tok, createParents: true };
+      const big = randomBytes(20_000_000);
+      const { bytesWritten } = await client.writeFile({ ...put, data: big });
+      assert.equal(bytesWritten, 20_000_000n);
+      assert.ok(big.equals(await client.readFile(at)));
+      async function* broken() {
+        yield Buffer.from("half");
+        throw new Error("the disk is gone");
+      }
+      await assert.rejects(() => client.writeFile({ ...put, data: broken() }), /the disk is gone/);
+      assert.ok(big.equals(await client.readFile(at)));
+      const listed = await client.listDirectory({ ...at, path: "/workspace/a" });
+      assert.deepEqual(listed.map((e) => e.name), ["big"]);
+      // ExportPatch, below, has no room for it.
+      const rm = { ...at, fencingToken: tok, argv: ["/bin/busybox", "rm", "-r", "/workspace/a"] };
+      assert.equal((await client.execCollect(rm)).exitCode, 0);
 
       // 4. checkpoint
       const ckpt = await client.checkpoint({

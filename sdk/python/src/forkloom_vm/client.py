@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from typing import BinaryIO
 
@@ -28,6 +29,10 @@ from .types import (
 TarPayload = bytes | bytearray | memoryview | BinaryIO | Iterable[bytes]
 
 DEFAULT_IMPORT_CHUNK_SIZE: int = 64 * 1024
+#: What `read_file` takes in at most, and `list_directory`. The World decides how much there is.
+DEFAULT_MAX_READ_BYTES: int = 64 * 1024 * 1024
+DEFAULT_MAX_ENTRIES: int = 100_000
+READ_ATTEMPTS = 3
 
 
 def _iter_tar_chunks(payload: TarPayload, chunk_size: int) -> Iterator[bytes]:
@@ -517,7 +522,7 @@ class ForkloomClient:
             raise decode_grpc_error(exc) from exc
 
     # =========================================================================
-    # WorldService (7 RPCs)
+    # WorldService (11 RPCs)
     # =========================================================================
 
     def create_world(
@@ -779,3 +784,182 @@ class ForkloomClient:
             )
         except grpc.RpcError as exc:
             raise decode_grpc_error(exc) from exc
+
+    def _needs_files(self, timeout: float | None) -> None:
+        self._ensure_negotiated(timeout=timeout)
+        if self._server_info is None or self._server_info.api_minor < 11:
+            raise ForkloomError("files of a World require a daemon with api_minor >= 11")
+
+    def _deadline(self, timeout: float | None) -> Callable[[], float | None]:
+        """What is left of the timeout of an operation that takes several calls."""
+        total = self._effective_timeout(timeout)
+        if total is None:
+            return lambda: None
+        end = time.monotonic() + total
+        return lambda: max(end - time.monotonic(), 0.0)
+
+    def read_file(
+        self,
+        world_id: str,
+        owner: str,
+        path: str,
+        *,
+        max_bytes: int = DEFAULT_MAX_READ_BYTES,
+        timeout: float | None = None,
+    ) -> bytes:
+        """Read a file of a running World (`WorldService.ReadFile`). Needs api_minor >= 11.
+
+        A file of more than 512 KiB comes in several calls. If it changes meanwhile, it is read
+        again, up to three times. Some changes cannot be seen: for contents that are sure to
+        belong together, stop what writes the file first. ``timeout`` is for all of it.
+        """
+        self._needs_files(timeout)
+        left = self._deadline(timeout)
+        for _ in range(READ_ATTEMPTS):
+            parts: list[bytes] = []
+            got = 0
+            first: pb.ReadFileResponse | None = None
+            while True:
+                req = pb.ReadFileRequest(world_id=world_id, owner=owner, path=path, offset=got)
+                try:
+                    r = self._worlds.ReadFile(req, timeout=left())
+                except grpc.RpcError as exc:
+                    raise decode_grpc_error(exc) from exc
+                # A file of /sys, for example, does not know its size; one piece is the whole.
+                whole = first is None and r.eof
+                if first is None:
+                    first = r
+                parts.append(r.data)
+                got += len(r.data)
+                if got > max_bytes or (first.size > max_bytes and not whole):
+                    raise ForkloomError(f"{path!r} has more than max_bytes ({max_bytes}) bytes")
+                if whole:
+                    return r.data
+                same = (r.size, r.ctime_ns) == (first.size, first.ctime_ns)
+                if not same or got > first.size or not (r.data or r.eof):
+                    break
+                if r.eof:
+                    if got == first.size:
+                        return b"".join(parts)
+                    break
+        raise ForkloomError(f"{path!r} changed while it was read, {READ_ATTEMPTS} times")
+
+    def write_file(
+        self,
+        world_id: str,
+        owner: str,
+        fencing_token: FencingTokenInput,
+        path: str,
+        data: TarPayload,
+        *,
+        mode: int = 0,
+        create_parents: bool = False,
+        idempotency_key: pb.IdempotencyKey | None = None,
+        chunk_size: int = DEFAULT_IMPORT_CHUNK_SIZE,
+        timeout: float | None = None,
+    ) -> pb.WriteFileResponse:
+        """Write a file of a running World (`WorldService.WriteFile`). Needs api_minor >= 11.
+
+        The new file takes the place of an old one at once, or not at all. ``mode`` 0 keeps the
+        permissions of the old one; a new one gets 0644.
+        """
+        self._needs_files(timeout)
+        header = pb.WriteFileHeader(
+            world_id=world_id,
+            owner=owner,
+            fencing_token=make_fencing_token(fencing_token),
+            path=path,
+            mode=mode,
+            create_parents=create_parents,
+            idempotency_key=idempotency_key,
+        )
+        return self._upload(
+            self._worlds.WriteFile,
+            pb.WriteFileRequest(header=header),
+            (pb.WriteFileRequest(data=c) for c in _iter_tar_chunks(data, chunk_size)),
+            timeout,
+        )
+
+    def unpack_tar(
+        self,
+        world_id: str,
+        owner: str,
+        fencing_token: FencingTokenInput,
+        directory: str,
+        tar_data: TarPayload,
+        *,
+        create_parents: bool = False,
+        idempotency_key: pb.IdempotencyKey | None = None,
+        chunk_size: int = DEFAULT_IMPORT_CHUNK_SIZE,
+        timeout: float | None = None,
+    ) -> pb.UnpackTarResponse:
+        """Unpack a tar, which is not compressed, into a directory of a running World
+        (`WorldService.UnpackTar`). Needs api_minor >= 11.
+
+        After an error, what was unpacked before it stays.
+        """
+        self._needs_files(timeout)
+        header = pb.UnpackTarHeader(
+            world_id=world_id,
+            owner=owner,
+            fencing_token=make_fencing_token(fencing_token),
+            directory=directory,
+            create_parents=create_parents,
+            idempotency_key=idempotency_key,
+        )
+        return self._upload(
+            self._worlds.UnpackTar,
+            pb.UnpackTarRequest(header=header),
+            (pb.UnpackTarRequest(data=c) for c in _iter_tar_chunks(tar_data, chunk_size)),
+            timeout,
+        )
+
+    def _upload(self, call, header, pieces, timeout):  # type: ignore[no-untyped-def]
+        # grpc cancels the call if reading the data fails, and does not say why.
+        failed: list[Exception] = []
+
+        def _request_stream():  # type: ignore[no-untyped-def]
+            yield header
+            try:
+                yield from pieces
+            except Exception as exc:
+                failed.append(exc)
+                raise
+
+        try:
+            return call(_request_stream(), timeout=self._effective_timeout(timeout))
+        except grpc.RpcError as exc:
+            if failed:
+                raise failed[0] from exc
+            raise decode_grpc_error(exc) from exc
+
+    def list_directory(
+        self,
+        world_id: str,
+        owner: str,
+        path: str,
+        *,
+        max_entries: int = DEFAULT_MAX_ENTRIES,
+        timeout: float | None = None,
+    ) -> list[pb.DirectoryEntry]:
+        """List a directory of a running World (`WorldService.ListDirectory`), sorted by the
+        bytes of the names. Needs api_minor >= 11. ``timeout`` is for all of it.
+        """
+        self._needs_files(timeout)
+        left = self._deadline(timeout)
+        entries: list[pb.DirectoryEntry] = []
+        after = b""
+        while True:
+            req = pb.ListDirectoryRequest(world_id=world_id, owner=owner, path=path, after=after)
+            try:
+                r = self._worlds.ListDirectory(req, timeout=left())
+            except grpc.RpcError as exc:
+                raise decode_grpc_error(exc) from exc
+            entries.extend(r.entries)
+            after = r.next
+            if len(entries) > max_entries or (after and len(entries) == max_entries):
+                raise ForkloomError(f"{path!r} has more than max_entries ({max_entries}) entries")
+            if not after:
+                return entries
+            if not r.entries:
+                raise ForkloomError(f"the list of {path!r} does not go on")

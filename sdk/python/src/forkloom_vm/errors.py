@@ -194,6 +194,18 @@ class SnapshotIncompatibleError(ForkloomError):
     error_code = pb.ERROR_CODE_SNAPSHOT_INCOMPATIBLE
 
 
+class WorldFileNotFoundError(ForkloomError):
+    """A file or directory that is not there, in a World."""
+
+    error_code = pb.ERROR_CODE_FILE_NOT_FOUND
+
+
+class FileRefusedError(ForkloomError):
+    """A file or directory of a World that the World does not let be read or written."""
+
+    error_code = pb.ERROR_CODE_FILE_REFUSED
+
+
 ERROR_CODE_CLASSES: dict[int, type[ForkloomError]] = {
     pb.ERROR_CODE_WORLD_LOST: WorldLostError,
     pb.ERROR_CODE_OUTCOME_UNKNOWN: OutcomeUnknownError,
@@ -216,6 +228,8 @@ ERROR_CODE_CLASSES: dict[int, type[ForkloomError]] = {
     pb.ERROR_CODE_PREPARED_FRAME_ABORTED: PreparedFrameAbortedError,
     pb.ERROR_CODE_INTERNAL: InternalError,
     pb.ERROR_CODE_SNAPSHOT_INCOMPATIBLE: SnapshotIncompatibleError,
+    pb.ERROR_CODE_FILE_NOT_FOUND: WorldFileNotFoundError,
+    pb.ERROR_CODE_FILE_REFUSED: FileRefusedError,
 }
 
 

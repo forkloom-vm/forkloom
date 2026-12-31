@@ -117,6 +117,33 @@ On the production backend, agentd must also run as root on x86_64 with cgroup v2
 and needs `aos-unpack` next to it (or `--unpack-worker-bin`); otherwise
 `ImportTar` and `ImportOci` fail with `FAILED_PRECONDITION`.
 
+## Files of a world
+
+```typescript
+const at = { worldId: world.worldId, owner: "alice", path: "/workspace/data.bin" };
+await client.writeFile({ ...at, fencingToken: world.fencingToken, data, createParents: true });
+const back = await client.readFile(at);
+const entries = await client.listDirectory({ ...at, path: "/workspace" });
+await client.unpackTar({
+  worldId: world.worldId,
+  owner: "alice",
+  fencingToken: world.fencingToken,
+  directory: "/workspace",
+  tarData: createReadStream("repo.tar"),
+});
+```
+
+These need `apiMinor` 11 and nothing in the image: neither a shell nor `tar`. Data can be a
+`Uint8Array` or an iterable of them, such as a read stream, up to 256 MiB unless agentd is told
+otherwise. A written file takes the place of the old one at once, or not at all; a tar that fails
+halfway leaves what was unpacked before. A tar must not be compressed, and owners, devices and setuid
+bits in it are ignored.
+
+Anything in the world may change a file while it is read. `readFile` starts again if it notices, up
+to three times, but cannot notice everything: stop what writes the file first, or take a checkpoint.
+`maxBytes` (64 MiB) and `maxEntries` (100,000) are there because the world decides how much it sends.
+A path in `/proc` is refused; use Exec.
+
 ## Disk space
 
 `getPoolStatus()` says how much space there is; while `acceptsWorlds` is false, new worlds and

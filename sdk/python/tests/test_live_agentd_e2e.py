@@ -313,6 +313,26 @@ def test_live_agentd_parallel_cold_fork_swe_bench() -> None:
         base_fid = imp_resp.frame.frame_id
         assert imp_resp.frame.disk_clean is True
 
+        # Files in and out.
+        cw = client.create_world("swe-bench", base_fid, lease_ttl_ms=300_000).world
+        ids = (cw.world_id, "swe-bench")
+        big = os.urandom(20_000_000)
+        written = client.write_file(*ids, cw.fencing_token, "/workspace/a/big", big, create_parents=True)
+        assert written.bytes_written == len(big)
+        assert client.read_file(*ids, "/workspace/a/big") == big
+
+        def broken() -> Iterator[bytes]:
+            yield b"half"
+            raise OSError("the disk is gone")
+
+        with pytest.raises(OSError, match="the disk is gone"):
+            client.write_file(*ids, cw.fencing_token, "/workspace/a/big", broken())
+        assert client.read_file(*ids, "/workspace/a/big") == big
+        assert [e.name for e in client.list_directory(*ids, "/workspace/a")] == ["big"]
+        assert client.unpack_tar(*ids, cw.fencing_token, "/srv", tar_data, create_parents=True).entries
+        assert client.read_file(*ids, "/srv/bin/busybox") == client.read_file(*ids, "/bin/busybox")
+        client.destroy_world(*ids, cw.fencing_token)
+
         # 2. Spawn 4 concurrent worlds (SWE-bench parallel sampling)
         num_branches = 4
         owner = "swe-bench"
