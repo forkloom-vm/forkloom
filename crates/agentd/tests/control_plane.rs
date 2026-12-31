@@ -2371,7 +2371,7 @@ async fn materialize_block_rejects_a_size_whose_byte_count_overflows() {
 /// `MaterializeBlock` (and covers `ImportOci`, which was added under 1); 4 is `Volatile`
 /// checkpoints of Firecracker worlds (R-016 design §十).
 #[tokio::test]
-async fn negotiate_version_reports_api_1_9() {
+async fn negotiate_version_reports_the_api_version() {
     let env = TestEnv::new("api-minor");
     let svc = env.boot_service();
     let resp = svc
@@ -2379,7 +2379,7 @@ async fn negotiate_version_reports_api_1_9() {
         .await
         .unwrap()
         .into_inner();
-    assert_eq!((resp.api_major, resp.api_minor), (1, 10));
+    assert_eq!((resp.api_major, resp.api_minor), (1, 11));
 }
 
 // ---- Firecracker worlds on the dev backend (R-012 §4.1, §4.5, C9) ----
