@@ -34,7 +34,8 @@ pub enum StoreError {
     #[error(
         "pool root {path}: nothing limits the space of a world there, so that a single one can fill \
          the pool. On XFS mount it with the option prjquota; ext4 also has to be made with `mkfs.ext4 \
-         -O quota,project -E quotatype=prjquota`. --allow-unlimited-disk accepts it for a trial"
+         -O quota,project -E quotatype=prjquota`. Both \
+         take Linux 5.14. --allow-unlimited-disk accepts it for a trial"
     )]
     NoDiskLimits {
         /// Pool path.

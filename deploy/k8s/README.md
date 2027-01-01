@@ -94,7 +94,7 @@ What is different there:
 - `agentd` keeps 448 MiB more of the container's memory: 128 MiB for each of these copies, 128 MiB to merge layers, and 64 MiB to delete files.
 - Frames are made of layers: one more for each checkpoint of a checkpoint, up to 64. The first world made of a frame with 64 has to wait until they are merged into one, which takes as long as copying everything in the frame, at most ten minutes, and needs the space for that. A client that gives up earlier can ask again: the merge goes on without it. Nobody else waits, except for another merge.
 - Deleting a frame gives back only the space of layers that no other frame or world has, and a little later: a parent whose children are still there gives back nothing.
-- ext4 has room for a fixed number of files, by default one for every 16 KiB, and needs `mkfs.ext4 -O quota,project -E quotatype=prjquota`. Some kernels, such as those of Ubuntu's cloud images, cannot mount that. Prefer XFS.
+- ext4 has room for a fixed number of files, by default one for every 16 KiB, and needs `mkfs.ext4 -O quota,project -E quotatype=prjquota`. Ubuntu's cloud images cannot mount that (`No such process`) without the package `linux-modules-extra-$(uname -r)`. Prefer XFS.
 - A pool stays what it is. To change to or from Btrfs, begin with an empty one, and an empty `/var/lib/forkloom/meta`.
 
 ### How much disk space
@@ -291,7 +291,7 @@ kubectl -n forkloom-system delete pod -l app.kubernetes.io/name=forkloom-agentd 
 | `agentd` Pod waits, `FailedMount ... oom-policy` | The node lacks `50-forkloom.conf` |
 | `agentd` Pod waits, `FailedMount ... pool` | The node lacks `/var/lib/forkloom/pool` |
 | `agentd` ends with `has to be on Btrfs, XFS or ext4`, `autodefrag` or `qgroups` in the message | The pool is on another file system, or a Btrfs pool has one of these |
-| `agentd` ends with `--allow-unlimited-disk accepts it for a trial` | The pool on XFS or ext4 is mounted without `prjquota`: [see above](#a-pool-without-btrfs) |
+| `agentd` ends with `--allow-unlimited-disk accepts it for a trial` | The pool on XFS or ext4 is mounted without `prjquota`, or Linux is older than 5.14: [see above](#a-pool-without-btrfs) |
 | `the pool is full` | Less is free than [the pool keeps](#how-much-disk-space): delete frames or worlds, or make it larger |
 | In a world, `No space left on device` or `Disk quota exceeded` | The world has reached its limit, or the pool is full: `aos pool` |
 | `merging them into one took longer than` | A frame with 64 layers on XFS or ext4: [see above](#a-pool-without-btrfs) |
