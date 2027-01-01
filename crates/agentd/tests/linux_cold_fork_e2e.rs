@@ -588,8 +588,10 @@ fn wait_until(what: &str, secs: u64, mut cond: impl FnMut() -> bool) {
 /// A number of a cgroup's `memory.stat`. Linux before 5.18 says what `kernel` is made of, not its sum.
 fn stat_of(stat: &str, name: &str) -> u64 {
     let find = |name: &str| {
-        let line = stat.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix(' '));
-        line.map(|n| n.parse::<u64>().unwrap())
+        let mut lines = stat.lines().filter_map(|l| l.split_once(' '));
+        lines
+            .find(|l| l.0 == name)
+            .map(|l| l.1.parse::<u64>().unwrap())
     };
     let parts = ["kernel_stack", "pagetables", "percpu", "slab"];
     match find(name) {

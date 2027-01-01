@@ -32,7 +32,7 @@ fn unique_test_dir(prefix: &str) -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let dir = PathBuf::from("/tmp").join(format!(
+    let dir = std::env::temp_dir().join(format!(
         "aos-sandbox-{prefix}-{}-{nanos}",
         std::process::id()
     ));
