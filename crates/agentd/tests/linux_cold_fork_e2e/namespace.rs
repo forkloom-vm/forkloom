@@ -813,8 +813,9 @@ fn live_namespace_connections_take_no_more_of_agentds_memory_than_was_promised()
     let w = rig.create_with(&base, &[http], &[format!("raw.test:{}", raw.port)]);
     // First as many as there may be that have ended, but whose last bytes nobody reads. Then every
     // connection is read fast, which would make the kernel give it large buffers, and then not at
-    // all, and the upstream does not read either. The client's own buffer for an HTTP answer stays
-    // small: such an answer has an end, and buffers that take all of it would never be full.
+    // all, and the upstream does not read either. The client's own buffers stay small: some kernels
+    // give them more than the world has, and an HTTP answer has an end, so buffers that take all of
+    // it would never be full.
     let code = format!(
         "h = hello('raw.test')\n\
          def take(s, n):\n    while n > 0:\n        got = len(s.recv(min(n, 1 << 20)))\n        assert got, 'closed'\n        n -= got\n\
@@ -824,7 +825,7 @@ fn live_namespace_connections_take_no_more_of_agentds_memory_than_was_promised()
          keep = [dial('raw.test', {port}, h + b's') for _ in range(64)]\n\
          ask = b'POST /{api}/stuck HTTP/1.1\\r\\nHost: x\\r\\nContent-Length: 500000\\r\\n\\r\\n'\n\
          keep += [dial('127.0.0.1', 19080, ask + bytes(500000)) for _ in range(64)]\n\
-         for s in keep[64:]: s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 18)\n\
+         for s in keep: s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 18)\n\
          for s in keep: take(s, 4 << 20)\n\
          for s in keep: s.settimeout(.05)\n\
          for s in keep:\n    try:\n        while True: s.send(bytes(1 << 16))\n    except TimeoutError: pass\n\

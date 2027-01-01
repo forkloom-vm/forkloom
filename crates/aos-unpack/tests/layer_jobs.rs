@@ -458,8 +458,13 @@ fn a_copy_is_the_same_down_to_the_last_attribute() {
     }
     assert_eq!(copied.len(), before.len());
     let mut after = entries(&src);
-    for entry in after.values_mut() {
-        entry.xattrs.remove(&b"security.selinux\0"[..]);
+    // With SELinux the kernel had given each file a label before.
+    for (path, entry) in &mut after {
+        let name = &b"security.selinux\0"[..];
+        entry.xattrs.remove(name);
+        if let Some(label) = before[path].xattrs.get(name) {
+            entry.xattrs.insert(name.to_vec(), label.clone());
+        }
     }
     assert!(after == before);
     for path in ["sparse", "hole"] {
