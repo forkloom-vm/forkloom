@@ -66,6 +66,7 @@ pub mod nr {
     pub const IOCTL: u32 = 16;
     pub const CLONE: u32 = 56;
     pub const PTRACE: u32 = 101;
+    pub const SYSLOG: u32 = 103;
     pub const SETPRIORITY: u32 = 141;
     pub const SCHED_SETPARAM: u32 = 142;
     pub const SCHED_SETSCHEDULER: u32 = 144;
@@ -121,6 +122,8 @@ pub const BLOCKED_EPERM_SYSCALLS: &[u32] = &[
     nr::ADD_KEY,
     nr::REQUEST_KEY,
     nr::KEYCTL,
+    // The log is the whole host's, and many distributions let anyone read it.
+    nr::SYSLOG,
 ];
 
 /// `setpriority(2)` `which` value for a single process.

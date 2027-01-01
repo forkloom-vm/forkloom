@@ -148,9 +148,13 @@ int main(int argc, char **argv) {
     errno = 0;
     long rc_key = syscall(SYS_keyctl, 0, -4, 0);
     int err_key = errno;
-    printf("prlimit1=%ld:%d prlimit0=%ld:%d prio1=%d:%d prio0=%d:%d aff1=%d:%d ioprio1=%ld:%d keyctl=%ld:%d\n",
+    /* SYSLOG_ACTION_SIZE_BUFFER, which anyone may ask for where kernel.dmesg_restrict is 0. */
+    errno = 0;
+    long rc_log = syscall(SYS_syslog, 10, NULL, 0);
+    int err_log = errno;
+    printf("prlimit1=%ld:%d prlimit0=%ld:%d prio1=%d:%d prio0=%d:%d aff1=%d:%d ioprio1=%ld:%d keyctl=%ld:%d syslog=%ld:%d\n",
            rc_prl1, err_prl1, rc_prl0, err_prl0, rc_prio1, err_prio1, rc_prio0, err_prio0,
-           rc_aff1, err_aff1, rc_io1, err_io1, rc_key, err_key);
+           rc_aff1, err_aff1, rc_io1, err_io1, rc_key, err_key, rc_log, err_log);
     return 0;
 }
 "#;
@@ -345,7 +349,8 @@ fn live_linux_namespace_driver_hardening_and_cgroup_kill() {
         "prio0=0:0 ",
         "aff1=-1:1 ",
         "ioprio1=-1:1 ",
-        "keyctl=-1:1\n",
+        "keyctl=-1:1 ",
+        "syslog=-1:1\n",
     ] {
         assert!(probe_out.contains(expect), "expected {expect:?} in: {probe_out}");
     }
