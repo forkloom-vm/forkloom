@@ -26,7 +26,12 @@ pub const SHARED_MULTI_TENANT_CDN_SUFFIXES: &[&str] = &[
     "azureedge.net",
     "azurewebsites.net",
     "blob.core.windows.net",
+    "blob.core.chinacloudapi.cn",
     "amazonaws.com",
+    "amazonaws.com.cn",
+    "myqcloud.com",
+    "tencentcos.cn",
+    "bcebos.com",
     "herokuapp.com",
     "vercel.app",
     "netlify.app",
@@ -40,8 +45,17 @@ pub const SHARED_MULTI_TENANT_CDN_SUFFIXES: &[&str] = &[
     "unpkg.com",
 ];
 
+/// Clouds whose object storage has a name with the region in it, next to services of their own, such
+/// as `oss-cn-hangzhou.aliyuncs.com`: the domain, and the label that the storage has. What follows
+/// a `-` in that label does not matter.
+const SHARED_STORAGE: [(&str, &str); 3] = [
+    ("aliyuncs.com", "oss"),
+    ("myhuaweicloud.com", "obs"),
+    ("volces.com", "tos"),
+];
+
 /// Returns `true` if `canonical_domain` equals or is a subdomain of any known multi-tenant
-/// shared CDN / PaaS suffix.
+/// shared CDN / PaaS suffix, or of the object storage of a cloud.
 #[must_use]
 pub fn is_shared_multi_tenant_cdn(canonical_domain: &str) -> bool {
     SHARED_MULTI_TENANT_CDN_SUFFIXES.iter().any(|suffix| {
@@ -49,6 +63,13 @@ pub fn is_shared_multi_tenant_cdn(canonical_domain: &str) -> bool {
             || canonical_domain
                 .strip_suffix(suffix)
                 .is_some_and(|prefix| prefix.ends_with('.'))
+    }) || SHARED_STORAGE.iter().any(|(cloud, storage)| {
+        (canonical_domain.strip_suffix(cloud))
+            .and_then(|prefix| prefix.strip_suffix('.'))
+            .is_some_and(|prefix| {
+                let mut labels = prefix.split('.');
+                labels.any(|l| l.split('-').next() == Some(storage))
+            })
     })
 }
 
@@ -58,10 +79,46 @@ mod tests {
 
     #[test]
     fn a_suffix_covers_itself_and_whole_labels_before_it() {
-        for shared in ["cloudfront.net", "d1.cloudfront.net", "a.b.github.io"] {
+        for shared in [
+            "cloudfront.net",
+            "d1.cloudfront.net",
+            "a.b.github.io",
+            "b.s3.cn-north-1.amazonaws.com.cn",
+            "b-1250000000.cos.ap-guangzhou.myqcloud.com",
+        ] {
             assert!(is_shared_multi_tenant_cdn(shared), "{shared}");
         }
         for own in ["mycloudfront.net", "cloudfront.net.test", "github.com"] {
+            assert!(!is_shared_multi_tenant_cdn(own), "{own}");
+        }
+    }
+
+    #[test]
+    fn storage_is_shared_and_what_else_the_cloud_offers_is_not() {
+        for shared in [
+            "oss-cn-hangzhou.aliyuncs.com",
+            "b.oss-cn-hangzhou.aliyuncs.com",
+            "b.oss-cn-hangzhou-internal.aliyuncs.com",
+            "b.oss-accelerate.aliyuncs.com",
+            "b.cn-hangzhou.oss.aliyuncs.com",
+            "b.obs.cn-north-4.myhuaweicloud.com",
+            "b.obs-website.cn-north-4.myhuaweicloud.com",
+            "b.tos-cn-beijing.volces.com",
+            "b.tos-s3-cn-beijing.volces.com",
+        ] {
+            assert!(is_shared_multi_tenant_cdn(shared), "{shared}");
+        }
+        for own in [
+            "aliyuncs.com",
+            "dashscope.aliyuncs.com",
+            "boss.aliyuncs.com",
+            "ossa.aliyuncs.com",
+            "oss-cn-hangzhou.aliyuncs.com.test",
+            "oss.xaliyuncs.com",
+            "oss.test",
+            "rds.cn-north-4.myhuaweicloud.com",
+            "ark.cn-beijing.volces.com",
+        ] {
             assert!(!is_shared_multi_tenant_cdn(own), "{own}");
         }
     }
