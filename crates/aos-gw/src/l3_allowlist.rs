@@ -16,6 +16,7 @@ pub const SHARED_MULTI_TENANT_CDN_SUFFIXES: &[&str] = &[
     "workers.dev",
     "pages.dev",
     "r2.dev",
+    "r2.cloudflarestorage.com",
     "trycloudflare.com",
     "appspot.com",
     "cloudfunctions.net",
@@ -24,9 +25,14 @@ pub const SHARED_MULTI_TENANT_CDN_SUFFIXES: &[&str] = &[
     "firebaseapp.com",
     "storage.googleapis.com",
     "azureedge.net",
+    "azurefd.net",
     "azurewebsites.net",
     "blob.core.windows.net",
+    "dfs.core.windows.net",
+    "web.core.windows.net",
     "blob.core.chinacloudapi.cn",
+    "dfs.core.chinacloudapi.cn",
+    "web.core.chinacloudapi.cn",
     "amazonaws.com",
     "amazonaws.com.cn",
     "myqcloud.com",
@@ -37,6 +43,9 @@ pub const SHARED_MULTI_TENANT_CDN_SUFFIXES: &[&str] = &[
     "netlify.app",
     "fly.dev",
     "ondigitalocean.app",
+    "digitaloceanspaces.com",
+    "backblazeb2.com",
+    "wasabisys.com",
     "github.io",
     "gitlab.io",
     "ngrok.io",
@@ -48,10 +57,14 @@ pub const SHARED_MULTI_TENANT_CDN_SUFFIXES: &[&str] = &[
 /// Clouds whose object storage has a name with the region in it, next to services of their own, such
 /// as `oss-cn-hangzhou.aliyuncs.com`: the domain, and the label that the storage has. What follows
 /// a `-` in that label does not matter.
-const SHARED_STORAGE: [(&str, &str); 3] = [
+const SHARED_STORAGE: [(&str, &str); 7] = [
     ("aliyuncs.com", "oss"),
     ("myhuaweicloud.com", "obs"),
+    ("myhuaweicloud.eu", "obs"),
     ("volces.com", "tos"),
+    ("ivolces.com", "tos"),
+    ("bytepluses.com", "tos"),
+    ("ibytepluses.com", "tos"),
 ];
 
 /// Returns `true` if `canonical_domain` equals or is a subdomain of any known multi-tenant
@@ -85,6 +98,14 @@ mod tests {
             "a.b.github.io",
             "b.s3.cn-north-1.amazonaws.com.cn",
             "b-1250000000.cos.ap-guangzhou.myqcloud.com",
+            "b.cos-internal.accelerate.tencentcos.cn",
+            "a.dfs.core.windows.net",
+            "a.z13.web.core.windows.net",
+            "a.azurefd.net",
+            "a.r2.cloudflarestorage.com",
+            "b.ams3.digitaloceanspaces.com",
+            "s3.us-west-004.backblazeb2.com",
+            "s3.eu-central-1.wasabisys.com",
         ] {
             assert!(is_shared_multi_tenant_cdn(shared), "{shared}");
         }
@@ -105,6 +126,10 @@ mod tests {
             "b.obs-website.cn-north-4.myhuaweicloud.com",
             "b.tos-cn-beijing.volces.com",
             "b.tos-s3-cn-beijing.volces.com",
+            "b.tos-cn-beijing.ivolces.com",
+            "b.tos-cn-hongkong.bytepluses.com",
+            "b.tos-cn-hongkong.ibytepluses.com",
+            "b.obs.eu-west-101.myhuaweicloud.eu",
         ] {
             assert!(is_shared_multi_tenant_cdn(shared), "{shared}");
         }
