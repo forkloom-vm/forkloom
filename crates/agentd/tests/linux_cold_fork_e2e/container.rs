@@ -182,11 +182,8 @@ async fn live_a_container_shares_its_memory_out() {
 
     // Worlds use all there is for them. To save one and to delete another there is still enough.
     let stat = pod.read("forkloom/memory.stat");
-    let of = |name: &str| {
-        let line = stat.lines().find_map(|l| l.strip_prefix(name)).unwrap();
-        line.trim().parse::<u64>().unwrap()
-    };
-    let held = of("anon ") + of("shmem ") + of("kernel ") + MIB;
+    let of = |name| stat_of(&stat, name);
+    let held = of("anon") + of("shmem") + of("kernel") + MIB;
     fs::write(pod.0.join("forkloom/memory.max"), held.to_string()).unwrap();
     checkpoint(&bob, &b).await;
     WorldServiceClient::new(alice.clone())

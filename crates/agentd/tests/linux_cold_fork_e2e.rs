@@ -585,6 +585,19 @@ fn wait_until(what: &str, secs: u64, mut cond: impl FnMut() -> bool) {
     }
 }
 
+/// A number of a cgroup's `memory.stat`. Linux before 5.18 says what `kernel` is made of, not its sum.
+fn stat_of(stat: &str, name: &str) -> u64 {
+    let find = |name: &str| {
+        let line = stat.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix(' '));
+        line.map(|n| n.parse::<u64>().unwrap())
+    };
+    let parts = ["kernel_stack", "pagetables", "percpu", "slab"];
+    match find(name) {
+        None if name == "kernel" => parts.iter().filter_map(|n| find(n)).sum(),
+        n => n.unwrap(),
+    }
+}
+
 /// One production agentd per host (R-012 design §4.4, C14/N8): a second instance on another
 /// pool is refused before it opens its pool or runs any recovery.
 #[test]

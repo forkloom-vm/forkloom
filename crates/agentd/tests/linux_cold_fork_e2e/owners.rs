@@ -448,12 +448,8 @@ async fn live_owners_at_every_limit_fit_into_the_memory_kept_for_agentd() {
             let Ok(stat) = fs::read_to_string(&stat) else {
                 break;
             };
-            let of = |name: &str| {
-                let line = stat.lines().find_map(|l| l.strip_prefix(name)).unwrap();
-                line.trim().parse::<u64>().unwrap()
-            };
-            let now =
-                of("anon ") + of("kernel ") + of("shmem ") + of("sock ") - of("slab_reclaimable ");
+            let of = |name| stat_of(&stat, name);
+            let now = of("anon") + of("kernel") + of("shmem") + of("sock") - of("slab_reclaimable");
             if now > peak.0 {
                 peak = (now, stat);
             }
