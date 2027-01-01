@@ -162,7 +162,7 @@ impl Body for Lent {
         let mut loan = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(Loan { frames, .. }) = &mut *loan else {
             return Poll::Ready(Some(Err(tonic::Status::deadline_exceeded(
-                "the patch was not read in time",
+                "the reply was not read in time",
             ))));
         };
         if let Some(Ok(f)) = frames.front_mut()

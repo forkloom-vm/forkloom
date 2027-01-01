@@ -178,7 +178,8 @@ and never follow a symlink:
    the copy itself, which stays.
 2. `ADD`, `MODIFY`: make the directories above it. Remove the file or symlink that is there. Remove
    a directory that is there if it holds nothing but directories; if it holds anything else, that is
-   something that was left out: stop.
+   something that was left out: stop. Then write the contents into a new file, executable or not as
+   the change says, or make the symlink.
 
 ## Disk space
 

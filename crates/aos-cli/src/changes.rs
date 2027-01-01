@@ -6,7 +6,7 @@ use anyhow::{Result, anyhow};
 use aos_cli::client::format_status;
 use aos_cli::proto::export_changes_response::Event;
 use aos_cli::proto::frame_service_client::FrameServiceClient;
-use aos_cli::proto::{ChangeKind, ExportChangesRequest, FileKind, FrameChange};
+use aos_cli::proto::{ChangeKind, ExportChangesRequest, ExportEnd, FileKind, FrameChange};
 use clap::Args;
 use serde_json::{Value, json};
 use tokio_stream::StreamExt;
@@ -58,6 +58,11 @@ fn entry(c: &FrameChange) -> Value {
     })
 }
 
+fn is_whole(end: &ExportEnd, changes: &[FrameChange], left_out: &[String]) -> bool {
+    let counted: u64 = end.excluded.iter().map(|e| e.left_out).sum();
+    end.changes == changes.len() as u64 && counted == left_out.len() as u64
+}
+
 pub async fn run(channel: Channel, owner: String, args: Changes, as_json: bool) -> Result<()> {
     let failed = |s: tonic::Status| anyhow!("{}", format_status(&s));
     let mut events = FrameServiceClient::new(channel)
@@ -84,7 +89,7 @@ pub async fn run(channel: Channel, owner: String, args: Changes, as_json: bool) 
         }
     }
     let end = end
-        .filter(|e| e.changes == changes.len() as u64)
+        .filter(|e| is_whole(e, &changes, &left_out))
         .ok_or_else(|| anyhow!("the changes did not arrive whole"))?;
     let mut out = std::io::stdout().lock();
     if as_json {
@@ -114,7 +119,27 @@ pub async fn run(channel: Channel, owner: String, args: Changes, as_json: bool) 
 
 #[cfg(test)]
 mod tests {
+    use aos_cli::proto::ExcludeCount;
+
     use super::*;
+
+    #[test]
+    fn nothing_is_missing_if_the_numbers_are_right() {
+        let count = |left_out| ExcludeCount {
+            rule: "a".into(),
+            left_out,
+        };
+        let end = ExportEnd {
+            changes: 1,
+            bytes: 0,
+            excluded: vec![count(2), count(0), count(1)],
+        };
+        let changes = [FrameChange::default()];
+        let left_out = ["a", "b", "c"].map(String::from);
+        assert!(is_whole(&end, &changes, &left_out));
+        assert!(!is_whole(&end, &changes, &left_out[1..]));
+        assert!(!is_whole(&end, &[], &left_out));
+    }
 
     #[test]
     fn a_change_is_one_line() {

@@ -448,10 +448,7 @@ export class ForkloomClient {
   // ==========================================================================
 
   async importTar(options: ImportTarOptions): Promise<ImportTarResponse> {
-    const callOpts: CallOptions = { timeoutMs: options.timeoutMs };
-    await this.ensureNegotiated(callOpts);
-
-    const chunkSize = options.chunkSize ?? DEFAULT_IMPORT_CHUNK_SIZE;
+    await this.ensureNegotiated({ timeoutMs: options.timeoutMs });
     const header = {
       owner: options.owner,
       durability: options.durability ?? FrameDurability.DURABLE,
@@ -463,45 +460,17 @@ export class ForkloomClient {
       idempotencyKey: encodeIdem(options.idempotencyKey),
     };
 
-    return new Promise<ImportTarResponse>((resolve, reject) => {
-      const stream: grpc.ClientWritableStream<any> = this.frameClient.ImportTar(
-        this.grpcCallOptions(callOpts),
-        (err: grpc.ServiceError | null, raw: any) => {
-          if (err) {
-            reject(fromGrpcError(err));
-          } else {
-            resolve({
-              frame: mapFrame(raw?.frame),
-              timeline: mapTimeline(raw?.timeline),
-              bytesReceived: toBigInt(raw?.bytesReceived),
-            });
-          }
-        },
-      );
-
-      (async () => {
-        try {
-          stream.write({ header });
-          for await (const chunk of iterateChunks(options.tarData, chunkSize)) {
-            if (!stream.write({ data: chunk })) {
-              await new Promise<void>((res) => stream.once("drain", res));
-            }
-          }
-          stream.end();
-        } catch (err) {
-          stream.cancel();
-          reject(err);
-        }
-      })();
-    });
+    const raw = await this.stream(this.frameClient, "ImportTar", header, options.tarData, options);
+    return {
+      frame: mapFrame(raw?.frame),
+      timeline: mapTimeline(raw?.timeline),
+      bytesReceived: toBigInt(raw?.bytesReceived),
+    };
   }
 
   /** Stream an OCI image-layout tar into a new immutable Frame (`FrameService.ImportOci`). */
   async importOci(options: ImportOciOptions): Promise<ImportOciResponse> {
-    const callOpts: CallOptions = { timeoutMs: options.timeoutMs };
-    await this.ensureNegotiated(callOpts);
-
-    const chunkSize = options.chunkSize ?? DEFAULT_IMPORT_CHUNK_SIZE;
+    await this.ensureNegotiated({ timeoutMs: options.timeoutMs });
     const header = {
       owner: options.owner,
       durability: FrameDurability.DURABLE,
@@ -513,48 +482,23 @@ export class ForkloomClient {
       platform: options.platform ?? "",
     };
 
-    return new Promise<ImportOciResponse>((resolve, reject) => {
-      const stream: grpc.ClientWritableStream<any> = this.frameClient.ImportOci(
-        this.grpcCallOptions(callOpts),
-        (err: grpc.ServiceError | null, raw: any) => {
-          if (err) {
-            reject(fromGrpcError(err));
-            return;
-          }
-          const cfg = raw?.imageConfig ?? {};
-          resolve({
-            frame: mapFrame(raw?.frame),
-            timeline: mapTimeline(raw?.timeline),
-            bytesReceived: toBigInt(raw?.bytesReceived),
-            manifestDigest: raw?.manifestDigest ?? "",
-            configDigest: raw?.configDigest ?? "",
-            imageConfig: {
-              env: [...(cfg.env ?? [])],
-              entrypoint: [...(cfg.entrypoint ?? [])],
-              cmd: [...(cfg.cmd ?? [])],
-              workingDir: cfg.workingDir ?? "",
-              user: cfg.user ?? "",
-            },
-            skippedSpecialEntries: toBigInt(raw?.skippedSpecialEntries),
-          });
-        },
-      );
-
-      (async () => {
-        try {
-          stream.write({ header });
-          for await (const chunk of iterateChunks(options.archive, chunkSize)) {
-            if (!stream.write({ data: chunk })) {
-              await new Promise<void>((res) => stream.once("drain", res));
-            }
-          }
-          stream.end();
-        } catch (err) {
-          stream.cancel();
-          reject(err);
-        }
-      })();
-    });
+    const raw = await this.stream(this.frameClient, "ImportOci", header, options.archive, options);
+    const cfg = raw?.imageConfig ?? {};
+    return {
+      frame: mapFrame(raw?.frame),
+      timeline: mapTimeline(raw?.timeline),
+      bytesReceived: toBigInt(raw?.bytesReceived),
+      manifestDigest: raw?.manifestDigest ?? "",
+      configDigest: raw?.configDigest ?? "",
+      imageConfig: {
+        env: [...(cfg.env ?? [])],
+        entrypoint: [...(cfg.entrypoint ?? [])],
+        cmd: [...(cfg.cmd ?? [])],
+        workingDir: cfg.workingDir ?? "",
+        user: cfg.user ?? "",
+      },
+      skippedSpecialEntries: toBigInt(raw?.skippedSpecialEntries),
+    };
   }
 
   /**
@@ -788,11 +732,15 @@ export class ForkloomClient {
         symlinkTarget: change.symlinkTarget as string,
       };
     });
+    const leftOutByRule: { rule: string; leftOut: bigint }[] = (end?.excluded ?? []).map(
+      (e: any) => ({ rule: e.rule, leftOut: toBigInt(e.leftOut) }),
+    );
     if (
       !whole ||
       !end ||
       toBigInt(end.changes) !== BigInt(changes.length) ||
-      toBigInt(end.bytes) !== BigInt(bytes)
+      toBigInt(end.bytes) !== BigInt(bytes) ||
+      leftOutByRule.reduce((n, e) => n + e.leftOut, 0n) !== BigInt(leftOut.length)
     ) {
       throw new ForkloomError("the changes did not arrive whole");
     }
@@ -801,10 +749,7 @@ export class ForkloomClient {
       targetFrameId: begin?.targetFrameId ?? "",
       changes,
       leftOut,
-      leftOutByRule: end.excluded.map((e: any) => ({
-        rule: e.rule,
-        leftOut: toBigInt(e.leftOut),
-      })),
+      leftOutByRule,
     };
   }
 
@@ -1089,8 +1034,7 @@ export class ForkloomClient {
     data: WriteFileOptions["data"],
     more: Record<string, unknown>,
   ): Promise<any> {
-    const callOpts: CallOptions = { timeoutMs: options.timeoutMs };
-    await this.needsFiles(callOpts);
+    await this.needsFiles({ timeoutMs: options.timeoutMs });
     const header = {
       worldId: options.worldId,
       owner: options.owner,
@@ -1099,12 +1043,24 @@ export class ForkloomClient {
       idempotencyKey: encodeIdem(options.idempotencyKey),
       ...more,
     };
+    return this.stream(this.worldClient, method, header, data, options, { end: true });
+  }
+
+  /** Send `header`, `data` in pieces, and `last`; the reply. */
+  private async stream(
+    client: any,
+    method: string,
+    header: object,
+    data: WriteFileOptions["data"],
+    options: { chunkSize?: number; timeoutMs?: number },
+    last?: object,
+  ): Promise<any> {
     const chunks = iterateChunks(data, options.chunkSize ?? DEFAULT_IMPORT_CHUNK_SIZE);
     let stream!: grpc.ClientWritableStream<any>;
     let answered = false;
     const reply = new Promise<any>((resolve, reject) => {
-      stream = this.worldClient[method](
-        this.grpcCallOptions(callOpts),
+      stream = client[method](
+        this.grpcCallOptions({ timeoutMs: options.timeoutMs }),
         (err: grpc.ServiceError | null, raw: any) => {
           answered = true;
           if (err) reject(fromGrpcError(err));
@@ -1127,7 +1083,7 @@ export class ForkloomClient {
         }
       }
       // Node ends the stream of a call that is cancelled, too: only this says that it was all.
-      if (!answered) stream.write({ end: true });
+      if (last && !answered) stream.write(last);
     } catch (err) {
       stream.cancel();
       throw err;

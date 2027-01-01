@@ -239,7 +239,8 @@ service FrameService {
   //      to the copy itself, which stays.
   //   2. ADD, MODIFY: make the directories above it. If there is a file or symlink, remove it first;
   //      if there is a directory that holds nothing but directories, remove that. If the directory
-  //      holds anything else, that is something that was left out here: a conflict.
+  //      holds anything else, that is something that was left out here: a conflict. Then write the
+  //      contents into a new file, executable or not as the change says, or make the symlink.
   // The result has the files and symlinks of the target frame, except for what was left out.
   // Empty directories, owners, times, and permissions other than `executable` are not reported.
   //

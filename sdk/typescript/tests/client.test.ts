@@ -184,6 +184,10 @@ function createMockServer(): Promise<{
       call.on("data", (msg: any) => {
         if (msg.chunk === "header" || msg.header) {
           header = msg.header;
+          if (header!.owner === "refused") {
+            call.pause();
+            cb({ code: grpc.status.RESOURCE_EXHAUSTED, details: "no room" });
+          }
         } else if (msg.chunk === "data" || msg.data) {
           chunks.push(Buffer.from(msg.data));
         }
@@ -211,6 +215,10 @@ function createMockServer(): Promise<{
       call.on("data", (msg: any) => {
         if (msg.chunk === "header" || msg.header) {
           header = msg.header;
+          if (header!.owner === "refused") {
+            call.pause();
+            cb({ code: grpc.status.RESOURCE_EXHAUSTED, details: "no room" });
+          }
         } else if (msg.chunk === "data" || msg.data) {
           chunks.push(Buffer.from(msg.data));
         }
@@ -812,6 +820,7 @@ describe("@forkloom-vm/sdk", () => {
         whole.slice(0, -1),
         whole.filter((m) => m !== data[1]),
         whole.filter((m) => m !== link),
+        whole.filter((m) => m !== left[1]),
         [begin, ...data, gone, file, link, end],
         // The right number of bytes, in the wrong file.
         [begin, file, data[0]!, otherFile, data[1]!, link, end],
@@ -851,6 +860,35 @@ describe("@forkloom-vm/sdk", () => {
       assert.deepEqual(resp.imageConfig.cmd, ["/bin/sh"]);
       assert.equal(resp.imageConfig.user, "nobody");
       assert.equal(resp.skippedSpecialEntries, 2n);
+    } finally {
+      client.close();
+    }
+  });
+
+  it("leaves the data of an import that is refused or broken", async () => {
+    const client = new ForkloomClient({ target });
+    try {
+      for (const call of [
+        (owner: string, data: AsyncIterable<Uint8Array>) => client.importTar({ owner, tarData: data }),
+        (owner: string, data: AsyncIterable<Uint8Array>) => client.importOci({ owner, archive: data }),
+      ]) {
+        let closed = false;
+        async function* endless() {
+          try {
+            for (;;) yield Buffer.alloc(64 * 1024);
+          } finally {
+            closed = true;
+          }
+        }
+        await assert.rejects(() => call("refused", endless()), /no room/);
+        await new Promise((res) => setTimeout(res, 50));
+        assert.ok(closed);
+        async function* broken() {
+          yield Buffer.from("some");
+          throw new Error("the disk is gone");
+        }
+        await assert.rejects(() => call("alice", broken()), /the disk is gone/);
+      }
     } finally {
       client.close();
     }

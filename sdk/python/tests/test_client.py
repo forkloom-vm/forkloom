@@ -1157,6 +1157,7 @@ def test_export_changes_takes_only_what_arrived_whole(
             whole[:-1],
             [m for m in whole if m is not data[1]],
             [m for m in whole if m is not link],
+            [m for m in whole if m is not left[1]],
             [begin, *data, gone, file, link, end],
             # The right number of bytes, in the wrong file.
             [begin, file, data[0], other_file, data[1], link, end],

@@ -589,6 +589,7 @@ class ForkloomClient:
             or end.changes != len(changes)
             or end.bytes != sum(len(c.contents) for c in changes)
             or any(c.size != len(new.contents) for (c, _), new in zip(got, changes))
+            or sum(e.left_out for e in end.excluded) != len(left_out)
         ):
             raise ForkloomError("the changes did not arrive whole")
         return FrameChanges(
