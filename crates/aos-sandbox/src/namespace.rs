@@ -552,7 +552,17 @@ pub(crate) mod linux_impl {
         let at = Instant::now() + spec.handshake_timeout;
         let pong = conn
             .until(Some(at), |c| c.ping(HANDSHAKE_NONCE))
-            .map_err(|e| SandboxError::HandshakeFailed(e.to_string()))?;
+            .map_err(|e| {
+                let why = match &spec.guest_agent {
+                    GuestAgentSource::InRootfs(p) => format!(
+                        "{e}; {} of the image must be aos-guest, unless agentd is given one with \
+                         --guest-agent-host-bin",
+                        p.display()
+                    ),
+                    GuestAgentSource::BindMountHostBinary { .. } => e.to_string(),
+                };
+                SandboxError::HandshakeFailed(why)
+            })?;
         if pong.state != AgentState::Ready {
             return Err(SandboxError::HandshakeFailed(format!(
                 "expected guest Ready state on spawn, got {:?}",

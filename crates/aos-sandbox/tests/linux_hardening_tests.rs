@@ -405,14 +405,8 @@ fn default_pids_limit_contains_a_fork_bomb() {
         "bomb",
         "i=0; while [ $i -lt 700 ]; do setsid sleep 60 >/dev/null 2>&1 & i=$((i+1)); done; true",
     );
-    // The bomb itself is gone once its Exec ended, so look at what the kernel recorded.
-    let peak: u64 = fs::read_to_string(cg.join("pids.peak"))
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    assert!(peak > 100, "fork bomb did not run, peak {peak}");
-    assert!(peak <= 512, "fork bomb reached {peak} tasks");
+    // The bomb itself is gone once its Exec ended, so look at what the kernel recorded: that it
+    // came to the limit. Linux 5.15 has no `pids.peak`.
     let events = fs::read_to_string(cg.join("pids.events")).unwrap();
     assert!(!events.contains("max 0"), "pids.max was never hit: {events}");
     assert_eq!(world.ping(7).expect("world survives").nonce, 7);

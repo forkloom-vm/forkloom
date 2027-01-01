@@ -454,7 +454,11 @@ fn a_world_or_a_gateway_that_does_not_start_leaves_neither() {
     let mut spec = rig.spec(&[443], Box::new(|| Ok(())));
     spec.guest_agent = GuestAgentSource::InRootfs("/bin/busybox".into());
     let e = NamespaceDriver::new().spawn_world(spec).err().unwrap();
-    assert!(matches!(e, SandboxError::HandshakeFailed(_)), "{e}");
+    let why = "/bin/busybox of the image must be aos-guest";
+    assert!(
+        matches!(&e, SandboxError::HandshakeFailed(m) if m.contains(why)),
+        "{e}"
+    );
     rig.assert_stopped_first();
     rig.assert_no_world();
 
