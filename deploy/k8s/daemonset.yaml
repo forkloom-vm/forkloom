@@ -20,6 +20,8 @@ spec:
       # agentd needs up to 15 seconds.
       terminationGracePeriodSeconds: 30
       securityContext:
+        # Of use only where the container runtime labels containers for SELinux: README.md.
+        seLinuxOptions: {type: spc_t}
         seccompProfile: {type: Unconfined}
         appArmorProfile: {type: Unconfined}
       initContainers:

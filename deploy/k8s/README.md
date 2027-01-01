@@ -17,10 +17,28 @@ On Kubernetes there are `NAMESPACE` worlds only: they share the node's kernel, c
 
 ## What you need
 
-- Kubernetes 1.30 or later, x86_64 nodes, containerd with the systemd cgroup driver. Tested with Kubernetes 1.30 (runc 1.2) and 1.37 on Ubuntu 24.04 (Linux 6.8), as K3s. CRI-O should do with another path for `50-forkloom.conf`, which `daemonset.yaml` names too; it is not tested.
+- Kubernetes 1.30 or later, x86_64 nodes, containerd with the systemd cgroup driver. Tested with Kubernetes 1.30 (runc 1.2) and 1.37, as K3s. CRI-O should do with another path for `50-forkloom.conf`, which `daemonset.yaml` names too; it is not tested.
 - On each node: cgroup v2 (`stat -fc %T /sys/fs/cgroup` says `cgroup2fs`), and a disk or partition for the pool, with Btrfs. A node without Btrfs in its kernel, or without a disk to spare, can have [a pool on XFS or ext4](#a-pool-without-btrfs).
-- SELinux in enforcing mode is not tested.
+- SELinux may be in enforcing mode, [with one more step on the node](#selinux) if the container runtime labels containers. Tested on Rocky Linux 9.
 - Best nodes that do nothing else: `agentd` gives the memory it has been given to sandboxes, and the systemd setting changes a detail for other containers (see below).
+
+### Systems it was tested on
+
+All with `agentd` started directly; on Kubernetes those marked. The managed Kubernetes services of clouds, which use some of these systems, have not been tested.
+
+| System | Linux | Pool on | Kubernetes |
+| :--- | :--- | :--- | :--- |
+| Ubuntu 24.04 | 6.8 | Btrfs, XFS | 1.30, 1.37 |
+| Rocky Linux 9.9, SELinux enforcing | 5.14 | XFS (has no Btrfs) | 1.37 |
+| TencentOS Server 4.6, SELinux enforcing | 6.6 | Btrfs, XFS | |
+| Alibaba Cloud Linux 4 | 6.6 | Btrfs, XFS | |
+| openEuler 24.03, switched to cgroup v2 | 6.6 | Btrfs, XFS | |
+| Amazon Linux 2023 | 6.1 | Btrfs, XFS | |
+| Ubuntu 22.04 | 5.15 | Btrfs only | |
+
+- openEuler starts with cgroup v1. The kernel parameter `systemd.unified_cgroup_hierarchy=1` switches it.
+- Alibaba Cloud Linux 3 does not work: its kernel has neither Btrfs nor what a pool on XFS needs.
+- With the Linux 6.1 of Amazon Linux, `getfacl` in a world shows users and groups that an ACL names as 4294967295; on the disk they are right. An image whose root directory has such an ACL does not start from a pool on XFS or ext4 (`copy_root_attributes`).
 
 ## Prepare a node
 
@@ -39,6 +57,20 @@ install -D -m 644 50-forkloom.conf /etc/systemd/system/cri-containerd-.scope.d/5
 ```bash
 kubectl label node NODE forkloom.dev/node=true
 ```
+
+### SELinux
+
+Only if `getenforce` on the node says `Enforcing` and its container runtime labels containers, as K3s does with `--selinux`. Without this the Pods of owners are not allowed to connect to `agentd` (`Permission denied`):
+
+```bash
+dnf install -y policycoreutils-python-utils      # has semanage
+semanage fcontext -a -t container_file_t '/var/run/forkloom(/.*)?'      # means /run/forkloom
+echo 'd /run/forkloom 0700 root root' > /etc/tmpfiles.d/forkloom.conf   # at each start of the node, with that label
+systemd-tmpfiles --create /etc/tmpfiles.d/forkloom.conf
+restorecon -R /run/forkloom
+```
+
+`agentd` runs as `spc_t`, which SELinux does not confine, and so do its worlds: what separates these from the node and from each other is the same as without SELinux.
 
 ### A pool without Btrfs
 
@@ -123,6 +155,8 @@ kubectl -n forkloom-system exec ds/agentd -- aos version
                     + 448 MiB if the pool is on XFS or ext4
 
 Set `--max-worlds-per-owner` so that one owner cannot have everything, and leave room for imports. What a world has is free again when the world is gone, not when its processes are. On XFS and ext4 its files are deleted a little later. An owner can have as many such worlds as running ones; more of them keep their place until their files are gone.
+
+The kernel has one limit for the memory of all TCP connections of the node, `net.ipv4.tcp_mem`: by default a little less than a tenth of the node's memory, counted in pages of 4 KiB. What a world's connections hold counts as the world's memory, but as part of this too, so a few worlds can bring a small node to that limit, also with connections inside themselves. Then every connection on the node may stall, not only theirs, and no setting of a container prevents it. On nodes for code that you do not trust, raise it with `sysctl` to more than all worlds together may have. `TCP: ... mem` in `/proc/net/sockstat` on the node says how much is in use.
 
 If the kubelet has a `podPidsLimit`, it must be at least 512 (`--world-pids-max`) for each world and import, and 1024 for `agentd`.
 
@@ -265,6 +299,7 @@ kubectl -n forkloom-system delete pod -l app.kubernetes.io/name=forkloom-agentd 
 | `agentd` ends with `... use an empty directory` | The pool was made on another kind of file system |
 | `copying what this world changed took longer than` | A checkpoint on XFS or ext4: [see above](#a-pool-without-btrfs) |
 | `agentd` ends with `... are on the same filesystem` | `/var/lib/forkloom/meta` is on Btrfs, or the pool is not mounted |
+| A client gets `Permission denied` from the socket | The node labels containers for SELinux: [one more step](#selinux) |
 | Client Pod waits, `FailedMount ... /run/forkloom/owners/...` | The namespace is not in `owners.yaml`, or `agentd` does not run on this node |
 | `OWNER_MISMATCH` | The request names another owner; for `aos` set `FORKLOOM_OWNER` |
 | `no memory for another world or import` | All memory is given out |
